@@ -57,7 +57,7 @@ pub(crate) fn toggle(app: &mut SolveApp) {
         _ => None,
     };
     let Some((face, body, index)) = picked else {
-        app.set_status(solidcraft_ui_text::tr("ui.print_face_pick"), true);
+        app.set_status(tr!("ui.print_face_pick"), true);
         return;
     };
     let clear = is_print_face(app, &body, index);
@@ -82,7 +82,7 @@ mod tests {
     fn select_face(app: &mut crate::SolveApp, point: [f64; 3]) -> usize {
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.body("Block").unwrap();
-        let p = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        let p = cad_values::Vec3::new(point[0], point[1], point[2]);
         let index = solidcraft_engine::doc::appearance::face_index_at(body, p).unwrap();
         app.session.selection = vec![Sel::Face { body: "Block".into(), index, point: p }];
         index
@@ -135,7 +135,7 @@ mod tests {
         h.app.session.selection.clear();
         h.settle();
         let before = drawn(&h);
-        let top = Sel::Face { body: "Block".into(), index: 0, point: solidcore_record::Vec3::new(10.0, 5.0, 5.0) };
+        let top = Sel::Face { body: "Block".into(), index: 0, point: cad_values::Vec3::new(10.0, 5.0, 5.0) };
         assert!(super::set(&mut h.app, "Block", Some(&top)));
         h.app.session.selection.clear();
         h.settle();
@@ -149,7 +149,7 @@ mod tests {
         assert!(!h.app.preferences.keep_print_faces, "off by default");
         assert!(!super::shown(&h.app), "no tint with the window closed");
         assert_eq!(drawn(&h), before, "the closed window leaves the view as it was before the face was marked");
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.start("file.send_to_slicer");
         h.settle();
         assert!(h.app.dialog.is_some(), "Send to Slicer is open");

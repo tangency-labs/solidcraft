@@ -1,10 +1,10 @@
 //! Associative sketch patterns. Editing retains ids at surviving instance indices; a changed
 //! seed list rebuilds every copy.
 
-use solidcraft_sketch::{SketchPattern, SketchPatternKind};
+use solidcraft_sketch::{PatternDistance, SketchPattern, SketchPatternKind, SketchPatternRow};
 
 use super::*;
-use crate::cmd::{alignment_param, reversed_param};
+use crate::cmd::{alignment_param, pattern_distance_param, pattern_length_param, pattern_spacing_list_param, reversed_param};
 use crate::schema::sketch_modify::PatternResult;
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
@@ -42,8 +42,12 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                     alignment2,
                     reversed,
                     reversed2,
+                    row,
+                    row2,
                 } => {
-                    json!({"entities":old.entities,"dir":dir,"dir2":dir2,"direction":direction,"direction2":direction2,"count":count,"spacing":spacing,"count2":count2,"spacing2":spacing2,"alignment":alignment,"alignment2":alignment2,"reversed":reversed,"reversed2":reversed2})
+                    json!({"entities":old.entities,"dir":dir,"dir2":dir2,"direction":direction,"direction2":direction2,"count":count,"spacing":spacing,"count2":count2,"spacing2":spacing2,"alignment":alignment,"alignment2":alignment2,"reversed":reversed,"reversed2":reversed2,
+                        "distance1":row.distance.as_str(),"extent1":row.extent,"spacing_list1":row.spacing_list,"copy_at_end1":row.copy_at_end,
+                        "distance2":row2.distance.as_str(),"extent2":row2.extent,"spacing_list2":row2.spacing_list,"copy_at_end2":row2.copy_at_end})
                 }
             };
             if let (Some(params), Some(defaults)) = (params.as_object_mut(), defaults.as_object()) {
@@ -61,6 +65,21 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 expressions.insert(key.into(), e.clone());
             }
         }
+        // What each direction of a rectangular pattern is given (#23878). A count or spacing the
+        // distance type works out is not read, and its expression not kept.
+        let distances = if circular {
+            [PatternDistance::default(); 2]
+        } else {
+            [pattern_distance_param(&params, "distance1", cmd)?, pattern_distance_param(&params, "distance2", cmd)?]
+        };
+        for (distance, count_key, spacing_key) in [(distances[0], "count", "spacing"), (distances[1], "count2", "spacing2")] {
+            if !distance.uses_count() {
+                expressions.remove(count_key);
+            }
+            if !distance.uses_spacing() {
+                expressions.remove(spacing_key);
+            }
+        }
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,
@@ -71,12 +90,16 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             params[key] = json!(if key == "angle" { value.to_degrees() } else { value });
         }
         if !circular
+            && distances[1].uses_spacing()
             && params.get("spacing2").is_none()
             && let Some(e) = expressions.get("spacing").cloned()
         {
             expressions.insert("spacing2".into(), e);
         }
         let (mut cs, mut ps) = entities(sk, &params, cmd)?;
+        if !sk.groups_touching(&cs, &ps).is_empty() {
+            return Err(bad(cmd, "not supported yet: patterns of a group's curves (ungroup the group to pattern its curves)"));
+        }
         cs.sort_unstable();
         cs.dedup();
         ps.sort_unstable();
@@ -130,8 +153,8 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         } else {
             None
         };
-        let n = count(&params, "count", cmd)?;
-        let (kind, center) = if circular {
+        let n = if distances[0].uses_count() { count(&params, "count", cmd)? } else { 1 };
+        let (mut kind, follow_spacing, center) = if circular {
             let total = if params.get("angle").is_some() { num(&params, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 360.0 };
             if !(total.abs() > 1e-9 && total.abs() <= 360.0) {
                 return Err(bad(cmd, "`angle` must be nonzero and at most 360 degrees"));
@@ -149,26 +172,36 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let id = sk.points.get(center).ok_or_else(|| bad(cmd, "missing center point"))?.id.clone();
             let alignment = alignment_param(&params, "alignment", cmd)?;
             let reversed = reversed_param(&params, "reversed", cmd)?;
-            (SketchPatternKind::Circular { center: id, count: n, angle: total, alignment, reversed }, Some(center))
+            (SketchPatternKind::Circular { center: id, count: n, angle: total, alignment, reversed }, false, Some(center))
         } else {
-            let spacing = num(&params, "spacing").ok_or_else(|| bad(cmd, "`spacing` must be finite"))?;
-            let count2 = if params.get("count2").is_some() { count(&params, "count2", cmd)? } else { 1 };
-            let spacing2 = if params.get("spacing2").is_some() {
-                num(&params, "spacing2").ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?
+            let [distance, distance2] = distances;
+            // A spacing the distance type works out stands at zero until the row is resolved below.
+            let spacing = if distance.uses_spacing() { num(&params, "spacing").ok_or_else(|| bad(cmd, "`spacing` must be finite"))? } else { 0.0 };
+            let count2 = if distance2.uses_count() && params.get("count2").is_some() { count(&params, "count2", cmd)? } else { 1 };
+            let spacing2 = if !distance2.uses_spacing() {
+                Some(0.0)
+            } else if params.get("spacing2").is_some() {
+                Some(num(&params, "spacing2").ok_or_else(|| bad(cmd, "`spacing2` must be finite"))?)
+            } else if distance.uses_spacing() {
+                Some(spacing)
+            } else if distance2 == PatternDistance::CountSpacing {
+                // As always, Spacing 2 left out is the first direction's: here what that comes to.
+                None
             } else {
-                spacing
+                return Err(bad(cmd, "`spacing2` must be finite"));
             };
-            if n * count2 > MAX_COPIES {
-                return Err(bad(cmd, "too many copies"));
-            }
+            let row = Box::new(pattern_row_param(&params, cmd, "1", distance)?);
+            let row2 = Box::new(pattern_row_param(&params, cmd, "2", distance2)?);
             let dir = match params.get("dir") {
-                Some(value) => vec2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir` must be a finite nonzero vector"))?,
+                Some(value) => {
+                    crate::params::direction2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir` must be a finite nonzero vector"))?
+                }
                 None => Vec2::X,
             };
             let dir2 = match params.get("dir2") {
-                Some(value) if !value.is_null() => {
-                    Some(vec2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir2` must be a finite nonzero vector"))?)
-                }
+                Some(value) if !value.is_null() => Some(
+                    crate::params::direction2(value).and_then(Vec2::normalized).ok_or_else(|| bad(cmd, "`dir2` must be a finite nonzero vector"))?,
+                ),
                 _ => None,
             };
             let direction = direction_ref(sk, &params, "direction", cmd)?;
@@ -186,15 +219,33 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                     count: n,
                     spacing,
                     count2,
-                    spacing2,
+                    spacing2: spacing2.unwrap_or(spacing),
                     alignment,
                     alignment2,
                     reversed,
                     reversed2,
+                    row,
+                    row2,
                 },
+                spacing2.is_none(),
                 None,
             )
         };
+        if let SketchPatternKind::Rectangular { row, row2, .. } = &kind
+            && !(row.distance.is_default() && row2.distance.is_default())
+        {
+            // The parameters as the pattern's other expressions are read above.
+            let vals = doc.param_values().0;
+            solidcraft_doc::resolve_sketch_pattern_rows(&vals, &mut kind, &expressions).map_err(|e| bad(cmd, e.to_string()))?;
+        }
+        if let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, .. } = &mut kind {
+            if follow_spacing {
+                *spacing2 = *spacing;
+            }
+            if count.checked_mul(*count2).is_none_or(|total| total > MAX_COPIES) {
+                return Err(bad(cmd, "too many copies"));
+            }
+        }
         let id = match &old {
             Some(old) => old.id.clone(),
             None => sk.fresh("pat")?,
@@ -213,13 +264,93 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
+        let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
         let constraints: Vec<_> = pattern.instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
-        Ok((id, center_id, curves, constraints))
+        Ok((id, center_id, curves, constraints, dimensions))
     })?;
-    let (pattern, center, curves, constraints) = out;
-    reply(cmd, PatternResult { pattern, center, curves, constraints, sketch: info, created: None, param_warnings: Vec::new() })
+    let (pattern, center, curves, constraints, dimensions) = out;
+    s.doc_mut().prune_model_params();
+    reply(cmd, PatternResult { pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings: Vec::new() })
+}
+
+/// One spacing dimension for each direction of a rectangular pattern set by count and spacing
+/// with a copy along it, as `sketch.offset` makes one for its distance. Its parameter takes the
+/// spacing's expression. A spacing the call gives changes a driving dimension's parameter. For a
+/// driven one, only the spacing it has is taken. A direction that no longer steps loses its
+/// dimension.
+fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index: usize, p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let pattern = sk.patterns.get(index).cloned().ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
+    let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, row, row2, .. } = &pattern.kind else {
+        return Ok(Vec::new());
+    };
+    let mut every = Vec::new();
+    let mut expressions = pattern.expressions.clone();
+    for (second, n, value, row, key) in [(false, *count, *spacing, row, "spacing"), (true, *count2, *spacing2, row2, "spacing2")] {
+        let existing = sk
+            .constraints
+            .iter()
+            .find(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern: id, second: s, .. } if *id == pattern.id && *s == second))
+            .cloned();
+        if n < 2 || row.distance != PatternDistance::CountSpacing {
+            if let Some(c) = existing {
+                sk.constraints.retain(|k| k.id != c.id);
+            }
+            continue;
+        }
+        let expression = expressions.remove(key).unwrap_or_else(|| doc.design_length(value).1);
+        match existing {
+            None => {
+                let param = doc.new_model_param(&expression, "mm").map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+                every.push(sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pattern.id.clone(), second, value }, Some(param))?);
+            }
+            Some(c) => {
+                if p.get(key).is_some() {
+                    let Some(param) = c.param.as_deref() else {
+                        // The pattern's window sends a driven spacing to the 6 places `design_length` keeps.
+                        if c.kind.value().is_some_and(|set| (set - value).abs() <= 1e-6) {
+                            every.push(c.id);
+                            continue;
+                        }
+                        return Err(bad(cmd, format!("other constraints set the {key}: make {} driving to give it", c.id)));
+                    };
+                    doc.change_param(param, &expression, None, None).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+                    if let Some(slot) = sk.constraints.iter_mut().find(|k| k.id == c.id) {
+                        slot.kind.set_value(value);
+                    }
+                }
+                every.push(c.id);
+            }
+        }
+    }
+    if let Some(slot) = sk.patterns.get_mut(index) {
+        slot.expressions = expressions;
+    }
+    Ok(every)
+}
+
+/// Direction `k`'s row (`1` or `2`) as its distance type reads `extent<k>`, `spacing_list<k>` and
+/// `copy_at_end<k>`. The extent is kept whatever the type, so switching back finds it; the list
+/// and the copy at the end only where they are used, as a solid Rectangular Pattern keeps them.
+fn pattern_row_param(p: &Value, cmd: &str, k: &str, distance: PatternDistance) -> Result<SketchPatternRow> {
+    let key = |what: &str| format!("{what}{k}");
+    let extent = pattern_length_param(p, &key("extent"), cmd)?;
+    if distance.uses_extent() && extent.is_none() {
+        return Err(bad(cmd, format!("missing `{}`", key("extent"))));
+    }
+    let spacing_list = pattern_spacing_list_param(p, &key("spacing_list"), cmd)?;
+    if distance.uses_list() && spacing_list.is_empty() {
+        return Err(bad(cmd, format!("`{}` must list at least one spacing", key("spacing_list"))));
+    }
+    let copy_at_end = reversed_param(p, &key("copy_at_end"), cmd)?;
+    Ok(SketchPatternRow {
+        distance,
+        extent,
+        spacing_list: if distance.uses_list() { spacing_list } else { Vec::new() },
+        copy_at_end: copy_at_end && distance == PatternDistance::SpacingExtent,
+        offsets: Vec::new(),
+    })
 }
 
 fn count(p: &Value, k: &str, cmd: &str) -> Result<usize> {

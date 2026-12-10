@@ -1,7 +1,9 @@
 //! Placement-cache changes must retain physical picking, pending positions and named joints.
 use crate::Session;
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -81,7 +83,7 @@ fn geometry_independent_joint_drive_and_reach_keep_the_evaluated_model() {
         assert_eq!(session.evaluations, before);
         assert!(Arc::ptr_eq(&definitions, &session.model.state()));
         let m = crate::doc::joints::occurrence_world(&session.doc, occurrence);
-        let expected = Vec3::new(2. * angle.to_radians().cos(), 2. * angle.to_radians().sin(), 0.);
+        let expected = Vec3::new(2. * angle.to_radians().det_cos(), 2. * angle.to_radians().det_sin(), 0.);
         assert!(crate::doc::apply_point(&m, Vec3::new(2., 0., 0.)).dist(expected) < 1e-8);
         assert_fresh_world(&session);
     }
@@ -144,6 +146,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -161,6 +164,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "6".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -508,4 +512,150 @@ fn world_bodies_know_the_occurrence_path_that_places_them() {
     for want in [vec![], vec![outer], vec![outer, inner], vec![copy], vec![copy, inner]] {
         assert!(paths.contains(&want), "{want:?} in {paths:?}");
     }
+}
+
+/// Driving a slider joint on an assembly whose stationary housing has in-place features referencing
+/// faces of a moving cap (captured face-anchored sketch + auto-projected border, offset plane on
+/// the moving face, To-Object extrude with pinned placements, and downstream cuts) must recompute
+/// zero timeline features while moving the cap and its rigidly attached group accurately.
+#[test]
+fn in_place_features_referencing_moving_part_faces_recompute_zero_features_on_joint_drive() {
+    let mut session = Session::default();
+    let housing = run(&mut session, "component.create", json!({"name":"Housing","grounded":true}));
+    let housing_comp = housing["component"].as_u64().unwrap();
+    let housing_occ = housing["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":20,"body_name":"HousingBody"}));
+
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    let cap = run(&mut session, "component.create", json!({"name":"Cap","grounded":false}));
+    let cap_occ = cap["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"corner":[-20,-20,40],"length":40,"width":40,"height":10,"body_name":"CapBody"}));
+
+    // Attach several rigid follower parts to the moving cap to mirror a multi-body rigid group.
+    let mut follower_occs = Vec::new();
+    for i in 0..5 {
+        run(&mut session, "component.activate", json!({"component":"root"}));
+        let f = run(&mut session, "component.create", json!({"name":format!("Follower{i}"),"grounded":false}));
+        let f_occ = f["occurrence"].as_u64().unwrap();
+        let x = -16.0 + i as f64 * 8.0;
+        run(&mut session, "solid.box", json!({"corner":[x,0,50],"length":4,"width":4,"height":6,"body_name":format!("FollowerBody{i}")}));
+        follower_occs.push((i, f_occ));
+    }
+
+    // Create in-place features on Housing referencing faces of the moving Cap.
+    run(&mut session, "component.activate", json!({"component":housing_comp,"occurrence":housing_occ,"path":[housing_occ]}));
+    // 1. Face-anchored sketch on Cap's top face (with auto_face border link) + new lug body on Housing.
+    let on_cap = run(&mut session, "sketch.create", json!({"plane":{"face":[0,-10,50]},"name":"OnCapFace"}))["sketch"].as_u64().unwrap();
+    run(&mut session, "sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"sketch":on_cap,"distance":5,"operation":"new","body_name":"HousingLug"}));
+    // 2. Construction plane offset from Cap's top face.
+    run(&mut session, "construct.plane.offset", json!({"base":{"face":[0,-10,50]},"offset":5,"name":"CapRefPlane"}));
+    // 3. To-Object extrude from Housing's XY plane up to Cap's underside at z = 40 (`picked_placements`).
+    let to_cap = run(&mut session, "sketch.create", json!({"plane":"XY","name":"UpToCap"}))["sketch"].as_u64().unwrap();
+    run(&mut session, "sketch.rectangle.two_point", json!({"p0":[6,6],"p1":[14,14]}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"sketch":to_cap,"to":[10,10,40],"operation":"join"}));
+    // 4. Chain of downstream housing cuts after the cross-component references.
+    for k in 0..6 {
+        let x = -15.0 + k as f64 * 5.0;
+        run(&mut session, "solid.box", json!({"corner":[x,-15,2],"length":3,"width":3,"height":6,"operation":"cut"}));
+    }
+
+    // Slider joint between Housing and Cap + rigid joints locking the follower group to Cap.
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    run(
+        &mut session,
+        "joint.as_built",
+        json!({"type":"slider","name":"Stroke","a":"Housing","b":"Cap","at":{"occurrence":"Housing","point":[0,0,0],"z":[0,0,1]}}),
+    );
+    for &(i, _) in &follower_occs {
+        run(&mut session, "joint.as_built", json!({"type":"rigid","name":format!("Lock{i}"),"a":"Cap","b":format!("Follower{i}")}));
+    }
+    assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+    let housing_volume = session.model.state().body("HousingBody").unwrap().measure().unwrap().volume;
+
+    // Verify both the live session and a reopened session (loaded from saved model cache via `adopt`).
+    let saved_json = session.doc.to_json();
+    let saved_model = session.model.saved(&session.doc).unwrap();
+    let reopened_doc = crate::doc::Document::from_json(&saved_json).unwrap();
+    let mut reopened = Session::opened(reopened_doc, Some(&saved_model));
+    assert_eq!(reopened.model.last_recomputed, 0, "saved model cache must adopt without recomputing");
+
+    for target in [&mut session, &mut reopened] {
+        let definitions = target.model.state();
+        for stroke in [-20.0_f64, -100.0, -250.0, 0.0] {
+            let answer = run(target, "joint.drive", json!({"joint":"Stroke","value":stroke,"quiet":true}));
+            assert_eq!(answer["moved"], true, "stroke {stroke}: {answer}");
+            assert_eq!(answer["errors"], json!([]), "stroke {stroke}: {answer}");
+            assert_eq!(answer["conflicts"], json!([]), "stroke {stroke}: {answer}");
+            assert_eq!(target.model.last_recomputed, 0, "joint.drive to {stroke} must recompute zero features");
+            assert!(Arc::ptr_eq(&definitions, &target.model.state()), "joint.drive to {stroke} must keep the evaluated model state");
+            let cap_z = crate::doc::apply_point(&crate::doc::joints::occurrence_world(&target.doc, cap_occ), Vec3::ZERO).z;
+            assert!((cap_z - stroke).abs() < 1e-6, "cap at z={cap_z}, expected {stroke}");
+            for &(_, f_occ) in &follower_occs {
+                let fz = crate::doc::apply_point(&crate::doc::joints::occurrence_world(&target.doc, f_occ), Vec3::ZERO).z;
+                assert!((fz - stroke).abs() < 1e-6, "follower {f_occ} at z={fz}, expected {stroke}");
+            }
+            let vol = target.model.state().body("HousingBody").unwrap().measure().unwrap().volume;
+            assert!((vol - housing_volume).abs() < 1e-6, "housing volume drifted at stroke {stroke}: {vol} vs {housing_volume}");
+            assert_fresh_world(target);
+        }
+    }
+}
+
+#[test]
+fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodies() {
+    let mut session = Session::default();
+    let comp_a = run(&mut session, "component.create", json!({"name":"CompA","grounded":false}));
+    let occ_a = comp_a["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"BoxA","operation":"new"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_a,"translate":[20,0,0],"capture":true}));
+
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    let comp_b = run(&mut session, "component.create", json!({"name":"CompB","grounded":false}));
+    let occ_b = comp_b["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"BoxB","operation":"new"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_b,"translate":[60,0,0],"capture":true}));
+
+    let world1 = session.world_state().unwrap();
+    let placed_a1 = world1.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxA")).unwrap().clone();
+    let placed_b1 = world1.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
+
+    // Materialize both SMLib and solidcore-ops kernel forms on the active placed copies.
+    assert!(placed_a1.body.smlib_refusal().is_none());
+    assert!(placed_a1.body.nearest_face(Vec3::new(25.0, 5.0, 15.0)).is_some());
+    assert!(placed_b1.body.smlib_refusal().is_none());
+    assert!(placed_b1.body.nearest_face(Vec3::new(65.0, 5.0, 15.0)).is_some());
+    assert!(placed_a1.body.holds_kernel_form());
+    assert!(placed_b1.body.holds_kernel_form());
+
+    // Calling `release_left` while `world1` is active must keep active placed kernel forms intact.
+    session.release_left();
+    assert!(placed_a1.body.holds_kernel_form(), "active placed BoxA must keep kernel forms");
+    assert!(placed_b1.body.holds_kernel_form(), "active placed BoxB must keep kernel forms");
+
+    // Moving CompA supersedes placed_a1 while reusing placed_b1 in the new world state.
+    run(&mut session, "occurrence.move", json!({"occurrence":occ_a,"translate":[40,0,0],"capture":true}));
+    let world2 = session.world_state().unwrap();
+    session.release_left();
+    assert!(!placed_a1.body.holds_kernel_form(), "superseded placed BoxA must release kernel forms");
+    assert!(placed_b1.body.holds_kernel_form(), "active reused placed BoxB must keep kernel forms");
+    let placed_b2 = world2.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap();
+    assert!(placed_b2.body.holds_kernel_form());
+
+    // Invalidating the model supersedes the cached world before the next `world_state()` call.
+    run(&mut session, "solid.box", json!({"corner":[0,0,10],"length":4,"width":4,"height":4,"operation":"join"}));
+    session.release_left();
+    assert!(!placed_b1.body.holds_kernel_form(), "stale WorldCache placed BoxB must release kernel forms on release_left");
+
+    // Background tab release drops active model and WorldCache kernel forms while keeping the cached world intact.
+    let world3 = session.world_state().unwrap();
+    let active_b = world3.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
+    assert!(active_b.body.smlib_refusal().is_none());
+    assert!(active_b.body.holds_kernel_form());
+    session.release_background_forms();
+    assert!(!active_b.body.holds_kernel_form(), "background release must drop active WorldCache kernel forms");
+    assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
+    assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");
 }

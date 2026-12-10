@@ -1,8 +1,11 @@
 //! Optional output filtering; never writes the Monte Carlo accumulation buffer.
+use super::dispatch::Kind;
 use super::{Context, Result, SHADER, TIMEOUT, Task, checked, gpu, one_compile_at_a_time, placeholder_bind, scopes, warm_up};
 use solidcraft_render::job::{CancelToken, DenoiseDiagnostics, DenoiseGuideClass, resolve_denoise_class};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Every filter kernel (normalize, a-trous, classes) and the guide kernel.
+pub(super) const WORKGROUP_SIZE: u32 = 64;
 pub(super) const GUIDE_BYTES_PER_PIXEL: u64 = 96; // two complete surface guides
 pub(super) const BYTES_PER_PIXEL: u64 = GUIDE_BYTES_PER_PIXEL + 32; // two colour vec4s
 const FILTER: &str = include_str!("denoise.wgsl");
@@ -113,7 +116,8 @@ pub(super) struct Resources {
     guide_bind: wgpu::BindGroup,
     filter_pipeline: wgpu::ComputePipeline,
     classify_pipeline: wgpu::ComputePipeline,
-    filter_uniform: wgpu::Buffer,
+    // One parameter block per pass, so every pass of a window can sit in one command buffer.
+    filter_uniforms: Vec<wgpu::Buffer>,
     filter_binds: Vec<wgpu::BindGroup>,
     output: wgpu::Buffer,
     temporary: wgpu::Buffer,
@@ -187,23 +191,27 @@ impl Resources {
             .collect();
         let guide_bind =
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("denoise guides"), layout: &context.layout, entries: &entries });
-        let filter_uniform = match solidcraft_viewport_gpu::buffer_init(
-            device,
-            "denoise parameters",
-            &[0; 48],
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        ) {
-            Ok(buffer) => buffer,
-            Err(e) => {
-                // Drain the scopes in order before returning.
-                let _ = checked(error_scopes);
-                return Err(gpu(e));
+        let mut filter_uniforms = Vec::with_capacity(3);
+        for _ in 0..3 {
+            match solidcraft_viewport_gpu::buffer_init(
+                device,
+                "denoise parameters",
+                &[0; 48],
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ) {
+                Ok(buffer) => filter_uniforms.push(buffer),
+                Err(e) => {
+                    // Drain the scopes in order before returning.
+                    let _ = checked(error_scopes);
+                    return Err(gpu(e));
+                }
             }
-        };
+        }
         let filter_binds = [(accumulation, &output), (&output, &temporary), (&temporary, &output)]
             .into_iter()
-            .map(|(source, destination)| {
-                let entries: Vec<_> = [&filter_uniform, &guides, source, destination]
+            .zip(&filter_uniforms)
+            .map(|((source, destination), uniform)| {
+                let entries: Vec<_> = [uniform, &guides, source, destination]
                     .into_iter()
                     .enumerate()
                     .map(|(binding, value)| wgpu::BindGroupEntry { binding: binding as u32, resource: value.as_entire_binding() })
@@ -215,16 +223,17 @@ impl Resources {
                 })
             })
             .collect();
-        let adaptive =
-            match adaptive_preview.then(|| AdaptiveInput::new(context, pipelines, accumulation, &guides, &filter_uniform, &output, size)).transpose()
-            {
-                Ok(adaptive) => adaptive,
-                Err(e) => {
-                    // Drain the scopes in order before returning.
-                    let _ = checked(error_scopes);
-                    return Err(e);
-                }
-            };
+        let adaptive = match adaptive_preview
+            .then(|| AdaptiveInput::new(context, pipelines, accumulation, &guides, &filter_uniforms[0], &output, size))
+            .transpose()
+        {
+            Ok(adaptive) => adaptive,
+            Err(e) => {
+                // Drain the scopes in order before returning.
+                let _ = checked(error_scopes);
+                return Err(e);
+            }
+        };
         checked(error_scopes)?;
         Ok(Self {
             adaptive,
@@ -235,7 +244,7 @@ impl Resources {
             guide_bind,
             filter_pipeline: pipelines.filter.clone(),
             classify_pipeline: pipelines.classify.clone(),
-            filter_uniform,
+            filter_uniforms,
             filter_binds,
             output,
             temporary,
@@ -257,25 +266,24 @@ impl Resources {
         if let Some(input) = &self.input {
             let context = &task.context;
             context.ensure_available()?;
-            let submission = super::checked_creation(&context.device, || {
+            // The queue runs this copy before the guide and filter work submitted after it, and
+            // the film pages are idle: nothing needs to wait for it here.
+            super::checked_creation(&context.device, || {
                 let mut encoder =
                     context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise film window gather") });
                 let planes = if preview { task.page_layout.planes } else { 1 };
                 for plane in 0..planes {
                     task.copy_film_range(&mut encoder, window.start, window.pixels, plane, input, u64::from(plane) * u64::from(window.pixels) * 16)?;
                 }
-                Ok(context.queue.submit([encoder.finish()]))
+                context.queue.submit([encoder.finish()]);
+                Ok(())
             })?;
-            context.wait(submission, TIMEOUT)?;
         }
         // The immutable scene permits caching only when the entire guide image
         // is resident. A paged job reuses this allocation for every window.
         if self.input.is_some() || !self.guides_ready.load(Ordering::Relaxed) {
             self.generate_guides_window(task, window)?;
             self.guides_ready.store(true, Ordering::Relaxed);
-        }
-        if preview {
-            self.adaptive.as_ref().ok_or_else(|| super::gpu("missing adaptive denoise preview input"))?.normalize_window(task, window)?;
         }
         task.cancel.check()
     }
@@ -289,27 +297,20 @@ impl Resources {
         // Camera dimensions, footprints and random keys use global pixels.
         // Only guide storage uses the current window's local index.
         let guide_flags = u32::from(task.photons.is_some()) | (u32::from(task.optical_resolve.is_some()) << 1);
-        let mut budget = super::dispatch::Budget::default();
-        let mut offset = 0;
-        while offset < window.pixels {
-            task.cancel.check()?;
-            let count = budget.count(window.pixels - offset);
-            let mut parameters = task.parameters(count)?;
+        run_tiles(task, Kind::Guides, window.pixels, &self.guide_pipeline, &self.guide_bind, |offset, count| {
             let global = window.start + offset;
-            for (start, word) in
-                [(12, global), (28, guide_flags), (super::PARAMETER_BYTES - 16, window.start), (super::PARAMETER_BYTES - 12, window.pixels)]
-            {
-                parameters
-                    .get_mut(start..start + 4)
-                    .ok_or_else(|| super::gpu("missing denoise window parameters"))?
-                    .copy_from_slice(&word.to_le_bytes());
-            }
-            task.context.queue.write_buffer(&task.uniform, 0, &parameters);
-            let started = std::time::Instant::now();
-            dispatch(&task.context, &self.guide_pipeline, &self.guide_bind, count)?;
-            budget.observe(count, started.elapsed());
-            offset += count;
-        }
+            task.write_parameters(count, |parameters| {
+                for (start, word) in
+                    [(12, global), (28, guide_flags), (super::PARAMETER_BYTES - 16, window.start), (super::PARAMETER_BYTES - 12, window.pixels)]
+                {
+                    parameters
+                        .get_mut(start..start + 4)
+                        .ok_or_else(|| super::gpu("missing denoise window parameters"))?
+                        .copy_from_slice(&word.to_le_bytes());
+                }
+                Ok(())
+            })
+        })?;
         task.cancel.check()
     }
 
@@ -384,23 +385,14 @@ impl Resources {
     fn diagnostic_window(&self, task: &Task, window: Window, report: &mut DenoiseDiagnostics, rgba: &mut Vec<u8>) -> Result<()> {
         self.prepare_window(task, window, false)?;
         let bind = self.filter_binds.first().ok_or_else(|| super::gpu("missing diagnostic bind group"))?;
-        let mut budget = super::dispatch::Budget::default();
-        let mut offset = 0;
-        while offset < window.pixels {
-            task.cancel.check()?;
-            let count = budget.count(window.pixels - offset);
-            let mut bytes = Vec::with_capacity(48);
-            for word in
-                [task.request.width, task.request.height, 0, offset, count, task.normalization_samples(), 0, 0, window.start, window.pixels, 0, 0]
-            {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            task.context.queue.write_buffer(&self.filter_uniform, 0, &bytes);
-            let started = std::time::Instant::now();
-            dispatch(&task.context, &self.classify_pipeline, bind, count)?;
-            budget.observe(count, started.elapsed());
-            offset += count;
-        }
+        let uniform = self.filter_uniforms.first().ok_or_else(|| super::gpu("missing diagnostic parameters"))?;
+        run_tiles(task, Kind::Light, window.pixels, &self.classify_pipeline, bind, |offset, count| {
+            let words =
+                [task.request.width, task.request.height, 0, offset, count, task.normalization_samples(), 0, 0, window.start, window.pixels, 0, 0];
+            let bytes: [u8; 48] = word_bytes(words);
+            task.context.queue.write_buffer(uniform, 0, &bytes);
+            Ok(())
+        })?;
         let scale = task.options.supersampling as usize;
         let width = task.request.width as usize;
         let first_row = window.core_start as usize / width;
@@ -451,43 +443,80 @@ impl Resources {
         self.run_filter_window(task, preview, full_window(task))
     }
 
+    /// Parameter words of one a-trous tile; every pass owns its own uniform buffer.
+    fn filter_words(task: &Task, pass: usize, offset: u32, count: u32, window: Window) -> [u32; 12] {
+        let settings = task.options.denoise_settings;
+        [
+            task.request.width,
+            task.request.height,
+            1 << pass,
+            offset,
+            count,
+            task.normalization_samples(),
+            (settings.strength as f32).to_bits(),
+            u32::from(settings.firefly_suppression),
+            window.start,
+            window.pixels,
+            u32::from(settings.optical_filter),
+            0,
+        ]
+    }
+
+    /// The adaptive preview normalization (when `preview`) and every a-trous pass of one window.
+    /// When the measured quantum covers the window for all of them, they are encoded in one
+    /// command buffer with one submission and one wait; otherwise each runs in budgeted tiles
+    /// that are submitted back to back.
     fn run_filter_window(&self, task: &Task, preview: bool, window: Window) -> Result<()> {
         let settings = task.options.denoise_settings;
         settings.validate()?;
-        for (pass, bind) in self.filter_binds.iter().take(settings.passes as usize).enumerate() {
-            let bind = if preview && pass == 0 {
-                &self.adaptive.as_ref().ok_or_else(|| super::gpu("missing adaptive denoise preview input"))?.filter_bind
-            } else {
-                bind
-            };
-            let mut budget = super::dispatch::Budget::default();
-            let mut offset = 0;
-            while offset < window.pixels {
-                task.cancel.check()?;
-                let count = budget.count(window.pixels - offset);
-                let mut bytes = Vec::with_capacity(48);
-                for word in [
-                    task.request.width,
-                    task.request.height,
-                    1 << pass,
-                    offset,
-                    count,
-                    task.normalization_samples(),
-                    (settings.strength as f32).to_bits(),
-                    u32::from(settings.firefly_suppression),
-                    window.start,
-                    window.pixels,
-                    u32::from(settings.optical_filter),
-                    0,
-                ] {
-                    bytes.extend_from_slice(&word.to_le_bytes());
+        let adaptive = if preview { Some(self.adaptive.as_ref().ok_or_else(|| super::gpu("missing adaptive denoise preview input"))?) } else { None };
+        let passes = settings.passes as usize;
+        let stages = u32::try_from(passes + usize::from(preview)).map_err(|_| super::gpu("denoise stage count overflow"))?;
+        let context = &task.context;
+        let mut budget = context.warm.budget(Kind::Light, u32::MAX);
+        if stages > 0 && budget.count(window.pixels) == window.pixels {
+            task.cancel.check()?;
+            context.ensure_available()?;
+            let groups = window.pixels.div_ceil(WORKGROUP_SIZE);
+            let started = std::time::Instant::now();
+            let error_scopes = scopes(&context.device);
+            let submitted = (|| -> Result<wgpu::SubmissionIndex> {
+                let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise window") });
+                if let Some(adaptive) = adaptive {
+                    context.queue.write_buffer(&adaptive.uniform, 0, &adaptive.words(task, window, 0, window.pixels)?);
+                    encode(&mut encoder, &adaptive.pipeline, &adaptive.bind, groups);
                 }
-                task.context.queue.write_buffer(&self.filter_uniform, 0, &bytes);
-                let started = std::time::Instant::now();
-                dispatch(&task.context, &self.filter_pipeline, bind, count)?;
-                budget.observe(count, started.elapsed());
-                offset += count;
-            }
+                for (pass, (bind, uniform)) in self.filter_binds.iter().zip(&self.filter_uniforms).take(passes).enumerate() {
+                    let bind = match adaptive {
+                        Some(adaptive) if pass == 0 => &adaptive.filter_bind,
+                        _ => bind,
+                    };
+                    let bytes: [u8; 48] = word_bytes(Self::filter_words(task, pass, 0, window.pixels, window));
+                    context.queue.write_buffer(uniform, 0, &bytes);
+                    encode(&mut encoder, &self.filter_pipeline, bind, groups);
+                }
+                Ok(context.queue.submit([encoder.finish()]))
+            })();
+            let submission = finish_scopes(error_scopes, submitted)?;
+            context.wait(submission, TIMEOUT)?;
+            // The kernels share one submission: attribute the mean cost to each.
+            budget.observe(window.pixels, started.elapsed() / stages);
+            context.warm.remember(Kind::Light, &budget);
+            return task.cancel.check();
+        }
+        if let Some(adaptive) = adaptive {
+            adaptive.normalize_window(task, window)?;
+        }
+        for (pass, (bind, uniform)) in self.filter_binds.iter().zip(&self.filter_uniforms).take(passes).enumerate() {
+            let bind = match adaptive {
+                Some(adaptive) if pass == 0 => &adaptive.filter_bind,
+                _ => bind,
+            };
+            run_tiles(task, Kind::Light, window.pixels, &self.filter_pipeline, bind, |offset, count| {
+                let bytes: [u8; 48] = word_bytes(Self::filter_words(task, pass, offset, count, window));
+                context.queue.write_buffer(uniform, 0, &bytes);
+                Ok(())
+            })?;
         }
         task.cancel.check()
     }
@@ -579,40 +608,102 @@ impl AdaptiveInput {
         });
         Ok(Self { _pixels: pixels, uniform, pipeline, bind, filter_bind })
     }
-    fn normalize_window(&self, task: &Task, window: Window) -> Result<()> {
+    fn words(&self, task: &Task, window: Window, offset: u32, count: u32) -> Result<[u8; 32]> {
         let options = task.options.adaptive.ok_or_else(|| super::gpu("missing adaptive preview options"))?;
-        let pixels = window.pixels;
-        let mut budget = super::dispatch::Budget::default();
-        let mut offset = 0;
-        while offset < pixels {
-            task.cancel.check()?;
-            let count = budget.count(pixels - offset);
-            let mut bytes = Vec::with_capacity(32);
-            for word in [task.request.width, window.pixels / task.request.width, task.sample, offset, count, options.pilot_samples, 0, 0] {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            task.context.queue.write_buffer(&self.uniform, 0, &bytes);
-            let started = std::time::Instant::now();
-            dispatch(&task.context, &self.pipeline, &self.bind, count)?;
-            budget.observe(count, started.elapsed());
-            offset += count;
-        }
+        let words = [task.request.width, window.pixels / task.request.width, task.sample, offset, count, options.pilot_samples, 0, 0];
+        Ok(word_bytes(words))
+    }
+    fn normalize_window(&self, task: &Task, window: Window) -> Result<()> {
+        run_tiles(task, Kind::Light, window.pixels, &self.pipeline, &self.bind, |offset, count| {
+            task.context.queue.write_buffer(&self.uniform, 0, &self.words(task, window, offset, count)?);
+            Ok(())
+        })?;
         task.cancel.check()
     }
 }
 
-fn dispatch(context: &Context, pipeline: &wgpu::ComputePipeline, bind: &wgpu::BindGroup, count: u32) -> Result<()> {
-    context.ensure_available()?;
-    let error_scopes = scopes(&context.device);
-    let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise tile") });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+/// Little-endian bytes of a parameter block, without allocating.
+fn word_bytes<const N: usize, const B: usize>(words: [u32; N]) -> [u8; B] {
+    let mut bytes = [0; B];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
     }
-    let submission = context.queue.submit([encoder.finish()]);
+    bytes
+}
+
+fn encode(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, bind: &wgpu::BindGroup, groups: u32) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("denoise tile"), timestamp_writes: None });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind, &[]);
+    pass.dispatch_workgroups(groups, 1, 1);
+}
+
+/// Drain the error scopes of a submission group, in reverse order, even when encoding failed.
+fn finish_scopes<T>(error_scopes: [wgpu::ErrorScopeGuard; 3], result: Result<T>) -> Result<T> {
     checked(error_scopes)?;
-    context.wait(submission, TIMEOUT)?;
-    Ok(())
+    result
+}
+
+/// Run one kernel over `total` items in tiles of the measured quantum. Tiles are submitted
+/// back to back with at most two unfinished, and the estimate that seeds the controller is
+/// shared device-wide, so a pass costs about one wait per tile in flight rather than a
+/// synchronous round trip per tile after a cold start. Cancellation is checked before every
+/// submission, so at most two quanta (about 40 ms) run on after it. `write` stores the
+/// uniform of the tile it is given; `write_buffer` is ordered with the following submission.
+fn run_tiles(
+    task: &Task,
+    kind: Kind,
+    total: u32,
+    pipeline: &wgpu::ComputePipeline,
+    bind: &wgpu::BindGroup,
+    mut write: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<()> {
+    let context = &task.context;
+    let mut budget = context.warm.budget(kind, u32::MAX);
+    let error_scopes = scopes(&context.device);
+    let result = (|| {
+        let mut flight = Flight { pending: std::collections::VecDeque::new(), finished: std::time::Instant::now(), measured: false };
+        let mut offset = 0;
+        while offset < total {
+            task.cancel.check()?;
+            context.ensure_available()?;
+            let count = budget.count(total - offset);
+            write(offset, count)?;
+            let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise tile") });
+            encode(&mut encoder, pipeline, bind, count.div_ceil(WORKGROUP_SIZE));
+            flight.pending.push_back((context.queue.submit([encoder.finish()]), count, std::time::Instant::now()));
+            offset += count;
+            // The first quantum of a call is waited for before a second is queued: a
+            // device slower than its estimate must not receive two oversized tiles.
+            let limit = usize::from(flight.measured);
+            while flight.pending.len() > limit {
+                flight.complete_oldest(context, kind, &mut budget)?;
+            }
+        }
+        while !flight.pending.is_empty() {
+            flight.complete_oldest(context, kind, &mut budget)?;
+        }
+        Ok(())
+    })();
+    finish_scopes(error_scopes, result)
+}
+
+/// Tiles submitted but not yet waited for.
+struct Flight {
+    pending: std::collections::VecDeque<(wgpu::SubmissionIndex, u32, std::time::Instant)>,
+    finished: std::time::Instant,
+    measured: bool,
+}
+impl Flight {
+    fn complete_oldest(&mut self, context: &Context, kind: Kind, budget: &mut super::dispatch::Budget) -> Result<()> {
+        let Some((submission, count, submitted)) = self.pending.pop_front() else { return Ok(()) };
+        context.wait(submission, TIMEOUT)?;
+        let now = std::time::Instant::now();
+        // Behind an earlier tile only the time since that one finished is this tile's own.
+        budget.observe(count, now.saturating_duration_since(submitted.max(self.finished)));
+        context.warm.remember(kind, budget);
+        self.finished = now;
+        self.measured = true;
+        Ok(())
+    }
 }

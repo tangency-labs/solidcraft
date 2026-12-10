@@ -12,7 +12,7 @@
 use solidcraft_viewport::vec::Vec3Ops;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
@@ -22,16 +22,20 @@ mod ao;
 pub use ao::GroundAo;
 mod clouds;
 mod edges;
+mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
 pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
+pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
 pub use motions::{MAX_MOTIONS, MOTIONS_PER_ROW, MotionRows, Motions, UNMOVED, UNMOVED_SLOT};
 #[cfg(not(target_arch = "wasm32"))]
 mod msaa_check;
 mod oit;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
@@ -119,20 +123,39 @@ pub struct Material {
     /// Lit on both sides: where the eye sees the face's back, it is lit as its front (an open
     /// sheet's back would otherwise be black). Off for solids, which never show their back.
     pub two_sided: bool,
+    /// The axis a turned face was cut about, as a lathe leaves it: a point on it and its
+    /// direction, in the scene's frame. Brushed metal's grooves run around it (rings on a round
+    /// face, circles on a flat face across it). `None`: the shader picks a world axis.
+    pub turn: Option<[[f32; 3]; 2]>,
 }
+
+/// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
+const MATERIAL_TEXEL_ROWS: u32 = 4;
 
 impl Material {
     /// The surface `s` as the shader takes it.
     pub fn of(s: &solidcraft_viewport::surface::OpaqueSurface) -> Material {
         let base = s.base_color().to_f32();
-        Material { base, metallic: s.metallic() as f32, roughness: s.roughness() as f32, ior: s.dielectric_ior() as f32, pbr: true, two_sided: false }
+        Material {
+            base,
+            metallic: s.metallic() as f32,
+            roughness: s.roughness() as f32,
+            ior: s.dielectric_ior() as f32,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+        }
     }
 
-    /// Its two texels in the material texture: base and flag, then the optical parameters.
-    fn texels(&self) -> [[f32; 4]; 2] {
+    /// Its texels in the material texture: base and flag, the optical parameters, then the turn
+    /// axis's point (w 1 when there is one) and direction.
+    fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
+        let [at, along] = self.turn.unwrap_or_default();
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
+            [at[0], at[1], at[2], if self.turn.is_some() { 1.0 } else { 0.0 }],
+            [along[0], along[1], along[2], 0.0],
         ]
     }
 }
@@ -195,6 +218,35 @@ impl Palette {
     pub fn with_materials(mut self, materials: Vec<Material>) -> Palette {
         self.materials = materials;
         self
+    }
+
+    /// An entry of its own for `rgba`: a colour that already has an entry gets another one, so
+    /// two bodies of the same colour with different finishes do not share one. The palette looks
+    /// its entries up by colour, so this entry is not found by one: a colour interned later gets
+    /// an entry of its own.
+    ///
+    /// `None` at [`MAX_PALETTE`]: the palette is full, so no entry is given and none is written.
+    /// The caller then draws the colour with the entry it already has, as [`Palette::intern`]
+    /// does, and leaves every entry's finish as it is.
+    pub fn own_entry(&mut self, rgba: [u8; 4]) -> Option<PaletteIndex> {
+        if self.entries.len() >= MAX_PALETTE {
+            return None;
+        }
+        let i = u32::try_from(self.entries.len()).unwrap_or(0);
+        self.entries.push(rgba);
+        Some(PaletteIndex(i))
+    }
+
+    /// An entry's PBR finish (`Material::default()`: none). The list grows to reach the entry, so
+    /// the entries before it have none.
+    pub fn set_material(&mut self, i: PaletteIndex, material: Material) {
+        let at = i.0 as usize;
+        if self.materials.len() <= at {
+            self.materials.resize(at + 1, Material::default());
+        }
+        if let Some(slot) = self.materials.get_mut(at) {
+            *slot = material;
+        }
     }
 
     /// The PBR materials by palette index.
@@ -343,7 +395,7 @@ const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.
 /// face (the plan's face numbering; faces past the end take the last index).
 #[derive(Clone)]
 pub struct PlannedBody {
-    pub plan: Arc<solidcore_tess::TessPlan>,
+    pub plan: Arc<dyn cad_mesh::DisplayPlan>,
     pub face_colors: Vec<PaletteIndex>,
     /// How the whole body is drawn: opaque with the model, or faded or see-through blended
     /// order-independently (only on a renderer that does that: [`GpuTarget::oit`]).
@@ -515,7 +567,7 @@ pub struct SharedTris {
 impl SharedTris {
     /// `mesh`'s triangles with their vertices shared: by position and normal, or by position
     /// alone when every triangle is flat.
-    pub fn new(mesh: &solidcore_tess::Mesh) -> SharedTris {
+    pub fn new(mesh: &cad_mesh::Mesh) -> SharedTris {
         let corner = |i: u32| Some((mesh.positions.get(i as usize)?.to_f32(), mesh.normals.get(i as usize)?.to_f32()));
         let bits = |v: [f32; 3]| v.map(|x| (x + 0.0).to_bits());
         let flat = mesh.triangles.iter().all(|t| {
@@ -596,14 +648,15 @@ impl SharedTris {
         Some(out)
     }
 
-    /// A simplified copy of a mesh ([`solidcore_tess::simplify::Level`]): its vertices already
-    /// shared, its triangles lit flat (each fragment with its triangle's own normal).
-    pub fn from_level(level: &solidcore_tess::simplify::Level) -> SharedTris {
+    /// A simplified copy of a mesh (the kernel's simplified levels): its `positions` already
+    /// shared, its `triangles` indexing them, lit flat (each fragment with its triangle's own
+    /// normal).
+    pub fn from_level(positions: &[Vec3], triangles: &[[u32; 3]]) -> SharedTris {
         let mut out = SharedTris { flat: true, ..Default::default() };
-        out.vertices.reserve_exact(level.positions.len() * SHARED_SIZE);
+        out.vertices.reserve_exact(positions.len() * SHARED_SIZE);
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
-        for p in &level.positions {
+        for p in positions {
             let p = p.to_f32();
             for k in 0..3 {
                 lo[k] = lo[k].min(p[k]);
@@ -613,8 +666,8 @@ impl SharedTris {
                 out.vertices.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let n = u32::try_from(level.positions.len()).unwrap_or(u32::MAX);
-        out.indices = level.triangles.iter().filter(|t| t.iter().all(|i| *i < n)).flatten().copied().collect();
+        let n = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+        out.indices = triangles.iter().filter(|t| t.iter().all(|i| *i < n)).flatten().copied().collect();
         out.bounds = [lo, hi];
         out
     }
@@ -821,7 +874,7 @@ impl SharedEdges {
     /// The edges of `mesh` (`shown`: which of its `edges` are drawn), each polyline's segments
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
-    pub fn new(mesh: &solidcore_tess::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+    pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
@@ -870,6 +923,7 @@ pub struct GpuScene {
     pub instance_rows: Arc<std::collections::HashMap<String, (u32, u32)>>,
     /// Non-selectable virtual ground receiving viewport AO, separate from model triangles.
     pub ground_ao: Option<GroundAo>,
+    pub projected_shadow: Option<Arc<ground_shadow::Projection>>,
     /// Opaque triangles. A zero normal draws the colour flat (unlit).
     pub tris: Vec<u8>,
     /// Opaque triangles of open bodies, drawn as `tris` but left out of a section's crossing
@@ -886,8 +940,14 @@ pub struct GpuScene {
     /// See-through bodies and faces (appearance opacity below 1), closed and outward-wound:
     /// their far sides are drawn first, then their near sides, so they read like glass.
     pub glass: Vec<u8>,
+    /// The triangles of `glass` that belong to closed bodies, again: drawn only in a section's
+    /// crossing count, fill and cap ([`Cut`]), so a see-through body's cut is material, opaque
+    /// and hatched like any closed body's (#20870), while `glass` draws its faces see-through.
+    pub cut_glass: Vec<u8>,
     /// Depth-tested lines.
     pub lines: Vec<u8>,
+    /// Sketch ink capsules. Fully covered pixels write depth, and partial coverage blends over them.
+    pub ink: Vec<u8>,
     /// Lines drawn only where the model hides them (hidden edges).
     pub hidden: Vec<u8>,
     /// Lines drawn over everything (active sketch, highlights).
@@ -911,9 +971,9 @@ pub struct GpuScene {
     /// Whole hovered bodies the model draws from their plans on the GPU: lit again over the
     /// model in the hover colour from the model's own evaluated triangles, so a whole assembly
     /// under the pointer costs a draw per body, not a copy of every triangle on the CPU.
-    pub hover_planned: Vec<Arc<solidcore_tess::TessPlan>>,
+    pub hover_planned: Vec<Arc<dyn cad_mesh::DisplayPlan>>,
     /// Whole selected bodies, as `hover_planned`, in the selection colour.
-    pub selected_planned: Vec<Arc<solidcore_tess::TessPlan>>,
+    pub selected_planned: Vec<Arc<dyn cad_mesh::DisplayPlan>>,
     /// Whole hovered bodies the model builds on the CPU (no display plan): their triangles in
     /// the model scene's own blocks, drawn again tinted.
     pub hover_blocks: Vec<BlockTris>,
@@ -1122,8 +1182,8 @@ pub struct BlockBytes {
     /// out of the draws ([`Batches::cull`]). Vertices outside every span are always drawn.
     pub bodies: Arc<Vec<BodySpan>>,
     pub opaque: Arc<Vec<std::ops::Range<u32>>>,
-    /// The opaque runs of closed bodies: what a section's crossing count draws (see
-    /// [`PlannedBody::closed`]).
+    /// The opaque and see-through runs of closed bodies: what a section's crossing count, fill
+    /// and cap draw (see [`PlannedBody::closed`]).
     pub closed: Arc<Vec<std::ops::Range<u32>>>,
     pub glass: Arc<Vec<std::ops::Range<u32>>>,
     pub faded: Arc<Vec<std::ops::Range<u32>>>,
@@ -1300,7 +1360,9 @@ impl BlockBuilder {
             TriClass::Pbr => &mut self.pbr,
         };
         extend_runs(runs, at);
-        if class == TriClass::Opaque && !self.open {
+        // A closed body's see-through faces count too: its cut is capped whatever its look
+        // (#20870), and its faces of both classes together are what close it.
+        if matches!(class, TriClass::Opaque | TriClass::Glass) && !self.open {
             extend_runs(&mut self.closed, at);
         }
     }
@@ -1424,6 +1486,13 @@ impl GpuScene {
         let _ = self.lines.try_reserve(lines.saturating_mul(LINE_SIZE));
         let _ = self.hidden.try_reserve(hidden.saturating_mul(LINE_SIZE));
     }
+    /// A vertex of a closed see-through body: into `glass`, and into `cut_glass` for a section's
+    /// cap ([`GpuScene::cut_glass`]); `value` as [`GpuScene::glass_tri_value`] takes it.
+    pub fn closed_glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: Option<f32>) {
+        let value = value.map_or(NO_VALUE, f32::to_bits);
+        push_tri(&mut self.glass, p, n, c, value);
+        push_tri(&mut self.cut_glass, p, n, c, value);
+    }
     pub fn glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
         for v in p.iter().chain(&n) {
             self.glass.extend_from_slice(&v.to_le_bytes());
@@ -1482,6 +1551,17 @@ impl GpuScene {
         let out = if on_top { &mut self.overlay } else { &mut self.lines };
         out.extend_from_slice(&line_record(a, b, c, width.to_bits()));
     }
+
+    /// A round stroke path. Positive width is in pixels, negative width is projected at unit eye depth.
+    pub fn ink_path(&mut self, points: impl Iterator<Item = [f32; 3]>, color: PaletteIndex, width: f32) {
+        let word = width.to_bits();
+        let mut points = points;
+        let Some(mut a) = points.next() else { return };
+        for b in points {
+            self.ink.extend_from_slice(&line_record(a, b, color, word));
+            a = b;
+        }
+    }
 }
 
 /// One line's [`LINE_SIZE`] bytes: its ends, its palette index and its width word (an `f32`'s
@@ -1513,10 +1593,44 @@ pub struct GpuImage {
     /// Bottom-left, bottom-right, top-right, top-left of the image.
     pub corners: [[f32; 3]; 4],
     pub opacity: f32,
+    /// The part of the image drawn, as triangles whose corners are `[x, y, z, s, t]`: a point on
+    /// the image and its image coordinates (0 to 1 from the bottom-left corner along the bottom
+    /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
+    /// whole quad.
+    pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
+}
+
+/// Texture dimensions are adapter limits, independently of the source image's tracing grid.
+fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
+    w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
 /// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
 const IMG_SIZE: usize = 24;
+
+/// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
+/// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
+/// of its region, each corner at its point and showing the picture's pixel at its `[s, t]`.
+fn image_vertices(img: &GpuImage) -> Vec<u8> {
+    let Some(tris) = img.region.as_deref() else {
+        let c = img.corners;
+        let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let mut bytes = Vec::with_capacity(6 * IMG_SIZE);
+        for k in [0, 1, 2, 0, 2, 3] {
+            for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        return bytes;
+    };
+    let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
+    for [x, y, z, s, t] in tris.iter().flatten() {
+        for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes
+}
 
 /// Ambient occlusion samples per shaded pixel in a still picture (the shader's most).
 pub const AO_SAMPLES: u32 = 32;
@@ -1669,7 +1783,7 @@ pub const ACCESS_SIZE: u32 = 1024;
 impl AccessMap {
     /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by):
     /// rasterise the triangles seen along `dir` (orthographic), keeping the highest point per pixel.
-    pub fn build(meshes: &[&solidcore_tess::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
+    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
         let d = dir.normalized()?;
         let u = d.cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).normalized()?;
         let v = d.cross(u);
@@ -1748,6 +1862,11 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
+        Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            let uniform = [7.0, sine as f32, cosine as f32, level as f32, direction.x as f32, direction.y as f32, direction.z as f32, 0.0];
+            if uniform.iter().all(|v| v.is_finite()) { uniform } else { [0.0; 8] }
+        }
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -1755,7 +1874,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]
         }
-        None => [0.0; 8],
+        Some(A::Overhang { plate_level: None, .. }) | None => [0.0; 8],
     }
 }
 
@@ -1806,7 +1925,7 @@ impl SharedGpu {
     fn new(device: &wgpu::Device, tris: &SharedTris) -> Option<SharedGpu> {
         let limit = device.limits().max_buffer_size;
         let index_bytes = (tris.indices.len() * 4) as u64;
-        if tris.vertices.is_empty() || tris.indices.is_empty() {
+        if tris.vertices.is_empty() || tris.indices.is_empty() || upload_refused() {
             return None;
         }
         if tris.vertices.len() as u64 > limit || index_bytes > limit {
@@ -2118,7 +2237,7 @@ fn class_gpu(
     same_vertices: bool,
     uploaded: &mut u64,
 ) -> Option<ClassGpu> {
-    if runs.is_empty() {
+    if runs.is_empty() || upload_refused() {
         return None;
     }
     let same_runs = old.is_some_and(|(_, old_runs)| Arc::ptr_eq(old_runs, runs));
@@ -2145,7 +2264,7 @@ fn class_gpu(
 }
 
 impl BlockGpu {
-    fn update(device: &wgpu::Device, old: Option<BlockGpu>, bytes: Arc<BlockBytes>, uploaded: &mut u64) -> BlockGpu {
+    fn update(device: &wgpu::Device, queue: &wgpu::Queue, old: Option<BlockGpu>, bytes: Arc<BlockBytes>, uploaded: &mut u64) -> BlockGpu {
         let fits = bytes.vertices.len() as u64 <= device.limits().max_buffer_size;
         let same_vertices = old.as_ref().is_some_and(|o| Arc::ptr_eq(&o.bytes.vertices, &bytes.vertices));
         let vertices = if !fits || bytes.vertices.is_empty() {
@@ -2158,7 +2277,7 @@ impl BlockGpu {
             *uploaded += bytes.vertices.len() as u64;
             // A buffer the device refuses (the product preview's upload error scope reports it)
             // leaves the block undrawn rather than panicking.
-            buffer_init(device, "sc_block_vertices", &bytes.vertices, wgpu::BufferUsages::VERTEX)
+            buffer_write(device, queue, "sc_block_vertices", &bytes.vertices, wgpu::BufferUsages::VERTEX)
         };
         let mut class = |class: TriClass| {
             let old_pair = old.as_ref().and_then(|o| o.class(class).map(|c| (c, o.bytes.runs(class))));
@@ -2176,7 +2295,7 @@ impl BlockGpu {
         };
         let mut fresh = |data: &[u8], label: &str| {
             *uploaded += data.len() as u64;
-            upload(device, label, data, LINE_SIZE)
+            upload_write(device, queue, label, data, LINE_SIZE)
         };
         let lines = keep(old.as_ref(), |b| &b.lines, |b| b.lines.as_ref()).or_else(|| fresh(&bytes.lines, "sc_block_lines"));
         let hidden = keep(old.as_ref(), |b| &b.hidden, |b| b.hidden.as_ref()).or_else(|| fresh(&bytes.hidden, "sc_block_hidden"));
@@ -2197,7 +2316,8 @@ impl BlockGpu {
         self.draw_runs(pass, self.class(class), self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
     }
 
-    /// Draw the closed bodies' opaque triangles ([`BlockBytes::closed`]), as [`BlockGpu::draw`].
+    /// Draw the closed bodies' opaque and see-through triangles ([`BlockBytes::closed`]), as
+    /// [`BlockGpu::draw`].
     fn draw_closed(&self, pass: &mut wgpu::RenderPass<'_>, tally: &Tally) {
         self.draw_runs(pass, self.closed.as_ref(), None, tally);
     }
@@ -2286,9 +2406,9 @@ fn joined<'a>(blocks: impl Iterator<Item = &'a Option<Batch>>, own: Option<Batch
 #[derive(Clone)]
 struct PaletteGpu {
     palette: Arc<Palette>,
-    /// Held for the bind group, which views it.
-    _texture: wgpu::Texture,
-    /// The PBR materials ([`Material`]): two texel rows for each palette row that has any.
+    /// Viewed by the bind group, and bound by the GPU cull, which reads the entries' motion slots.
+    texture: wgpu::Texture,
+    /// The PBR materials ([`Material`]): `MATERIAL_TEXEL_ROWS` texel rows for each palette row that has any.
     materials: wgpu::Texture,
     material_rows: u32,
     bind: wgpu::BindGroup,
@@ -2298,11 +2418,11 @@ struct PaletteGpu {
 /// Bytes of one palette texel.
 const PALETTE_TEXEL: u32 = 8;
 
-/// The material texture for `rows` palette rows of materials (two texel rows each).
+/// The material texture for `rows` palette rows of materials (`MATERIAL_TEXEL_ROWS` texel rows each).
 fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sc_materials"),
-        size: wgpu::Extent3d { width: PALETTE_WIDTH, height: 2 * rows.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: PALETTE_WIDTH, height: MATERIAL_TEXEL_ROWS * rows.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2312,15 +2432,15 @@ fn material_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
     })
 }
 
-/// Palette rows `first..last` of `materials` as the material texture's texels: for each, a row
-/// of base colours and flags, then a row of optical parameters.
+/// Palette rows `first..last` of `materials` as the material texture's texels: for each palette
+/// row, one texel row per entry of [`Material::texels`].
 fn material_bytes(materials: &[Material], first: u32, last: u32) -> Vec<u8> {
     let width = PALETTE_WIDTH as usize;
-    let mut out = Vec::with_capacity((last - first) as usize * 2 * width * 16);
+    let mut out = Vec::with_capacity((last - first) as usize * MATERIAL_TEXEL_ROWS as usize * width * 16);
     for row in first..last {
-        for half in 0..2 {
+        for half in 0..MATERIAL_TEXEL_ROWS as usize {
             for col in 0..width {
-                let texels = materials.get(row as usize * width + col).map_or([[0.0; 4]; 2], Material::texels);
+                let texels = materials.get(row as usize * width + col).map_or(Default::default(), Material::texels);
                 for v in texels[half] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
@@ -2340,10 +2460,19 @@ fn write_materials(queue: &wgpu::Queue, texture: &wgpu::Texture, materials: &[Ma
     let bytes = material_bytes(materials, first, last);
     *written += bytes.len() as u64;
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 2 * first, z: 0 }, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: 0, y: MATERIAL_TEXEL_ROWS * first, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
         &bytes,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(PALETTE_WIDTH * 16), rows_per_image: Some(2 * (last - first)) },
-        wgpu::Extent3d { width: PALETTE_WIDTH, height: 2 * (last - first), depth_or_array_layers: 1 },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(PALETTE_WIDTH * 16),
+            rows_per_image: Some(MATERIAL_TEXEL_ROWS * (last - first)),
+        },
+        wgpu::Extent3d { width: PALETTE_WIDTH, height: MATERIAL_TEXEL_ROWS * (last - first), depth_or_array_layers: 1 },
     );
 }
 
@@ -2410,7 +2539,7 @@ impl PaletteGpu {
                 bgl.motions_entry(),
             ],
         });
-        PaletteGpu { palette, _texture: texture, materials, material_rows, bind, rows }
+        PaletteGpu { palette, texture, materials, material_rows, bind, rows }
     }
 
     /// Bring the texture up to `palette`, writing only the rows whose entries changed (or the
@@ -2455,7 +2584,7 @@ impl PaletteGpu {
             *written += bytes.len() as u64;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self._texture,
+                    texture: &self.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d { x: 0, y: first, z: 0 },
                     aspect: wgpu::TextureAspect::All,
@@ -2487,8 +2616,11 @@ struct GlassSource {
 
 #[derive(Default, Clone)]
 struct Batches {
-    /// The last scene upload failed (and was logged): a retry that fails again is not.
-    upload_failed: bool,
+    projection: Option<Arc<ground_shadow::Projection>>,
+    /// The scene key whose last upload was refused by the device, and why: the same key is not
+    /// retried on every repaint frame (preventing a tight-loop GPU OOM storm), and a later failure
+    /// is not logged again until an upload succeeds.
+    failed_upload: Option<(u64, String)>,
     /// What the last scene taken uploaded.
     uploads: UploadStats,
     /// The blocks' see-through triangles the global glass stream was assembled from (block key,
@@ -2504,12 +2636,15 @@ struct Batches {
     tris: Option<Batch>,
     /// [`GpuScene::open_tris`].
     open_tris: Option<Batch>,
+    /// [`GpuScene::cut_glass`].
+    cut_glass: Option<Batch>,
     /// [`GpuScene::hover_faces`].
     hover_faces: Option<Batch>,
     hover_face_instanced: Vec<InstancedDraw>,
     selected_face_instanced: Vec<InstancedDraw>,
     ground_ao: Option<Batch>,
     ground_input: Option<GroundAo>,
+    shadow_fallback: Option<Batch>,
     pbr: Option<Batch>,
     trans: Option<Batch>,
     shadow: Option<Batch>,
@@ -2522,6 +2657,7 @@ struct Batches {
     lines: Option<Batch>,
     hidden: Option<Batch>,
     overlays: Option<Batch>,
+    ink: Option<Batch>,
     ghost: Option<Batch>,
     xray: Option<Batch>,
     under: Option<Batch>,
@@ -2554,8 +2690,8 @@ struct Batches {
     lit_shared_edges: Option<edges::Edges>,
     lit_shared_hidden: Option<edges::Edges>,
     /// Whole highlighted bodies redrawn from `planned` (the scene's own plans are not used).
-    hover_planned: Vec<Arc<solidcore_tess::TessPlan>>,
-    selected_planned: Vec<Arc<solidcore_tess::TessPlan>>,
+    hover_planned: Vec<Arc<dyn cad_mesh::DisplayPlan>>,
+    selected_planned: Vec<Arc<dyn cad_mesh::DisplayPlan>>,
     /// Whole highlighted bodies redrawn from the scene's blocks, by block key and vertex range.
     hover_blocks: Vec<BlockTris>,
     selected_blocks: Vec<BlockTris>,
@@ -2571,7 +2707,7 @@ struct Batches {
     instanced_tris: std::collections::HashMap<usize, (Arc<SharedTris>, Arc<SharedGpu>)>,
     /// Evaluated chunks by their plans' addresses, holding the plans so the addresses stay
     /// theirs: a chunk whose plans are unchanged is not evaluated again when the scene is rebuilt.
-    resident: std::collections::HashMap<Vec<usize>, (Vec<Arc<solidcore_tess::TessPlan>>, Arc<crate::GpuMesh>)>,
+    resident: std::collections::HashMap<Vec<usize>, (Vec<Arc<dyn cad_mesh::DisplayPlan>>, Arc<crate::GpuMesh>)>,
     /// Each resident chunk's colour buffer by the same key, with what it was built from (the
     /// chunk's mesh and its bodies' face colours): a scene rebuilt for a change that leaves the
     /// colours alone keeps it, instead of filling a colour for every vertex of every chunk again.
@@ -2582,8 +2718,9 @@ impl Batches {
     /// Upload a new scene. Planned bodies not yet on the GPU are evaluated there: their
     /// dispatches go into `encoder`, ahead of this frame's render pass. The new scene is built
     /// into a copy and swapped in only when every buffer uploaded: when the device refuses one
-    /// (out of memory), the previous picture stays, the scene is put back to be retried (unless
-    /// a newer one was published meanwhile), the failure is logged once, and the reason returned.
+    /// (out of memory), the previous picture stays, the scene is put back (unless a newer one was
+    /// published meanwhile), the same failing key is not retried on every repaint frame, the
+    /// failure is logged once, and the reason returned.
     fn take(
         &mut self,
         device: &wgpu::Device,
@@ -2620,6 +2757,11 @@ impl Batches {
         if self.key == Some(key) {
             return Ok(());
         }
+        if let Some((failed_key, reason)) = &self.failed_upload
+            && *failed_key == key
+        {
+            return Err(reason.clone());
+        }
         let Some(sc) = slot.lock().ok().and_then(|mut s| s.take()) else { return Ok(()) };
         let _ = take_upload_failure();
         let mut next = self.clone();
@@ -2627,7 +2769,7 @@ impl Batches {
         next.upload_scene(device, queue, uniform, bgl, key, &sc, tess, oit_available, taken.as_mut(), model);
         match take_upload_failure() {
             None => {
-                next.upload_failed = false;
+                next.failed_upload = None;
                 *self = next;
                 if let (Some(d), Some(t)) = (donor, taken) {
                     *d = t;
@@ -2635,10 +2777,10 @@ impl Batches {
                 Ok(())
             }
             Some(reason) => {
-                if !self.upload_failed {
+                if self.failed_upload.is_none() {
                     log::error!("scene upload failed, keeping the previous picture: {reason}");
                 }
-                self.upload_failed = true;
+                self.failed_upload = Some((key, reason.clone()));
                 if let Ok(mut pending) = slot.lock()
                     && pending.is_none()
                 {
@@ -2664,10 +2806,18 @@ impl Batches {
     ) {
         {
             self.uploads = UploadStats::default();
+            self.projection = sc.projected_shadow.clone();
+            self.shadow_fallback = sc.projected_shadow.as_ref().and_then(|p| upload(device, "sc_shadow_fallback", &p.fallback, TRI_SIZE));
+            if upload_refused() {
+                return;
+            }
             self.planned = match tess {
-                Some((tess, encoder)) => self.planned(device, tess, encoder, &sc.planned, donor.as_deref_mut()),
+                Some((tess, encoder)) => self.planned(device, queue, tess, encoder, &sc.planned, donor.as_deref_mut()),
                 None => Vec::new(),
             };
+            if upload_refused() {
+                return;
+            }
             // On a device that draws them indirectly, the meshes go into the arena (only those it
             // lacks are uploaded) and are drawn from it, even one at a time: none is uploaded twice.
             self.arena = if indirect::supported(device) {
@@ -2685,16 +2835,33 @@ impl Batches {
             } else {
                 None
             };
+            if upload_refused() {
+                return;
+            }
             let arena = self.arena.clone();
-            self.instanced = self.instanced(device, &sc.instanced, donor.as_deref(), arena.as_deref());
+            // Take the previous standalone triangle cache once for all instanced lists in this
+            // scene update. Taking it inside `self.instanced` wiped the model's cache whenever
+            // `hover_instanced` / `selected_instanced` were empty (or differed), forcing a full
+            // re-upload on every streaming tick on adapters without `INDIRECT_FIRST_INSTANCE`.
+            let mut prev_instanced_tris = std::mem::take(&mut self.instanced_tris);
+            self.instanced = self.instanced(device, &sc.instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
+            if upload_refused() {
+                return;
+            }
             self.instance_rows = sc.instance_rows.clone();
             self.hover_cpu = None;
             self.indirect = arena.clone().and_then(|a| indirect::Indirect::new(device, &self.instanced, a));
+            if upload_refused() {
+                return;
+            }
             // The instanced edges, and the lit ones drawn again over them, from one segment
             // buffer: a lit part's edges are the model's (this scene's, or the model scene's for
             // the highlight), uploaded once.
             let mut uploaded = 0;
             let mut shared_edges = |parts: &[edges::Part<'_>], before: Option<&edges::Edges>| {
+                if upload_refused() {
+                    return None;
+                }
                 let (e, up) = edges::Edges::new(device, queue, bgl.edges.as_ref()?, parts, before)?;
                 uploaded += up;
                 Some(e)
@@ -2711,6 +2878,9 @@ impl Batches {
             self.lit_shared_edges = shared_edges(&lit_parts, lit_from);
             let lit_hidden_parts = edges::Part::of_meshes(&sc.lit_instanced_hidden);
             self.lit_shared_hidden = shared_edges(&lit_hidden_parts, lit_from);
+            if upload_refused() {
+                return;
+            }
             let spill = Spill {
                 instanced: self.edges.is_none() && !parts.is_empty(),
                 lit: self.lit_shared_edges.is_none() && !lit_parts.is_empty(),
@@ -2725,22 +2895,29 @@ impl Batches {
             self.selected_blocks = sc.selected_blocks.clone();
             self.recoloured = sc.recoloured.clone();
             self.lit_edges = sc.lit_edges.clone();
-            self.hover_instanced = self.instanced(device, &sc.hover_instanced, donor.as_deref(), arena.as_deref());
-            self.selected_instanced = self.instanced(device, &sc.selected_instanced, donor.as_deref(), arena.as_deref());
+            self.hover_instanced = self.instanced(device, &sc.hover_instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
+            self.selected_instanced = self.instanced(device, &sc.selected_instanced, donor.as_deref(), arena.as_deref(), &mut prev_instanced_tris);
             self.hover_face_instanced = if sc.hover_face_instanced.is_empty() {
                 Vec::new()
             } else {
-                self.instanced(device, &sc.hover_face_instanced, model, arena.as_deref())
+                self.instanced(device, &sc.hover_face_instanced, model, arena.as_deref(), &mut prev_instanced_tris)
             };
             self.selected_face_instanced = if sc.selected_face_instanced.is_empty() {
                 Vec::new()
             } else {
-                self.instanced(device, &sc.selected_face_instanced, model, arena.as_deref())
+                self.instanced(device, &sc.selected_face_instanced, model, arena.as_deref(), &mut prev_instanced_tris)
             };
+            drop(prev_instanced_tris);
+            if upload_refused() {
+                return;
+            }
             let mut kept = std::mem::take(&mut self.blocks);
             let mut order = Vec::with_capacity(sc.blocks.len());
             let mut geometry = 0;
             for block in &sc.blocks {
+                if upload_refused() {
+                    return;
+                }
                 // A block the other scene drawn in this frame holds with the same bytes (a dragged
                 // component's bodies moving between the model scene and the layer) is taken over
                 // rather than uploaded again.
@@ -2756,17 +2933,24 @@ impl Batches {
                         shared.or(mine)
                     }
                 };
-                self.blocks.insert(block.key, BlockGpu::update(device, old, block.bytes.clone(), &mut geometry));
+                self.blocks.insert(block.key, BlockGpu::update(device, queue, old, block.bytes.clone(), &mut geometry));
                 order.push(block.key);
+            }
+            if upload_refused() {
+                return;
             }
             self.block_order = order;
             let mut own = |label: &str, data: &[u8], stride: usize| {
+                if upload_refused() {
+                    return None;
+                }
                 geometry += data.len() as u64;
                 upload(device, label, data, stride)
             };
             self.ground_input = sc.ground_ao;
             self.tris = own("sc_tris", &sc.tris, TRI_SIZE);
             self.open_tris = own("sc_open_tris", &sc.open_tris, TRI_SIZE);
+            self.cut_glass = own("sc_cut_glass", &sc.cut_glass, TRI_SIZE);
             self.hover_faces = own("sc_hover_faces", &sc.hover_faces, TRI_SIZE);
             self.pbr = own("sc_pbr", &sc.pbr, PBR_SIZE);
             self.trans = own("sc_trans", &sc.trans, TRI_SIZE);
@@ -2774,11 +2958,15 @@ impl Batches {
             let own_lines = own("sc_lines", spilled.as_ref().map_or(&sc.lines, |(l, _)| l), LINE_SIZE);
             let own_hidden = own("sc_hidden", spilled.as_ref().map_or(&sc.hidden, |(_, h)| h), LINE_SIZE);
             self.overlays = own("sc_overlay", &sc.overlay, LINE_SIZE);
+            self.ink = own("sc_ink", &sc.ink, LINE_SIZE);
             self.ghost = own("sc_ghost", &sc.ghost, TRI_SIZE);
             self.xray = own("sc_xray", &sc.xray, TRI_SIZE);
             self.under = own("sc_under", &sc.under, LINE_SIZE);
             self.guide_trans = own("sc_guide_trans", &sc.guide_trans, TRI_SIZE);
             self.guide_lines = own("sc_guide_lines", &sc.guide_lines, LINE_SIZE);
+            if upload_refused() {
+                return;
+            }
             let blocks: Vec<&BlockGpu> = self.block_order.iter().filter_map(|k| self.blocks.get(k)).collect();
             self.lines = joined(blocks.iter().map(|b| &b.lines), own_lines);
             self.hidden = joined(blocks.iter().map(|b| &b.hidden), own_hidden);
@@ -2845,10 +3033,16 @@ impl Batches {
         meshes: &[InstancedMesh],
         donor: Option<&Batches>,
         arena: Option<&indirect::Arena>,
+        prev: &mut std::collections::HashMap<usize, (Arc<SharedTris>, Arc<SharedGpu>)>,
     ) -> Vec<InstancedDraw> {
-        let mut kept = std::mem::take(&mut self.instanced_tris);
+        if meshes.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(meshes.len());
         for (mesh, m) in meshes.iter().enumerate() {
+            if upload_refused() {
+                break;
+            }
             let count = u32::try_from(m.count()).unwrap_or(u32::MAX);
             if count == 0 {
                 continue;
@@ -2856,6 +3050,9 @@ impl Batches {
             let placements = m.instances.get(..count as usize * INSTANCE_SIZE).unwrap_or_default().to_vec();
             let mut levels = Vec::with_capacity(1 + m.levels.len());
             for (i, (tris, error)) in std::iter::once((&m.tris, 0.0f32)).chain(m.levels.iter().map(|(t, e)| (t, *e))).enumerate() {
+                if upload_refused() {
+                    break;
+                }
                 let key = Arc::as_ptr(tris) as usize;
                 let shared = || {
                     let scene = donor?;
@@ -2870,7 +3067,14 @@ impl Batches {
                 let gpu = match in_arena {
                     Some(g) => (tris.clone(), Arc::new(g)),
                     None => {
-                        match kept.remove(&key).or_else(|| self.instanced_tris.remove(&key)).filter(|(b, _)| Arc::ptr_eq(b, tris)).or_else(shared) {
+                        match self
+                            .instanced_tris
+                            .get(&key)
+                            .filter(|(b, _)| Arc::ptr_eq(b, tris))
+                            .cloned()
+                            .or_else(|| prev.remove(&key).filter(|(b, _)| Arc::ptr_eq(b, tris)))
+                            .or_else(shared)
+                        {
                             Some(t) => t,
                             None => match SharedGpu::new(device, tris) {
                                 Some(g) => {
@@ -2938,11 +3142,11 @@ impl Batches {
     /// [`LOD_PX`] where it is drawn ([`placement_scale`], [`level_for`]), in a view of `size`
     /// pixels.
     /// Where the device can, the GPU culls instead ([`gpu_cull`]), in `encoder` before the
-    /// frame's passes: here only the see-through looks' placements are, to sort them. A frame
-    /// that moves bodies is culled here too, where their motions put the placements, and the GPU
-    /// cull is made again for the next frame that moves nothing. With `hidden` (the last frame's
-    /// depth pyramid, and whether the depth buffer is 1 at the near plane), it also leaves out the
-    /// placements that frame's depth hides.
+    /// frame's passes: here only the see-through looks' placements are, to sort them. Each
+    /// placement is culled where the frame's motions (`table`, set for this frame) put it, on the
+    /// GPU as here. With `hidden` (the last frame's depth pyramid, and whether the depth buffer is
+    /// 1 at the near plane), it also leaves out the placements that frame's depth hides, in a
+    /// frame that moves nothing: a body moved since that frame may no longer hide what it hid.
     fn cull(
         &mut self,
         device: &wgpu::Device,
@@ -2950,11 +3154,13 @@ impl Batches {
         encoder: &mut wgpu::CommandEncoder,
         vp: &[[f32; 4]; 4],
         size: [f32; 2],
-        motions: &Motions,
+        table: &MotionTable,
         edge_px: f32,
         hidden: Option<(&hiz::Hiz, bool)>,
         hover: Option<&str>,
     ) {
+        let motions = table.held();
+        let hidden = hidden.filter(|_| motions.is_empty());
         // The last frame's hover flag out of the placements first, so a GPU cull made below reads
         // them as the scene has them.
         let flagged = self.hover_cpu.take();
@@ -2964,31 +3170,12 @@ impl Batches {
         self.cull_blocks(vp, motions);
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
-            if motions.is_empty() {
-                if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
-                    self.cull_kernel = gpu_cull::Kernel::new(device).map(Arc::new);
-                    self.cull_kernel_failed = self.cull_kernel.is_none();
-                }
-                if let (Some(kernel), Some(indirect)) = (self.cull_kernel.clone(), self.indirect.as_mut()) {
-                    self.gpu_cull = gpu_cull::GpuCull::new(device, kernel, &self.instanced, indirect, self.edges.as_mut());
-                }
+            if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
+                self.cull_kernel = gpu_cull::Kernel::new(device).map(Arc::new);
+                self.cull_kernel_failed = self.cull_kernel.is_none();
             }
-        }
-        if !motions.is_empty() {
-            // The cull reads the placements as the scene holds them, not where their motions put
-            // them: a frame that moves something is culled where it is drawn on the CPU, in
-            // [`Self::cull_placements`], and the cull is made again for the next frame that
-            // moves nothing.
-            let took_over = self.indirect.as_ref().is_some_and(|i| i.culls_on_gpu()) || self.edges.as_ref().is_some_and(|e| e.culls_on_gpu());
-            self.gpu_cull = None;
-            self.gpu_cull_stale = true;
-            if took_over {
-                // The buffers hold the cull's placements: write every draw's again, where its
-                // motion puts it.
-                for d in &mut self.instanced {
-                    d.shown = None;
-                    d.edges_shown = None;
-                }
+            if let (Some(kernel), Some(indirect)) = (self.cull_kernel.clone(), self.indirect.as_mut()) {
+                self.gpu_cull = gpu_cull::GpuCull::new(device, kernel, &self.instanced, indirect, self.edges.as_mut());
             }
         }
         // The whole-body hover's placement in this scene: flagged in the GPU cull's output when
@@ -3022,13 +3209,18 @@ impl Batches {
             u32::try_from(before + row).ok()
         });
         if let (Some(g), Some(indirect)) = (self.gpu_cull.as_mut(), self.indirect.as_mut()) {
-            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover);
+            let palette = self.palette.as_ref().map(|p| &p.texture);
+            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette, edge_px);
             return;
         }
-        if changed && let Some(indirect) = self.indirect.as_mut() {
+        if let Some(indirect) = self.indirect.as_mut()
+            && (changed || indirect.args_missing())
+        {
             indirect.write(device, queue, &self.instanced);
         }
-        if edges_changed && let Some(edges) = self.edges.as_mut() {
+        if let Some(edges) = self.edges.as_mut()
+            && (edges_changed || edges.args_missing())
+        {
             edges.write(device, queue, &edges::Part::of_draws(&self.instanced));
         }
     }
@@ -3166,6 +3358,7 @@ impl Batches {
     fn planned(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         tess: &crate::TessGpu,
         encoder: &mut wgpu::CommandEncoder,
         bodies: &[PlannedBody],
@@ -3190,30 +3383,34 @@ impl Batches {
             }
             filled += n;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&(Arc::as_ptr(&b.plan) as usize), &mut h);
+            std::hash::Hash::hash(&(Arc::as_ptr(&b.plan).cast::<()>() as usize), &mut h);
             open = !std::hash::Hasher::finish(&h).is_multiple_of(CHUNK_SPLIT) && chunks.last().is_some_and(|c| c.len() < MAX_CHUNK_BODIES);
         }
-        let key = |c: &[&PlannedBody]| c.iter().map(|b| Arc::as_ptr(&b.plan) as usize).collect::<Vec<usize>>();
-        self.resident.retain(|k, _| chunks.iter().any(|c| key(c) == *k));
-        self.chunk_colors.retain(|k, _| chunks.iter().any(|c| key(c) == *k));
+        // Looked up, not searched for: a large model has thousands of chunks.
+        let chunk_keys: Vec<Vec<usize>> = chunks.iter().map(|c| c.iter().map(|b| Arc::as_ptr(&b.plan).cast::<()>() as usize).collect()).collect();
+        let live: std::collections::HashSet<&[usize]> = chunk_keys.iter().map(Vec::as_slice).collect();
+        self.resident.retain(|k, _| live.contains(k.as_slice()));
+        self.chunk_colors.retain(|k, _| live.contains(k.as_slice()));
         let mut out = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            let k = key(chunk);
+        for (chunk, k) in chunks.iter().zip(chunk_keys) {
+            if upload_refused() {
+                break;
+            }
             if !self.resident.contains_key(&k)
                 && let Some(shared) = donor.as_deref_mut().and_then(|d| d.resident.remove(&k))
             {
-                self.resident.insert(k, shared);
+                self.resident.insert(k.clone(), shared);
             }
-            let mesh = match self.resident.get(&key(chunk)) {
+            let mesh = match self.resident.get(&k) {
                 Some((_, m)) => m.clone(),
                 None => {
-                    let plans: Vec<&solidcore_tess::TessPlan> = chunk.iter().map(|b| &*b.plan).collect();
+                    let plans: Vec<&dyn cad_mesh::DisplayPlan> = chunk.iter().map(|b| &*b.plan).collect();
                     match tess.prepare_many(&plans) {
                         Ok(m) => {
                             self.uploads.evaluated += plans.iter().map(|p| p.vertex_count() as u64).sum::<u64>();
                             tess.record(encoder, &m);
                             let m = Arc::new(m);
-                            self.resident.insert(key(chunk), (chunk.iter().map(|b| b.plan.clone()).collect(), m.clone()));
+                            self.resident.insert(k.clone(), (chunk.iter().map(|b| b.plan.clone()).collect(), m.clone()));
                             m
                         }
                         Err(e) => {
@@ -3231,9 +3428,9 @@ impl Batches {
                 }
                 std::hash::Hasher::finish(&h)
             };
-            if let Some((_, colors)) = self.chunk_colors.get(&key(chunk)).filter(|(l, _)| *l == looks) {
+            if let Some((_, colors)) = self.chunk_colors.get(&k).filter(|(l, _)| *l == looks) {
                 let (class, closed) = chunk.first().map_or((TriClass::Opaque, true), |b| (b.class, b.closed));
-                out.push(PlannedDraw { mesh, colors: colors.clone(), class, closed, plans: key(chunk) });
+                out.push(PlannedDraw { mesh, colors: colors.clone(), class, closed, plans: k });
                 continue;
             }
             let mut bytes = Vec::with_capacity(mesh.vertex_face.len() * 4);
@@ -3245,10 +3442,10 @@ impl Batches {
                 }
             }
             self.uploads.planned += bytes.len() as u64;
-            if let Some((colors, _)) = upload(device, "sc_planned_colors", &bytes, 4).and_then(|c| c.parts.into_iter().next()) {
+            if let Some((colors, _)) = upload_write(device, queue, "sc_planned_colors", &bytes, 4).and_then(|c| c.parts.into_iter().next()) {
                 let (class, closed) = chunk.first().map_or((TriClass::Opaque, true), |b| (b.class, b.closed));
-                self.chunk_colors.insert(key(chunk), (looks, colors.clone()));
-                out.push(PlannedDraw { mesh, colors, class, closed, plans: key(chunk) });
+                self.chunk_colors.insert(k.clone(), (looks, colors.clone()));
+                out.push(PlannedDraw { mesh, colors, class, closed, plans: k });
             }
         }
         out
@@ -3319,6 +3516,10 @@ pub struct Renderer {
     tri_cut_instanced: Option<Cut>,
     /// `tri_instanced` and `tri_cut_instanced` for flat triangles.
     tri_instanced_flat: wgpu::RenderPipeline,
+    /// `tri`, `tri_planned`, `tri_instanced` and `tri_instanced_flat` while no section is shown,
+    /// with nothing to cut away (`fs_solid_whole`: no `discard`, so the GPU may skip what nearer
+    /// faces hide).
+    tri_whole: [wgpu::RenderPipeline; 4],
     /// `glass_far`, `glass_near` and `trans` for instanced meshes, smooth and flat.
     glass_far_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
     glass_near_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
@@ -3358,12 +3559,18 @@ pub struct Renderer {
     pbr_palette: wgpu::RenderPipeline,
     /// `pbr_palette` for placements of a shared smooth mesh ([`InstanceLook::Pbr`]).
     pbr_instanced: wgpu::RenderPipeline,
+    /// Unbiased translucent overlays (sketch fills and highlights) drawn over opaque faces.
     trans: wgpu::RenderPipeline,
+    /// Faded model faces (non-OIT fallback), pushed back by [`SEE_THROUGH_BIAS`].
+    faded: wgpu::RenderPipeline,
     /// Glass: far sides (front faces culled), then near sides (back faces culled).
     glass_far: wgpu::RenderPipeline,
     glass_near: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     xray: wgpu::RenderPipeline,
+    /// A preview's opaque faces again, over the x-ray highlights, where they are nearest (depth
+    /// test ≤ against their own depth, no depth write).
+    preview_over: wgpu::RenderPipeline,
     line: wgpu::RenderPipeline,
     /// Lines behind the model (depth test >).
     line_hidden: wgpu::RenderPipeline,
@@ -3377,6 +3584,8 @@ pub struct Renderer {
     /// behind an edge then leaves it alone instead of blending over it ([`EDGE_DEPTH_BIAS`]).
     line_depth: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
+    ink: wgpu::RenderPipeline,
+    ink_fractional: Option<wgpu::RenderPipeline>,
     /// Reference planes, axes and the ground shadow: as `trans` and `line`, but not cut by a section.
     guide_trans: wgpu::RenderPipeline,
     guide_line: wgpu::RenderPipeline,
@@ -3491,6 +3700,9 @@ struct Picture {
     ground_ao_key: Option<(u64, u64, bool, u32, bool)>,
     /// The frame's own ground ([`Frame::ground`]) the receiver was last built for.
     ground_ao_for: Option<GroundAo>,
+    /// This view's cached projected coverage, independent of its viewing camera.
+    shadow: Option<ground_shadow::Resources>,
+    shadow_key: Option<u64>,
     /// What the frame `prepare` drew offscreen (supersampled, or for see-through surfaces),
     /// published when `paint` copies it into the view.
     ss_stats: DrawStats,
@@ -3885,7 +4097,8 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
-        let source = format!("{SHADER}\n{}", pbr::SOURCE);
+        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
+        let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let studio_layout = Environment::layout_entries();
@@ -4034,7 +4247,10 @@ impl Renderer {
             })
         };
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let see_through_depth = || split_push(pushed(wgpu::CompareFunction::LessEqual, false, SEE_THROUGH_BIAS));
         let glass = |label: &str, cull: wgpu::Face| {
+            let (ds, push) = see_through_depth();
+            let push = face_push(push);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -4042,10 +4258,10 @@ impl Renderer {
                     module: &module,
                     entry_point: Some("vs_tri"),
                     buffers: &[Some(tri_layout())],
-                    compilation_options: Default::default(),
+                    compilation_options: push_options(&push),
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: Some(cull), ..Default::default() },
-                depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
+                depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -4060,6 +4276,8 @@ impl Renderer {
         // See-through instanced meshes: blended, depth tested, not written; `cull` for glass.
         let placed_see_through = [Some(shared_layout()), Some(instance_layout())];
         let see_through = |label: &str, source: TriSource, cull: Option<wgpu::Face>| {
+            let (ds, push) = see_through_depth();
+            let push = face_push(push);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -4067,10 +4285,10 @@ impl Renderer {
                     module: &module,
                     entry_point: Some(source.entry()),
                     buffers: &placed_see_through,
-                    compilation_options: Default::default(),
+                    compilation_options: push_options(&push),
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
-                depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
+                depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -4350,11 +4568,20 @@ impl Renderer {
                 marks(TriSource::Planned),
                 solid("sc_tris_instanced", "fs_solid", None, opaque(), TriSource::Instanced),
                 marks(TriSource::Instanced),
+                solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
             )
         };
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
         let flat = || (solid("sc_tris_instanced_flat", "fs_solid", None, opaque(), TriSource::InstancedFlat), marks(TriSource::InstancedFlat));
         let flat_cap = || cap(TriSource::InstancedFlat);
+        let wholes = || {
+            [
+                solid("sc_tris_whole", "fs_solid_whole", None, opaque(), TriSource::Built),
+                solid("sc_tris_planned_whole", "fs_solid_whole", None, opaque(), TriSource::Planned),
+                solid("sc_tris_instanced_whole", "fs_solid_whole", None, opaque(), TriSource::Instanced),
+                solid("sc_tris_instanced_flat_whole", "fs_solid_whole", None, opaque(), TriSource::InstancedFlat),
+            ]
+        };
         let hover = || {
             (
                 solid("sc_tris_hl_hover", "fs_hl_hover", None, highlight_depth(t.depth), TriSource::Planned),
@@ -4381,6 +4608,7 @@ impl Renderer {
             (
                 pipeline("sc_tris_hl", "vs_tri", "fs_tri", tri_layout(), highlight_depth(t.depth), alpha),
                 pipeline("sc_trans", "vs_tri", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
+                pipeline("sc_faded", "vs_tri", "fs_tri", tri_layout(), pushed(wgpu::CompareFunction::LessEqual, false, SEE_THROUGH_BIAS), alpha),
                 glass("sc_glass_far", wgpu::Face::Front),
                 glass("sc_glass_near", wgpu::Face::Back),
                 pipeline("sc_ghost", "vs_tri", "fs_tri", tri_layout(), pushed(wgpu::CompareFunction::LessEqual, false, GHOST_BIAS), alpha),
@@ -4443,7 +4671,12 @@ impl Renderer {
             )
         };
         let lines_all = || {
+            let ink = if t.depth.is_some() { "fs_ink" } else { "fs_ink_no_depth" };
             (
+                pipeline("sc_ink", "vs_ink", ink, line_layout(), depth(wgpu::CompareFunction::LessEqual, true), alpha),
+                t.depth.map(|_| {
+                    pipeline("sc_ink_fractional", "vs_ink", "fs_ink_fractional", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha)
+                }),
                 pipeline("sc_overlay", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::Always, false), alpha),
                 pipeline("sc_guide_lines", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
             )
@@ -4457,6 +4690,7 @@ impl Renderer {
             let caps = jobs.spawn(caps);
             let flat = jobs.spawn(flat);
             let flat_cap = jobs.spawn(flat_cap);
+            let wholes = jobs.spawn(wholes);
             let hover = jobs.spawn(hover);
             let selected = jobs.spawn(selected);
             let see_through_tris = jobs.spawn(see_through_tris);
@@ -4473,7 +4707,7 @@ impl Renderer {
             let blits = jobs.spawn(blits);
             let resets = jobs.spawn(resets);
             let studio = jobs.spawn(crate::environment::tables);
-            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks) = tris.join();
+            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks, preview_over) = tris.join();
             let (tri_cap, planned_cap, instanced_cap) = caps.join();
             let (tri_instanced_flat, flat_marks) = flat.join();
             let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
@@ -4481,6 +4715,7 @@ impl Renderer {
             let (
                 tri_hl,
                 trans,
+                faded,
                 glass_far,
                 glass_near,
                 ghost,
@@ -4495,7 +4730,7 @@ impl Renderer {
             // which read a storage buffer in the vertex stage), only where the device can.
             let edge_layout = edges::supported(device).then(|| edges::bind_layout(device));
             let edge_pipes = edge_layout.as_ref().map(|edge_bgl| {
-                let source = format!("{SHADER}\n{}\n{}", pbr::SOURCE, edges::SHADER);
+                let source = format!("{viewport}\n{}\n{}", pbr::SOURCE, edges::SHADER);
                 let module = device
                     .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_edges"), source: wgpu::ShaderSource::Wgsl(source.into()) });
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4544,7 +4779,7 @@ impl Renderer {
                     lit_hidden: pipe("sc_edges_inst_lit_hidden", "vs_edge_inst_lit_a", wgpu::CompareFunction::Greater),
                 }
             });
-            let (overlay, guide_line) = lines_all.join();
+            let (ink, ink_fractional, overlay, guide_line) = lines_all.join();
             let (ss_blit, copy_blit, ss_filter) = blits.join();
             let (depth_reset, section_stencil) = resets.join();
             let (pbr, pbr_palette, pbr_instanced) = pbr.join();
@@ -4598,6 +4833,7 @@ impl Renderer {
                 tri_cut_instanced: cut(instanced_marks, instanced_cap),
                 tri_instanced_flat,
                 tri_cut_instanced_flat: cut(flat_marks, flat_cap.join()),
+                tri_whole: wholes.join(),
                 glass_far_instanced: (glass_far_smooth, glass_far_flat),
                 glass_near_instanced: (glass_near_smooth, glass_near_flat),
                 trans_instanced: (trans_smooth, trans_flat),
@@ -4621,10 +4857,12 @@ impl Renderer {
                 pbr_palette,
                 pbr_instanced,
                 trans,
+                faded,
                 glass_far,
                 glass_near,
                 ghost,
                 xray,
+                preview_over,
                 line,
                 line_hidden,
                 edge_pipes,
@@ -4632,6 +4870,8 @@ impl Renderer {
                 line_lit_hidden,
                 line_depth,
                 overlay,
+                ink,
+                ink_fractional,
                 guide_trans: guide_trans.join(),
                 guide_line,
                 uniform,
@@ -4691,12 +4931,15 @@ pub const FACE_STEPS: i32 = 8;
 /// which writes its own depth, adds the same in the shader.
 pub const FACE_SLOPE: f32 = 1.0;
 /// The model's edges' depth, written before its see-through faces are drawn (`line_depth`): pushed
-/// back as [`FACE_BIAS`] pushes an opaque face, so a see-through body's own faces at its edges
-/// still pass and tint them, while a face further behind (faded context, another see-through body)
-/// fails and leaves the edge alone. The slope term is the line's own (flat across its width), so
-/// where a body's face recedes steeply from its edge, the part of it under the line's far half is
-/// behind the line and does not tint it, as an opaque face does not cover its edge.
+/// back as [`FACE_BIAS`] pushes an opaque face, so a see-through face at or behind an edge fails
+/// and leaves the edge crisp, while a see-through face in front of an edge still passes and tints
+/// it.
 const EDGE_DEPTH_BIAS: wgpu::DepthBiasState = FACE_BIAS;
+/// See-through model faces (glass and faded bodies): pushed back by the same slope as
+/// [`FACE_BIAS`], and one [`FACE_STEPS`] further, so an opaque face lying flush on or coplanar
+/// with a see-through face stays in front of it at any viewing angle, while a thin see-through
+/// face in front of an opaque one still shows over it (#23422).
+pub(super) const SEE_THROUGH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FACE_STEPS, slope_scale: FACE_SLOPE, clamp: 0.0 };
 /// A blend that leaves the target's colour as it is.
 const KEEP: wgpu::BlendComponent =
     wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
@@ -4770,14 +5013,25 @@ fn upload(device: &wgpu::Device, label: &str, bytes: &[u8], stride: usize) -> Op
 }
 
 fn upload_with(device: &wgpu::Device, label: &str, bytes: &[u8], stride: usize, usage: wgpu::BufferUsages) -> Option<Batch> {
-    if bytes.len() < stride || stride == 0 {
+    batch(device, bytes, stride, |part| buffer_init(device, label, part, usage))
+}
+
+/// As [`upload`], written through `queue` ([`buffer_write`]): for what a scene uploads again and
+/// again as the view changes.
+fn upload_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8], stride: usize) -> Option<Batch> {
+    batch(device, bytes, stride, |part| buffer_write(device, queue, label, part, wgpu::BufferUsages::VERTEX))
+}
+
+/// `bytes` of `stride` in as many buffers made by `buffer` as the device's limit takes.
+fn batch(device: &wgpu::Device, bytes: &[u8], stride: usize, buffer: impl Fn(&[u8]) -> Option<wgpu::Buffer>) -> Option<Batch> {
+    if bytes.len() < stride || stride == 0 || upload_refused() {
         return None;
     }
     let chunk = buffer_chunk(stride, device.limits().max_buffer_size);
     let parts = bytes
         .chunks(chunk)
         .filter(|part| part.len() >= stride)
-        .map(|part| Some((buffer_init(device, label, part, usage)?, u32::try_from(part.len() / stride).unwrap_or(0))))
+        .map(|part| Some((buffer(part)?, u32::try_from(part.len() / stride).unwrap_or(0))))
         .collect::<Option<Vec<_>>>()?;
     Some(Batch { parts, chunk })
 }
@@ -4842,10 +5096,28 @@ fn spilled_lines(sc: &GpuScene, spill: Spill) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// [`crate::buffer_init`] for the scene uploads: `None` (as an empty upload) when the device
-/// refused the buffer, with the reason kept for [`take_upload_failure`] so the whole scene's
-/// upload can fail and leave the previous picture in place.
+/// refused the buffer (or already refused an earlier buffer in this upload), with the reason kept
+/// for [`take_upload_failure`] so the whole scene's upload can fail and leave the previous picture
+/// in place without cascading invalid-buffer errors.
 fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+    if upload_refused() {
+        return None;
+    }
     match crate::buffer_init(device, label, contents, usage) {
+        Ok(buffer) => Some(buffer),
+        Err(error) => {
+            refused(error.to_string());
+            None
+        }
+    }
+}
+
+/// As [`buffer_init`], written through `queue` ([`crate::buffer_write`]).
+fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+    if upload_refused() {
+        return None;
+    }
+    match crate::buffer_write(device, queue, label, contents, usage) {
         Ok(buffer) => Some(buffer),
         Err(error) => {
             refused(error.to_string());
@@ -5061,6 +5333,13 @@ pub fn frame_key(cb: &Frame) -> u64 {
         img.size.hash(&mut h);
         img.corners.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         img.opacity.to_bits().hash(&mut h);
+        match &img.region {
+            Some(r) => {
+                r.len().hash(&mut h);
+                r.iter().flatten().flatten().for_each(|v| v.to_bits().hash(&mut h));
+            }
+            None => usize::MAX.hash(&mut h),
+        }
     }
     clouds::hash_clouds(&cb.clouds, &mut h);
     match &cb.access {
@@ -5097,6 +5376,13 @@ impl Renderer {
     /// instead, so pointer moves and UI animations over a still view cost no scene work.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
         self.activate(0);
+        self.prepare_timed(device, queue, encoder, frame, false);
+    }
+
+    /// [`Renderer::prepare`] into an explicit retained view `slot` so capture sequences keep their
+    /// uploaded geometry separate from view `0` and from each other.
+    pub(crate) fn prepare_slot(&mut self, slot: u64, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.activate(slot);
         self.prepare_timed(device, queue, encoder, frame, false);
     }
 
@@ -5156,8 +5442,10 @@ impl Renderer {
             self.pic.ss_key = None;
         }
         self.timing = time;
-        if let Some(timer) = &mut self.timer {
-            timer.begin(device, time);
+        // A timed frame whose timestamps came back without times (a new query set's first frame
+        // on Apple's GPUs) is drawn and timed once more: a still view times no other frame.
+        if self.timer.as_mut().is_some_and(|timer| timer.begin(device, time)) {
+            self.pic.ss_key = None;
         }
         self.prepare_frame(device, queue, encoder, frame, isolated);
         // The times cover the passes recorded here, in `prepare`. A frame drawn straight into the
@@ -5303,7 +5591,7 @@ impl Renderer {
             .as_ref()
             .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
             .map(|h| (h, reversed));
-        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &cb.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
+        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &res.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
         // The frame's own ground (under bodies drawn moved) before the model scene's.
         let ground = cb.ground.or(res.pic.model.ground_input);
         let ground_visible = ground.is_some_and(|ground| ground.visible_from(cb.back));
@@ -5317,6 +5605,7 @@ impl Renderer {
             res.pic.ground_ao_key = Some(ground_key);
             res.pic.ground_ao_for = cb.ground;
         }
+        res.prepare_shadow(device, queue, encoder, cb);
         queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -5338,7 +5627,7 @@ impl Renderer {
         res.quads.clear();
         for img in &cb.images {
             let [w, h] = img.size;
-            if w == 0 || h == 0 || img.rgba.len() != (w as usize) * (h as usize) * 4 {
+            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
                 continue;
             }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
@@ -5370,13 +5659,9 @@ impl Renderer {
                 });
                 res.textures.insert(img.id, (img.version, bind));
             }
-            let c = img.corners;
-            let uv = [[0.0_f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-            let mut bytes = Vec::with_capacity(6 * IMG_SIZE);
-            for k in [0, 1, 2, 0, 2, 3] {
-                for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
+            let bytes = image_vertices(img);
+            if bytes.is_empty() {
+                continue;
             }
             if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
                 res.quads.push((img.id, b));
@@ -5463,6 +5748,35 @@ impl Renderer {
             let gpu = if s.time_passes { self.timer.as_ref().and_then(|t| t.last) } else { None };
             *s = DrawStats { lowered: self.lowered, time_passes: s.time_passes, gpu, ..drawn };
         }
+    }
+
+    /// Refresh the camera-independent coverage only when its casters change.
+    fn prepare_shadow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, cb: &Frame) {
+        use std::hash::{Hash, Hasher};
+        let Some(original) = self.pic.sketch.projection.clone().or_else(|| self.pic.model.projection.clone()) else {
+            self.pic.shadow = None;
+            self.pic.shadow_key = None;
+            return;
+        };
+        let motion = cb.moving.as_ref().map(|moving| (moving.key, moving.transform.map(|column| column.map(f32::to_bits))));
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (cb.key, cb.pv_key, cb.pv_hide, cb.clip.map(|p| p.map(f32::to_bits)), Arc::as_ptr(&original) as usize, motion, cb.motions.key())
+            .hash(&mut hash);
+        let key = hash.finish();
+        if self.pic.shadow_key == Some(key) {
+            return;
+        }
+        if self.pic.shadow.is_none() {
+            self.pic.shadow = ground_shadow::Resources::new(device, &self.image_bgl, &self.uniform_bgl.layout);
+        }
+        let projection = original.with_preview(if cb.pv_hide { None } else { cb.preview_bounds });
+        let projection = projection.as_ref().unwrap_or(&original);
+        let preview = if cb.pv_hide { &self.empty } else { &self.preview };
+        if let Some(shadow) = &mut self.pic.shadow {
+            let moving = cb.moving.as_ref().map(|moving| (&self.pic.moving, moving.transform));
+            shadow.prepare(device, queue, encoder, projection, cb.clip, [&self.pic.model, preview], moving, &self.bind, &cb.motions);
+        }
+        self.pic.shadow_key = Some(key);
     }
 
     /// The target the pipelines draw into.
@@ -5553,9 +5867,13 @@ impl Renderer {
         pass.set_bind_group(1, &res.access_bind, &[]);
         pass.set_bind_group(2, &res.ao.maps.bind, &[]);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-        // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]).
+        // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]),
+        // the see-through ones too: their cut is material, capped and hatched (#20870).
         let planned = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
-            for d in b.planned.iter().filter(|d| d.class == TriClass::Opaque && (d.closed || !counting)) {
+            let drawn = |d: &&PlannedDraw| {
+                if counting { d.closed && matches!(d.class, TriClass::Opaque | TriClass::Glass) } else { d.class == TriClass::Opaque }
+            };
+            for d in b.planned.iter().filter(drawn) {
                 pass.set_pipeline(p);
                 pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
                 pass.set_vertex_buffer(1, d.colors.slice(..));
@@ -5568,12 +5886,15 @@ impl Renderer {
         let instanced =
             |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
                 b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
+                if counting {
+                    b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
+                }
             };
         // Whole highlighted bodies: the model's own evaluated plan triangles, drawn again in a
         // highlight colour (the pipeline adds or replaces the vertex colour).
-        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, plans: &[Arc<solidcore_tess::TessPlan>]| {
+        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, plans: &[Arc<dyn cad_mesh::DisplayPlan>]| {
             for plan in plans {
-                let address = Arc::as_ptr(plan) as usize;
+                let address = Arc::as_ptr(plan).cast::<()>() as usize;
                 for d in &m.planned {
                     let Some(part) = d.part_of(address) else { continue };
                     pass.set_pipeline(p);
@@ -5623,6 +5944,7 @@ impl Renderer {
                     pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
                     tris(pass, pick(cut), &m.tris);
                     if closed_only {
+                        tris(pass, pick(cut), &m.cut_glass);
                         for block in m.block_order.iter().filter_map(|k| m.blocks.get(k)).filter(|b| b.closed.is_some()) {
                             pass.set_pipeline(pick(cut));
                             block.draw_closed(pass, tally);
@@ -5636,6 +5958,7 @@ impl Renderer {
                     in_moving(pass, &|pass, mv| {
                         tris(pass, pick(cut), &mv.tris);
                         if closed_only {
+                            tris(pass, pick(cut), &mv.cut_glass);
                             for block in mv.block_order.iter().filter_map(|k| mv.blocks.get(k)).filter(|b| b.closed.is_some()) {
                                 pass.set_pipeline(pick(cut));
                                 block.draw_closed(pass, tally);
@@ -5649,7 +5972,9 @@ impl Renderer {
                     });
                     pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
                     tris(pass, pick(cut), &pv.tris);
-                    if !closed_only {
+                    if closed_only {
+                        tris(pass, pick(cut), &pv.cut_glass);
+                    } else {
                         tris(pass, pick(cut), &pv.open_tris);
                     }
                 };
@@ -5663,28 +5988,41 @@ impl Renderer {
                 all(pass, |c| &c.rest, false);
             }
             _ => {
+                // With no section shown nothing is cut away: the pipelines that can't discard.
+                // (A section drawn without a stencil keeps the ones that cut.)
+                let [tri, tri_planned, tri_instanced, tri_instanced_flat] = if sectioned {
+                    [&res.tri, &res.tri_planned, &res.tri_instanced, &res.tri_instanced_flat]
+                } else {
+                    let [a, b, c, d] = &res.tri_whole;
+                    [a, b, c, d]
+                };
                 pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
-                tris(pass, &res.tri, &m.tris);
-                tris(pass, &res.tri, &m.open_tris);
-                block_class(pass, &res.tri, TriClass::Opaque);
-                planned(pass, &res.tri_planned, m, false);
-                instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, m, false);
+                tris(pass, tri, &m.tris);
+                tris(pass, tri, &m.open_tris);
+                block_class(pass, tri, TriClass::Opaque);
+                planned(pass, tri_planned, m, false);
+                instanced(pass, tri_instanced, tri_instanced_flat, m, false);
                 in_moving(pass, &|pass, mv| {
-                    tris(pass, &res.tri, &mv.tris);
-                    tris(pass, &res.tri, &mv.open_tris);
-                    blocks_of(pass, &res.tri, TriClass::Opaque, mv);
-                    planned(pass, &res.tri_planned, mv, false);
-                    instanced(pass, &res.tri_instanced, &res.tri_instanced_flat, mv, false);
+                    tris(pass, tri, &mv.tris);
+                    tris(pass, tri, &mv.open_tris);
+                    blocks_of(pass, tri, TriClass::Opaque, mv);
+                    planned(pass, tri_planned, mv, false);
+                    instanced(pass, tri_instanced, tri_instanced_flat, mv, false);
                 });
                 pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
-                tris(pass, &res.tri, &pv.tris);
-                tris(pass, &res.tri, &pv.open_tris);
+                tris(pass, tri, &pv.tris);
+                tris(pass, tri, &pv.open_tris);
             }
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         tris(pass, &res.pbr, &m.pbr);
         if !cb.product {
             res.clouds.paint(pass, &res.cloud_pipes, tally);
+            // Clouds use a pipeline layout with only 2 bind groups, which invalidates groups 1 and 2
+            // for the lit pipeline that follows. Rebind access and AO maps so later triangles read
+            // valid data (#16048).
+            pass.set_bind_group(1, &res.access_bind, &[]);
+            pass.set_bind_group(2, &res.ao.maps.bind, &[]);
         }
         in_moving(pass, &|pass, mv| tris(pass, &res.pbr, &mv.pbr));
         block_class(pass, &res.pbr_palette, TriClass::Pbr);
@@ -5768,6 +6106,7 @@ impl Renderer {
         in_moving(pass, &|pass, mv| instanced_edges(pass, mv, false));
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.line, &sk.lines);
+        lines(pass, &res.ink, &sk.ink);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         // Whole bodies' edges first, so an edge or a face's outline lit over them keeps its own.
         lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.halo, tally);
@@ -5775,6 +6114,17 @@ impl Renderer {
         if let (Some(e), Some(p)) = (&h.lit_shared_edges, &res.edge_pipes) {
             e.draw(pass, &p.lit_a, tally);
             e.draw(pass, &p.lit_b, tally);
+        }
+        lines(pass, &res.ink, &h.ink);
+        // Blend subpixel coverage after both opaque ink batches. A closer thin stroke then
+        // shows the depth-tested color beneath it, regardless of which stroke was submitted first.
+        if let Some(ink_fractional) = &res.ink_fractional {
+            if sk.ink.is_some() {
+                pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+                lines(pass, ink_fractional, &sk.ink);
+                pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+            }
+            lines(pass, ink_fractional, &h.ink);
         }
         lines(pass, &res.line, &h.lines);
         lines(pass, &res.guide_line, &h.guide_lines);
@@ -5803,6 +6153,24 @@ impl Renderer {
         tris(pass, &res.guide_trans, &m.shadow);
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         tris(pass, &res.guide_trans, &sk.shadow);
+        pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+        let shadow_source = if sk.projection.is_some() { sk } else { m };
+        pass.set_bind_group(0, scene_bind(shadow_source, &res.bind), &[]);
+        if shadow_source.projection.as_ref().is_some_and(|p| p.visible(cb.back)) {
+            if let Some(shadow) = &res.pic.shadow {
+                pass.set_pipeline(&res.image);
+                pass.set_bind_group(1, &shadow.bind, &[]);
+                if let Some(quad) = &shadow.quad {
+                    for (buffer, count) in &quad.parts {
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..*count, 0..1);
+                        tally.triangles(*count, 1);
+                    }
+                }
+            } else {
+                tris(pass, &res.guide_trans, &shadow_source.shadow_fallback);
+            }
+        }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         // The model's edges' depth, so the see-through faces drawn next do not blend over an edge
         // in front of them (they write no depth, and the edges were drawn before them). Only
@@ -5839,12 +6207,12 @@ impl Renderer {
         in_moving(pass, &|pass, mv| {
             tris(pass, &res.glass_near, &mv.glass);
             see_through(pass, InstanceLook::Glass, &res.glass_near_instanced, mv);
-            tris(pass, &res.trans, &mv.trans);
-            blocks_of(pass, &res.trans, TriClass::Faded, mv);
+            tris(pass, &res.faded, &mv.trans);
+            blocks_of(pass, &res.faded, TriClass::Faded, mv);
             see_through(pass, InstanceLook::Faded, &res.trans_instanced, mv);
         });
-        tris(pass, &res.trans, &m.trans);
-        block_class(pass, &res.trans, TriClass::Faded);
+        tris(pass, &res.faded, &m.trans);
+        block_class(pass, &res.faded, TriClass::Faded);
         see_through(pass, InstanceLook::Faded, &res.trans_instanced, m);
         Self::draw_over(res, pass, sk, h, pv, m, moving, &tris, &lines);
     }
@@ -5880,6 +6248,18 @@ impl Renderer {
         lines(pass, &res.overlay, &sk.overlays);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         lines(pass, &res.overlay, &h.overlays);
+        // A picked profile or face x-rayed through the bodies covering it is not drawn over the
+        // preview grown from it: the preview's faces again where they are nearest, then its edges.
+        if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
+            // Their pipeline's groups again: the ground shadow and the images drawn before leave
+            // their own image in group 1, and wgpu refuses the whole frame for that (#27428).
+            pass.set_bind_group(1, &res.access_bind, &[]);
+            pass.set_bind_group(2, &res.ao.maps.bind, &[]);
+            pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+            tris(pass, &res.preview_over, &pv.tris);
+            tris(pass, &res.preview_over, &pv.open_tris);
+            lines(pass, &res.line, &pv.lines);
+        }
     }
 
     /// The model's see-through surfaces into the order-independent transparency's targets, then
@@ -6473,6 +6853,31 @@ mod tests {
         assert_eq!(palette.entries(), entries.as_slice());
     }
 
+    /// A palette at its cap gives no entry of its own: the colour is drawn with the entry it
+    /// already has, and no other entry's finish is written.
+    #[test]
+    fn a_full_palette_gives_no_entry_of_its_own() {
+        use super::*;
+        let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
+        // The finish entry 0 already has: the face's own finish is another one.
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        palette.set_material(PaletteIndex(0), held);
+        let before = palette.materials()[0];
+        assert_ne!(before, finish, "the test writes another finish");
+        // Every entry is taken: the palette is at its cap.
+        palette.entries = vec![[0, 0, 0, 255]; MAX_PALETTE];
+        let rgba = [200, 100, 50, 255];
+        // What the capture does with a colour and a finish.
+        let got = palette.own_entry(rgba);
+        if let Some(i) = got {
+            palette.set_material(i, finish);
+        }
+        assert!(got.is_none(), "a full palette gives no entry of its own");
+        assert_eq!(palette.len(), MAX_PALETTE, "the palette did not grow");
+        assert_eq!(palette.materials()[0], before, "entry 0 keeps the finish it had");
+    }
+
     #[test]
     #[ignore = "timing"]
     fn palette_hasher_timing() {
@@ -6581,7 +6986,7 @@ mod tests {
         };
         // The first texel of the palette texture, as the GPU holds it.
         let first_texel = |batches: &Batches| -> [u8; 4] {
-            let texture = &batches.palette.as_ref().unwrap()._texture;
+            let texture = &batches.palette.as_ref().unwrap().texture;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("test palette read"),
                 size: u64::from(PALETTE_TEXEL),
@@ -6628,6 +7033,147 @@ mod tests {
         assert_eq!(batches.key, Some(3));
         assert!(Arc::ptr_eq(&batches.blocks[&7].bytes, &newer.bytes));
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    /// Once a scene upload has been refused, subsequent buffer uploads short-circuit without
+    /// calling into the device (no cascading invalid-buffer errors), and `Batches::take` does not
+    /// tight-loop retrying the same refused scene key on every repaint frame (#23651).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn upload_short_circuits_after_refusal_and_skips_same_failed_key() {
+        use super::*;
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let _ = take_upload_failure();
+        refused("GPU out of memory".to_string());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bad_usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::VERTEX;
+        assert!(buffer_init(&device, "sc_short_circuit_init", &[0; 64], bad_usage).is_none());
+        assert!(buffer_write(&device, &queue, "sc_short_circuit_write", &[0; 64], bad_usage).is_none());
+        assert!(upload_with(&device, "sc_short_circuit_upload", &[0; 288], PBR_SIZE, bad_usage).is_none());
+        assert!(upload_write(&device, &queue, "sc_short_circuit_upload_write", &[0; 288], TRI_SIZE).is_none());
+        assert!(pollster::block_on(scope.pop()).is_none(), "short-circuited uploads must not call device.create_buffer");
+        assert_eq!(take_upload_failure().as_deref(), Some("GPU out of memory"));
+
+        // Verify `upload_scene` skips trailing buffers and `glass_cpu`, and `Batches::take` does
+        // not re-attempt the same failed scene key until a different key arrives.
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else { return };
+        let limits = wgpu::Limits { max_buffer_size: 3072, ..wgpu::Limits::downlevel_defaults() };
+        let Ok((small_device, small_queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }))
+        else {
+            return;
+        };
+        let block = |runs: usize| SceneBlock {
+            key: 7,
+            bytes: Arc::new(BlockBytes { vertices: Arc::new(vec![0; 3 * TRI_SIZE]), opaque: Arc::new(vec![0..1; runs]), ..BlockBytes::default() }),
+        };
+        let oversized = GpuScene {
+            blocks: vec![block(1024)],
+            tris: vec![0; 3 * TRI_SIZE],
+            shadow: vec![0; 3 * TRI_SIZE],
+            guide_trans: vec![0; 3 * TRI_SIZE],
+            glass: vec![0; 3 * TRI_SIZE],
+            palette: Arc::new(Palette::with_stable(vec![[9, 9, 9, 255]])),
+            ..GpuScene::default()
+        };
+        let valid = GpuScene { blocks: vec![block(1)], palette: Arc::new(Palette::with_stable(vec![[1, 2, 3, 255]])), ..GpuScene::default() };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let r = Renderer::new(&small_device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
+
+        let _ = take_upload_failure();
+        let mut probe = Batches::default();
+        probe.upload_scene(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 2, &oversized, None, false, None, None);
+        assert!(upload_refused());
+        assert!(probe.tris.is_none(), "trailing sc_tris must be skipped after refusal");
+        assert!(probe.shadow.is_none(), "trailing sc_shadow must be skipped after refusal");
+        assert!(probe.guide_trans.is_none(), "trailing sc_guide_trans must be skipped after refusal");
+        assert!(probe.glass.is_none(), "trailing sc_glass must be skipped after refusal");
+        assert!(probe.glass_cpu.is_empty(), "glass_cpu copy must be skipped after refusal");
+        assert!(probe.palette.is_none(), "palette update must be skipped after refusal");
+        assert!(take_upload_failure().is_some());
+
+        let mut batches = Batches::default();
+        let slot: SceneSlot = Arc::new(Mutex::new(Some(valid.clone())));
+        batches.take(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 1, &slot, None, false).unwrap();
+        assert_eq!(batches.key, Some(1));
+
+        *slot.lock().unwrap() = Some(oversized);
+        let first_err = batches.take(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 2, &slot, None, false).unwrap_err();
+        assert_eq!(batches.key, Some(1));
+
+        // Even if the slot now holds a small valid scene, repeating the exact same refused key
+        // must short-circuit without consuming the slot or re-running `upload_scene`.
+        *slot.lock().unwrap() = Some(valid);
+        let second_err = batches.take(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 2, &slot, None, false).unwrap_err();
+        assert_eq!(second_err, first_err);
+        assert_eq!(batches.key, Some(1));
+        assert!(slot.lock().unwrap().is_some(), "same failed key must not retry or take from slot");
+
+        // A newer key clears the failure and uploads normally.
+        batches.take(&small_device, &small_queue, &r.uniform, &r.uniform_bgl, 3, &slot, None, false).unwrap();
+        assert_eq!(batches.key, Some(3));
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    /// On an adapter without `INDIRECT_FIRST_INSTANCE`, unchanged `InstancedMesh` buffers stay in
+    /// `Batches::instanced_tris` across streaming updates and empty/non-empty hover/selection
+    /// lists instead of being wiped and re-uploaded every tick.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn instanced_tris_retained_incrementally_without_indirect_first_instance() {
+        use super::*;
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        assert!(!indirect::supported(&device), "test exercises standalone instanced_tris path");
+        let make_mesh = |seed: u8| {
+            let tris =
+                Arc::new(SharedTris { vertices: vec![seed; 3 * SHARED_SIZE], indices: vec![0, 1, 2], flat: false, bounds: [[0.0; 3], [1.0; 3]] });
+            InstancedMesh {
+                key: u64::from(seed),
+                tris,
+                levels: Vec::new(),
+                instances: vec![0u8; INSTANCE_SIZE],
+                look: InstanceLook::Opaque,
+                closed: true,
+                edges: None,
+            }
+        };
+        let mesh_a = make_mesh(1);
+        let mesh_b = make_mesh(2);
+        let mesh_bytes = (mesh_a.tris.vertices.len() + mesh_a.tris.indices.len() * 4) as u64;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let r = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut batches = Batches::default();
+
+        let sc1 = GpuScene { instanced: vec![mesh_a.clone()], ..GpuScene::default() };
+        let slot: SceneSlot = Arc::new(Mutex::new(Some(sc1)));
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 1, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 1, "mesh_a must survive empty hover/selected lists");
+        assert_eq!(batches.uploads.geometry, mesh_bytes);
+
+        let sc2 = GpuScene { instanced: vec![mesh_a.clone(), mesh_b.clone()], ..GpuScene::default() };
+        *slot.lock().unwrap() = Some(sc2);
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 2, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 2);
+        assert_eq!(batches.uploads.geometry, mesh_bytes, "only newly added mesh_b should upload");
+
+        let sc3 = GpuScene { instanced: vec![mesh_a.clone(), mesh_b.clone()], hover_instanced: vec![mesh_a], ..GpuScene::default() };
+        *slot.lock().unwrap() = Some(sc3);
+        batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 3, &slot, None, false).unwrap();
+        assert_eq!(batches.instanced_tris.len(), 2);
+        assert_eq!(batches.uploads.geometry, 0, "hovering an existing mesh must not re-upload geometry");
     }
 
     /// A placed box is kept while any of it may be in view, and left out only when it lies
@@ -6808,8 +7354,8 @@ mod tests {
     #[test]
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
-        use solidcore_record::Vec3;
-        use solidcore_tess::Mesh;
+        use cad_mesh::Mesh;
+        use cad_values::Vec3;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
         let mut flat = Mesh::default();
@@ -6920,6 +7466,63 @@ mod tests {
     fn shader_is_valid() {
         let module = naga::front::wgsl::parse_str(super::SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+    }
+
+    /// Every render shader sent to OpenGL compiles to desktop GLSL without `invariant gl_FragCoord`
+    /// in its fragment shaders (rejected by GLSL < 4.20 and TeraScale OpenGL drivers, #11357),
+    /// while vertex outputs keep `invariant gl_Position`.
+    #[test]
+    fn opengl_fragment_shaders_omit_invariant_frag_coord() {
+        use naga::back::glsl;
+        let gl_viewport = super::gl_shader::viewport_shader(wgpu::Backend::Gl);
+        assert!(matches!(gl_viewport, std::borrow::Cow::Owned(_)), "OpenGL backend must apply the fragment-input rewrite");
+        let gl_viewport_pbr = format!("{gl_viewport}\n{}", crate::pbr::SOURCE);
+        let gl_combined = format!("{gl_viewport}\n{}\n{}", crate::pbr::SOURCE, super::edges::SHADER);
+        let depth_reset = super::DEPTH_RESET_SHADER.replace("FAR", "1.0");
+        let shadow_mask = super::ground_shadow::MASK_SHADER.replace("CLIP_PLANES", &super::MAX_SECTION_PLANES.to_string());
+        let shaders = [
+            ("viewport", gl_viewport.as_ref(), 330),
+            ("viewport+pbr", gl_viewport_pbr.as_str(), 330),
+            ("viewport+pbr+edges", gl_combined.as_str(), 410),
+            ("depth_reset", depth_reset.as_str(), 330),
+            ("ss_blit", super::SS_SHADER, 330),
+            ("oit_composite", super::oit::COMPOSITE, 330),
+            ("ground_shadow_mask", shadow_mask.as_str(), 330),
+            ("ground_shadow_blur", super::ground_shadow::BLUR_SHADER, 330),
+            ("product_highlights_depth", super::product_highlights::DEPTH_SHADER, 330),
+            ("capture_background", crate::capture::BACKGROUND_SHADER, 330),
+        ];
+        let mut saw_invariant_vertex = 0usize;
+        let mut saw_fragment = 0usize;
+        for (name, source, version) in shaders {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let options = glsl::Options { version: glsl::Version::Desktop(version), ..Default::default() };
+            let policies = naga::proc::BoundsCheckPolicies::default();
+            for ep in &module.entry_points {
+                if !matches!(ep.stage, naga::ShaderStage::Vertex | naga::ShaderStage::Fragment) {
+                    continue;
+                }
+                let (m, i) = naga::back::pipeline_constants::process_overrides(&module, &info, Some((ep.stage, &ep.name)), &Default::default())
+                    .unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                let pipeline = glsl::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone(), multiview: None };
+                let mut glsl_out = String::new();
+                let mut writer =
+                    glsl::Writer::new(&mut glsl_out, &m, &i, &options, &pipeline, policies).unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                writer.write().unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                if ep.stage == naga::ShaderStage::Fragment {
+                    assert!(!glsl_out.contains("invariant gl_FragCoord"), "{name}::{} emitted `invariant gl_FragCoord`:\n{glsl_out}", ep.name);
+                    saw_fragment += 1;
+                } else if name == "viewport" && matches!(ep.name.as_str(), "vs_tri" | "vs_tri_planned" | "vs_tri_inst" | "vs_tri_inst_flat") {
+                    assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
+                    saw_invariant_vertex += 1;
+                }
+            }
+        }
+        assert_eq!(saw_invariant_vertex, 4);
+        assert!(saw_fragment > 0);
     }
 
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
@@ -7205,8 +7808,48 @@ mod tests {
         assert!(placed_box_in_view(&super::motions::after(&motions.of(3), &placement), &near, &vp), "the placement moved into the view");
     }
 
+    #[test]
+    fn canvas_images_obey_device_dimensions_and_checked_byte_counts() {
+        assert!(super::canvas_image_bytes_fit([4, 2], 32, 4));
+        assert!(!super::canvas_image_bytes_fit([5, 1], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([1, 5], 20, 4));
+        assert!(!super::canvas_image_bytes_fit([0, 1], 0, 4));
+        assert!(!super::canvas_image_bytes_fit([4, 2], 31, 4));
+        assert!(!super::canvas_image_bytes_fit([u32::MAX, u32::MAX], usize::MAX, u32::MAX));
+    }
+
     fn image(version: u64) -> super::GpuImage {
-        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0 }
+        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0, region: None }
+    }
+
+    /// An image draws its whole quad, or only the triangles of its region, each corner at its
+    /// point and showing the picture's pixel at its `[s, t]` (#25562).
+    #[test]
+    fn an_image_draws_its_quad_or_only_its_region() {
+        let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
+            let (vertices, rest) = bytes.as_chunks::<{ super::IMG_SIZE }>();
+            assert!(rest.is_empty(), "whole vertices only");
+            vertices.iter().map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]))).collect()
+        };
+        let mut img = image(1);
+        img.corners = [[0.0, 0.0, 5.0], [20.0, 0.0, 5.0], [20.0, 10.0, 5.0], [0.0, 10.0, 5.0]];
+        let quad = floats(super::image_vertices(&img));
+        assert_eq!(quad.len(), 6, "two triangles");
+        assert!(quad.contains(&[20.0, 10.0, 5.0, 1.0, 0.0, 1.0]), "the top-right corner shows the picture's top-right pixel");
+        // A whole quad keeps its four corners as given, flat or not (a plugin screen's tile).
+        img.corners[2] = [21.0, 12.0, 6.0];
+        let bent = floats(super::image_vertices(&img));
+        assert!(bent.contains(&[21.0, 12.0, 6.0, 1.0, 0.0, 1.0]), "the top-right corner stays where it was given: {bent:?}");
+        img.corners[2] = [20.0, 10.0, 5.0];
+
+        img.region = Some(std::sync::Arc::new(vec![[[10.0, 5.0, 5.0, 0.5, 0.5], [20.0, 5.0, 5.0, 1.0, 0.5], [10.0, 10.0, 5.0, 0.5, 1.0]]]));
+        img.opacity = 0.5;
+        assert_eq!(
+            floats(super::image_vertices(&img)),
+            [[10.0, 5.0, 5.0, 0.5, 0.5, 0.5], [20.0, 5.0, 5.0, 1.0, 0.5, 0.5], [10.0, 10.0, 5.0, 0.5, 0.0, 0.5]]
+        );
+        img.region = Some(std::sync::Arc::new(Vec::new()));
+        assert!(super::image_vertices(&img).is_empty(), "a decal whose face is gone from under it draws nothing");
     }
 
     fn access(version: u64) -> super::AccessMap {
@@ -7264,6 +7907,14 @@ mod tests {
         ] {
             assert_ne!(base, changed, "{what} must draw again");
         }
+        // A decal's part drawn changes when a hole is cut in its face (#25562).
+        let one = key(|f| f.images.push(image(1)));
+        let cut = key(|f| {
+            let mut i = image(1);
+            i.region = Some(std::sync::Arc::new(vec![[[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0, 1.0]]]));
+            f.images.push(i);
+        });
+        assert_ne!(one, cut, "image region must draw again");
         // The comparison a frame makes: only a frame drawn into a texture has a picture to blit,
         // and only the picture with the same content is shown again.
         assert!(super::can_reuse(true, Some(base), base));
@@ -7601,6 +8252,80 @@ mod glass_tests {
         assert_ne!(middle_pixel(scene(1.5, 0.0, true), false), Some(red), "no hidden marker where it is seen");
     }
 
+    /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front
+    /// of it, but not over the preview of the feature grown from it: there the preview's own
+    /// face is drawn, as it is with nothing picked. Skipped without a GPU.
+    #[test]
+    fn an_x_rayed_pick_shows_through_a_body_but_not_over_the_preview() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    if xray {
+                        sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                    } else {
+                        sc.tri(p, [0.0, 0.0, 1.0], c);
+                    }
+                }
+            }
+        };
+        // The body the profile lies on, at z 0 (the eye looks down from +z), and a body covering
+        // everything at z 10. With `shadow`, the projected ground shadow under them is on: its
+        // image was left bound in group 1 for the preview's faces drawn over the pick, which
+        // wgpu refused, dropping the whole frame (#27428).
+        let model = |cover: bool, shadow: bool| {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.0, [128, 128, 128, 255], false);
+            if cover {
+                square(&mut sc, 10.0, [128, 128, 128, 255], false);
+            }
+            if shadow {
+                let bounds = solidcraft_viewport::vec::Bounds { min: Vec3::new(-9.0, -9.0, 0.0), max: Vec3::new(9.0, 9.0, 10.0) };
+                let projection = ground_shadow::Projection::new(bounds, -1.0, &solidcraft_viewport::Camera::default(), 0.3, Vec::new());
+                sc.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
+            }
+            sc
+        };
+        // The picked profile, x-rayed, just above the face it lies on.
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [255, 128, 0, 160], true);
+            Some(sc)
+        };
+        // The preview's top face, 5 mm up.
+        let preview = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 5.0, [0, 0, 255, 255], false);
+            Some(sc)
+        };
+        let Ok((_, device, _)) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        // With order-independent transparency and without, with the ground shadow and without.
+        for (oit, shadow) in [(false, false), (true, false), (false, true), (true, true)] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pixel = |cover: bool, [highlight, pv]: [Option<GpuScene>; 2]| {
+                let model = model(cover, shadow);
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [highlight, pv], oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [None, preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            let over = pixel(false, [pick(), preview()]);
+            let covered = [pixel(true, [pick(), preview()]), pixel(true, [None, preview()])];
+            let no_preview = [pixel(false, [pick(), None]), pixel(false, [None, None])];
+            let at = format!("oit {oit}, shadow {shadow}");
+            let error = pollster::block_on(scope.pop());
+            assert!(error.is_none(), "the frames are drawn without a validation error ({at}): {error:?}");
+            assert_eq!(over, Some(preview_alone), "the preview covers the pick it grows from ({at})");
+            assert_ne!(covered[0], covered[1], "a body in front of both still shows the pick through it ({at})");
+            assert_ne!(no_preview[0], no_preview[1], "with no preview the pick shows as before ({at})");
+        }
+    }
+
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
     /// near black too: the shader decodes for an sRGB surface with sRGB's straight segment, which
     /// the surface's encoding then undoes. Without that segment, 1/255 showed as 13/255.
@@ -7636,7 +8361,7 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided };
+            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -7684,7 +8409,8 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
         let bytes = b.freeze();
-        let material = |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false };
+        let material =
+            |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false, turn: None };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
             blocks: vec![SceneBlock { key: 3, bytes: bytes.clone() }],
@@ -7700,7 +8426,27 @@ mod glass_tests {
         assert!(first.geometry > 0 && first.palette > 0, "the first scene uploads its block and tables: {first:?}");
         let edited = take(&mut r, 2, scene(material(0.6)));
         assert_eq!(edited.geometry, 0, "a material edit uploads no geometry: {edited:?}");
-        assert_eq!(edited.palette, u64::from(2 * PALETTE_WIDTH * 16), "one row of materials (two texel rows): {edited:?}");
+        assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
+    }
+
+    /// #20870: what a section's crossing count, fill and cap draw of a block
+    /// ([`BlockBytes::closed`]) is every opaque and see-through triangle of its closed bodies,
+    /// so a see-through body's cut is capped and a body with faces of both kinds still closes;
+    /// faded triangles and open bodies' triangles stay out.
+    #[test]
+    fn a_blocks_closed_runs_hold_its_closed_bodies_see_through_triangles_too() {
+        let tri = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut b = BlockBuilder::default();
+        for class in [TriClass::Opaque, TriClass::Glass, TriClass::Faded, TriClass::Glass] {
+            b.triangle(tri, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+        }
+        b.open_body(true);
+        for class in [TriClass::Opaque, TriClass::Glass] {
+            b.triangle(tri, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+        }
+        let bytes = b.freeze();
+        assert_eq!(*bytes.closed, vec![0..6, 9..12], "the closed body's opaque and see-through triangles");
+        assert_eq!(*bytes.glass, vec![3..6, 9..12, 15..18]);
     }
 
     /// Without order-independent transparency, the sorted glass stream is kept while the blocks'
@@ -7765,15 +8511,43 @@ mod glass_tests {
 
     /// [`middle_pixel_cut`] into a target of `format`.
     fn middle_pixel_on(format: wgpu::TextureFormat, scene: GpuScene, sketch: GpuScene, oit: bool, samples: u32, clip: [f32; 4]) -> Option<[u8; 4]> {
+        middle_pixel_on_depth(format, None, scene, sketch, oit, samples, clip)
+    }
+
+    /// [`middle_pixel_on`] with an optional explicit depth format (to test both reversed and
+    /// standard depth buffers).
+    fn middle_pixel_on_depth(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
+        middle_pixel_with_layers(format, depth_override, scene, sketch, [None, None], oit, samples, clip)
+    }
+
+    /// [`middle_pixel_on_depth`] with a highlight scene and a preview scene (`[highlight, preview]`).
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_layers(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        [highlight, preview]: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
-        let depth = crate::depth_format(&device, true);
+        let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
         let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
         assert!(r.oit.is_some(), "this device does order-independent transparency");
         if !oit {
             r.oit = None;
         }
-        let none = || Arc::new(Mutex::new(None));
         let frame = Frame {
             hover_body: None,
             product_lights: None,
@@ -7783,10 +8557,10 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
-            hl_key: 0,
-            hl_slot: none(),
-            pv_key: 0,
-            pv_slot: none(),
+            hl_key: if highlight.is_some() { 3 } else { 0 },
+            hl_slot: Arc::new(Mutex::new(highlight)),
+            pv_key: if preview.is_some() { 4 } else { 0 },
+            pv_slot: Arc::new(Mutex::new(preview)),
             pv_hide: false,
             preview_bounds: None,
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
@@ -8030,6 +8804,56 @@ mod glass_tests {
         }
     }
 
+    #[test]
+    fn ink_blends_fractional_coverage_and_clips_at_the_far_plane() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        let render = |renderer: &mut Renderer, key, strokes: &[([f32; 2], f32, [u8; 4])], with_depth| {
+            let mut sketch = GpuScene::default();
+            // The middle pixel's centre in the fixed 64 × 64 view.
+            let y = -0.15625;
+            for &([a, b], width, rgba) in strokes {
+                let color = sketch.color(rgba);
+                sketch.ink_path([[-2.0, y, a], [2.0, y, b]].into_iter(), color, width);
+            }
+            let mut frame = test_frame(GpuScene::default(), 1.0);
+            frame.sketch_key = key;
+            frame.sketch_slot = Arc::new(Mutex::new(Some(sketch)));
+            render_frame(renderer, &device, &queue, &frame, with_depth)
+        };
+        let pixel = |bytes: &[u8], x: usize| {
+            let at = (32 * 64 + x) * 4;
+            <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+        };
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let near_thin = ([20.0; 2], 0.25, red);
+        let near_opaque = ([20.0; 2], 3.0, red);
+        let far_opaque = ([-20.0; 2], 3.0, blue);
+        let far_thin = ([-20.0; 2], 0.25, blue);
+        let first = pixel(&render(&mut renderer, 1, &[near_thin, far_opaque], true), 32);
+        assert!(first[0] > 50 && first[0] < 80 && first[1] < 5 && first[2] > 180, "red ink blends over blue: {first:?}");
+        assert_eq!(first, pixel(&render(&mut renderer, 2, &[far_opaque, near_thin], true), 32));
+        assert_eq!(pixel(&render(&mut renderer, 3, &[near_opaque, far_thin], true), 32), red);
+        let both_thin = pixel(&render(&mut renderer, 4, &[near_thin, far_thin], true), 32);
+        assert!(both_thin[0] < 220 && both_thin[2] < 220, "both thin strokes contribute: {both_thin:?}");
+
+        let white = [255; 4];
+        assert_eq!(pixel(&render(&mut renderer, 5, &[([-80.0; 2], 3.0, red)], true), 32), white);
+        let crossing = render(&mut renderer, 6, &[([-80.0, 0.0], 3.0, red)], true);
+        assert_eq!(pixel(&crossing, 26), white);
+        assert_eq!(pixel(&crossing, 32), red);
+
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
+        assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
+    }
+
     /// A frame of opaque triangles at the fixed view.
     fn test_scene() -> GpuScene {
         test_scene_with_color([255, 0, 0, 255])
@@ -8061,7 +8885,7 @@ mod glass_tests {
         };
         let mut renderer = Renderer::new(&device, target, None);
         for flat in [false, true] {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::new(-8.0, -8.0, 0.0), Vec3::new(8.0, -8.0, 0.0), Vec3::new(0.0, 8.0, 0.0)],
                 normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                 triangles: vec![[0, 1, 2]],
@@ -8208,7 +9032,7 @@ mod glass_tests {
                         {
                             scene.tri(p, [0.0; 3], product_color);
                         }
-                        let mesh = solidcore_tess::Mesh {
+                        let mesh = cad_mesh::Mesh {
                             positions: vec![Vec3::new(-3.5, -4.0, 0.0), Vec3::new(3.5, -4.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
                             normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                             triangles: vec![[0, 1, 2]],
@@ -8479,6 +9303,58 @@ mod glass_tests {
         }
     }
 
+    /// A window device (`window_device_request`) asks for 32-bit float depth with stencil so
+    /// close perspective views of large assemblies (`near = 0.001`, `far = 1000.0`) use reversed
+    /// depth and do not let hidden edges behind a solid face bleed through.
+    #[test]
+    fn window_device_hides_edges_behind_faces_at_close_zoom() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else { return };
+        if !adapter.features().contains(crate::FLOAT_DEPTH_STENCIL) {
+            eprintln!("skipping: adapter does not offer FLOAT_DEPTH_STENCIL");
+            return;
+        }
+        let base_limits =
+            if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+        let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+        let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock, ..Default::default() };
+        let request = crate::window_device_request(&adapter, base);
+        let (device, queue) = match pollster::block_on(adapter.request_device(&request)) {
+            Ok(opened) => opened,
+            Err(error) => panic!("window device failed: {error}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(reversed_depth(Some(depth)));
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (near, far) = (0.001f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+        let mut sc = GpuScene::default();
+        let (green, black) = (sc.color([0, 200, 0, 255]), sc.color([0, 0, 0, 255]));
+        for p in [
+            [-300.0, -300.0, -200.0],
+            [300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, -300.0, -200.0],
+            [300.0, 300.0, -200.0],
+            [-300.0, 300.0, -200.0],
+        ] {
+            sc.tri(p, [0.0, 0.0, 1.0], green);
+        }
+        sc.line([-300.0, 0.0, -205.0], [300.0, 0.0, -205.0], black, 2.0, false);
+        let mut frame = test_frame(sc, 1.0);
+        frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let img = render_frame(&mut renderer, &device, &queue, &frame, true);
+        let at = (32 * 64 + 32) * 4;
+        let p = img.get(at..at + 3).unwrap_or_default();
+        assert!(
+            p.len() == 3 && p[1] > p[0].saturating_add(50) && p[1] > p[2].saturating_add(50),
+            "hidden edge behind solid face bled through at close zoom: {p:?}"
+        );
+    }
+
     /// A still view shows the picture it drew last: a reused frame (whose filtered picture is
     /// cached once) draws the same pixels as the frame before it, and changing the camera draws
     /// again rather than keeping the cached picture.
@@ -8671,7 +9547,7 @@ mod glass_tests {
     #[test]
     fn a_frame_drawn_straight_into_the_window_binds_no_depth_pyramid() {
         use super::*;
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use std::sync::Arc;
         let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
         if !gpu_cull::supported(&device) || hiz::Kernel::new(&device, 1).is_none() {
@@ -8681,7 +9557,7 @@ mod glass_tests {
         let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false };
         let mut r = Renderer::new(&device, target, None);
         let scene = || {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)],
                 normals: vec![Vec3::Z; 4],
                 triangles: vec![[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
@@ -8822,7 +9698,8 @@ mod glass_tests {
         }
         assert_eq!(frames(&mut timed), None, "the times go once the readout stops asking");
         // A still view: the same frame again shows the picture already drawn, which records no
-        // passes. Timing asked for over it draws a frame once, so its times come all the same.
+        // passes. Timing asked for over it draws a frame once, so its times come all the same; and
+        // once more where that frame's timestamps read back empty (a new query set's on Metal).
         let mut still = Renderer::new(&device, target, None);
         let frame = test_frame(two_layers([220, 40, 40, 128], [40, 40, 220, 128], true), 1.0);
         render_frame(&mut still, &device, &queue, &frame, true);
@@ -9094,6 +9971,92 @@ mod glass_tests {
         }
     }
 
+    /// Regression test for #23422: at an oblique angle, opaque faces pushed back by [`FACE_BIAS`]
+    /// must still beat flush or coplanar see-through model faces (glass or faded), while a thin
+    /// see-through face in front of an opaque face and a sketch overlay coplanar with an opaque
+    /// face still show over it. Tested with both OIT and sorted fallback, on both reversed and
+    /// standard depth buffers.
+    #[test]
+    fn opaque_face_flush_on_see_through_face_stays_in_front_at_oblique_angle() {
+        let white = [250, 250, 250, 255];
+        let green = [32, 128, 64, 191];
+        let n = [0.0, -std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+        let add_tilted = |sc: &mut GpuScene, half: f32, z_off: f32, col: PaletteIndex, kind: u8| {
+            let pts = [[-half, -half], [half, -half], [half, half], [-half, -half], [half, half], [-half, half]];
+            for [x, y] in pts {
+                let p = [x, y, y + z_off];
+                match kind {
+                    0 => sc.tri(p, n, col),
+                    1 => sc.glass_tri(p, n, col),
+                    _ => sc.trans_tri(p, n, col),
+                }
+            }
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+
+        for (depth_fmt, oit) in
+            [(wgpu::TextureFormat::Depth32Float, true), (wgpu::TextureFormat::Depth32Float, false), (wgpu::TextureFormat::Depth24Plus, false)]
+        {
+            let run_px =
+                |sc: GpuScene, sk: GpuScene| middle_pixel_on_depth(wgpu::TextureFormat::Rgba8Unorm, Some(depth_fmt), sc, sk, oit, 1, [0.0; 4]);
+
+            // Baseline: opaque white tilted quad alone at z = y + 0.01.
+            let mut solo = GpuScene::default();
+            let cw = solo.color(white);
+            add_tilted(&mut solo, 4.0, 0.01, cw, 0);
+            let Some(opaque_alone) = run_px(solo, GpuScene::default()) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(opaque_alone[0] > 180 && opaque_alone[0].abs_diff(opaque_alone[1]) <= 2, "baseline should be neutral white: {opaque_alone:?}");
+
+            // 1. Thin (0.01 mm) opaque white face lying flush on a tilted glass green face (z = y):
+            // 1 px of slope is 0.3125 mm >> 0.01 mm, so without SEE_THROUGH_BIAS the glass covers it.
+            let mut flush_glass = GpuScene::default();
+            let (cw, cg) = (flush_glass.color(white), flush_glass.color(green));
+            add_tilted(&mut flush_glass, 8.0, 0.0, cg, 1);
+            add_tilted(&mut flush_glass, 4.0, 0.01, cw, 0);
+            let px = run_px(flush_glass, GpuScene::default()).unwrap();
+            assert!(near(px, opaque_alone), "{depth_fmt:?} oit={oit}: flush opaque on glass covered by glass: {px:?} vs {opaque_alone:?}");
+
+            // 2. Exactly coplanar opaque face (z = y, half=4) on glass face (z = y, half=8):
+            // opaque must win without z-fighting despite different triangle extents.
+            let mut coplanar = GpuScene::default();
+            let (cw, cg) = (coplanar.color(white), coplanar.color(green));
+            add_tilted(&mut coplanar, 8.0, 0.0, cg, 1);
+            add_tilted(&mut coplanar, 4.0, 0.0, cw, 0);
+            let px = run_px(coplanar, GpuScene::default()).unwrap();
+            assert!(near(px, opaque_alone), "{depth_fmt:?} oit={oit}: coplanar opaque on glass covered by glass: {px:?} vs {opaque_alone:?}");
+
+            // 3. Reverse: thin (0.01 mm) glass green face IN FRONT OF opaque white face must still
+            // show over it at the same oblique angle.
+            let mut glass_on_opaque = GpuScene::default();
+            let (cw, cg) = (glass_on_opaque.color(white), glass_on_opaque.color(green));
+            add_tilted(&mut glass_on_opaque, 8.0, 0.0, cw, 0);
+            add_tilted(&mut glass_on_opaque, 4.0, 0.01, cg, 1);
+            let px = run_px(glass_on_opaque, GpuScene::default()).unwrap();
+            assert!(px[1] > px[0] + 20, "{depth_fmt:?} oit={oit}: thin glass in front of opaque must tint it green: {px:?}");
+
+            // 4. Flush opaque white face on faded model face (m.trans) must also stay in front.
+            let mut flush_faded = GpuScene::default();
+            let (cw, cg) = (flush_faded.color(white), flush_faded.color(green));
+            add_tilted(&mut flush_faded, 8.0, 0.0, cg, 2);
+            add_tilted(&mut flush_faded, 4.0, 0.01, cw, 0);
+            let px = run_px(flush_faded, GpuScene::default()).unwrap();
+            assert!(near(px, opaque_alone), "{depth_fmt:?} oit={oit}: flush opaque on faded covered: {px:?} vs {opaque_alone:?}");
+
+            // 5. Sketch translucent fill (sk.trans) coplanar with an opaque face stays in front.
+            let mut base = GpuScene::default();
+            let cw = base.color(white);
+            add_tilted(&mut base, 8.0, 0.0, cw, 0);
+            let mut sk = GpuScene::default();
+            let cg = sk.color(green);
+            add_tilted(&mut sk, 4.0, 0.0, cg, 2);
+            let px = run_px(base, sk).unwrap();
+            assert!(px[1] > px[0] + 20, "{depth_fmt:?} oit={oit}: coplanar sketch fill must still tint opaque face: {px:?}");
+        }
+    }
+
     #[test]
     fn glass_is_drawn_far_to_near() {
         // Two triangles at z = 5 and z = -5, given near first; looking down from +Z.
@@ -9117,7 +10080,7 @@ mod glass_tests {
     /// it is on, one record per segment of each edge drawn.
     #[test]
     fn an_edge_segment_records_its_ends_and_its_edge() {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 3.0)],
             normals: vec![Vec3::Z; 4],
             triangles: vec![[0, 1, 2], [0, 3, 1]],
@@ -9146,7 +10109,7 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-        let mesh = Arc::new(solidcore_tess::Mesh {
+        let mesh = Arc::new(cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
@@ -9171,7 +10134,7 @@ mod glass_tests {
     /// A part with one edge segment (0,0,0)-(1,0,0), placed at x = 0 and x = 10 with edge and
     /// hidden edge indices `a` and `b`.
     fn two_placed_edges(a: u32, b: u32) -> InstancedMesh {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],

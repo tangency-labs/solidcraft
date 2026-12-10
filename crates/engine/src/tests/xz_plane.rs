@@ -2,7 +2,8 @@
 //! (or from a plane offset from it) goes +Y. Designs saved before format 6 used y = +Z and
 //! normal −Y; opening one keeps its geometry exactly where it was saved.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;

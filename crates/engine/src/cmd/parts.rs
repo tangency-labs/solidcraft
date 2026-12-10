@@ -12,12 +12,15 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
-use crate::params::{bad, num, str_, vec3};
+use crate::params::{bad, direction3, num, str_, vec3};
 use crate::schema::parts::{
     BoreOrigin, BorePick, BorePickKind, BoreSeat, InsertedPart, PartFamily, PartsInsertParams, PartsLibrary, PartsLibraryParams, PartsResizeParams,
     PartsSeats, PartsSeatsParams, ResizedPart,
@@ -29,6 +32,10 @@ const LIBRARY_CONTRACT: TypedContract<PartsLibraryParams> = TypedContract::new()
 const INSERT_CONTRACT: TypedContract<PartsInsertParams> = TypedContract::new();
 const RESIZE_CONTRACT: TypedContract<PartsResizeParams> = TypedContract::new();
 const SEATS_CONTRACT: TypedContract<PartsSeatsParams> = TypedContract::new();
+
+/// `auto_length`: a screw's length from the stack of its hole, and the same read for placed screws.
+#[path = "fastener_stack.rs"]
+pub(super) mod stack;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("parts.library", "Standard Parts", crate::checked!("parts.library", library))
@@ -42,25 +49,31 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?"),
+        .params("the Insert Part dialog's command (same as parts.insert): family, size, length?, at?|picks?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, \
+                 auto_length? (length from the hole's stack), min_engagement_d?, washer_thickness_mm?, through_bolt?"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
             "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | hex_bolt | hex_nut | washer | set_screw | dowel_pin | bearing | \
-         hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss); size (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size (\"M6\", \"608\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers); length? (mm, inch parts too; screws, bolts, set screws, pins; default a standard length near 2.5 d); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
          shank into the hole, whichever way the face points) or on a flat face (seated at that point, head out of the face), or a list of \
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point); material?: physical material (default \"Steel\"); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
-         turns) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order)",
+         turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
+         take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
+         tapped layer's depth, with a warning) without passing a blind \
+         tapped hole's floor less two thread pitches (bottoming clearance), or, with no thread, with through_bolt?: bool, clears a nut and two pitches; washer_thickness_mm? (default 0) is the thickness of a washer not placed in the model, added under the head (ignored, with a warning, when the pick is on a placed washer); \
+         when nothing fits the default length stays and warnings says why) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), \
+         joint?, directions (each placement's head direction in the world, the one \
+         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, length_mm?, warnings? (non-blocking)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -68,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&SEATS_CONTRACT)
         .output(output_schema_for::<PartsSeats>)
-        .params("picks: face or edge selections on bore walls or rims; countersunk_shank_diameter?: mm for a 90-degree countersink → one named joint origin, world point and axes and signed shank offset per distinct hole"),
+        .params("picks: face or edge selections on bore walls, countersinks or their rims; countersunk_shank_diameter?: mm for a 90-degree countersink → one named joint origin, world point and axes and signed shank offset per distinct hole"),
     CommandSpec::new("parts.resize", "Change Part Size", crate::checked!("parts.resize", resize_atomic)).begins_edit()
         .icon("scale")
         .contract(&RESIZE_CONTRACT)
@@ -84,7 +97,12 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
     ("washer", "Plain washer", "ISO 7089"),
+    ("washer_narrow", "Plain washer, narrow series", "ISO 7092 / DIN 433"),
+    ("spring_washer", "Spring washer", "DIN 127"),
     ("set_screw", "Hex socket set screw, flat point", "ISO 4026"),
+    ("set_screw_cone", "Hex socket set screw, cone point", "ISO 4027"),
+    ("set_screw_dog", "Hex socket set screw, dog point", "ISO 4028"),
+    ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
     ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (6000/6200/600 series)"),
     ("hex_bolt_gost", "Hex head bolt", "GOST 7798-70"),
@@ -101,23 +119,35 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("washer_uss", "Plain washer, USS (wide)", "ANSI B18.22.1 Type A"),
 ];
 
-/// ISO metric coarse: (size, d, pitch).
-const METRIC: [(&str, f64, f64); 14] = [
-    ("M2", 2.0, 0.4),
-    ("M2.5", 2.5, 0.45),
-    ("M3", 3.0, 0.5),
-    ("M4", 4.0, 0.7),
-    ("M5", 5.0, 0.8),
-    ("M6", 6.0, 1.0),
-    ("M8", 8.0, 1.25),
-    ("M10", 10.0, 1.5),
-    ("M12", 12.0, 1.75),
-    ("M14", 14.0, 2.0),
-    ("M16", 16.0, 2.0),
-    ("M20", 20.0, 2.5),
-    ("M24", 24.0, 3.0),
-    ("M30", 30.0, 3.5),
-];
+/// The ids other than a family's own that `parts.insert` and `parts.library` take for it: the
+/// standards' names and a common one, as (alias, family).
+const FAMILY_ALIASES: &[(&str, &str)] =
+    &[("din_433", "washer_narrow"), ("iso_7092", "washer_narrow"), ("narrow_washer", "washer_narrow"), ("din_127", "spring_washer")];
+
+/// A family's id, from the id or the alias it was asked for by (any case).
+fn canonical_family(id: &str) -> String {
+    let wanted = id.trim().to_ascii_lowercase();
+    FAMILY_ALIASES.iter().find(|a| a.0 == wanted).map_or_else(|| id.to_string(), |a| a.1.to_string())
+}
+
+/// The hardness classes of a plain washer, softest first. ISO 7089 and ISO 7092 define 200 HV and
+/// 300 HV; 380 HV is accepted too, for hardened washers.
+const HARDNESS_CLASSES: &[&str] = &["200 HV", "300 HV", "380 HV"];
+
+/// The families that have a hardness class: the ISO plain washers.
+fn has_hardness(family: &str) -> bool {
+    matches!(family, "washer" | "washer_narrow")
+}
+
+/// The property classes of a steel screw or bolt (ISO 898-1) that `property_class` takes.
+const PROPERTY_CLASSES: &[&str] = &["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9.8", "10.9", "12.9"];
+
+/// The property classes at which a washer under 300 HV is too soft for the screw's clamp load.
+const HIGH_PROPERTY_CLASSES: &[&str] = &["10.9", "12.9"];
+
+/// The key of a standard part's own properties in its component's metadata: an object under a
+/// reverse-DNS key, kept by the metadata as it is (no change to the design format).
+const PART_PROPERTIES: &str = "com.solidcraft.part";
 
 /// ISO 4762: (size, head diameter dk, head height k, socket s, socket depth t).
 const SHCS: [(&str, f64, f64, f64, f64); 14] = [
@@ -249,6 +279,26 @@ const WASHER: [(&str, f64, f64, f64); 14] = [
     ("M30", 31.0, 56.0, 4.0),
 ];
 
+/// ISO 7092 (DIN 433) narrow plain washers, small series: (size, inner d1, outer d2, thickness h).
+const NARROW_WASHER: &[(&str, f64, f64, f64)] = &[
+    ("M1.6", 1.7, 3.5, 0.3),
+    ("M2", 2.2, 4.5, 0.3),
+    ("M2.5", 2.7, 5.0, 0.5),
+    ("M3", 3.2, 6.0, 0.5),
+    ("M4", 4.3, 8.0, 0.5),
+    ("M5", 5.3, 9.0, 1.0),
+    ("M6", 6.4, 11.0, 1.6),
+    ("M8", 8.4, 15.0, 1.6),
+    ("M10", 10.5, 18.0, 1.6),
+    ("M12", 13.0, 20.0, 2.0),
+    ("M14", 15.0, 24.0, 2.5),
+    ("M16", 17.0, 28.0, 2.5),
+    ("M20", 21.0, 34.0, 3.0),
+    ("M24", 25.0, 39.0, 4.0),
+    ("M30", 31.0, 50.0, 4.0),
+    ("M36", 37.0, 60.0, 5.0),
+];
+
 /// ISO 4026: (size, socket s, socket depth t). The standard starts at M1.6.
 const SET_SCREW: [(&str, f64, f64); 9] = [
     ("M2", 0.9, 0.8),
@@ -262,129 +312,352 @@ const SET_SCREW: [(&str, f64, f64); 9] = [
     ("M12", 6.0, 4.8),
 ];
 
-/// ISO 8734 diameters.
-const DOWEL: [f64; 9] = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0];
+/// DIN 127 spring washers: (size, inner diameter, outer diameter, section width, section
+/// thickness, free height). One coil of a rectangular section, so the free height is what it stands.
+const SPRING_WASHER: &[(&str, f64, f64, f64, f64, f64)] = &[
+    ("M3", 3.1, 6.2, 1.3, 0.8, 1.6),
+    ("M4", 4.1, 7.6, 1.5, 0.9, 1.8),
+    ("M5", 5.1, 9.2, 1.8, 1.2, 2.4),
+    ("M6", 6.1, 11.8, 2.5, 1.6, 3.2),
+    ("M8", 8.1, 14.8, 3.0, 2.0, 4.0),
+    ("M10", 10.2, 18.1, 3.5, 2.2, 4.4),
+    ("M12", 12.2, 21.1, 4.0, 2.5, 5.0),
+    ("M14", 14.2, 24.1, 4.5, 3.0, 6.0),
+    ("M16", 16.2, 27.4, 5.0, 3.5, 7.0),
+    ("M18", 18.2, 29.4, 5.0, 3.5, 7.0),
+    ("M20", 20.2, 33.6, 6.0, 4.0, 8.0),
+    ("M22", 22.5, 35.9, 6.0, 4.0, 8.0),
+    ("M24", 24.5, 40.0, 7.0, 5.0, 10.0),
+];
 
-/// Bearings: (designation, bore, outside diameter, width).
-const BEARINGS: [(&str, f64, f64, f64); 13] = [
-    ("625", 5.0, 16.0, 5.0),
-    ("626", 6.0, 19.0, 6.0),
-    ("608", 8.0, 22.0, 7.0),
-    ("6000", 10.0, 26.0, 8.0),
-    ("6001", 12.0, 28.0, 8.0),
-    ("6002", 15.0, 32.0, 9.0),
-    ("6003", 17.0, 35.0, 10.0),
-    ("6004", 20.0, 42.0, 12.0),
-    ("6200", 10.0, 30.0, 9.0),
-    ("6201", 12.0, 32.0, 10.0),
-    ("6202", 15.0, 35.0, 11.0),
-    ("6203", 17.0, 40.0, 12.0),
-    ("6204", 20.0, 47.0, 14.0),
+/// The share of a spring washer's turn its ends leave open.
+const SPRING_WASHER_GAP: f64 = 7.0;
+
+/// ISO 7379 shoulder screws. The part is named by the ground shoulder under its head.
+#[derive(Clone, Copy)]
+struct Shoulder {
+    shoulder: f64,
+    thread: f64,
+    thread_length: f64,
+    head_diameter: f64,
+    head_height: f64,
+    socket: f64,
+    socket_depth: f64,
+    thread_chamfer: f64,
+    thread_relief_dia: f64,
+    thread_relief_width: f64,
+    head_relief_dia: f64,
+    head_relief_width: f64,
+    head_chamfer: f64,
+}
+
+const SHOULDER: &[Shoulder] = &[
+    Shoulder {
+        shoulder: 4.0,
+        thread: 3.0,
+        thread_length: 7.0,
+        head_diameter: 7.0,
+        head_height: 3.0,
+        socket: 2.0,
+        socket_depth: 1.6,
+        thread_chamfer: 0.31,
+        thread_relief_dia: 2.5,
+        thread_relief_width: 0.5,
+        head_relief_dia: 3.5,
+        head_relief_width: 0.5,
+        head_chamfer: 0.4,
+    },
+    Shoulder {
+        shoulder: 5.0,
+        thread: 4.0,
+        thread_length: 8.0,
+        head_diameter: 9.0,
+        head_height: 4.0,
+        socket: 2.5,
+        socket_depth: 2.0,
+        thread_chamfer: 0.43,
+        thread_relief_dia: 3.3,
+        thread_relief_width: 0.7,
+        head_relief_dia: 4.3,
+        head_relief_width: 0.7,
+        head_chamfer: 0.5,
+    },
+    Shoulder {
+        shoulder: 6.0,
+        thread: 5.0,
+        thread_length: 9.5,
+        head_diameter: 10.0,
+        head_height: 4.5,
+        socket: 3.0,
+        socket_depth: 2.4,
+        thread_chamfer: 0.49,
+        thread_relief_dia: 4.2,
+        thread_relief_width: 0.8,
+        head_relief_dia: 5.2,
+        head_relief_width: 0.8,
+        head_chamfer: 0.6,
+    },
+    Shoulder {
+        shoulder: 8.0,
+        thread: 6.0,
+        thread_length: 11.0,
+        head_diameter: 13.0,
+        head_height: 5.5,
+        socket: 4.0,
+        socket_depth: 3.3,
+        thread_chamfer: 0.61,
+        thread_relief_dia: 5.0,
+        thread_relief_width: 1.0,
+        head_relief_dia: 7.0,
+        head_relief_width: 1.0,
+        head_chamfer: 0.8,
+    },
+    Shoulder {
+        shoulder: 10.0,
+        thread: 8.0,
+        thread_length: 13.0,
+        head_diameter: 16.0,
+        head_height: 7.0,
+        socket: 5.0,
+        socket_depth: 4.2,
+        thread_chamfer: 0.77,
+        thread_relief_dia: 6.75,
+        thread_relief_width: 1.25,
+        head_relief_dia: 8.75,
+        head_relief_width: 1.25,
+        head_chamfer: 1.0,
+    },
+    Shoulder {
+        shoulder: 12.0,
+        thread: 10.0,
+        thread_length: 16.0,
+        head_diameter: 18.0,
+        head_height: 9.0,
+        socket: 6.0,
+        socket_depth: 4.9,
+        thread_chamfer: 0.92,
+        thread_relief_dia: 8.5,
+        thread_relief_width: 1.5,
+        head_relief_dia: 10.5,
+        head_relief_width: 1.5,
+        head_chamfer: 1.2,
+    },
+    Shoulder {
+        shoulder: 16.0,
+        thread: 12.0,
+        thread_length: 18.0,
+        head_diameter: 24.0,
+        head_height: 11.0,
+        socket: 8.0,
+        socket_depth: 6.6,
+        thread_chamfer: 1.07,
+        thread_relief_dia: 10.25,
+        thread_relief_width: 1.75,
+        head_relief_dia: 14.25,
+        head_relief_width: 1.75,
+        head_chamfer: 1.6,
+    },
+    Shoulder {
+        shoulder: 20.0,
+        thread: 16.0,
+        thread_length: 22.0,
+        head_diameter: 30.0,
+        head_height: 14.0,
+        socket: 10.0,
+        socket_depth: 8.8,
+        thread_chamfer: 1.23,
+        thread_relief_dia: 14.0,
+        thread_relief_width: 2.0,
+        head_relief_dia: 18.0,
+        head_relief_width: 2.0,
+        head_chamfer: 2.0,
+    },
+    Shoulder {
+        shoulder: 24.0,
+        thread: 20.0,
+        thread_length: 27.0,
+        head_diameter: 36.0,
+        head_height: 16.0,
+        socket: 12.0,
+        socket_depth: 10.0,
+        thread_chamfer: 1.53,
+        thread_relief_dia: 17.5,
+        thread_relief_width: 2.5,
+        head_relief_dia: 21.5,
+        head_relief_width: 2.5,
+        head_chamfer: 2.4,
+    },
+];
+
+/// The lengths a shoulder screw is sold in (mm), the union of the sizes' ladders.
+const SHOULDER_LENGTHS: [f64; 22] =
+    [4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 80.0, 90.0, 100.0, 120.0];
+
+/// ISO 4027: (size, socket s, socket depth t, the flat the cone ends in). The standard starts at
+/// M1.6.
+const SET_SCREW_CONE: &[(&str, f64, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7, 0.4),
+    ("M2", 0.9, 0.8, 0.5),
+    ("M2.5", 1.3, 1.2, 0.65),
+    ("M3", 1.5, 1.2, 0.75),
+    ("M4", 2.0, 1.5, 1.0),
+    ("M5", 2.5, 2.0, 1.25),
+    ("M6", 3.0, 2.0, 1.5),
+    ("M8", 4.0, 3.0, 2.0),
+    ("M10", 5.0, 4.0, 2.5),
+    ("M12", 6.0, 4.8, 3.0),
+    ("M16", 8.0, 6.4, 4.0),
+    ("M20", 10.0, 8.0, 5.0),
+    ("M24", 12.0, 10.0, 6.0),
+];
+
+/// ISO 4028: (size, socket s, socket depth t, dog diameter, dog length).
+const SET_SCREW_DOG: &[(&str, f64, f64, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7, 0.8, 0.5),
+    ("M2", 0.9, 0.8, 1.0, 0.6),
+    ("M2.5", 1.3, 1.2, 1.5, 0.8),
+    ("M3", 1.5, 1.2, 2.0, 0.9),
+    ("M4", 2.0, 1.5, 2.5, 1.1),
+    ("M5", 2.5, 2.0, 3.5, 1.4),
+    ("M6", 3.0, 2.0, 4.0, 1.6),
+    ("M8", 4.0, 3.0, 5.5, 2.1),
+    ("M10", 5.0, 4.0, 7.0, 2.6),
+    ("M12", 6.0, 4.8, 8.5, 3.1),
+    ("M16", 8.0, 6.4, 12.0, 4.2),
+    ("M20", 10.0, 8.0, 15.0, 5.2),
+    ("M24", 12.0, 10.0, 18.0, 6.2),
+];
+
+/// ISO 8734: the diameters, and each size's `max_round_length` — how far the rim of a rounded end
+/// sits back from the tip.
+const DOWEL: [(f64, f64); 9] = [(2.0, 0.27), (3.0, 0.4), (4.0, 0.54), (5.0, 0.67), (6.0, 0.8), (8.0, 1.07), (10.0, 1.34), (12.0, 1.61), (16.0, 2.14)];
+
+/// How deep the recess between a bearing's land and its shoulder is, in mm.
+const BEARING_RECESS: f64 = 0.2;
+
+/// Bearings, ISO 15's envelope of the rings: (designation, bore, outside diameter, width, the
+/// chamfer on each face, and how wide the land around the bore and the outside is).
+const BEARINGS: [(&str, f64, f64, f64, f64, f64, f64); 13] = [
+    ("625", 5.0, 16.0, 5.0, 0.3, 0.3, 1.39),
+    ("626", 6.0, 19.0, 6.0, 0.3, 0.3, 1.25),
+    ("608", 8.0, 22.0, 7.0, 0.3, 0.3, 1.4),
+    ("6000", 10.0, 26.0, 8.0, 0.3, 0.3, 1.7),
+    ("6001", 12.0, 28.0, 8.0, 0.3, 0.3, 1.64),
+    ("6002", 15.0, 32.0, 9.0, 0.3, 0.3, 1.9),
+    ("6003", 17.0, 35.0, 10.0, 0.3, 0.3, 1.9),
+    ("6004", 20.0, 42.0, 12.0, 0.6, 0.6, 2.41),
+    ("6200", 10.0, 30.0, 9.0, 0.6, 0.6, 2.64),
+    ("6201", 12.0, 32.0, 10.0, 0.6, 0.6, 2.33),
+    ("6202", 15.0, 35.0, 11.0, 0.6, 0.6, 2.25),
+    ("6203", 17.0, 40.0, 12.0, 0.6, 0.6, 2.51),
+    ("6204", 20.0, 47.0, 14.0, 1.0, 1.0, 3.21),
 ];
 
 /// GOST 7798-70 hex head bolts and GOST 5915-70 hex nuts, both product grade B, with the coarse
-/// thread of GOST 24705: (size, d, pitch, width across flats S, bolt head height k, nut height m).
-/// The two standards share S; the bolts start at M6, so the smaller sizes have no k. M3.5, M14,
-/// M18, M22 and M27 are the sizes both standards put in brackets (not recommended).
+/// thread of GOST 24705 (ISO 261's coarse pitches: the thread is the thread service's ISO metric
+/// coarse size of the same name, [`metric`]): (size, width across flats S, bolt head height k, nut
+/// height m). The two standards share S; the bolts start at M6, so the smaller sizes have no k.
+/// M3.5, M14, M18, M22 and M27 are the sizes both standards put in brackets (not recommended).
 ///
 /// S is the main table's. Each standard's appendix 2 also allows the widths older hardware has:
 /// 17, 19, 22 and 32 for M10, M12, M14 and M22. Those are not built here.
-const GOST_HEX: &[(&str, f64, f64, f64, Option<f64>, f64)] = &[
-    ("M1.6", 1.6, 0.35, 3.2, None, 1.3),
-    ("M2", 2.0, 0.4, 4.0, None, 1.6),
-    ("M2.5", 2.5, 0.45, 5.0, None, 2.0),
-    ("M3", 3.0, 0.5, 5.5, None, 2.4),
-    ("M3.5", 3.5, 0.6, 6.0, None, 2.8),
-    ("M4", 4.0, 0.7, 7.0, None, 3.2),
-    ("M5", 5.0, 0.8, 8.0, None, 4.7),
-    ("M6", 6.0, 1.0, 10.0, Some(4.0), 5.2),
-    ("M8", 8.0, 1.25, 13.0, Some(5.3), 6.8),
-    ("M10", 10.0, 1.5, 16.0, Some(6.4), 8.4),
-    ("M12", 12.0, 1.75, 18.0, Some(7.5), 10.8),
-    ("M14", 14.0, 2.0, 21.0, Some(8.8), 12.8),
-    ("M16", 16.0, 2.0, 24.0, Some(10.0), 14.8),
-    ("M18", 18.0, 2.5, 27.0, Some(12.0), 16.4),
-    ("M20", 20.0, 2.5, 30.0, Some(12.5), 18.0),
-    ("M22", 22.0, 2.5, 34.0, Some(14.0), 19.8),
-    ("M24", 24.0, 3.0, 36.0, Some(15.0), 21.5),
-    ("M27", 27.0, 3.0, 41.0, Some(17.0), 23.6),
-    ("M30", 30.0, 3.5, 46.0, Some(18.7), 25.6),
-    ("M36", 36.0, 4.0, 55.0, Some(22.5), 31.0),
-    ("M42", 42.0, 4.5, 65.0, Some(26.0), 34.0),
-    ("M48", 48.0, 5.0, 75.0, Some(30.0), 38.0),
+const GOST_HEX: &[(&str, f64, Option<f64>, f64)] = &[
+    ("M1.6", 3.2, None, 1.3),
+    ("M2", 4.0, None, 1.6),
+    ("M2.5", 5.0, None, 2.0),
+    ("M3", 5.5, None, 2.4),
+    ("M3.5", 6.0, None, 2.8),
+    ("M4", 7.0, None, 3.2),
+    ("M5", 8.0, None, 4.7),
+    ("M6", 10.0, Some(4.0), 5.2),
+    ("M8", 13.0, Some(5.3), 6.8),
+    ("M10", 16.0, Some(6.4), 8.4),
+    ("M12", 18.0, Some(7.5), 10.8),
+    ("M14", 21.0, Some(8.8), 12.8),
+    ("M16", 24.0, Some(10.0), 14.8),
+    ("M18", 27.0, Some(12.0), 16.4),
+    ("M20", 30.0, Some(12.5), 18.0),
+    ("M22", 34.0, Some(14.0), 19.8),
+    ("M24", 36.0, Some(15.0), 21.5),
+    ("M27", 41.0, Some(17.0), 23.6),
+    ("M30", 46.0, Some(18.7), 25.6),
+    ("M36", 55.0, Some(22.5), 31.0),
+    ("M42", 65.0, Some(26.0), 34.0),
+    ("M48", 75.0, Some(30.0), 38.0),
 ];
 
-/// GOST 5916-70 thin hex nuts, product grade B: (size, d, pitch, width across flats S, height m).
-/// M1, M1.4, M3.5, M14, M18, M22 and M27 are the sizes the standard puts in brackets. S is the
-/// main table's, as for the nuts above.
-const GOST_THIN_NUT: &[(&str, f64, f64, f64, f64)] = &[
-    ("M1", 1.0, 0.25, 3.2, 0.8),
-    ("M1.4", 1.4, 0.3, 3.2, 0.8),
-    ("M1.6", 1.6, 0.35, 3.2, 1.0),
-    ("M2", 2.0, 0.4, 4.0, 1.2),
-    ("M2.5", 2.5, 0.45, 5.0, 1.6),
-    ("M3", 3.0, 0.5, 5.5, 1.8),
-    ("M3.5", 3.5, 0.6, 6.0, 2.0),
-    ("M4", 4.0, 0.7, 7.0, 2.2),
-    ("M5", 5.0, 0.8, 8.0, 2.7),
-    ("M6", 6.0, 1.0, 10.0, 3.2),
-    ("M8", 8.0, 1.25, 13.0, 4.0),
-    ("M10", 10.0, 1.5, 16.0, 5.0),
-    ("M12", 12.0, 1.75, 18.0, 6.0),
-    ("M14", 14.0, 2.0, 21.0, 7.0),
-    ("M16", 16.0, 2.0, 24.0, 8.0),
-    ("M18", 18.0, 2.5, 27.0, 9.0),
-    ("M20", 20.0, 2.5, 30.0, 10.0),
-    ("M22", 22.0, 2.5, 34.0, 11.0),
-    ("M24", 24.0, 3.0, 36.0, 12.0),
-    ("M27", 27.0, 3.0, 41.0, 13.5),
-    ("M30", 30.0, 3.5, 46.0, 15.0),
-    ("M36", 36.0, 4.0, 55.0, 18.0),
-    ("M42", 42.0, 4.5, 65.0, 21.0),
-    ("M48", 48.0, 5.0, 75.0, 24.0),
+/// GOST 5916-70 thin hex nuts, product grade B, with the coarse thread of GOST 24705 ([`metric`]):
+/// (size, width across flats S, height m). M1, M1.4, M3.5, M14, M18, M22 and M27 are the sizes the
+/// standard puts in brackets. S is the main table's, as for the nuts above.
+const GOST_THIN_NUT: &[(&str, f64, f64)] = &[
+    ("M1", 3.2, 0.8),
+    ("M1.4", 3.2, 0.8),
+    ("M1.6", 3.2, 1.0),
+    ("M2", 4.0, 1.2),
+    ("M2.5", 5.0, 1.6),
+    ("M3", 5.5, 1.8),
+    ("M3.5", 6.0, 2.0),
+    ("M4", 7.0, 2.2),
+    ("M5", 8.0, 2.7),
+    ("M6", 10.0, 3.2),
+    ("M8", 13.0, 4.0),
+    ("M10", 16.0, 5.0),
+    ("M12", 18.0, 6.0),
+    ("M14", 21.0, 7.0),
+    ("M16", 24.0, 8.0),
+    ("M18", 27.0, 9.0),
+    ("M20", 30.0, 10.0),
+    ("M22", 34.0, 11.0),
+    ("M24", 36.0, 12.0),
+    ("M27", 41.0, 13.5),
+    ("M30", 46.0, 15.0),
+    ("M36", 55.0, 18.0),
+    ("M42", 65.0, 21.0),
+    ("M48", 75.0, 24.0),
 ];
 
-/// GOST 11738-84 socket head cap screws, product grade A: (size, d, pitch, head diameter D, head
-/// height k, socket S, socket depth t, the last being the standard's minimum). The standard gives
-/// no pitch of its own: the thread is GOST 24705's, here with the coarse pitch. M14, M18, M22,
+/// GOST 11738-84 socket head cap screws, product grade A: (size, head diameter D, head height k,
+/// socket S, socket depth t, the last being the standard's minimum). The standard gives no pitch
+/// of its own: the thread is GOST 24705's, here with the coarse pitch ([`metric`]). M14, M18, M22,
 /// M27 and M33 are the sizes it puts in brackets.
-const GOST_SHCS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
-    ("M3", 3.0, 0.5, 5.5, 3.0, 2.5, 1.3),
-    ("M4", 4.0, 0.7, 7.0, 4.0, 3.0, 2.0),
-    ("M5", 5.0, 0.8, 8.5, 5.0, 4.0, 2.5),
-    ("M6", 6.0, 1.0, 10.0, 6.0, 5.0, 3.0),
-    ("M8", 8.0, 1.25, 13.0, 8.0, 6.0, 4.0),
-    ("M10", 10.0, 1.5, 16.0, 10.0, 8.0, 5.0),
-    ("M12", 12.0, 1.75, 18.0, 12.0, 10.0, 6.0),
-    ("M14", 14.0, 2.0, 21.0, 14.0, 12.0, 7.0),
-    ("M16", 16.0, 2.0, 24.0, 16.0, 14.0, 8.0),
-    ("M18", 18.0, 2.5, 27.0, 18.0, 14.0, 9.0),
-    ("M20", 20.0, 2.5, 30.0, 20.0, 17.0, 10.0),
-    ("M22", 22.0, 2.5, 33.0, 22.0, 17.0, 11.0),
-    ("M24", 24.0, 3.0, 36.0, 24.0, 19.0, 12.0),
-    ("M27", 27.0, 3.0, 40.0, 27.0, 19.0, 13.5),
-    ("M30", 30.0, 3.5, 45.0, 30.0, 22.0, 15.5),
-    ("M33", 33.0, 3.5, 50.0, 33.0, 24.0, 17.5),
-    ("M36", 36.0, 4.0, 54.0, 36.0, 27.0, 19.0),
+const GOST_SHCS: &[(&str, f64, f64, f64, f64)] = &[
+    ("M3", 5.5, 3.0, 2.5, 1.3),
+    ("M4", 7.0, 4.0, 3.0, 2.0),
+    ("M5", 8.5, 5.0, 4.0, 2.5),
+    ("M6", 10.0, 6.0, 5.0, 3.0),
+    ("M8", 13.0, 8.0, 6.0, 4.0),
+    ("M10", 16.0, 10.0, 8.0, 5.0),
+    ("M12", 18.0, 12.0, 10.0, 6.0),
+    ("M14", 21.0, 14.0, 12.0, 7.0),
+    ("M16", 24.0, 16.0, 14.0, 8.0),
+    ("M18", 27.0, 18.0, 14.0, 9.0),
+    ("M20", 30.0, 20.0, 17.0, 10.0),
+    ("M22", 33.0, 22.0, 17.0, 11.0),
+    ("M24", 36.0, 24.0, 19.0, 12.0),
+    ("M27", 40.0, 27.0, 19.0, 13.5),
+    ("M30", 45.0, 30.0, 22.0, 15.5),
+    ("M33", 50.0, 33.0, 24.0, 17.5),
+    ("M36", 54.0, 36.0, 27.0, 19.0),
 ];
 
-/// GOST 11074-93 hex socket set screws with a flat point: (size, d, pitch, socket S, socket
-/// depth t). t is the standard's minimum key engagement for the shorter screws of each size (the
-/// longer ones have a deeper socket), as in the ISO 4026 table above.
-const GOST_SET_SCREW: &[(&str, f64, f64, f64, f64)] = &[
-    ("M1.6", 1.6, 0.35, 0.7, 0.7),
-    ("M2", 2.0, 0.4, 0.9, 0.8),
-    ("M2.5", 2.5, 0.45, 1.3, 1.2),
-    ("M3", 3.0, 0.5, 1.5, 1.2),
-    ("M4", 4.0, 0.7, 2.0, 1.5),
-    ("M5", 5.0, 0.8, 2.5, 2.0),
-    ("M6", 6.0, 1.0, 3.0, 2.0),
-    ("M8", 8.0, 1.25, 4.0, 3.0),
-    ("M10", 10.0, 1.5, 5.0, 4.0),
-    ("M12", 12.0, 1.75, 6.0, 4.8),
-    ("M16", 16.0, 2.0, 8.0, 6.4),
-    ("M20", 20.0, 2.5, 10.0, 8.0),
-    ("M24", 24.0, 3.0, 12.0, 10.0),
+/// GOST 11074-93 hex socket set screws with a flat point, with the coarse thread of GOST 24705
+/// ([`metric`]): (size, socket S, socket depth t). t is the standard's minimum key engagement for
+/// the shorter screws of each size (the longer ones have a deeper socket), as in the ISO 4026
+/// table above.
+const GOST_SET_SCREW: &[(&str, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7),
+    ("M2", 0.9, 0.8),
+    ("M2.5", 1.3, 1.2),
+    ("M3", 1.5, 1.2),
+    ("M4", 2.0, 1.5),
+    ("M5", 2.5, 2.0),
+    ("M6", 3.0, 2.0),
+    ("M8", 4.0, 3.0),
+    ("M10", 5.0, 4.0),
+    ("M12", 6.0, 4.8),
+    ("M16", 8.0, 6.4),
+    ("M20", 10.0, 8.0),
+    ("M24", 12.0, 10.0),
 ];
 
 /// GOST 11371-78 plain washers, version 1 (no chamfer), product grade A: (size, the thread
@@ -447,9 +720,30 @@ const GOST_LARGE_WASHER: &[(&str, f64, f64, f64)] = &[
     ("M36", 37.0, 110.0, 8.0),
 ];
 
-/// GOST 3128-70 unhardened parallel pins: the diameters. The standard also allows 1.6 for 1.5
-/// and 32 for 30, in brackets.
-const GOST_PIN: [f64; 20] = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 40.0, 50.0];
+/// GOST 3128-70 unhardened parallel pins: the diameters, and each size's `max_round_length`. The
+/// standard also allows 1.6 for 1.5 and 32 for 30, in brackets.
+const GOST_PIN: &[(f64, f64)] = &[
+    (0.6, 0.08),
+    (0.8, 0.1),
+    (1.0, 0.12),
+    (1.2, 0.16),
+    (1.5, 0.2),
+    (2.0, 0.25),
+    (2.5, 0.3),
+    (3.0, 0.4),
+    (4.0, 0.5),
+    (5.0, 0.63),
+    (6.0, 0.8),
+    (8.0, 1.0),
+    (10.0, 1.2),
+    (12.0, 1.6),
+    (16.0, 2.0),
+    (20.0, 2.5),
+    (25.0, 3.0),
+    (30.0, 4.0),
+    (40.0, 5.0),
+    (50.0, 6.3),
+];
 
 /// GOST 7798-70 bolt lengths (mm), without the ones the standard puts in brackets.
 const GOST_BOLT_LENGTHS: [f64; 35] = [
@@ -486,7 +780,9 @@ const LENGTHS: [f64; 23] =
 const INCH: f64 = 25.4;
 
 /// ASME B18.2.1 hex cap screw, in inches: (nominal size, width across flats F, head height H).
-/// 9/16 is left out until the thread catalogue has its UNC and UNF threads.
+/// 9/16 is not tabled here: the inch parts keep the nine sizes they had, so the UNC and UNF series'
+/// 9/16-12 UNC and 9/16-18 UNF are refused as parts. Each row's threads are those series' sizes of
+/// its nominal size ([`unified_threads`]).
 const INCH_HEX_CAP: [(&str, f64, f64); 9] = [
     ("1/4", 0.4375, 0.156),
     ("5/16", 0.5, 0.203),
@@ -554,19 +850,57 @@ fn is_inch(family: &str) -> bool {
     matches!(family, "hex_cap_screw_inch" | "hex_nut_inch" | "washer_sae" | "washer_uss")
 }
 
-/// A unified inch thread from the catalogue (`1/2-13 UNC`): its nominal size (`1/2`), and its
-/// major diameter and pitch (mm).
-fn unified(size: &str) -> Option<(String, f64, f64)> {
-    use solidcraft_doc::TappedThreadFamily::{Unc, Unf};
-    let t = solidcraft_doc::parse_tapped_thread(size).filter(|t| matches!(t.family, Unc | Unf))?;
-    let nominal = t.designation.split('-').next()?.to_string();
-    Some((nominal, t.major_diameter, t.pitch))
+/// A thread's major diameter and pitch (mm), as the document crate reads its designation through
+/// the thread service.
+fn thread_numbers(designation: &str) -> Option<(f64, f64)> {
+    let t = thread_forms::read_thread(designation).ok()?;
+    (t.major_diameter.is_finite() && t.pitch.is_finite() && t.major_diameter > 0.0 && t.pitch > 0.0).then_some((t.major_diameter, t.pitch))
 }
 
-/// The catalogue's threads for a nominal inch size, UNC before UNF.
-fn unified_sizes(nominal: &str) -> Vec<solidcraft_doc::TappedThread> {
-    use solidcraft_doc::TappedThreadFamily::{Unc, Unf};
-    [Unc, Unf].into_iter().flat_map(solidcraft_doc::tapped_thread_sizes).filter(|t| t.designation.split('-').next() == Some(nominal)).collect()
+/// A unified inch thread of the UNC or UNF series as the thread service lists their sizes
+/// (`1/2-13 UNC`, in any spelling the service reads): its nominal size as its standard writes it
+/// (`1/2`), and its major diameter and pitch (mm), the service's. The inch parts' tables are for
+/// those two series: a size of another (UNEF, UN, UNS), one the series do not list, one written
+/// with a class or a hand (a part's size names the size alone) or a callout whose symbol names
+/// another series than its size's (`1/2-20 UNC`, which the service refuses) is refused, and a size
+/// their tables have no row for is refused there.
+fn unified(size: &str) -> Option<(String, f64, f64)> {
+    let t = kernel_threads::find(size.trim()).ok()?;
+    if !matches!(t.item, ThreadItem::Unc | ThreadItem::Unf)
+        || t.class.is_some()
+        || t.left_hand
+        || !kernel_threads::designations(t.item).contains(&t.designation)
+    {
+        return None;
+    }
+    let (d, p) = (t.dimensions_mm.major, t.dimensions_mm.pitch);
+    (d.is_finite() && p.is_finite() && d > 0.0 && p > 0.0).then_some((t.nominal, d, p))
+}
+
+/// A UNC or UNF thread of the thread service's lists ([`unified_threads`]): its designation, its
+/// nominal size as its standard writes it (`1/2`, the service's), and its major diameter and
+/// pitch (mm).
+type UnifiedThread = (String, String, f64, f64);
+
+/// The UNC and UNF threads the thread service lists, UNC before UNF, worked out once for a whole
+/// table.
+fn unified_threads() -> Vec<UnifiedThread> {
+    [ThreadItem::Unc, ThreadItem::Unf]
+        .into_iter()
+        .flat_map(kernel_threads::designations)
+        .filter_map(|designation| {
+            let t = kernel_threads::find(&designation).ok()?;
+            let (d, p) = (t.dimensions_mm.major, t.dimensions_mm.pitch);
+            (d.is_finite() && p.is_finite() && d > 0.0 && p > 0.0).then_some((designation, t.nominal, d, p))
+        })
+        .collect()
+}
+
+/// The threads among `threads` ([`unified_threads`]) of a nominal inch size, by the nominal the
+/// thread service gives each, in their order: a table's row takes the threads of its own size,
+/// whatever other sizes the series list.
+fn unified_sizes<'a>(threads: &'a [UnifiedThread], nominal: &'a str) -> impl Iterator<Item = &'a UnifiedThread> {
+    threads.iter().filter(move |t| t.1 == nominal)
 }
 
 /// A length (mm) in fractional inches to the nearest 1/64 (`1-1/2`), or none off that grid.
@@ -603,19 +937,39 @@ fn size_with_length(family: &str, size: &str, len: f64) -> String {
     }
 }
 
-/// A metric size as the head tables write it (`M6`, `M1.6`), from any form `clearance` takes:
-/// `6`, `m6`, `M6.0`, `M6x1`. A size that is not a number is returned as written (trimmed, without
-/// the pitch), so the error can name it.
+/// A metric size as the head tables write it, the nominal the thread service gives an ISO metric
+/// thread (`M6`, `M1.6`), from any form `clearance` takes: `6`, `m6`, `M6.0`, `M6x1`. A size the
+/// service reads as no ISO metric thread is returned as written (trimmed, a bare number with its
+/// letter M), so the error can name it.
 fn metric_size_key(size: &str) -> String {
-    let nominal = size.trim().split(['x', 'X']).next().unwrap_or("").trim();
-    match nominal.trim_start_matches(['M', 'm']).parse::<f64>() {
-        Ok(d) if d.is_finite() && d > 0.0 => format!("M{d}"),
-        _ => nominal.to_string(),
+    let size = size.trim();
+    // `clearance` takes a size with or without its letter: `6` is M6 (`clearance_diameter`).
+    let named = if size.starts_with(|c: char| c.is_ascii_digit()) { format!("M{size}") } else { size.to_string() };
+    match kernel_threads::find(&named) {
+        Ok(t) if matches!(t.item, ThreadItem::IsoMetricCoarse | ThreadItem::IsoMetricFine) => t.nominal,
+        _ => named,
     }
 }
 
+/// An ISO metric coarse thread by its designation (`M8`, in any case), as the document crate lists
+/// the series' sizes: its major diameter and pitch (mm), the thread service's. None for a size the
+/// series does not have (a fine pitch, `M6x1`, is another series' size). Every metric family's
+/// thread is read here: the ISO and the GOST tables hold no thread numbers of their own.
 fn metric(size: &str) -> Option<(f64, f64)> {
-    METRIC.iter().find(|(s, _, _)| s.eq_ignore_ascii_case(size)).map(|(_, d, p)| (*d, *p))
+    let size = size.trim();
+    let listed = thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))?;
+    thread_numbers(&listed)
+}
+
+/// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1` or
+/// `ISO 10642`, by that name or the family name `parts.insert` takes, in any case. None for any
+/// other text.
+pub(crate) fn head_standard(head: &str) -> Option<&'static str> {
+    let h = head.trim();
+    [("ISO 4762", "socket_head_cap_screw"), ("ISO 7380-1", "button_head_cap_screw"), ("ISO 10642", "countersunk_socket_screw")]
+        .into_iter()
+        .find(|(standard, family)| h.eq_ignore_ascii_case(standard) || h.eq_ignore_ascii_case(family))
+        .map(|(standard, _)| standard)
 }
 
 /// The head a counterbore seats, for `solid.hole`'s `head`: (head diameter dk, head height k)
@@ -678,26 +1032,91 @@ fn default_length(d: f64) -> f64 {
     LENGTHS.iter().copied().find(|l| *l >= 2.5 * d).unwrap_or(100.0)
 }
 
+/// How far a screw's thread dies out at its tip: the 45° chamfer the standards draw there, 0.6134
+/// of the pitch, to the hundredth of a millimetre the tables print.
+fn thread_chamfer(pitch: f64) -> f64 {
+    (0.6134 * pitch * 100.0).round() / 100.0
+}
+
+/// How far a hex nut's face chamfer reaches in from the corner: 12 % of the width across flats, so
+/// every size keeps the reach an M6 nut has (1.2 mm across a 10 mm nut).
+fn nut_face_chamfer(af: f64) -> f64 {
+    0.12 * af
+}
+
+/// A set screw's default length: the shortest standard one at least its diameter, and never under 4
+/// (the length an M3 set screw had before the list began at 3).
+fn set_screw_length(d: f64) -> f64 {
+    LENGTHS.iter().copied().find(|l| *l >= d.max(4.0)).unwrap_or(d)
+}
+
+/// The round a socket head cap screw's top edge takes: a tenth of its diameter, as ISO 4762 draws it.
+fn head_round(d: f64) -> f64 {
+    0.1 * d
+}
+
 /// One part's shape, in its own frame.
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
     /// A head (round, domed or hex), a shank down −z, an optional hex socket in the head's top.
-    /// `pitch` is that of a metric cosmetic thread; inch parts have none, as `solid.thread` takes
-    /// only metric designations (#9571).
-    Screw { d: f64, pitch: Option<f64>, len: f64, head: Head, socket: Option<(f64, f64)> },
-    /// A hex prism with a through hole (nut), z 0…m.
-    Nut { d: f64, pitch: Option<f64>, s: f64, m: f64 },
-    /// A ring (washer, bearing envelope), z 0…h.
+    /// `pitch` is that of a metric cosmetic thread; inch parts are built without a thread, as they
+    /// always have been (#9571).
+    /// `tip` is the chamfer where the thread dies out at the tip, 0 for a screw without one.
+    Screw { d: f64, pitch: Option<f64>, len: f64, head: Head, socket: Option<(f64, f64)>, tip: f64 },
+    /// A hex prism with a through hole (nut), z 0…m. `chamfer` is how far the chamfer on each face
+    /// reaches in from the corner, 0 for square faces.
+    Nut { d: f64, pitch: Option<f64>, s: f64, m: f64, chamfer: f64 },
+    /// A ring (a washer), z 0…h.
     Ring { d_in: f64, d_out: f64, h: f64 },
-    /// A cylinder down −z with a socket in its top (set screw), or plain (pin).
-    Rod { d: f64, pitch: Option<f64>, len: f64, socket: Option<(f64, f64)> },
+    /// A spring washer: one coil of a rectangular section rising `free_height` over just under a turn.
+    SpringWasher { inner: f64, outer: f64, width: f64, thickness: f64, free_height: f64 },
+    /// A shoulder screw: the ground shoulder under the head, a short thread at the tip, and the head
+    /// with the round on its top edge. z = 0 is the head's bearing face, the head up to z = head_height.
+    Shoulder {
+        shoulder: f64,
+        len: f64,
+        thread: f64,
+        thread_length: f64,
+        head_diameter: f64,
+        head_height: f64,
+        socket: f64,
+        socket_depth: f64,
+        thread_chamfer: f64,
+        thread_relief_dia: f64,
+        thread_relief_width: f64,
+        head_relief_dia: f64,
+        head_relief_width: f64,
+        head_chamfer: f64,
+    },
+    /// A ball bearing's envelope, z 0…width: the land and its chamfer on both faces, and the recess
+    /// between the land and the shoulder.
+    Bearing { bore: f64, outer: f64, width: f64, od_chamfer: f64, id_chamfer: f64, boundary: f64 },
+    /// A cylinder down −z with a socket in its top (set screw), or plain (pin). `foot` is what its
+    /// tip looks like: flat, rounded (a pin), or a cone or a dog point (a set screw's).
+    Rod { d: f64, pitch: Option<f64>, len: f64, socket: Option<(f64, f64)>, foot: Foot },
+}
+
+/// What a rod's tip looks like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Foot {
+    /// Flat, with `chamfer` where the thread dies out (0 for a plain end).
+    Flat { chamfer: f64 },
+    /// Rounded: the rim sits `crown` back from the tip, as a dowel pin's ends.
+    Crowned { crown: f64 },
+    /// A cone from the shank down to a flat across `flat`.
+    Cone { flat: f64, chamfer: f64 },
+    /// A short cylinder of `diameter` and `length` under the shank.
+    Dog { diameter: f64, length: f64, chamfer: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Head {
+    /// A headed screw's round head, its cylindrical wall and flat top. The top edge is rounded by
+    /// `chamfer`, sharp when that is 0.
     Round {
         dk: f64,
         k: f64,
+        chamfer: f64,
     },
     /// A button head: a short cylindrical flank, a crown domed over it, and a flat top of
     /// radius `flat` around the socket, at z = k.
@@ -728,12 +1147,26 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         "socket_head_cap_screw" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, dk, k, s, t) = SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4762"))?;
-            Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Round { dk, k }, socket: Some((s, t)) }
+            Shape::Screw {
+                d,
+                pitch: Some(pitch),
+                len: len(d),
+                head: Head::Round { dk, k, chamfer: head_round(d) },
+                socket: Some((s, t)),
+                tip: thread_chamfer(pitch),
+            }
         }
         "button_head_cap_screw" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, dk, k, s, t) = BHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7380-1"))?;
-            Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Dome { dk, k, flat: BUTTON_FLAT * s }, socket: Some((s, t)) }
+            Shape::Screw {
+                d,
+                pitch: Some(pitch),
+                len: len(d),
+                head: Head::Dome { dk, k, flat: BUTTON_FLAT * s },
+                socket: Some((s, t)),
+                tip: thread_chamfer(pitch),
+            }
         }
         "countersunk_socket_screw" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
@@ -742,42 +1175,100 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             if len <= k {
                 return Err(format!("a {size} countersunk screw's length counts its head, so it must be over {k} mm (it is {len} mm)"));
             }
-            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Countersunk { dk, k }, socket: Some((s, t)) }
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Countersunk { dk, k }, socket: Some((s, t)), tip: thread_chamfer(pitch) }
         }
         "hex_bolt" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, s, k) = HEX_BOLT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4014"))?;
-            Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Hex { s, k }, socket: None }
+            Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
         }
         "hex_nut" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, s, m) = HEX_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4032"))?;
-            Shape::Nut { d, pitch: Some(pitch), s, m }
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
         "hex_bolt_gost" => {
             let row = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied();
-            let Some((_, d, pitch, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
+            let Some((_, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_BOLT_LENGTHS, 2.5 * d));
-            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None }
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
         }
         "socket_head_cap_screw_gost" => {
-            let (_, d, pitch, dk, k, s, t) =
-                GOST_SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11738-84"))?;
+            let (_, dk, k, s, t) = GOST_SHCS.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11738-84"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_SCREW_LENGTHS, 2.5 * d));
-            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Round { dk, k }, socket: Some((s, t)) }
+            Shape::Screw {
+                d,
+                pitch: Some(pitch),
+                len,
+                head: Head::Round { dk, k, chamfer: head_round(d) },
+                socket: Some((s, t)),
+                tip: thread_chamfer(pitch),
+            }
         }
         "set_screw_gost" => {
-            let (_, d, pitch, s, t) = GOST_SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11074-93"))?;
+            let (_, s, t) = GOST_SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 11074-93"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let len = length.unwrap_or_else(|| first_length(&GOST_SET_SCREW_LENGTHS, d));
-            Shape::Rod { d, pitch: Some(pitch), len, socket: Some((s, t)) }
+            Shape::Rod { d, pitch: Some(pitch), len, socket: Some((s, t)), foot: Foot::Flat { chamfer: thread_chamfer(pitch) } }
+        }
+        "spring_washer" => {
+            let found = SPRING_WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied();
+            let Some((_, inner, outer, width, thickness, free_height)) = found else { return Err(need("DIN 127")) };
+            Shape::SpringWasher { inner, outer, width, thickness, free_height }
+        }
+        "shoulder_screw" => {
+            let shoulder: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("shoulder screw"))?;
+            let r = SHOULDER.iter().find(|r| r.shoulder == shoulder).copied().ok_or_else(|| need("ISO 7379"))?;
+            Shape::Shoulder {
+                shoulder: r.shoulder,
+                len: length.unwrap_or_else(|| first_length(&SHOULDER_LENGTHS, 2.5 * r.shoulder)),
+                thread: r.thread,
+                thread_length: r.thread_length,
+                head_diameter: r.head_diameter,
+                head_height: r.head_height,
+                socket: r.socket,
+                socket_depth: r.socket_depth,
+                thread_chamfer: r.thread_chamfer,
+                thread_relief_dia: r.thread_relief_dia,
+                thread_relief_width: r.thread_relief_width,
+                head_relief_dia: r.head_relief_dia,
+                head_relief_width: r.head_relief_width,
+                head_chamfer: r.head_chamfer,
+            }
+        }
+        "set_screw_cone" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let (_, s, t, flat) = SET_SCREW_CONE.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4027"))?;
+            Shape::Rod {
+                d,
+                pitch: Some(pitch),
+                len: length.unwrap_or_else(|| set_screw_length(d)),
+                socket: Some((s, t)),
+                foot: Foot::Cone { flat, chamfer: thread_chamfer(pitch) },
+            }
+        }
+        "set_screw_dog" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let (_, s, t, diameter, dl) = SET_SCREW_DOG.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4028"))?;
+            Shape::Rod {
+                d,
+                pitch: Some(pitch),
+                len: length.unwrap_or_else(|| set_screw_length(d)),
+                socket: Some((s, t)),
+                foot: Foot::Dog { diameter, length: dl, chamfer: thread_chamfer(pitch) },
+            }
         }
         "hex_nut_gost" => {
-            let (_, d, pitch, s, _, m) = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5915-70"))?;
-            Shape::Nut { d, pitch: Some(pitch), s, m }
+            let (_, s, _, m) = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5915-70"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
         "hex_nut_thin_gost" => {
-            let (_, d, pitch, s, m) = GOST_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5916-70"))?;
-            Shape::Nut { d, pitch: Some(pitch), s, m }
+            let (_, s, m) = GOST_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("GOST 5916-70"))?;
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
         "washer_gost" | "washer_large_gost" => {
             let (table, standard) = if family == "washer_gost" { (GOST_WASHER, "GOST 11371-78") } else { (GOST_LARGE_WASHER, "GOST 6958-78") };
@@ -786,26 +1277,35 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         }
         "dowel_pin_gost" => {
             let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
-            if !GOST_PIN.contains(&d) {
+            let Some((_, crown)) = GOST_PIN.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("GOST 3128-70"));
+            };
+            Shape::Rod {
+                d,
+                pitch: None,
+                len: length.unwrap_or_else(|| first_length(&GOST_PIN_LENGTHS, 4.0 * d)),
+                socket: None,
+                foot: Foot::Crowned { crown },
             }
-            Shape::Rod { d, pitch: None, len: length.unwrap_or_else(|| first_length(&GOST_PIN_LENGTHS, 4.0 * d)), socket: None }
         }
         "hex_cap_screw_inch" => {
-            let (nominal, d, _) = unified(size).ok_or_else(|| need("UNC/UNF"))?;
+            let (nominal, d, pitch) = unified(size).ok_or_else(|| need("UNC/UNF"))?;
             let (_, f, h) = INCH_HEX_CAP.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ASME B18.2.1"))?;
+            // Inch screws are built without a thread (#9571); the tip is still chamfered where a
+            // thread would die out.
             Shape::Screw {
                 d,
                 pitch: None,
                 len: length.unwrap_or_else(|| default_inch_length(d)),
                 head: Head::Hex { s: f * INCH, k: h * INCH },
                 socket: None,
+                tip: thread_chamfer(pitch),
             }
         }
         "hex_nut_inch" => {
             let (nominal, d, _) = unified(size).ok_or_else(|| need("UNC/UNF"))?;
             let (_, f, h) = INCH_HEX_NUT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ASME B18.2.2"))?;
-            Shape::Nut { d, pitch: None, s: f * INCH, m: h * INCH }
+            Shape::Nut { d, pitch: None, s: f * INCH, m: h * INCH, chamfer: nut_face_chamfer(f * INCH) }
         }
         "washer_sae" | "washer_uss" => {
             let table = if family == "washer_sae" { &WASHER_SAE } else { &WASHER_USS };
@@ -816,6 +1316,10 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (_, d1, d2, h) = WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7089"))?;
             Shape::Ring { d_in: d1, d_out: d2, h }
         }
+        "washer_narrow" => {
+            let (_, d1, d2, h) = NARROW_WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7092"))?;
+            Shape::Ring { d_in: d1, d_out: d2, h }
+        }
         "set_screw" => {
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, s, t) = SET_SCREW.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4026"))?;
@@ -823,20 +1327,21 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 d,
                 pitch: Some(pitch),
                 // At least 4: the default an M3 set screw had before the list began at 3.
-                len: length.unwrap_or_else(|| LENGTHS.iter().copied().find(|l| *l >= d.max(4.0)).unwrap_or(d)),
+                len: length.unwrap_or_else(|| set_screw_length(d)),
                 socket: Some((s, t)),
+                foot: Foot::Flat { chamfer: thread_chamfer(pitch) },
             }
         }
         "dowel_pin" => {
             let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
-            if !DOWEL.contains(&d) {
+            let Some((_, crown)) = DOWEL.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("ISO 8734"));
-            }
-            Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None }
+            };
+            Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None, foot: Foot::Crowned { crown } }
         }
         "bearing" => {
-            let (_, bore, od, w) = BEARINGS.iter().find(|r| r.0 == size.trim()).copied().ok_or_else(|| need("bearing"))?;
-            Shape::Ring { d_in: bore, d_out: od, h: w }
+            let (_, bore, outer, width, co, ci, land) = BEARINGS.iter().find(|r| r.0 == size.trim()).copied().ok_or_else(|| need("bearing"))?;
+            Shape::Bearing { bore, outer, width, od_chamfer: co, id_chamfer: ci, boundary: land }
         }
         o => return Err(format!("unknown part family `{o}` (parts.library lists them)")),
     })
@@ -846,7 +1351,6 @@ fn run(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     s.execute(id, &p)
 }
 
-/// A hex prism (across flats `af`) from z0 to z1, joined or cut.
 fn hex(s: &mut Session, af: f64, z0: f64, z1: f64, op: &str, body_name: Option<&str>) -> Result<()> {
     run(s, "sketch.create", json!({"plane": "XY", "offset": format!("{z0} mm")}))?;
     run(s, "sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": af / 2.0, "sides": 6}))?;
@@ -867,6 +1371,18 @@ fn cyl(s: &mut Session, d: f64, z0: f64, z1: f64, op: &str) -> Result<()> {
 }
 
 /// A solid of revolution about z from a closed (r, z) outline, as one body or joined.
+/// The same, from points that may repeat once a detail is cut down to nothing: a repeated point is
+/// no line, and a sketch cannot hold a zero-length line.
+fn revolve_points(s: &mut Session, pts: impl IntoIterator<Item = (f64, f64)>, op: &str, body_name: Option<&str>) -> Result<()> {
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for p in pts {
+        if kept.last().is_none_or(|q| (q.0 - p.0).abs() > 1e-9 || (q.1 - p.1).abs() > 1e-9) {
+            kept.push(p);
+        }
+    }
+    revolve(s, &kept, op, body_name)
+}
+
 fn revolve(s: &mut Session, pts: &[(f64, f64)], op: &str, body_name: Option<&str>) -> Result<()> {
     revolve_outline(s, pts, None, op, body_name)
 }
@@ -875,6 +1391,99 @@ fn revolve(s: &mut Session, pts: &[(f64, f64)], op: &str, body_name: Option<&str
 /// `through`: a button head's domed crown.
 fn revolve_domed(s: &mut Session, pts: &[(f64, f64)], through: (f64, f64), op: &str, body_name: Option<&str>) -> Result<()> {
     revolve_outline(s, pts, Some(through), op, body_name)
+}
+
+/// One piece of a revolved outline: straight lines through points, or an arc that runs to `end`
+/// through `through`. The outline closes itself from its last point back to its first by a line.
+#[derive(Clone)]
+enum Seg {
+    Line(Vec<(f64, f64)>),
+    Arc { through: (f64, f64), end: (f64, f64) },
+}
+
+/// Draw one closed piece of a revolved outline: its lines and arcs, then the edge that closes it
+/// back to where it started.
+fn draw_loop(s: &mut Session, segs: &[Seg]) -> Result<()> {
+    // (r, z) → the XZ sketch, where a point's y is −z.
+    let at = |(r, z): (f64, f64)| [r, -z];
+    let (mut first, mut last) = (None, None);
+    for seg in segs {
+        match seg {
+            Seg::Line(pts) => {
+                let points: Vec<[f64; 2]> = pts.iter().map(|p| at(*p)).collect();
+                run(s, "sketch.line", json!({"points": points, "closed": false}))?;
+                first = first.or_else(|| pts.first().copied());
+                last = pts.last().copied();
+            }
+            Seg::Arc { through, end } => {
+                let start = last.ok_or_else(|| bad("solid.revolve", "an outline starts with a line"))?;
+                run(s, "sketch.arc.three_point", json!({"start": at(start), "through": at(*through), "end": at(*end)}))?;
+                last = Some(*end);
+            }
+        }
+    }
+    if let (Some(f), Some(l)) = (first, last)
+        && ((f.0 - l.0).abs() > 1e-9 || (f.1 - l.1).abs() > 1e-9)
+    {
+        run(s, "sketch.line", json!({"points": [at(l), at(f)], "closed": false}))?;
+    }
+    Ok(())
+}
+
+/// The same for a sketch of several closed loops, as a nut's two face chamfers are one cut.
+fn revolve_loops(s: &mut Session, loops: &[Vec<Seg>], op: &str, body_name: Option<&str>) -> Result<()> {
+    run(s, "sketch.create", json!({"plane": "XZ"}))?;
+    for l in loops {
+        draw_loop(s, l)?;
+    }
+    fix_all(s)?;
+    run(s, "sketch.finish", json!({}))?;
+    run(s, "solid.revolve", json!({"axis": "y", "operation": op, "body_name": body_name}))?;
+    Ok(())
+}
+
+/// A solid of revolution about z from a closed (r, z) outline that may have arcs anywhere in it, as
+/// one body or joined: a rounded head, a pin's crowned ends, a nut's chamfered faces.
+fn revolve_profile(s: &mut Session, segs: &[Seg], op: &str, body_name: Option<&str>) -> Result<()> {
+    revolve_loops(s, &[segs.to_vec()], op, body_name)
+}
+
+/// A hex nut's face chamfer: `width` off the face, down to the wall at 20 degrees, on both faces.
+/// A width of 0 leaves the nut square.
+fn nut_chamfer(s: &mut Session, af: f64, height: f64, width: f64) -> Result<()> {
+    let (w, r_hex) = (width.max(0.0), af / 3.0_f64.sqrt());
+    if w <= 0.0 {
+        return Ok(());
+    }
+    let drop = w * 20.0_f64.to_radians().det_tan();
+    let loops = vec![
+        vec![Seg::Line(vec![(r_hex - w, height), (r_hex, height - drop), (r_hex, height)])],
+        vec![Seg::Line(vec![(r_hex, drop), (r_hex, 0.0), (r_hex - w, 0.0)])],
+    ];
+    revolve_loops(s, &loops, "cut", None)
+}
+
+/// A rod down −z with both ends rounded, as ISO 8734 and GOST 3128 draw a pin: the tip is on the axis
+/// and the rim sits `crown` back from it, so an end is a piece of the sphere of radius
+/// `(r² + crown²) / 2 crown` that touches the end plane on the axis.
+fn crowned_rod(s: &mut Session, d: f64, len: f64, crown: f64, body_name: Option<&str>) -> Result<()> {
+    let (r, h) = (d / 2.0, crown);
+    let radius = (r * r + h * h) / (2.0 * h);
+    // Halfway round an end's arc: half its angle, seen from the sphere's centre on the axis.
+    let half = (r / radius).det_asin() / 2.0;
+    let (mid_r, mid_depth) = (radius * half.det_sin(), radius * (1.0 - half.det_cos()));
+    // (r, z) → the XZ sketch, where a point's y is −z.
+    let at = |(r, z): (f64, f64)| [r, -z];
+    let (top, tip) = (0.0, -len);
+    run(s, "sketch.create", json!({"plane": "XZ"}))?;
+    run(s, "sketch.line", json!({"points": [at((0.0, tip)), at((0.0, top))], "closed": false}))?;
+    run(s, "sketch.arc.three_point", json!({"start": at((0.0, top)), "through": at((mid_r, top - mid_depth)), "end": at((r, top - h))}))?;
+    run(s, "sketch.line", json!({"points": [at((r, top - h)), at((r, tip + h))], "closed": false}))?;
+    run(s, "sketch.arc.three_point", json!({"start": at((r, tip + h)), "through": at((mid_r, tip + mid_depth)), "end": at((0.0, tip))}))?;
+    fix_all(s)?;
+    run(s, "sketch.finish", json!({}))?;
+    run(s, "solid.revolve", json!({"axis": "y", "operation": "new", "body_name": body_name}))?;
+    Ok(())
 }
 
 fn revolve_outline(s: &mut Session, pts: &[(f64, f64)], arc: Option<(f64, f64)>, op: &str, body_name: Option<&str>) -> Result<()> {
@@ -899,7 +1508,7 @@ fn crown(a: f64, c: f64, b: f64, k: f64) -> (f64, f64) {
     let r = (b * b + (k - zc) * (k - zc)).sqrt();
     // Halfway between the directions to the two ends.
     let (x, z) = ((a + b) / r, (c - zc + k - zc) / r);
-    let n = x.hypot(z);
+    let n = x.det_hypot(z);
     if n.is_finite() && n > 0.0 { (r * x / n, zc + r * z / n) } else { ((a + b) / 2.0, (c + k) / 2.0) }
 }
 
@@ -953,7 +1562,18 @@ const MAX_MODELED_TURNS: f64 = 80.0;
 
 /// The families whose parts have a metric thread, which `thread` acts on.
 fn threaded(family: &str) -> bool {
-    matches!(family, "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "hex_nut" | "set_screw")
+    matches!(
+        family,
+        "socket_head_cap_screw"
+            | "button_head_cap_screw"
+            | "countersunk_socket_screw"
+            | "hex_bolt"
+            | "hex_nut"
+            | "set_screw"
+            | "set_screw_cone"
+            | "set_screw_dog"
+            | "shoulder_screw"
+    )
 }
 
 /// `thread` as a call gives it, or `base` when it is left out.
@@ -1000,6 +1620,8 @@ fn modeled_turns(family: &str, sh: &Shape) -> Option<(f64, f64)> {
         }
         Shape::Rod { pitch: Some(p), len, .. } => Some((len, p)),
         Shape::Nut { pitch: Some(p), m, .. } => Some((m, p)),
+        // ISO 7379's thread is the size the shoulder is named by, and it is cut at the tip.
+        Shape::Shoulder { thread, thread_length, .. } => metric(&format!("M{thread}")).map(|(_, p)| (thread_length, p)),
         _ => None,
     }
 }
@@ -1017,18 +1639,24 @@ fn check_turns(family: &str, sh: &Shape, mode: ThreadMode) -> std::result::Resul
     }
 }
 
-/// The thread of a part: on the cylindrical face at `at`, of diameter `d`. `start` is a point near
-/// the end the thread starts from and `length` how far it runs from there (none: the whole face);
-/// `external` threads get their start chamfered when modelled, as a real screw's end is.
+/// The thread of a part: on the cylindrical face at `at`, of diameter `d` and pitch `pitch`, the
+/// ISO metric coarse size every metric part's thread is ([`metric`]), as the thread service writes
+/// it (`M6`). `start` is a point near the end the thread starts from and `length` how far it runs
+/// from there (none: the whole face); `external` threads get their start chamfered when modelled,
+/// as a real screw's end is.
 fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, start: Vec3, length: Option<f64>, external: bool) -> Result<()> {
-    let mut p = json!({"face": at, "designation": format!("M{}x{}", d, pitch)});
+    let designation = kernel_threads::write_size(ThreadItem::IsoMetricCoarse, d, pitch)
+        .map_err(|_| bad("solid.thread", format!("no ISO metric coarse thread is {d} mm with a pitch of {pitch} mm")));
     match mode {
         // A cosmetic thread a part can't take is left off, as it always was.
         ThreadMode::Cosmetic => {
-            let _ = run(s, "solid.thread", p);
+            if let Ok(designation) = designation {
+                let _ = run(s, "solid.thread", json!({"face": at, "designation": designation}));
+            }
             Ok(())
         }
         ThreadMode::Modeled => {
+            let mut p = json!({"face": at, "designation": designation?});
             p["modeled"] = json!(true);
             p["from"] = json!(start);
             if external {
@@ -1042,35 +1670,73 @@ fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, s
     }
 }
 
-/// Build a part in the active component.
+/// The commands that draw a part's sketches. An outline has no dimension, expression or link to
+/// the model, so nothing they read of the evaluated model reaches it.
+const DRAWING: &[&str] = &["sketch.create", "sketch.line", "sketch.arc.three_point", "sketch.polygon.circumscribed", "sketch.constraint.fix"];
+
+// The tests' reference: every command evaluates the design, as before #29955.
+#[cfg(test)]
+thread_local!(static EACH_EVALUATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Build a part in the active component. Each of its sketches is evaluated once, when it is
+/// finished, rather than after every command that draws it (#29955).
 fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
+    s.leaves_evaluation = DRAWING;
+    #[cfg(test)]
+    if EACH_EVALUATES.get() {
+        s.leaves_evaluation = &[];
+    }
+    let built = build_shape(s, family, sh, mode, body_name);
+    s.leaves_evaluation = &[];
+    built
+}
+
+fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
-        Shape::Screw { d, pitch, len, head, socket } => {
+        Shape::Screw { d, pitch, len, head, socket, tip } => {
             let k = match head {
-                // One revolved outline: shank and round head.
-                Head::Round { dk, k } => {
-                    revolve(s, &[(0.0, -len), (d / 2.0, -len), (d / 2.0, 0.0), (dk / 2.0, 0.0), (dk / 2.0, k), (0.0, k)], "new", body_name)?;
+                // One revolved outline: the chamfered tip, the shank, and a head whose top edge is
+                // rounded by the standard's radius, or sharp when there is none.
+                Head::Round { dk, k, chamfer } => {
+                    let (r, hc) = (d / 2.0, chamfer.clamp(0.0, (k / 2.0).min(dk / 4.0)));
+                    let shank = vec![(0.0, -len), (r - tip, -len), (r, -len + tip), (r, 0.0), (dk / 2.0, 0.0), (dk / 2.0, k - hc)];
+                    let outline = if hc > 0.0 {
+                        // The quarter round: centre under the edge, through the point 45° along it.
+                        let (c, a) = ((dk / 2.0 - hc, k - hc), hc * std::f64::consts::FRAC_1_SQRT_2);
+                        vec![
+                            Seg::Line(shank),
+                            Seg::Arc { through: (c.0 + a, c.1 + a), end: (dk / 2.0 - hc, k) },
+                            Seg::Line(vec![(dk / 2.0 - hc, k), (0.0, k)]),
+                        ]
+                    } else {
+                        let mut shank = shank;
+                        shank.extend([(dk / 2.0, k), (0.0, k)]);
+                        vec![Seg::Line(shank)]
+                    };
+                    revolve_profile(s, &outline, "new", body_name)?;
                     k
                 }
                 // The same outline up to the head's rim, then a short flank, and the arc of the
                 // crown closing it back to the flat top.
                 Head::Dome { dk, k, flat } => {
-                    let (a, c) = (dk / 2.0, BUTTON_FLANK * k);
-                    let outline = [(flat, k), (0.0, k), (0.0, -len), (d / 2.0, -len), (d / 2.0, 0.0), (a, 0.0), (a, c)];
+                    let (a, c, r) = (dk / 2.0, BUTTON_FLANK * k, d / 2.0);
+                    let outline = [(flat, k), (0.0, k), (0.0, -len), (r - tip, -len), (r, -len + tip), (r, 0.0), (a, 0.0), (a, c)];
                     revolve_domed(s, &outline, crown(a, c, flat, k), "new", body_name)?;
                     k
                 }
                 // One revolved outline again, but the head hangs below z = 0: the shank, the cone
                 // opening up to dk at the top, and the top's flat, which the socket is cut into.
                 Head::Countersunk { dk, k } => {
-                    revolve(s, &[(0.0, -len), (d / 2.0, -len), (d / 2.0, -k), (dk / 2.0, 0.0), (0.0, 0.0)], "new", body_name)?;
+                    let r = d / 2.0;
+                    revolve(s, &[(0.0, -len), (r - tip, -len), (r, -len + tip), (r, -k), (dk / 2.0, 0.0), (0.0, 0.0)], "new", body_name)?;
                     0.0
                 }
                 // A hex head joined over a shank that runs up into it.
                 Head::Hex { s: af, k } => {
+                    let r = d / 2.0;
                     hex(s, af, 0.0, k, "new", body_name)?;
-                    revolve(s, &[(0.0, -len), (d / 2.0, -len), (d / 2.0, k / 2.0), (0.0, k / 2.0)], "join", None)?;
+                    revolve(s, &[(0.0, -len), (r - tip, -len), (r, -len + tip), (r, k / 2.0), (0.0, k / 2.0)], "join", None)?;
                     k
                 }
             };
@@ -1089,18 +1755,164 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
                 thread(s, mode, (d, p), at, start, length, true)?;
             }
         }
-        Shape::Nut { d, pitch, s: af, m } => {
+        Shape::Nut { d, pitch, s: af, m, chamfer } => {
             hex(s, af, 0.0, m, "new", body_name)?;
             cyl(s, d, -1.0, m + 1.0, "cut")?;
+            nut_chamfer(s, af, m, chamfer)?;
             if let Some(p) = pitch {
                 thread(s, mode, (d, p), Vec3::new(d / 2.0, 0.0, m / 2.0), Vec3::new(d / 2.0, 0.0, 0.1 * m), None, false)?;
             }
         }
+        Shape::Shoulder {
+            shoulder,
+            len,
+            thread: thread_dia,
+            thread_length,
+            head_diameter,
+            head_height,
+            socket,
+            socket_depth,
+            thread_chamfer,
+            thread_relief_dia,
+            thread_relief_width,
+            head_relief_dia,
+            head_relief_width,
+            head_chamfer,
+        } => {
+            // The profile ISO 7379 draws, from the thread's chamfered tip up to the head's rounded top:
+            // the thread, its relief, the ground shoulder, the relief under the head, and the head.
+            let (sr, t, dk, k) = (shoulder / 2.0, thread_dia / 2.0, head_diameter / 2.0, head_height);
+            let (top, hc) = (len + thread_length, head_chamfer.clamp(0.0, (k / 2.0).min(dk / 4.0)));
+            let outline = vec![
+                Seg::Line(vec![
+                    (0.0, -top),
+                    (t - thread_chamfer, -top),
+                    (t, -top + thread_chamfer),
+                    (t, -(len + thread_relief_width)),
+                    (thread_relief_dia / 2.0, -(len + thread_relief_width)),
+                    (thread_relief_dia / 2.0, -len),
+                    (sr, -len),
+                    (sr, -head_relief_width),
+                    (head_relief_dia / 2.0, -head_relief_width),
+                    (head_relief_dia / 2.0, 0.0),
+                    (dk, 0.0),
+                    (dk, k - hc),
+                ]),
+                Seg::Arc {
+                    through: (dk - hc + hc * std::f64::consts::FRAC_1_SQRT_2, k - hc + hc * std::f64::consts::FRAC_1_SQRT_2),
+                    end: (dk - hc, k),
+                },
+                Seg::Line(vec![(dk - hc, k), (0.0, k)]),
+            ];
+            revolve_profile(s, &outline, "new", body_name)?;
+            hex(s, socket, k, k - socket_depth, "cut", None)?;
+            // The thread at the tip, over the tabled length, as every other threaded part records
+            // its own.
+            if let Some((t, p)) = metric(&format!("M{thread_dia}")) {
+                let at = Vec3::new(t / 2.0, 0.0, -len - thread_length / 2.0);
+                thread(s, mode, (t, p), at, Vec3::new(t / 2.0, 0.0, -top), Some(thread_length), true)?;
+            }
+        }
+        Shape::SpringWasher { inner, outer, width, thickness, free_height } => {
+            // One turn of a spring washer, less the gap its ends leave: a rectangular section swept
+            // along a helix that rises by the free height less the section's own thickness.
+            let (mean, b, t) = ((inner + outer) / 4.0, width, thickness);
+            run(s, "sketch.create", json!({"plane": "XZ"}))?;
+            // The section starts on the seating plane, so the washer stands on it and rises by the
+            // free height less its own thickness, as every other part starts at z = 0. The sketch's
+            // y is −z, so the section runs from −t up to 0 there.
+            let corners = [(mean - b / 2.0, -t), (mean + b / 2.0, -t), (mean + b / 2.0, 0.0), (mean - b / 2.0, 0.0)];
+            let points: Vec<[f64; 2]> = corners.iter().map(|(u, v)| [*u, *v]).collect();
+            run(s, "sketch.line", json!({"points": points, "closed": true}))?;
+            fix_all(s)?;
+            let section = super::sketch_store::active(s).ok_or_else(|| bad("solid.coil", "the section sketch is gone"))?;
+            run(s, "sketch.finish", json!({}))?;
+            run(
+                s,
+                "solid.coil",
+                json!({
+                    "sketch": section,
+                    "axis": "Z",
+                    "revolutions": 1.0 - SPRING_WASHER_GAP / 360.0,
+                    "height": format!("{} mm", (free_height - t).max(0.0)),
+                    "operation": "new",
+                    "body_name": body_name,
+                }),
+            )?;
+        }
         Shape::Ring { d_in, d_out, h } => {
             revolve(s, &[(d_in / 2.0, 0.0), (d_out / 2.0, 0.0), (d_out / 2.0, h), (d_in / 2.0, h)], "new", body_name)?;
         }
-        Shape::Rod { d, pitch, len, socket } => {
-            revolve(s, &[(0.0, -len), (d / 2.0, -len), (d / 2.0, 0.0), (0.0, 0.0)], "new", body_name)?;
+        Shape::Bearing { bore, outer, width, od_chamfer, id_chamfer, boundary } => {
+            // One profile all the way round: the chamfer on each face, the land, and the recess the
+            // shoulder leaves. Real chamfers, so a general hand geometry is not needed and the
+            // envelope stays inside the standard's size.
+            let (ri, ro, w) = (bore / 2.0, outer / 2.0, width);
+            let (ci, co, bd, d5) = (id_chamfer.max(0.0), od_chamfer.max(0.0), boundary.max(0.0), BEARING_RECESS.min(width / 2.0));
+            let outline = vec![Seg::Line(vec![
+                (ri + ci, 0.0),
+                (ri + bd, 0.0),
+                (ri + bd, d5),
+                (ro - bd, d5),
+                (ro - bd, 0.0),
+                (ro - co, 0.0),
+                (ro, co),
+                (ro, w - co),
+                (ro - co, w),
+                (ro - bd, w),
+                (ro - bd, w - d5),
+                (ri + bd, w - d5),
+                (ri + bd, w),
+                (ri + ci, w),
+                (ri, w - ci),
+                (ri, ci),
+            ])];
+            revolve_profile(s, &outline, "new", body_name)?;
+            // The machined recess between the land and the shoulder reads lighter than the rings.
+            let _ = run(s, "appearance.assign", json!({"faces": [[ri + bd, 0.0, d5 / 2.0], [ro - bd, 0.0, d5 / 2.0]], "color": "#c4c7cc"}));
+        }
+        Shape::Rod { d, pitch, len, socket, foot } => {
+            let r = d / 2.0;
+            match foot {
+                // Both ends need a crown's depth each; a pin too short for them is left square.
+                Foot::Crowned { crown } if crown > 0.0 && crown < r && 2.0 * crown <= len => {
+                    crowned_rod(s, d, len, crown, body_name)?;
+                }
+                Foot::Crowned { .. } => revolve_points(s, [(0.0, -len), (r, -len), (r, 0.0), (0.0, 0.0)], "new", body_name)?,
+                Foot::Cone { flat, chamfer } => {
+                    // A cone from the shank down to a flat of `flat` across, then the socket end, as
+                    // tall as the length allows: a short screw is blunter rather than crossed.
+                    let c = chamfer.min(d / 4.0).max(0.0).min((len / 4.0).max(0.0));
+                    let f = (flat / 2.0).max(0.0).min(r);
+                    let cone = (r - f).min((len - c).max(0.0));
+                    revolve_points(s, [(0.0, -len), (f, -len), (r, -len + cone), (r, -c), (r - c, 0.0), (0.0, 0.0)], "new", body_name)?;
+                }
+                Foot::Dog { diameter, length, chamfer } => {
+                    // The chamfer, the dog and the cone it rises out of all have to fit in `len`, so
+                    // a short screw gets a shorter dog and a blunter cone rather than an outline that
+                    // turns back on itself.
+                    let c = chamfer.min(d / 4.0).max(0.0).min((len / 4.0).max(0.0));
+                    let room = (len - c).max(0.0);
+                    let want = (diameter / 2.0).max(0.0).min(r);
+                    let need = (r - want).max(0.0);
+                    let (dd, dl) = if need >= room { (r, room) } else { (want, length.max(0.0).min(room - need)) };
+                    let mut pts = vec![(0.0, -len), (dd, -len)];
+                    if dl > 0.0 {
+                        pts.push((dd, -len + dl));
+                    }
+                    if dd < r {
+                        pts.push((r, -len + dl + (r - dd)));
+                    }
+                    pts.extend([(r, -c), (r - c, 0.0), (0.0, 0.0)]);
+                    revolve_points(s, pts, "new", body_name)?;
+                }
+                Foot::Flat { chamfer } => {
+                    // Two chamfers on one rod: together they cannot take more than its length, so a
+                    // rod too short for them gets smaller ones.
+                    let c = chamfer.clamp(0.0, d / 4.0).min((len / 4.0).max(0.0));
+                    revolve_points(s, [(0.0, -len), (r - c, -len), (r, -len + c), (r, -c), (r - c, 0.0), (0.0, 0.0)], "new", body_name)?;
+                }
+            }
             if let Some((af, t)) = socket {
                 hex(s, af, 0.0, -t, "cut", None)?;
             }
@@ -1110,6 +1922,27 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
         }
     }
     Ok(())
+}
+
+/// A family's standard lengths (mm), for the families that have one.
+fn family_lengths(id: &str) -> Option<Vec<f64>> {
+    match id {
+        "socket_head_cap_screw"
+        | "button_head_cap_screw"
+        | "countersunk_socket_screw"
+        | "hex_bolt"
+        | "set_screw"
+        | "dowel_pin"
+        | "set_screw_cone"
+        | "set_screw_dog" => Some(LENGTHS.to_vec()),
+        "shoulder_screw" => Some(SHOULDER_LENGTHS.to_vec()),
+        "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
+        "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
+        "set_screw_gost" => Some(GOST_SET_SCREW_LENGTHS.to_vec()),
+        "dowel_pin_gost" => Some(GOST_PIN_LENGTHS.to_vec()),
+        "hex_cap_screw_inch" => Some(inch_lengths()),
+        _ => None,
+    }
 }
 
 /// `parts.library`: the families, or with `family` one family's sizes (the rows of its table, in
@@ -1134,27 +1967,59 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
             "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
             "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
             "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
+            "washer_narrow" => NARROW_WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
             "set_screw" => SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
-            "dowel_pin" => DOWEL.iter().map(|d| json!({"size": format!("{d}"), "d": d})).collect(),
-            "bearing" => BEARINGS.iter().map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3})).collect(),
-            "hex_bolt_gost" => GOST_HEX.iter().filter_map(|r| r.4.map(|k| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "head_height": k}))).collect(),
-            "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "head_diameter": r.3, "head_height": r.4, "socket": r.5, "socket_depth": r.6})).collect(),
-            "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "socket": r.3, "socket_depth": r.4})).collect(),
-            "hex_nut_gost" => GOST_HEX.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "height": r.5})).collect(),
-            "hex_nut_thin_gost" => GOST_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": r.1, "pitch": r.2, "across_flats": r.3, "height": r.4})).collect(),
+            "dowel_pin" => DOWEL
+                .iter()
+                .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
+                .collect(),
+            "bearing" => BEARINGS
+                .iter()
+                .map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3, "od_chamfer": r.4, "id_chamfer": r.5, "boundary": r.6}))
+                .collect(),
+            "hex_bolt_gost" => GOST_HEX.iter().filter_map(|r| r.2.map(|k| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": k}))).collect(),
+            "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "head_diameter": r.1, "head_height": r.2, "socket": r.3, "socket_depth": r.4})).collect(),
+            "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
+            "spring_washer" => SPRING_WASHER
+                .iter()
+                .map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "width": r.3, "thickness": r.4, "free_height": r.5}))
+                .collect(),
+            "shoulder_screw" => SHOULDER
+                .iter()
+                .map(|r| json!({"size": format!("{}", r.shoulder), "shoulder": r.shoulder, "thread": r.thread, "thread_length": r.thread_length, "default_length": first_length(&SHOULDER_LENGTHS, 2.5 * r.shoulder), "head_diameter": r.head_diameter, "head_height": r.head_height, "socket": r.socket, "socket_depth": r.socket_depth}))
+                .collect(),
+            "set_screw_cone" => SET_SCREW_CONE
+                .iter()
+                .map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2, "point_flat_diameter": r.3}))
+                .collect(),
+            "set_screw_dog" => SET_SCREW_DOG
+                .iter()
+                .map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2, "dog_diameter": r.3, "dog_length": r.4}))
+                .collect(),
+            "hex_nut_gost" => GOST_HEX.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.3})).collect(),
+            "hex_nut_thin_gost" => GOST_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
             "washer_gost" | "washer_large_gost" => {
                 let table = if id == "washer_gost" { GOST_WASHER } else { GOST_LARGE_WASHER };
                 table.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect()
             }
-            "dowel_pin_gost" => GOST_PIN.iter().map(|d| json!({"size": format!("{d}"), "d": d})).collect(),
-            "hex_cap_screw_inch" => INCH_HEX_CAP
+            "dowel_pin_gost" => GOST_PIN
                 .iter()
-                .flat_map(|r| unified_sizes(r.0).into_iter().map(move |t| json!({"size": t.designation, "d": t.major_diameter, "pitch": t.pitch, "across_flats": r.1 * INCH, "head_height": r.2 * INCH})))
+                .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
                 .collect(),
-            "hex_nut_inch" => INCH_HEX_NUT
-                .iter()
-                .flat_map(|r| unified_sizes(r.0).into_iter().map(move |t| json!({"size": t.designation, "d": t.major_diameter, "pitch": t.pitch, "across_flats": r.1 * INCH, "height": r.2 * INCH})))
-                .collect(),
+            "hex_cap_screw_inch" => {
+                let threads = unified_threads();
+                INCH_HEX_CAP
+                    .iter()
+                    .flat_map(|r| unified_sizes(&threads, r.0).map(move |t| json!({"size": t.0, "d": t.2, "pitch": t.3, "across_flats": r.1 * INCH, "head_height": r.2 * INCH})))
+                    .collect()
+            }
+            "hex_nut_inch" => {
+                let threads = unified_threads();
+                INCH_HEX_NUT
+                    .iter()
+                    .flat_map(|r| unified_sizes(&threads, r.0).map(move |t| json!({"size": t.0, "d": t.2, "pitch": t.3, "across_flats": r.1 * INCH, "height": r.2 * INCH})))
+                    .collect()
+            }
             "washer_sae" | "washer_uss" => {
                 let table = if id == "washer_sae" { &WASHER_SAE } else { &WASHER_USS };
                 table.iter().map(|r| json!({"size": r.0, "inner": r.1 * INCH, "outer": r.2 * INCH, "thickness": r.3 * INCH})).collect()
@@ -1162,17 +2027,7 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
             _ => Vec::new(),
         };
         let (_, name, standard) = FAMILIES.iter().find(|f| f.0 == id).copied().unwrap_or(("", "", ""));
-        let lengths = match id {
-            "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "set_screw" | "dowel_pin" => {
-                Some(LENGTHS.to_vec())
-            }
-            "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
-            "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
-            "set_screw_gost" => Some(GOST_SET_SCREW_LENGTHS.to_vec()),
-            "dowel_pin_gost" => Some(GOST_PIN_LENGTHS.to_vec()),
-            "hex_cap_screw_inch" => Some(inch_lengths()),
-            _ => None,
-        };
+        let lengths = family_lengths(id);
         if lengths.is_some() {
             for row in &mut sizes {
                 let Some(size) = row.get("size").and_then(Value::as_str).map(str::to_string) else { continue };
@@ -1196,8 +2051,8 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
         PartFamily { family: id.into(), name: name.into(), standard: standard.into(), system: system.into(), sizes, lengths, threads }
     };
     match str_(p, "family") {
-        Some(f) if FAMILIES.iter().any(|x| x.0 == f) => {
-            reply("parts.library", PartsLibrary { families: None, family: Some(fam(f)), param_warnings: Vec::new() })
+        Some(f) if FAMILIES.iter().any(|x| x.0 == canonical_family(f)) => {
+            reply("parts.library", PartsLibrary { families: None, family: Some(fam(&canonical_family(f))), param_warnings: Vec::new() })
         }
         Some(f) => Err(bad("parts.library", format!("unknown part family `{f}`"))),
         None => reply(
@@ -1213,7 +2068,9 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 
 fn part_name(family: &str, size: &str, sh: &Shape) -> String {
     match sh {
-        Shape::Screw { len, .. } | Shape::Rod { len, .. } => format!("{} {}", label(family), size_with_length(family, size, *len)),
+        Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => {
+            format!("{} {}", label(family), size_with_length(family, size, *len))
+        }
         _ => format!("{} {size}", label(family)),
     }
 }
@@ -1225,7 +2082,7 @@ fn part_name(family: &str, size: &str, sh: &Shape) -> String {
 fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, String) {
     let off_standard = off_standard(family, size);
     let size = match sh {
-        Shape::Screw { len, .. } | Shape::Rod { len, .. } => size_with_length(family, size, *len),
+        Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => size_with_length(family, size, *len),
         _ => size.to_string(),
     };
     let plain_shank =
@@ -1238,11 +2095,16 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
         "washer" => "ISO 7089",
+        "washer_narrow" => "ISO 7092",
         "set_screw" => "ISO 4026",
         "dowel_pin" => "ISO 8734",
         "hex_bolt_gost" => "GOST 7798-70",
         "socket_head_cap_screw_gost" => "GOST 11738-84",
         "set_screw_gost" => "GOST 11074-93",
+        "shoulder_screw" => "ISO 7379 (similar to)",
+        "spring_washer" => "DIN 127",
+        "set_screw_cone" => "ISO 4027",
+        "set_screw_dog" => "ISO 4028",
         "hex_nut_gost" => "GOST 5915-70",
         "hex_nut_thin_gost" => "GOST 5916-70",
         "washer_gost" => "GOST 11371-78",
@@ -1290,10 +2152,13 @@ fn label(family: &str) -> &'static str {
         "hex_bolt" | "hex_bolt_gost" => "Hex Bolt",
         "hex_nut" | "hex_nut_gost" => "Hex Nut",
         "washer" | "washer_gost" => "Washer",
-        "set_screw" | "set_screw_gost" => "Set Screw",
+        "shoulder_screw" => "Shoulder Screw",
+        "spring_washer" => "Spring Washer",
+        "set_screw" | "set_screw_gost" | "set_screw_cone" | "set_screw_dog" => "Set Screw",
         "dowel_pin" | "dowel_pin_gost" => "Dowel Pin",
         "hex_nut_thin_gost" => "Thin Hex Nut",
         "washer_large_gost" => "Large Washer",
+        "washer_narrow" => "Narrow Washer",
         "hex_cap_screw_inch" => "Hex Cap Screw",
         "hex_nut_inch" => "Hex Nut",
         "washer_sae" => "SAE Washer",
@@ -1330,22 +2195,67 @@ fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
 /// hole picked in `at`, or place it at `point`, or leave it at the origin.
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
-    let family = str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?.to_string();
+    let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
     let size = str_(p, "size").ok_or_else(|| bad(cmd, "`size` is required"))?.to_string();
-    let sh = shape(&family, &size, length_param(p, cmd)?).map_err(|e| bad(cmd, e))?;
+    let explicit = length_param(p, cmd)?;
+    let mut sh = shape(&family, &size, explicit).map_err(|e| bad(cmd, e))?;
+    let hardness = hardness_param(p, cmd, &family)?;
+    let property_class = property_class_param(p, cmd, &family, &sh)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    let auto = stack::Opts::parse(p, cmd)?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
     // insert before anything is made.
     let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
+    let has_at = p.get("at").is_some_and(|v| !v.is_null());
+    let has_picks = p.get("picks").is_some_and(|v| !v.is_null());
+    if has_at && has_picks {
+        return Err(bad(cmd, "pass `picks` or `at`, not both"));
+    }
     let mut seats = Vec::new();
-    for (i, a) in hole_picks(p, cmd)?.into_iter().enumerate() {
-        let found = hole_wall(s, a);
-        let flat = if found.is_none() { outward_normal(s, a) } else { None };
-        let wall = found.unwrap_or(HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 });
-        let host = super::joints::occurrence_at(s, wall.at).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
-        add_seat(&mut seats, i, host, wall, flat);
+    if has_picks {
+        let picks = structured_picks(p, cmd)?;
+        let world = s.world_state()?;
+        let st = s.model.state();
+        let placed = s.placed_document();
+        let placements = placed.body_frames_with_source(&st);
+        for (i, pick) in picks.iter().enumerate() {
+            let (wall, host, origin) = resolve_insert_pick(s, &world, &st, &placed, &placements, pick, i, cmd)?;
+            add_seat(&mut seats, i, host, wall, origin);
+        }
+    } else {
+        let picks = hole_picks(p, cmd)?;
+        let scene = if picks.is_empty() { None } else { hole_scene(s) };
+        for (i, a) in picks.into_iter().enumerate() {
+            let (wall, host, flat) = match hole_wall_in(scene.as_ref(), a)? {
+                Some((wall, path)) => (wall, path, None),
+                None => {
+                    let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
+                    let flat = outward_normal(s, &path, a);
+                    (HoleWall { at: a, seat: a, axis: None, ends: None, open: true, radius: 0.0 }, path, flat)
+                }
+            };
+            add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
+        }
+    }
+    // `auto_length`: the length the holes' stacks ask for, where no `length` is given.
+    let (mut auto_length, mut warnings) = (None, Vec::new());
+    if auto.auto && explicit.is_some() {
+        warnings.push("auto_length is ignored: `length` is given".to_string());
+    } else if auto.auto {
+        let walls: Vec<&HoleWall> = seats.iter().map(|seat| &seat.2).collect();
+        let chosen = stack::resolve(s, &auto, &family, &size, &sh, &walls);
+        warnings = chosen.warnings;
+        if let Some(l) = chosen.length {
+            match shape(&family, &size, Some(l)) {
+                Ok(longer) if check_turns(&family, &longer, mode).is_ok() => {
+                    sh = longer;
+                    auto_length = Some(l);
+                }
+                _ => warnings.push(format!("auto_length: a {l} mm {family} cannot be made: the length is the default")),
+            }
+        }
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| part_name(&family, &size, &sh));
     let active = s.active_component;
@@ -1367,6 +2277,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
     set_identity(s, comp, identity(&family, &size, &sh, mode), None);
+    set_part_properties(s, comp, hardness, property_class);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
         component: comp,
@@ -1377,6 +2288,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         occurrences: None,
         joints: None,
         directions: Vec::new(),
+        hardness_class: hardness.map(str::to_string),
+        property_class: property_class.map(str::to_string),
+        length_mm: auto_length,
+        warnings,
         param_warnings: Vec::new(),
     };
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
@@ -1394,7 +2309,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
         let mut joints = Vec::new();
-        for (i, ((_, h, wall, face), o)) in seats.into_iter().zip(&occurrences).enumerate() {
+        for (i, ((_, h, wall, seat_origin), o)) in seats.into_iter().zip(&occurrences).enumerate() {
             // Seat it: its axis on the hole's, its seating plane on the hole's face, the shank
             // going into the hole (the joint mates the part's −z with the face's outward z).
             let seat = if i == 0 { format!("{name} seat") } else { format!("{name} seat {}", i + 1) };
@@ -1409,7 +2324,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => [0.0, 0.0, 0.0],
             };
             // On a flat face: seated at the picked point, its z the face's outward normal.
-            let host = wall.origin(h, face);
+            let host = match seat_origin {
+                SeatOrigin::Named(origin) => origin,
+                SeatOrigin::At(flat) => wall.origin(&h, flat),
+            };
             let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": {"occurrence": o, "point": at_rim, "z": part_z}, "name": seat}))?;
             joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
         }
@@ -1419,13 +2337,13 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         out.joints = Some(joints);
     } else if let Some(pt) = p.get("point").and_then(vec3) {
         // Placed at a point, its +z along `direction`.
-        let dir = p.get("direction").and_then(vec3).and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
+        let dir = p.get("direction").and_then(direction3).and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
         let dir = if flip { dir * -1.0 } else { dir };
         let m = solidcraft_doc::rigid(
             Vec3::ZERO,
             Vec3::ZERO,
             Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-            Vec3::Z.dot(dir).clamp(-1.0, 1.0).acos(),
+            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
         );
         let mut m = m;
         m[3] = [pt.x, pt.y, pt.z, 1.0];
@@ -1439,7 +2357,129 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     if out.directions.is_empty() {
         out.directions = vec![head_direction(s, occ)];
     }
+    out.warnings.extend(soft_washer_warnings(s, comp));
     reply(cmd, out)
+}
+
+/// `hardness_class` as a call gives it, as the class's own spelling (`300HV` and `300 hv` read as
+/// `300 HV`); only the ISO plain washers have one.
+fn hardness_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static str>> {
+    let given = match p.get("hardness_class") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) => v,
+        Some(_) => return Err(bad(cmd, format!("`hardness_class` must be one of {}", HARDNESS_CLASSES.join(", ")))),
+    };
+    let key = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let class = HARDNESS_CLASSES.iter().copied().find(|c| key(c) == key(given)).ok_or_else(|| {
+        bad(cmd, format!("`hardness_class` must be one of {}, not `{}`", HARDNESS_CLASSES.join(", "), super::features::brief(given)))
+    })?;
+    if !has_hardness(family) {
+        return Err(bad(cmd, "`hardness_class` is for the ISO plain washers (washer, washer_narrow)"));
+    }
+    Ok(Some(class))
+}
+
+/// `property_class` as a call gives it: a class of ISO 898-1, for a screw or a bolt.
+fn property_class_param(p: &Value, cmd: &str, family: &str, sh: &Shape) -> Result<Option<&'static str>> {
+    let given = match p.get("property_class") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) => v.trim(),
+        Some(_) => return Err(bad(cmd, format!("`property_class` must be one of {}", PROPERTY_CLASSES.join(", ")))),
+    };
+    let class = PROPERTY_CLASSES.iter().copied().find(|c| *c == given).ok_or_else(|| {
+        bad(cmd, format!("`property_class` must be one of {}, not `{}`", PROPERTY_CLASSES.join(", "), super::features::brief(given)))
+    })?;
+    if is_inch(family) {
+        return Err(bad(
+            cmd,
+            "`property_class` is an ISO 898-1 class, for a metric screw or bolt: inch parts have none here (SAE and ASTM grades are not supported)",
+        ));
+    }
+    if !matches!(sh, Shape::Screw { .. }) {
+        return Err(bad(cmd, "`property_class` is for a screw or a bolt"));
+    }
+    Ok(Some(class))
+}
+
+/// Save a standard part's hardness class and property class as its part properties: an object
+/// under [`PART_PROPERTIES`] in its component's metadata. Nothing is saved when neither is given.
+fn set_part_properties(s: &mut Session, comp: u64, hardness: Option<&str>, property_class: Option<&str>) {
+    use solidcraft_doc::metadata::Owner;
+    let mut props = serde_json::Map::new();
+    for (key, value) in [("hardness_class", hardness), ("property_class", property_class)] {
+        if let Some(v) = value {
+            props.insert(key.to_string(), Value::String(v.to_string()));
+        }
+    }
+    if props.is_empty() {
+        return;
+    }
+    let Some(c) = s.doc.components.iter().find(|c| c.id == comp) else { return };
+    let mut m = c.metadata.clone();
+    if m.set(Owner::Component, PART_PROPERTIES, Value::Object(props)).is_ok()
+        && m != c.metadata
+        && let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp)
+    {
+        c.metadata = m;
+    }
+}
+
+/// One of a standard part's saved part properties (`hardness_class`, `property_class`).
+fn part_property(s: &Session, comp: u64, key: &str) -> Option<String> {
+    let c = s.doc.components.iter().find(|c| c.id == comp)?;
+    c.metadata.get(PART_PROPERTIES)?.get(key)?.as_str().map(str::to_string)
+}
+
+/// Warnings for a washer of 200 HV, the softest class, under a screw of property class 10.9 or
+/// 12.9: the clamp load of such a screw can embed it. A washer and a screw are one when the
+/// screw's axis passes through the washer's bore and the washer lies on its shank, under the
+/// head. Only pairs with `comp`, the part just inserted (a washer or a screw), are reported, so
+/// each call warns of what it has made.
+fn soft_washer_warnings(s: &Session, comp: u64) -> Vec<String> {
+    let soft = HARDNESS_CLASSES.first().copied().unwrap_or("");
+    let name = |c: u64| s.doc.components.iter().find(|x| x.id == c).map_or_else(String::new, |x| x.name.clone());
+    let washer = |c: u64| -> Option<f64> {
+        let part = s.doc.parts.get(&c)?;
+        if !has_hardness(&part.family) || part_property(s, c, "hardness_class").as_deref() != Some(soft) {
+            return None;
+        }
+        match shape(&part.family, &part.size, None) {
+            Ok(Shape::Ring { d_in, .. }) => Some(d_in),
+            _ => None,
+        }
+    };
+    let screw = |c: u64| -> Option<(String, f64)> {
+        let part = s.doc.parts.get(&c)?;
+        let class = part_property(s, c, "property_class").filter(|k| HIGH_PROPERTY_CLASSES.contains(&k.as_str()))?;
+        match shape(&part.family, &part.size, part.length) {
+            Ok(Shape::Screw { len, .. }) => Some((class, len)),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for w in &s.doc.occurrences {
+        let Some(d_in) = washer(w.component) else { continue };
+        let at = solidcraft_doc::apply_point(&world_of(s, w.id), Vec3::ZERO);
+        for sc in s.doc.occurrences.iter().filter(|o| w.component == comp || o.component == comp) {
+            let Some((class, len)) = screw(sc.component) else { continue };
+            // The washer's point in the screw's own frame (a rigid placement): z along its axis.
+            let Some(inv) = solidcraft_doc::mat_inverse(&world_of(s, sc.id)) else { continue };
+            let local = solidcraft_doc::apply_point(&inv, at);
+            let (along, off_axis) = (local.z, (local.x * local.x + local.y * local.y).sqrt());
+            // On the shank: from its tip to the underside of the head, a little past it.
+            if off_axis <= d_in / 2.0 && along <= 1e-6 && along >= -len - 1e-6 {
+                let message = format!(
+                    "{} is {soft}, softer than 300 HV, under a property class {class} screw ({}): it can embed under the clamp load; use 300 HV or harder",
+                    name(w.component),
+                    name(sc.component)
+                );
+                if !out.contains(&message) {
+                    out.push(message);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The way a placed part's head points in the world: its +z.
@@ -1456,16 +2496,17 @@ fn world_of(s: &Session, occ: u64) -> solidcraft_doc::Mat {
     if occ == 0 { solidcraft_doc::IDENTITY } else { solidcraft_doc::joints::occurrence_world(&s.doc, occ) }
 }
 
-/// The outward normal (world) of the flat face at `a`, on the body the pick is on.
-fn outward_normal(s: &Session, a: Vec3) -> Option<Vec3> {
+/// The outward normal (world) of the flat face at `a`, on the placement `path` the pick is on.
+fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
     use solidcraft_doc::joints::{JointOrigin, Snap};
-    let occurrence = super::joints::occurrence_at(s, a)?;
-    let t = world_of(s, occurrence);
+    let placed = s.placed_document();
+    let t = if path.is_empty() { solidcraft_doc::IDENTITY } else { placed.path_placement(path)?.1 };
     let inv = solidcraft_doc::mat_inverse(&t)?;
     let pick = solidcraft_doc::apply_point(&inv, a);
+    let occurrence = path.last().copied().unwrap_or(0);
     let st = s.model.state();
     let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None });
-    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &o).ok()?;
+    let m = solidcraft_doc::joints::resolve_origin(&placed, &st, &o).ok()?;
     let (c, n) = (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
     // The nearest plane must be the one picked: the point lies on it.
     if (pick - c).dot(n).abs() > 1e-6 {
@@ -1511,11 +2552,18 @@ struct HoleWall {
 }
 
 impl HoleWall {
-    fn origin(&self, occurrence: u64, flat: Option<Vec3>) -> Value {
-        match flat {
+    fn origin(&self, path: &[u64], flat: Option<Vec3>) -> Value {
+        let occurrence = path.last().copied().unwrap_or(0);
+        let mut o = match flat {
             Some(n) => json!({"occurrence": occurrence, "point": self.at, "z": n}),
             None => json!({"occurrence": occurrence, "circle": self.at}),
+        };
+        if !path.is_empty()
+            && let Some(m) = o.as_object_mut()
+        {
+            m.insert("path".into(), json!(path));
         }
+        o
     }
 
     fn shank_offset(&self, diameter: Option<f64>) -> f64 {
@@ -1540,28 +2588,230 @@ impl HoleWall {
     }
 }
 
+/// Structured face or edge picks in `picks`.
+fn structured_picks(p: &Value, cmd: &str) -> Result<Vec<BorePick>> {
+    let Some(val) = p.get("picks").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let picks: Vec<BorePick> = serde_json::from_value(val.clone()).map_err(|e| bad(cmd, format!("`picks`: {e}")))?;
+    if picks.is_empty() || picks.len() > MAX_HOLES {
+        return Err(bad(cmd, format!("`picks` takes 1 to {MAX_HOLES} face or edge picks")));
+    }
+    Ok(picks)
+}
+
+/// How a resolved seat passes its host origin to `joint.create`.
+enum SeatOrigin {
+    /// Named persistent bore origin from a structured pick.
+    Named(Value),
+    /// World point on a cylinder wall (`None`) or flat face with outward normal (`Some`).
+    At(Option<Vec3>),
+}
+
+/// Resolve a structured face or edge pick to a bore seat (binding directly to its named face when
+/// available) or a flat-face seat.
+#[allow(clippy::too_many_arguments)]
+fn resolve_insert_pick(
+    s: &Session,
+    world: &solidcraft_doc::ModelState,
+    st: &solidcraft_doc::ModelState,
+    placed: &solidcraft_doc::Document,
+    placements: &[(String, String, u64, Vec<u64>, solidcraft_doc::Mat)],
+    pick: &BorePick,
+    index: usize,
+    cmd: &str,
+) -> Result<(HoleWall, Vec<u64>, SeatOrigin)> {
+    let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
+    let (_, source, component, path, _) =
+        placements.iter().find(|(name, ..)| name == &pick.body).ok_or_else(|| bad(cmd, "the picked placement is missing"))?;
+    if let Some((wall, face)) = picked_wall(body, pick, false) {
+        let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
+        return Ok((wall, path.clone(), origin));
+    }
+    let planar_faces: Vec<usize> = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => {
+            let mut faces: Vec<usize> =
+                body.body.record().edges.get(pick.index).map(|e| e.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        }
+    };
+    let tol = body.display_tol().max(1e-6);
+    for face in planar_faces {
+        if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face)
+            && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
+        {
+            let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
+            return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
+        }
+    }
+    Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn named_bore_origin(
+    s: &Session,
+    placed: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    source: &str,
+    component: u64,
+    path: &[u64],
+    wall: &HoleWall,
+    face: usize,
+    cmd: &str,
+) -> Option<Value> {
+    let source_body = st.body(source)?;
+    let circle = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
+    let inv = placed.path_transform(component, path).and_then(|m| solidcraft_doc::mat_inverse(&m))?;
+    let mut snap =
+        solidcraft_doc::joints::Snap::CircleCenter { pick: solidcraft_doc::apply_point(&inv, wall.at), face: Some(circle), end: None, x: None };
+    solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
+    let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
+        return None;
+    };
+    let origin = BoreOrigin { body: source.to_string(), occurrence: path.last().copied().unwrap_or(0), path: path.to_vec(), circle, end };
+    let value = reply(cmd, &origin).ok()?;
+    super::joints::origin_param(s, Some(&value), cmd).ok()?;
+    Some(value)
+}
+
+/// [`hole_wall_in`] for a single pick, reading the scene itself.
+#[cfg(test)]
+fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    hole_wall_in(hole_scene(s).as_ref(), a)
+}
+
+/// The world and each placed body's occurrence path, which picks in world coordinates (including
+/// rims on already placed standard parts) look at: computed once for all the picks of a call.
+type HoleScene = (std::sync::Arc<solidcraft_doc::ModelState>, std::collections::HashMap<String, Vec<u64>>);
+
+fn hole_scene(s: &Session) -> Option<HoleScene> {
+    #[cfg(test)]
+    HOLE_SCENES.with(|n| n.set(n.get() + 1));
+    let world = s.world_state().ok()?;
+    let st = s.model.state();
+    let placed = s.placed_document();
+    let paths = placed.body_frames_with_source(&st).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
+    Some((world, paths))
+}
+
+#[cfg(test)]
+thread_local!(static HOLE_SCENES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// The wall of the hole at `a`, a little in from the picked rim, and whether that rim is an open
-/// end of the hole: the centre of its rim lies in free space.
-fn hole_wall(s: &Session, a: Vec3) -> Option<HoleWall> {
-    // Picks are in world coordinates, including rims on already placed standard parts.
-    let st = s.world_state().ok()?;
+/// end of the hole: the centre of its rim lies in free space. Also returns the exact occurrence
+/// path of the placed body whose cylindrical face was hit. Refuses a coordinate pick that is
+/// equidistant from multiple distinct holes. Without a scene (the world could not be read), no
+/// hole is found.
+fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
+    // `joint.create` binds to the cylinder cleanly.
+    let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
+        cad_geom::cylinder::wall_point(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, c.start, c.end).map(Vec3::from)
+    };
+    let Some((world, body_paths)) = scene else {
+        return Ok(None);
+    };
     let dirs = [Vec3::Z * -1.0, Vec3::Z, Vec3::X, Vec3::X * -1.0, Vec3::Y, Vec3::Y * -1.0];
-    for step in [0.2, 0.5, 1.0, 2.0] {
-        for b in &st.bodies {
+    let steps = [0.2, 0.5, 1.0, 2.0];
+    // Only B-rep bodies a probe can reach are inspected, each through a copy that keeps its mesh
+    // if a fallback needs one, leaving mesh bodies and distant bodies untouched (#6552, #27268).
+    let reach = steps.iter().copied().fold(0.0, f64::max);
+    let bodies: Vec<_> = world
+        .bodies
+        .iter()
+        .filter(|b| {
+            if b.body.is_mesh() {
+                return false;
+            }
+            let tol = b.display_tol().max(1e-3);
+            b.body.exact_bounds().map_or(true, |bb| bb.inflated(reach + tol + 2.0 * b.body.tolerance()).contains(a))
+        })
+        .map(|b| (b.body.keeping_meshes(), b.display_tol().max(1e-3), body_paths.get(&b.name).cloned().unwrap_or_default()))
+        .collect();
+    // Check exact trimmed cylindrical faces within display tolerance at `a` first so picks on a
+    // tessellated display mesh (slightly off the mathematical cylinder), tilted walls, thin
+    // walls, and rims resolve cleanly, and genuinely equidistant distinct bores are refused.
+    let mut direct_hits: Vec<(f64, HoleWall, Vec<u64>)> = Vec::new();
+    for (b, tol, path) in &bodies {
+        let mut found_on_body = false;
+        let mut needs_mesh_fallback = false;
+        match b.faces_within(a, *tol) {
+            Ok(near_faces) => {
+                for (face, dist) in near_faces {
+                    if let Some(c) = solidcraft_kernel::cylinder_between_rims(b, face) {
+                        let v = a - c.axis_point;
+                        let along = v.dot(c.axis);
+                        let radial_err = ((v - c.axis * along).len() - c.radius).abs();
+                        if radial_err <= *tol
+                            && along >= c.start - *tol
+                            && along <= c.end + *tol
+                            && let Some(q) = project(c)
+                        {
+                            direct_hits.push((dist, wall_from_cylinder(b, c, q), path.clone()));
+                            found_on_body = true;
+                        }
+                    } else if matches!(solidcraft_kernel::face_surface(b, face), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })) {
+                        needs_mesh_fallback = true;
+                    }
+                }
+            }
+            Err(_) => needs_mesh_fallback = true,
+        }
+        if !found_on_body
+            && needs_mesh_fallback
+            && let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, a)
+        {
+            let v = a - c.axis_point;
+            let along = v.dot(c.axis);
+            let radial_err = ((v - c.axis * along).len() - c.radius).abs();
+            if radial_err <= *tol
+                && along >= c.start - *tol
+                && along <= c.end + *tol
+                && let Some(q) = project(c)
+            {
+                direct_hits.push((c.off(a), wall_from_cylinder(b, c, q), path.clone()));
+            }
+        }
+    }
+    if !direct_hits.is_empty() {
+        let min_dist = direct_hits.iter().map(|(d, _, _)| *d).fold(f64::INFINITY, f64::min);
+        let tie_tol = 1e-6;
+        let mut tied: Vec<(HoleWall, Vec<u64>)> = Vec::new();
+        for (dist, wall, path) in direct_hits {
+            if dist <= min_dist + tie_tol {
+                if let Some((prior, _)) = tied.iter_mut().find(|(w, _)| w.same_hole(&wall)) {
+                    if !prior.open && wall.open {
+                        *prior = wall;
+                    }
+                } else {
+                    tied.push((wall, path));
+                }
+            }
+        }
+        if tied.len() > 1 {
+            return Err(bad("parts.insert (Insert Fastener)", "ambiguous `at` pick: equidistant from multiple holes (select the hole face or edge)"));
+        }
+        return Ok(tied.into_iter().next());
+    }
+    for step in steps {
+        for (b, _, path) in &bodies {
             for d in dirs {
                 let q = a + d * step;
-                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(&b.body, q) {
+                if let Some(c) = solidcraft_doc::kernel::cylinder_face_at(b, q) {
                     let v = q - c.axis_point;
                     let along = v.dot(c.axis);
                     let on_wall = ((v - c.axis * along).len() - c.radius).abs() < 1e-3 && along > c.start && along < c.end;
                     if on_wall {
-                        return Some(wall_from_cylinder(&b.body, c, q));
+                        return Ok(Some((wall_from_cylinder(b, c, q), path.clone())));
                     }
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Keep the first pick's position in the batch. Prefer an open end over a blind floor.
@@ -1592,8 +2842,34 @@ fn wall_from_cylinder(body: &solidcraft_kernel::Body, c: solidcraft_kernel::Cyli
     }
 }
 
+/// Follow the narrow rim of an internal cone to the bore that shares it.
+/// A blind drill tip meets the bore only at its wide rim.
+fn countersink_bore(body: &solidcraft_kernel::Body, face: usize) -> Option<(usize, solidcraft_kernel::CylinderFace, Vec3)> {
+    let (cone, _) = solidcraft_kernel::cone_face(body, face).filter(|(cone, _)| cone.internal)?;
+    let record = body.record();
+    for index in solidcraft_kernel::face_edge_indices(body, face) {
+        let edge = record.edges.get(index)?;
+        let Some(rim) = solidcraft_kernel::edge_circle(body, index) else { continue };
+        let tolerance = edge.tolerance.max(record.tolerance);
+        if rim.radius + tolerance >= cone.radius {
+            continue;
+        }
+        for u in &edge.uses {
+            let neighbour = u.face as usize;
+            if neighbour != face
+                && let Some(bore) = solidcraft_kernel::cylinder_between_rims(body, neighbour)
+                && bore.internal
+                && (bore.radius - rim.radius).abs() <= tolerance
+            {
+                return Some((neighbour, bore, rim.start));
+            }
+        }
+    }
+    None
+}
+
 /// A structured pick identifies the surface and placement, including coincident copies.
-fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(HoleWall, usize)> {
+fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_internal: bool) -> Option<(HoleWall, usize)> {
     let tol = body.display_tol().max(1e-6);
     let faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
@@ -1606,16 +2882,25 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Hol
             body.body.record().edges.get(pick.index)?.uses.iter().map(|u| u.face as usize).collect()
         }
     };
-    for face in faces {
-        let Some(c) = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| c.internal) else { continue };
-        let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten() else { continue };
-        let along = (on - c.axis_point).dot(c.axis);
-        // A point just inside the wall makes a rim pick unambiguous for the circle joint.
-        let inset = (c.end - c.start).min(1.0) * 0.1;
-        let q = on + c.axis * (along.clamp(c.start + inset, c.end - inset) - along);
-        return Some((wall_from_cylinder(&body.body, c, q), face));
-    }
-    None
+    let on_face = |face| body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten();
+    // A recessed countersink shares its outer rim with the wider cylinder above it.
+    // Either pick on the countersink refers to the narrower bore below.
+    let countersink = faces.iter().find_map(|&face| {
+        let seat = countersink_bore(&body.body, face)?;
+        on_face(face)?;
+        Some(seat)
+    });
+    let (face, c, on) = countersink.or_else(|| {
+        faces.into_iter().find_map(|face| {
+            let c = solidcraft_kernel::cylinder_between_rims(&body.body, face).filter(|c| !require_internal || c.internal)?;
+            Some((face, c, on_face(face)?))
+        })
+    })?;
+    let along = (on - c.axis_point).dot(c.axis);
+    // A point just inside the wall makes a rim pick unambiguous for the circle joint.
+    let inset = (c.end - c.start).min(1.0) * 0.1;
+    let q = on + c.axis * (along.clamp(c.start + inset, c.end - inset) - along);
+    Some((wall_from_cylinder(&body.body, c, q), face))
 }
 
 fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1634,7 +2919,7 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
     let mut distinct = Vec::new();
     for (i, pick) in args.picks.iter().enumerate() {
         let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
-        let (wall, face) = picked_wall(body, pick).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
+        let (wall, face) = picked_wall(body, pick, true).ok_or_else(|| bad(cmd, format!("pick {} must be on a bore wall or its rim", i + 1)))?;
         add_seat(&mut distinct, i, &pick.body, wall, face);
     }
     let mut seats = Vec::new();
@@ -1674,7 +2959,7 @@ fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn shape_len(sh: &Shape) -> Option<f64> {
     match sh {
-        Shape::Screw { len, .. } | Shape::Rod { len, .. } => Some(*len),
+        Shape::Screw { len, .. } | Shape::Rod { len, .. } | Shape::Shoulder { len, .. } => Some(*len),
         _ => None,
     }
 }
@@ -1693,6 +2978,29 @@ fn resize_atomic(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// A placement renamed to `{name}:{k}` that meets another component's placement of that name takes the
+/// first free number, as `add_occurrence` does (a name lookup takes the first match).
+fn free_placement_names(d: &mut solidcraft_doc::Document, comp: u64, name: &str) {
+    let mut taken: std::collections::HashSet<String> = d.occurrences.iter().filter(|o| o.component != comp).map(|o| o.name.clone()).collect();
+    for i in 0..d.occurrences.len() {
+        if d.occurrences[i].component != comp {
+            continue;
+        }
+        let Some(k) = d.occurrences[i].name.strip_prefix(name).and_then(|r| r.strip_prefix(':')).map(str::to_string) else { continue };
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut candidate = d.occurrences[i].name.clone();
+        let mut n = 0u64;
+        while taken.contains(&candidate) {
+            n += 1;
+            candidate = format!("{name}:{n}");
+        }
+        taken.insert(candidate.clone());
+        d.occurrences[i].name = candidate;
+    }
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -1708,8 +3016,20 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    // A feature already failing is not the resize's to answer for (#28328).
+    let failing: std::collections::HashSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
     // Later features can use the body by name. Build its replacement at the original slot
     // and give the new producer that name before evaluating the rest of the timeline.
+    // The component's name before the resize: it follows the size only while it is still the library default (#24143).
+    let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
+    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| part_name(&part.family, &part.size, &old));
+    let follows = old_name.is_some() && old_name == old_default;
+    // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
+    let before = follows.then(|| {
+        let st = s.model.state();
+        let placed = s.doc.body_frames_with_source(&st);
+        (st, placed)
+    });
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
@@ -1736,18 +3056,29 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let name = part_name(&part.family, &size, &sh);
+    let default_name = part_name(&part.family, &size, &sh);
     let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
     set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
-    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
-        c.name = name.clone();
+    let mut name = old_name.clone().unwrap_or_else(|| default_name.clone());
+    if let (true, Some(old)) = (follows, old_name.as_deref()) {
+        name = default_name.clone();
+        let d = s.doc_mut();
+        if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
+            c.name = name.clone();
+        }
+        super::component::rename_placements(d, comp, old, &name);
+        free_placement_names(d, comp, &name);
+        // Sketch links and combine tools naming a renamed placement follow it, before anything is rebuilt.
+        if let Some((st, placed)) = &before {
+            super::sketch_project::follow_placed_renames(d, st, placed, None);
+        }
     }
     run(s, "component.activate", json!({"component": active}))?;
     s.refresh();
-    if let Some(e) = s.model.results.iter().find_map(|r| r.error.clone()) {
+    if let Some(e) = s.model.results.iter().filter(|r| !failing.contains(&r.id)).find_map(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
     let thread = threaded(&part.family).then(|| mode.id().to_string());
@@ -1756,12 +3087,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 
     use crate::Session;
     use crate::params::vec3;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
@@ -1770,7 +3102,7 @@ mod tests {
         }
     }
 
-    fn bbox(s: &Session, prefix: &str) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+    fn bbox(s: &Session, prefix: &str) -> (cad_values::Vec3, cad_values::Vec3) {
         let st = s.world_state().unwrap();
         let comp = s.doc.components.iter().find(|c| c.name.starts_with(prefix)).map(|c| c.id).unwrap_or(0);
         let b = st
@@ -1812,6 +3144,35 @@ mod tests {
         let frame = s.doc.origin_world(&st, &origin).unwrap();
         assert_eq!(seat["point"], json!(&frame[3][..3]));
         assert_eq!(seat["x_dir"], json!(&frame[0][..3]));
+    }
+
+    #[test]
+    fn countersink_face_and_outer_rim_resolve_the_same_seat_as_the_bore() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40, "width":30, "height":20, "body_name":"Block"}));
+        run(&mut s, "solid.hole", json!({"position":[20,15,20], "clearance":"M6", "head":"ISO 10642", "depth":12, "tip_angle":90}));
+        let faces = run(&mut s, "model.faces", json!({"body":"Block"}));
+        let edges = run(&mut s, "model.edges", json!({"body":"Block"}));
+        let face_pick = |name: &str, point: [f64; 3]| {
+            let face = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+            json!({"body":"Block", "type":"face", "index":face["index"], "point":point})
+        };
+        let rim = edges["edges"].as_array().unwrap().iter().find(|e| e["name"] == "F1:+z|F2:csink:side:0").unwrap();
+        let rim = json!({"body":"Block", "type":"edge", "index":rim["index"], "point":rim["mid"]});
+        // The 90-degree cone runs from radius 3.3 at z=16.08 to radius 7.22 at z=20.
+        let bore = face_pick("F2:bore:side:1", [23.3, 15., 14.]);
+        let cone = face_pick("F2:csink:side:0", [25.3, 15., 18.08]);
+        let mut seats = |picks: Value| run(&mut s, "parts.seats", json!({"picks":picks, "countersunk_shank_diameter":6.0}));
+        let expected = seats(json!([bore]));
+        let seat = &expected["seats"][0];
+        assert!(vec3(&seat["point"]).unwrap().dist(Vec3::new(20., 15., 16.08)) < 1e-6);
+        assert!((seat["shank_offset"].as_f64().unwrap() + 0.3).abs() < 1e-6);
+        assert_eq!(seats(json!([cone])), expected);
+        assert_eq!(seats(json!([rim])), expected);
+        assert_eq!(seats(json!([rim, cone, bore])), expected);
+        // The blind drill tip also meets the bore, but it narrows away from it.
+        let tip = face_pick("F2:bore:side:2", [22.3, 15., 7.]);
+        assert!(s.execute("parts.seats", &json!({"picks":[tip]})).is_err());
     }
 
     #[test]
@@ -1892,7 +3253,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M8"}));
         let (lo, hi) = bbox(&n, "Hex Nut M8");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
+        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
         // A 608 bearing: 8 x 22 x 7.
         let mut b = Session::default();
         run(&mut b, "parts.insert", json!({"family": "bearing", "size": "608"}));
@@ -1934,7 +3295,7 @@ mod tests {
     #[test]
     fn inch_parts_follow_the_asme_and_ansi_tables() {
         const IN: f64 = 25.4;
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, out: &Value| {
             let comp = out["component"].as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -2003,6 +3364,64 @@ mod tests {
         }
     }
 
+    /// Every part's thread is the document crate's thread model, the thread service's: the d and
+    /// pitch `parts.library` lists for a metric size are the ISO metric coarse size of that name
+    /// (ISO 261 and ISO 262: M3.5 is 3.5 x 0.6, M12 12 x 1.75, M33 33 x 3.5, the GOST tables' coarse
+    /// pitches too), and an inch size's are its UNC or UNF thread's (1/2-13 UNC: 12.7 mm, 25.4/13
+    /// mm). A part's cosmetic thread is that size.
+    #[test]
+    fn parts_read_their_threads_from_the_thread_service() {
+        use solidcraft_doc::thread_forms::ThreadItem;
+        let coarse = solidcraft_doc::series_sizes(ThreadItem::IsoMetricCoarse);
+        let all = run(&mut Session::default(), "parts.library", json!({}));
+        let mut checked = 0;
+        for family in all["families"].as_array().unwrap() {
+            let id = family["family"].as_str().unwrap();
+            for row in family["sizes"].as_array().into_iter().flatten().filter(|r| r.get("pitch").is_some()) {
+                let size = row["size"].as_str().unwrap();
+                let thread = solidcraft_doc::read_thread(size).unwrap();
+                assert_eq!((row["d"].as_f64(), row["pitch"].as_f64()), (Some(thread.major_diameter), Some(thread.pitch)), "{id} {size}");
+                if family["system"] == "metric" {
+                    assert!(coarse.iter().any(|c| c == size), "{id} {size} is an ISO metric coarse size");
+                } else {
+                    assert!(matches!(thread.series, ThreadItem::Unc | ThreadItem::Unf), "{id} {size}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked} sizes");
+        for (family, size, d, pitch) in [
+            ("hex_bolt_gost", "M12", 12.0, 1.75),
+            ("hex_nut_thin_gost", "M3.5", 3.5, 0.6),
+            ("socket_head_cap_screw_gost", "M33", 33.0, 3.5),
+            ("hex_cap_screw_inch", "1/2-13 UNC", 12.7, 25.4 / 13.0),
+        ] {
+            let listed = run(&mut Session::default(), "parts.library", json!({"family": family}));
+            let row = listed["sizes"].as_array().and_then(|a| a.iter().find(|x| x["size"] == size)).cloned().unwrap();
+            let (got_d, got_pitch) = (row["d"].as_f64().unwrap(), row["pitch"].as_f64().unwrap());
+            assert!((got_d - d).abs() < 1e-9 && (got_pitch - pitch).abs() < 1e-12, "{family} {size}: {row}");
+        }
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "hex_nut_thin_gost", "size": "M3.5"}));
+        let threads = s.model.state().threads.clone();
+        let m3_5 =
+            |t: &solidcraft_doc::ThreadInfo| t.designation == "M3.5" && (t.pitch - 0.6).abs() < 1e-12 && t.series == ThreadItem::IsoMetricCoarse;
+        assert!(threads.iter().any(m3_5), "{threads:?}");
+    }
+
+    /// The thread catalogue lists more unified sizes than the tables have rows for (9/16, 1 1/8 and
+    /// up, #5, and the UNEF, UN and UNS series): the inch screws and nuts keep their nine sizes.
+    #[test]
+    fn inch_parts_keep_their_nine_sizes_beside_the_thread_catalogue() {
+        for family in ["hex_cap_screw_inch", "hex_nut_inch"] {
+            let listed = run(&mut Session::default(), "parts.library", json!({"family": family}));
+            assert_eq!(listed["sizes"].as_array().map(Vec::len), Some(18), "{family}");
+            for size in ["9/16-18 UNF", "1 1/8-7 UNC", "#5-40 UNC", "1/4-32 UNEF"] {
+                assert!(Session::default().execute("parts.insert", &json!({"family": family, "size": size})).is_err(), "{family} {size}");
+            }
+        }
+    }
+
     /// The GOST families are metric families of their own: hex bolts (GOST 7798-70), socket head cap
     /// screws (GOST 11738-84), set screws (GOST 11074-93), hex nuts (GOST 5915-70), thin hex nuts
     /// (GOST 5916-70), plain and large washers (GOST 11371-78, GOST 6958-78) and parallel pins
@@ -2010,7 +3429,7 @@ mod tests {
     /// than the ISO tables here and differ from them at some sizes.
     #[test]
     fn gost_parts_follow_the_gost_tables() {
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, component: &Value| {
             let comp = component.as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -2213,7 +3632,7 @@ mod tests {
         // leaves a ring of material around the socket's corners at r = 2.31.
         let st = s.world_state().unwrap();
         let widest = |above: f64| {
-            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max)
+            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.det_hypot(p.y)).fold(0.0, f64::max)
         };
         assert!((5.2..5.26).contains(&widest(-0.1)), "the rim: {}", widest(-0.1));
         assert!((5.2..5.26).contains(&widest(0.3)), "the flank: {}", widest(0.3));
@@ -2274,7 +3693,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &solidcore_record::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.det_hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -2347,7 +3766,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M24"}));
         let (lo, hi) = bbox(&n, "Hex Nut M24");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
+        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
         // An M30 washer: Ø56 x 4.
         let mut w = Session::default();
         run(&mut w, "parts.insert", json!({"family": "washer", "size": "M30"}));
@@ -2433,8 +3852,8 @@ mod tests {
         assert_eq!(Some(joint.a.occurrence), washer["occurrence"].as_u64());
         // The seating face is X = 41.6: the 20 mm shank runs along -X and the 8 mm head along +X.
         let (lo, hi) = bbox(&s, "SHCS M8x20");
-        assert!(lo.dist(solidcore_record::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
-        assert!(hi.dist(solidcore_record::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+        assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
+        assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
@@ -2519,6 +3938,133 @@ mod tests {
 
     fn volume(s: &mut Session) -> f64 {
         run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    }
+
+    /// A hex nut's faces are chamfered 12 % of their width across flats, 20 degrees down to the wall,
+    /// and a bearing is the standard's envelope: both expected volumes are worked out from the
+    /// standard's dimensions, not from this code.
+    #[test]
+    fn a_nut_has_chamfered_faces_and_a_bearing_its_envelope() {
+        for (size, expected) in [("M6", 297.4140), ("M8", 640.4850), ("M20", 8215.6432)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": size}));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "hex nut {size}: {got} against {expected}");
+        }
+
+        // The spring washer builds at its standard sizes. Its volume follows the drawing's major
+        // dimensions; how much of its turn the ends leave open is a construction choice.
+        {
+            let (family, size, low, high) = ("spring_washer", "M6", 60.0, 200.0);
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": family, "size": size}));
+            let got = volume(&mut s);
+            assert!(got > low && got < high, "{family} {size}: {got}");
+        }
+
+        // A shoulder screw, ISO 7379, at the two lengths the template was measured at.
+        for (len, expected) in [(16.0, 959.266), (20.0, 1072.363)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "shoulder_screw", "size": "6", "length": len}));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "shoulder screw 6x{len}: {got} against {expected}");
+        }
+
+        // 608: 8 bore, 22 outside, 7 wide, a 0.3 chamfer on each face, a 1.4 land, a 0.2 recess.
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "bearing", "size": "608"}));
+        let got = volume(&mut s);
+        assert!((got - 2221.420).abs() < 1e-2, "bearing 608: {got} against 2221.420");
+        // The envelope the standard tables, unchanged by the chamfers.
+        let (lo, hi) = bbox(&s, "Bearing");
+        assert!((hi.x - 11.0).abs() < 1e-6 && (lo.z).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// The chamfers the standards draw: where a screw's thread dies out at the tip (0.6134 of the
+    /// pitch), the round on a socket head cap screw's top edge (a tenth of d), and the cone and dog
+    /// points of ISO 4027 and ISO 4028. The volumes are those of the library's templates for the
+    /// same rows, measured independently of this code.
+    #[test]
+    fn a_screws_tip_and_head_carry_the_standards_chamfers() {
+        for (family, size, len, expected) in [
+            ("socket_head_cap_screw", "M6", 30.0, 1248.8857),
+            ("button_head_cap_screw", "M6", 30.0, 1026.5437),
+            ("countersunk_socket_screw", "M6", 30.0, 998.8090),
+            ("hex_bolt", "M6", 30.0, 1191.3709),
+            ("set_screw", "M6", 30.0, 826.1030),
+            ("set_screw_cone", "M6", 30.0, 793.5876),
+            ("set_screw_dog", "M6", 30.0, 795.8620),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "{family}: {got} against {expected}");
+        }
+    }
+
+    /// A dowel pin's ends are rounded: ISO 8734's `max_round_length` (0.27 for size 2) is how far the
+    /// rim of an end sits back from the tip, so an end is the piece of the sphere of radius
+    /// `(r² + crown²) / 2 crown` that touches the end plane on the axis. For Ø2 × 8 that takes
+    /// 0.413809 mm³ off each end of the 25.1327 mm³ cylinder: 24.3051, the volume the library's
+    /// `dowel_pin` template gives for the same row.
+    #[test]
+    fn a_dowel_pins_ends_are_rounded() {
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "dowel_pin", "size": "2", "length": 8}));
+        let (r, crown, len) = (1.0_f64, 0.27_f64, 8.0_f64);
+        let radius = (r * r + crown * crown) / (2.0 * crown);
+        let cap = 2.0 * std::f64::consts::PI * (radius * r * r / 2.0 - (radius.det_powi(3) - (radius - crown).det_powi(3)) / 3.0);
+        let cylinder = std::f64::consts::PI * r * r * len;
+        let got = volume(&mut s);
+        assert!((got - (cylinder - 2.0 * cap)).abs() < 1e-3, "{got} against {cylinder} less two caps of {cap}");
+        // Rounded ends stay inside the cylinder: the envelope is the size the standard tables.
+        let (lo, hi) = bbox(&s, "Dowel Pin 2x8");
+        assert!((lo.z + 8.0).abs() < 1e-6 && hi.z.abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!((hi.x - 1.0).abs() < 1e-6 && (lo.x + 1.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// A part starts on its seating plane, z = 0, and stays on its own side of it. The point
+    /// geometry, the rounded ends and the face chamfers are all cut to the part's length, so a
+    /// length too short for the standard's own would still build, only blunter.
+    #[test]
+    fn a_short_part_keeps_to_its_seating_plane() {
+        for (family, size, len) in [
+            ("set_screw", "M6", 0.5),
+            ("set_screw_cone", "M6", 1.0),
+            ("set_screw_dog", "M6", 2.0),
+            ("set_screw_dog", "M24", 3.0),
+            ("dowel_pin", "16", 3.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let name = s.doc.components.last().map(|c| c.name.clone()).unwrap_or_default();
+            let (lo, hi) = bbox(&s, &name);
+            assert!(hi.z <= 1e-6, "{family} {size} x {len} reaches above its seating plane: {hi:?}");
+            assert!(lo.z >= -len - 1e-6, "{family} {size} x {len} runs past its length: {lo:?} {hi:?}");
+            assert!(volume(&mut s).is_finite(), "{family} {size} x {len} does not measure");
+        }
+        // A spring washer stands on the plane and rises by its free height, not around it.
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "spring_washer", "size": "M6"}));
+        let (lo, hi) = bbox(&s, "Spring Washer");
+        assert!(lo.z.abs() < 1e-6 && (hi.z - 3.2).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// The families whose thread is their own take `thread: modeled` too, so the dialog offers it
+    /// and the turn limit applies. A shoulder screw records its thread on the tip, not the shoulder.
+    #[test]
+    fn the_new_families_take_a_modeled_thread() {
+        for (family, size, len) in [("set_screw_cone", "M6", 16), ("set_screw_dog", "M6", 16), ("shoulder_screw", "6", 20)] {
+            let mut plain = Session::default();
+            run(&mut plain, "parts.insert", json!({"family": family, "size": size, "length": len}));
+            let mut cut = Session::default();
+            run(&mut cut, "parts.insert", json!({"family": family, "size": size, "length": len, "thread": "modeled"}));
+            assert!(volume(&mut cut) < volume(&mut plain), "{family} takes no modeled thread");
+        }
+        // The cosmetic thread a shoulder screw is drawn with is recorded, as a screw's is.
+        let mut s = Session::default();
+        run(&mut s, "parts.insert", json!({"family": "shoulder_screw", "size": "6", "length": 20}));
+        assert_eq!(s.model.state().threads.len(), 1, "the shoulder screw records its thread");
     }
 
     /// `thread: modeled` cuts the thread into the shank instead of recording it: the screw loses
@@ -2682,6 +4228,27 @@ mod tests {
         assert_eq!((s.doc.components.len(), s.doc.occurrences.len()), (comps, occs));
     }
 
+    /// #6552: finding the hole under a pick looks only at the bodies the pick can reach. Each
+    /// probe meshed every body in the design, 24 probes per pick, so a fastener inserted beside
+    /// a large imported part spent seconds meshing it again and again. A pick away from every
+    /// body meshes none of them; a pick on a hole's rim still finds the hole.
+    #[test]
+    fn finding_a_hole_meshes_no_body_out_of_the_picks_reach() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 3.4}));
+        run(&mut s, "solid.box", json!({"corner": [500, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Far"}));
+        run(&mut s, "solid.hole", json!({"position": [520, 15, 10], "diameter": 3.4}));
+        let (wall, work) = solidcraft_kernel::profile::capture(|| super::hole_wall(&s, Vec3::new(250.0, 15.0, 5.0)).unwrap());
+        assert!(wall.is_none());
+        assert_eq!(work.tessellate_ms, 0.0, "a pick away from every body meshes none of them");
+        let (wall, path) = super::hole_wall(&s, Vec3::new(21.7, 15.0, 10.0)).unwrap().unwrap_or_else(|| panic!("the rim pick finds the hole"));
+        assert!(path.is_empty(), "{path:?}");
+        assert!((wall.radius - 1.7).abs() < 1e-3 && (wall.seat - Vec3::new(20.0, 15.0, wall.seat.z)).len() < 1e-3, "{wall:?}");
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "at": [21.7, 15, 10]}));
+        assert!(r["joint"].is_number(), "{r}");
+    }
+
     /// #12191: a hole picked at both ends (a blind hole's rim and its floor edge, a through
     /// hole's top and bottom rims) gets one fastener, head at the open end, not a second one
     /// turned over.
@@ -2806,8 +4373,8 @@ mod tests {
                     assert!(s.model.state().threads.iter().any(|t| t.designation == "M8" && (t.pitch - 1.25).abs() < 1e-9), "{family} {units}");
                 }
                 if family == "dowel_pin" {
-                    assert!(b.0.dist(solidcore_record::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
-                    assert!(b.1.dist(solidcore_record::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
+                    assert!(b.0.dist(cad_values::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
+                    assert!(b.1.dist(cad_values::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
                 }
                 bounds.push(b);
             }
@@ -2836,6 +4403,23 @@ mod tests {
         let measured = run(&mut s, "inspect.measure", json!({"bodies":["Body2"]}));
         let tip_z = measured["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
         assert!((tip_z + 25.0).abs() < 1e-6, "{measured}");
+    }
+
+    /// #28328: a sketch elsewhere that already fails does not refuse a screw's new size.
+    #[test]
+    fn a_feature_already_failing_does_not_refuse_a_resize() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [60, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "SketchA", "distance": 5, "name": "ExtrudeA"}));
+        run(&mut s, "timeline.reorder", json!({"feature": "ExtrudeA", "position": 0, "allow_errors": true}));
+        let part = run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20}));
+        let failed = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+        assert_eq!(failed(&s), ["ExtrudeA"]);
+        let resized = run(&mut s, "parts.resize", json!({"component":part["component"],"size":"M8","length":25}));
+        assert_eq!(resized["size"], "M8");
+        assert_eq!(failed(&s), ["ExtrudeA"]);
     }
 
     #[test]
@@ -2919,4 +4503,867 @@ mod tests {
         // Unknown material error
         assert!(s.execute("parts.insert", &json!({"family":"hex_nut","size":"M6","material":"Vibranium"})).is_err());
     }
+
+    /// #24109: the ISO 7092 (DIN 433) narrow washers, M1.6 to M36, under their id and aliases.
+    #[test]
+    fn iso_7092_narrow_washers_follow_the_standard_table() {
+        let l = run(&mut Session::default(), "parts.library", json!({"family": "washer_narrow"}));
+        assert_eq!((l["standard"].as_str(), l["system"].as_str()), (Some("ISO 7092 / DIN 433"), Some("metric")), "{l}");
+        let sizes: Vec<&str> = l["sizes"].as_array().unwrap().iter().filter_map(|x| x["size"].as_str()).collect();
+        assert_eq!((sizes.len(), sizes.first().copied(), sizes.last().copied()), (16, Some("M1.6"), Some("M36")), "{sizes:?}");
+        // (size, inner d1, outer d2, thickness h)
+        for (size, d1, d2, h) in
+            [("M6", 6.4, 11.0, 1.6), ("M8", 8.4, 15.0, 1.6), ("M12", 13.0, 20.0, 2.0), ("M1.6", 1.7, 3.5, 0.3), ("M36", 37.0, 60.0, 5.0)]
+        {
+            let row = l["sizes"].as_array().unwrap().iter().find(|r| r["size"] == size).cloned().unwrap();
+            assert_eq!((row["inner"].as_f64(), row["outer"].as_f64(), row["thickness"].as_f64()), (Some(d1), Some(d2), Some(h)), "{size}");
+            let mut s = Session::default();
+            let r = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": size}));
+            assert_eq!(r["name"], format!("Narrow Washer {size}"), "{r}");
+            let (lo, hi) = bbox(&s, &format!("Narrow Washer {size}"));
+            assert!((hi.x - lo.x - d2).abs() < 1e-6 && (hi.z - lo.z - h).abs() < 1e-6, "{size}: {lo:?} {hi:?}");
+        }
+        // Narrower than the ISO 7089 washer of the same size, which is unchanged.
+        let w = run(&mut Session::default(), "parts.library", json!({"family": "washer"}));
+        let m6 = w["sizes"].as_array().unwrap().iter().find(|r| r["size"] == "M6").cloned().unwrap();
+        assert_eq!((m6["inner"].as_f64(), m6["outer"].as_f64(), m6["thickness"].as_f64()), (Some(6.4), Some(12.0), Some(1.6)), "{m6}");
+        assert_eq!(w["standard"], "ISO 7089");
+        // The ids that mean the same family.
+        for alias in ["iso_7092", "din_433", "narrow_washer", "ISO_7092"] {
+            assert_eq!(run(&mut Session::default(), "parts.library", json!({"family": alias}))["family"], "washer_narrow", "{alias}");
+            let mut s = Session::default();
+            let r = run(&mut s, "parts.insert", json!({"family": alias, "size": "M8"}));
+            let comp = r["component"].as_u64().unwrap();
+            assert_eq!(s.doc.parts.get(&comp).map(|p| p.family.as_str()), Some("washer_narrow"), "{alias}");
+            let number = s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER));
+            assert_eq!(number, Some("ISO 7092 M8"), "{alias}");
+        }
+        let e = Session::default().execute("parts.insert", &json!({"family": "washer_narrow", "size": "M64"})).unwrap_err().to_string();
+        assert!(e.contains("ISO 7092"), "{e}");
+    }
+
+    /// A narrow washer seats on a hole's face as a plain one does, and resizes in place.
+    #[test]
+    fn a_narrow_washer_seats_on_a_hole_like_a_plain_one() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        let narrow = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": "M6", "at": [23.2, 15, 10]}));
+        assert_eq!(narrow["directions"], json!([[0.0, 0.0, 1.0]]), "{narrow}");
+        assert!(narrow["joint"].is_u64() && narrow["occurrences"].as_array().map(Vec::len) == Some(1), "{narrow}");
+        let (lo, hi) = bbox(&s, "Narrow Washer M6");
+        assert!((lo.z - 10.0).abs() < 1e-6 && (hi.z - 11.6).abs() < 1e-6 && (hi.x - lo.x - 11.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((hi.x + lo.x) / 2.0 - 20.0).abs() < 1e-6 && ((hi.y + lo.y) / 2.0 - 15.0).abs() < 1e-6, "on the hole's axis: {lo:?} {hi:?}");
+        let r = run(&mut s, "parts.resize", json!({"component": narrow["component"], "size": "M8"}));
+        assert_eq!(r["name"], "Narrow Washer M8", "{r}");
+        let (lo, hi) = bbox(&s, "Narrow Washer M8");
+        assert!((hi.x - lo.x - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        // A plain washer of the same size sits at the same height.
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut p, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        let plain = run(&mut p, "parts.insert", json!({"family": "washer", "size": "M6", "at": [23.2, 15, 10]}));
+        assert_eq!(plain["directions"], narrow["directions"]);
+    }
+
+    /// #24109: the hardness class is saved as a part property and comes back in the reply; without
+    /// it the reply and the part are as they were.
+    #[test]
+    fn a_washers_hardness_class_is_a_part_property() {
+        let mut s = Session::default();
+        for (family, alias) in [("washer", "washer"), ("washer_narrow", "din_433")] {
+            for class in ["200 HV", "300 HV", "380 HV"] {
+                let r = run(&mut s, "parts.insert", json!({"family": alias, "size": "M6", "hardness_class": class}));
+                assert_eq!(r["hardness_class"], class, "{family}: {r}");
+                assert!(r.get("warnings").is_none() && r.get("property_class").is_none(), "{r}");
+                let comp = r["component"].as_u64().unwrap();
+                let c = s.doc.components.iter().find(|c| c.id == comp).unwrap();
+                assert_eq!(c.metadata.get(super::PART_PROPERTIES), Some(&json!({"hardness_class": class})), "{family}");
+                // A resize keeps it.
+                run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+                assert_eq!(super::part_property(&s, comp, "hardness_class").as_deref(), Some(class));
+            }
+        }
+        // Spelt another way, it is the same class.
+        let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "hardness_class": "300hv"}));
+        assert_eq!(r["hardness_class"], "300 HV", "{r}");
+        // Left out: no property, no field.
+        let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6"}));
+        assert!(r.get("hardness_class").is_none() && r.get("warnings").is_none(), "{r}");
+        let comp = r["component"].as_u64().unwrap();
+        assert!(s.doc.components.iter().find(|c| c.id == comp).unwrap().metadata.get(super::PART_PROPERTIES).is_none());
+        // Refused: an unknown class, a family without classes.
+        let made = s.doc.components.len();
+        for p in [
+            json!({"family": "washer", "size": "M6", "hardness_class": "250 HV"}),
+            json!({"family": "washer", "size": "M6", "hardness_class": 300}),
+            json!({"family": "washer_gost", "size": "M6", "hardness_class": "300 HV"}),
+            json!({"family": "hex_nut", "size": "M6", "hardness_class": "300 HV"}),
+            json!({"family": "washer", "size": "M6", "property_class": "10.9"}),
+            json!({"family": "hex_bolt", "size": "M6", "property_class": "11.9"}),
+        ] {
+            assert!(s.execute("parts.insert", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
+    }
+
+    /// #24109: `property_class` takes every ISO 898-1 class on a metric screw and is refused on an
+    /// inch part, with the reason.
+    #[test]
+    fn property_class_is_for_metric_screws() {
+        let mut s = Session::default();
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "5.6"}));
+        assert_eq!(r["property_class"], "5.6", "{r}");
+        let comp = r["component"].as_u64().unwrap();
+        assert_eq!(super::part_property(&s, comp, "property_class").as_deref(), Some("5.6"));
+        let made = s.doc.components.len();
+        let e = s
+            .execute("parts.insert", &json!({"family": "hex_cap_screw_inch", "size": "1/2-13 UNC", "property_class": "8.8"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ISO 898-1") && e.contains("inch parts have none"), "{e}");
+        assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
+    }
+
+    /// #24109: a washer of 200 HV on the shank of a 10.9 or 12.9 screw warns, whichever is placed
+    /// last; a washer of 300 HV or more, a lower class or a washer off the screw's axis does not.
+    #[test]
+    fn a_soft_washer_under_a_high_class_screw_warns() {
+        let warnings = |r: &Value| r["warnings"].as_array().cloned().unwrap_or_default();
+        for class in ["10.9", "12.9"] {
+            // The washer first, the screw on it (head underside 1.6 above the washer's seating plane).
+            let mut s = Session::default();
+            let w = run(&mut s, "parts.insert", json!({"family": "washer_narrow", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}));
+            assert!(warnings(&w).is_empty(), "{w}");
+            let r = run(
+                &mut s,
+                "parts.insert",
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": class, "point": [0, 0, 1.6]}),
+            );
+            assert_eq!(r["property_class"], class, "{r}");
+            let list = warnings(&r);
+            assert_eq!(list.len(), 1, "{r}");
+            let text = list[0].as_str().unwrap_or_default();
+            assert!(text.contains("Narrow Washer M6") && text.contains("200 HV") && text.contains(class) && text.contains("300 HV"), "{text}");
+            // The screw first, the washer under its head.
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 20, "property_class": class, "point": [0, 0, 2]}));
+            let r = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0.4]}));
+            assert_eq!(warnings(&r).len(), 1, "{r}");
+            assert_eq!(r["hardness_class"], "200 HV", "{r}");
+        }
+        // No warning for 300 HV or 380 HV, a class under 10.9, a washer with no class, one beside
+        // the screw, or one past the screw's tip.
+        let screw = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "12.9", "point": [0, 0, 1.6]});
+        for (washer, screw) in [
+            (json!({"family": "washer_narrow", "size": "M6", "hardness_class": "300 HV", "point": [0, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "380 HV", "point": [0, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "point": [0, 0, 0]}), screw.clone()),
+            (
+                json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}),
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "property_class": "8.8", "point": [0, 0, 1.6]}),
+            ),
+            (
+                json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, 0]}),
+                json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "point": [0, 0, 1.6]}),
+            ),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [30, 0, 0]}), screw.clone()),
+            (json!({"family": "washer", "size": "M6", "hardness_class": "200 HV", "point": [0, 0, -30]}), screw.clone()),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", washer.clone());
+            let r = run(&mut s, "parts.insert", screw);
+            assert!(warnings(&r).is_empty(), "{washer} {r}");
+        }
+    }
+
+    fn names_of(s: &Session, comp: u64) -> (String, Vec<String>) {
+        let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+        (name, s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.name.clone()).collect())
+    }
+
+    fn screw(s: &mut Session, extra: Value) -> u64 {
+        let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "parts.insert", p)["component"].as_u64().unwrap()
+    }
+
+    /// #24143: a name the user chose survives Change Part Size, and the placements keep following it.
+    #[test]
+    fn resize_keeps_a_renamed_component_name() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"name": "SCREW_M6x20"}));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "SCREW_M8x20"}));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(r["name"], "SCREW_M8x20", "{r}");
+        assert_eq!(names_of(&s, comp), ("SCREW_M8x20".to_string(), vec!["SCREW_M8x20:1".to_string()]));
+    }
+
+    #[test]
+    fn resize_keeps_a_custom_name_and_a_later_rename_still_reaches_the_placement() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"name": "SCREW_M6x20"}));
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(r["name"], "SCREW_M6x20", "{r}");
+        assert_eq!(names_of(&s, comp), ("SCREW_M6x20".to_string(), vec!["SCREW_M6x20:1".to_string()]));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "SCREW_M8x20"}));
+        assert_eq!(names_of(&s, comp), ("SCREW_M8x20".to_string(), vec!["SCREW_M8x20:1".to_string()]));
+    }
+
+    /// #24143: a default-named part renames its `<name>:<k>` placements with it, and a later rename follows.
+    #[test]
+    fn resize_renames_the_placements_of_a_default_named_part() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, before) = names_of(&s, comp);
+        assert_eq!(before, vec![format!("{old}:1"), format!("{old}:2")]);
+        let undo = s.undo.len();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        assert_eq!(s.undo.len(), undo + 1);
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert_eq!(names_of(&s, comp), (new.clone(), vec![format!("{new}:1"), format!("{new}:2")]));
+        run(&mut s, "component.rename", json!({"component": comp, "name": "MY_BOLT"}));
+        assert_eq!(names_of(&s, comp), ("MY_BOLT".to_string(), vec!["MY_BOLT:1".to_string(), "MY_BOLT:2".to_string()]));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names_of(&s, comp), (old.clone(), vec![format!("{old}:1"), format!("{old}:2")]));
+    }
+
+    #[test]
+    fn resize_leaves_a_hand_named_placement_alone() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, _) = names_of(&s, comp);
+        let kept = s.doc.occurrences.iter().position(|o| o.component == comp).unwrap();
+        s.doc_mut().occurrences[kept].name = "Left screw".to_string();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert_eq!(names_of(&s, comp), (new.clone(), vec!["Left screw".to_string(), format!("{new}:2")]));
+    }
+
+    /// #24143: a combine tool naming a placement (`Body2 (Old:2)`) follows the placement's rename, so the
+    /// resize still rebuilds.
+    #[test]
+    fn resize_keeps_a_combine_tool_naming_a_renamed_placement() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0]}));
+        let comp = screw(&mut s, json!({"point": [0, 0, 10]}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [100, 0, 0]}));
+        let (old, _) = names_of(&s, comp);
+        let r =
+            run(&mut s, "solid.combine", json!({"target": "Body1", "tools": [format!("Body2 ({old}:2)")], "operation": "cut", "keep_tools": true}));
+        let combine = r["feature"].as_u64().unwrap();
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert!(s.model.result(combine).unwrap().error.is_none());
+        let tools = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Combine { tools, .. } => Some(tools.iter().map(|t| t.0.clone()).collect::<Vec<_>>()),
+            _ => None,
+        });
+        assert_eq!(tools, Some(vec![format!("Body2 ({new}:2)")]));
+    }
+
+    /// A renamed placement never takes the name of another component's placement.
+    #[test]
+    fn resize_does_not_rename_a_placement_onto_another_components_name() {
+        let mut s = Session::default();
+        let a = screw(&mut s, json!({}));
+        let b = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M8", "length": 20}))["component"].as_u64().unwrap();
+        let (b_name, b_occ) = names_of(&s, b);
+        assert_eq!(b_occ, vec![format!("{b_name}:1")]);
+        let r = run(&mut s, "parts.resize", json!({"component": a, "size": "M8"}));
+        assert_eq!(r["name"].as_str().unwrap(), b_name);
+        let (_, a_occ) = names_of(&s, a);
+        assert_eq!(a_occ.len(), 1);
+        assert_ne!(a_occ[0], format!("{b_name}:1"));
+        assert!(a_occ[0].starts_with(&format!("{b_name}:")));
+        assert_eq!(names_of(&s, b).1, b_occ);
+    }
+
+    /// A 40 x 30 plate from z0, `t` thick, as its own body, with a Ø6.4 hole through it at (20, 15).
+    fn clamped_plate(s: &mut Session, name: &str, z0: f64, t: f64) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": t, "corner": [0, 0, z0], "operation": "new", "body_name": name}));
+        run(s, "solid.hole", json!({"position": [20, 15, z0 + t], "diameter": 6.4, "depth": t}));
+    }
+
+    /// A 5 mm plate on a 20 mm block with a tapped M6 hole `depth` deep, the plate's hole over it.
+    fn plate_on_tapped_block(s: &mut Session, depth: f64) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [20, 15, 20], "thread": "M6", "depth": depth}));
+        clamped_plate(s, "Plate", 20.0, 5.0);
+    }
+
+    fn placed_length(s: &Session, r: &Value) -> Option<f64> {
+        s.doc.parts.get(&r["component"].as_u64().unwrap_or(0)).and_then(|p| p.length)
+    }
+
+    fn warnings(r: &Value) -> String {
+        r["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ")).unwrap_or_default()
+    }
+
+    /// #24115: `auto_length` takes the shortest standard length that engages the tapped hole under
+    /// a clamped plate by `min_engagement_d` diameters, and without it the length is the default.
+    #[test]
+    fn auto_length_engages_the_tapped_hole_under_a_plate() {
+        // A fresh design for each screw: the plate and the 18 mm tapped hole under it.
+        let screw = |extra: Value| {
+            let mut s = Session::default();
+            plate_on_tapped_block(&mut s, 18.0);
+            let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25]});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        // 5 mm of plate and 2 diameters (12 mm) of thread: 17 mm asks for the 20 mm screw.
+        let (length, r) = screw(json!({"auto_length": true, "min_engagement_d": 2}));
+        assert_eq!((length, r["length_mm"].as_f64()), (Some(20.0), Some(20.0)), "{r}");
+        assert_eq!(warnings(&r), "", "{r}");
+        // The default engagement of 1.5 diameters (14 mm) asks for 16 mm, as does the default length.
+        assert_eq!(screw(json!({"auto_length": true})).0, Some(16.0));
+        // A washer under the head is clamped too: 5 + 3 + 12 = 20 mm.
+        assert_eq!(screw(json!({"auto_length": true, "min_engagement_d": 2, "washer_thickness_mm": 3})).0, Some(20.0));
+        // Without it, and with an explicit length, nothing changes.
+        let (length, r) = screw(json!({"min_engagement_d": 3}));
+        assert_eq!((length, r.get("length_mm"), r.get("warnings")), (Some(16.0), None, None), "{r}");
+        let (length, r) = screw(json!({"auto_length": true, "length": 12}));
+        assert_eq!((length, r.get("length_mm")), (Some(12.0), None), "{r}");
+        assert!(warnings(&r).contains("`length` is given"), "{r}");
+        let mut s = Session::default();
+        assert!(s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "auto_length": 1})).is_err());
+        assert!(
+            s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "auto_length": true, "min_engagement_d": 0}))
+                .is_err()
+        );
+        // Read only with `auto_length`: a call without it behaves as before.
+        assert!(s.execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M6", "min_engagement_d": 0})).is_ok());
+    }
+
+    /// #24115: a blind hole's floor stops the length: the longest that fits, with a warning that it
+    /// engages less than asked, or the default when not even a plate's grip fits.
+    #[test]
+    fn auto_length_stops_at_a_blind_hole_floor_and_says_so() {
+        let mut s = Session::default();
+        plate_on_tapped_block(&mut s, 8.0);
+        // 5 mm of plate and 8 mm of hole: a floor 13 mm from the seat, less two pitches (2 x 1 mm)
+        // of bottoming clearance: 11 mm at most, where 1.5 diameters ask for 5 + 9 = 14 mm. The
+        // longest standard length under 11 mm and over the 5 mm grip is 10.
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true}));
+        assert_eq!(placed_length(&s, &r), Some(10.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a drilled hole's cone leaves empty space past its wall, which is still a floor: with
+    /// 10 mm of hole under 5 mm of plate (a floor 15 mm from the seat, 13 mm with the clearance) the
+    /// length stops at 12 (the default engagement asks for 14 mm), where a hole read as open would
+    /// have taken 16.
+    #[test]
+    fn auto_length_sees_a_drill_point_as_a_floor() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 5, "depth": 10, "type": "drilled", "tip_angle": "118 deg"}));
+        clamped_plate(&mut s, "Plate", 20.0, 5.0);
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true}));
+        assert_eq!(placed_length(&s, &r), Some(12.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a floor thinner than the bore is still a floor. The tapped hole is 18 mm deep in a
+    /// 20 mm block (a 2 mm floor) under 5 mm of plate; 3 diameters of thread ask for 5 + 18 = 23 mm.
+    /// The floor is 23 mm from the seat, 21 mm less two 1 mm pitches: the longest standard length
+    /// under 21 mm is 20.
+    #[test]
+    fn auto_length_sees_a_thin_floor() {
+        let mut s = Session::default();
+        plate_on_tapped_block(&mut s, 18.0);
+        let r = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true, "min_engagement_d": 3}),
+        );
+        assert_eq!(placed_length(&s, &r), Some(20.0), "{r}");
+        assert!(warnings(&r).contains("blind hole's floor"), "{r}");
+    }
+
+    /// #24115: a plate with a through hole resting on a block with none ends on the block: the
+    /// block is the floor, so no length is sized into it (no thread, so the default stays and the
+    /// reply says why).
+    #[test]
+    fn auto_length_does_not_size_a_screw_into_a_solid_block() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "Block"}));
+        clamped_plate(&mut s, "Plate", 20.0, 5.0);
+        let r = run(
+            &mut s,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 25], "auto_length": true, "through_bolt": true}),
+        );
+        assert_eq!((placed_length(&s, &r), r.get("length_mm")), (Some(16.0), None), "{r}");
+        assert!(warnings(&r).contains("blind hole"), "{r}");
+    }
+
+    /// #24115: through two plates with no thread, the screw is sized for a nut (5.2 mm for an M6)
+    /// and two pitches (2 mm), and washers add to the grip; without `through_bolt` the length stays
+    /// the default and the reply says why.
+    #[test]
+    fn auto_length_clears_a_nut_through_a_stack() {
+        let screw = |through_bolt: bool, washer: f64| {
+            let mut s = Session::default();
+            clamped_plate(&mut s, "Bottom", 0.0, 5.0);
+            clamped_plate(&mut s, "Top", 5.0, 5.0);
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.2, 15, 10], "auto_length": true, "through_bolt": through_bolt, "washer_thickness_mm": washer});
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        // 10 + 5.2 + 2 = 17.2 mm: the 20 mm screw.
+        assert_eq!(screw(true, 0.0).0, Some(20.0));
+        // 10 + 3 + 5.2 + 2 = 20.2 mm: the 25 mm screw.
+        let (length, r) = screw(true, 3.0);
+        assert_eq!((length, r["length_mm"].as_f64()), (Some(25.0), Some(25.0)), "{r}");
+        let (length, r) = screw(false, 0.0);
+        assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "{r}");
+        assert!(warnings(&r).contains("through_bolt"), "{r}");
+    }
+
+    /// A hole a keyway interrupts, or one that breaks out of the plate's edge but keeps more than
+    /// half a turn of wall and 0.1 rad more, is a bore its fastener is sized through: 10 + 5.2 +
+    /// 2 = 17.2 mm, the 20 mm screw. A half hole on the edge is a notch, not a bore: no stack, and
+    /// the length stays the default with the reason.
+    #[test]
+    fn auto_length_sizes_through_a_keyway_hole_and_an_edge_breakout_but_not_a_notch() {
+        // Ø6.4 through a 40 x 30 x 10 plate at (x, 15); a keyway 2 wide along +y when asked.
+        let screw = |x: f64, keyway: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3.2, "height": 12, "base": [x, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+            );
+            if keyway {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [x - 1.0, 15, -1], "length": 2, "width": 5, "height": 12, "operation": "cut", "targets": ["Plate"]}),
+                );
+            }
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [x + 3.2, 15, 10], "auto_length": true, "through_bolt": true});
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        assert_eq!(screw(20.0, true).0, Some(20.0), "keyway");
+        // At x = 1.6 the edge cuts the wall where cos = -1/2: 240 degrees of wall are left.
+        assert_eq!(screw(1.6, false).0, Some(20.0), "edge breakout");
+        let (length, r) = screw(0.0, false);
+        assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "notch: {r}");
+        assert!(warnings(&r).contains("no hole stack"), "{r}");
+    }
+
+    /// #24091: a fastener placed on a hole (including a split two-half-cylinder bore) inside an
+    /// inner component whose bounding box is enclosed by an earlier hollow frame attaches to the
+    /// inner component rather than the enclosing frame.
+    #[test]
+    fn fastener_in_enclosing_frame_and_split_bore_attaches_to_inner_part() {
+        let mut s = Session::default();
+        // Earlier root body whose AABB [0..100, 0..100, 0..60] completely encloses the inner part.
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 60, "body_name": "Frame"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 80, "width": 80, "height": 60, "body_name": "Cavity"}));
+        run(&mut s, "solid.combine", json!({"target": "Frame", "tools": ["Cavity"], "operation": "cut"}));
+
+        // Inner component inside the frame cavity with a through-bore split into two 180-degree halves.
+        let inner = run(&mut s, "component.create", json!({"name": "SplitBorePart", "grounded": true}));
+        let inner_occ = inner["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [30, 30, 20], "length": 40, "width": 40, "height": 10, "body_name": "Housing"}));
+        run(&mut s, "solid.hole", json!({"position": [50, 50, 30], "diameter": 6.4}));
+        run(
+            &mut s,
+            "solid.split_face",
+            json!({"body": "Housing", "faces": [[53.2, 50, 25]], "plane": {"origin": [50, 50, 25], "normal": [1, 0, 0]}}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let st = s.model.state();
+        let housing = &st.body("Housing").unwrap().body;
+        let cyl_faces = (0..housing.face_count())
+            .filter(|&f| matches!(solidcraft_kernel::face_surface(housing, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .count();
+        assert!(cyl_faces >= 2, "bore should be split into half-cylinder faces, got {cyl_faces}");
+        drop(st);
+
+        // Exact surface distance in placement_at must pick the inner housing, not the enclosing frame.
+        assert_eq!(super::super::joints::placement_at(&s, Vec3::new(53.2, 50.0, 28.0)), Some(vec![inner_occ]));
+
+        // Seating on either half-cylinder wall succeeds and joins to the inner component.
+        for pick in [[53.2, 50.0, 28.0], [46.8, 50.0, 28.0]] {
+            let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": pick}));
+            let jid = r["joint"].as_u64().unwrap();
+            let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+            assert_eq!(j.a.occurrence, inner_occ, "joint must attach to inner component for pick {pick:?}");
+            assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+            let (lo, hi) = bbox(&s, "SHCS M6x16");
+            assert!((hi.z - 36.0).abs() < 1e-6 && (lo.z - 14.0).abs() < 1e-6, "{pick:?}: {lo:?} {hi:?}");
+            assert!(((lo.x + hi.x) / 2.0 - 50.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 50.0).abs() < 1e-6, "{pick:?}: {lo:?} {hi:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// #24091: placing a fastener on a hole in the second copy of a nested repeated sub-assembly
+    /// (`path.len() > 1`) carries the full occurrence path into `joint.create` and seats the screw
+    /// at the second copy rather than failing or jumping to the first copy.
+    #[test]
+    fn fastener_in_repeated_nested_subassembly_attaches_to_second_instance() {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "SubAsm", "grounded": true}));
+        let sub_comp = sub["component"].as_u64().unwrap();
+        let child = run(&mut s, "component.create", json!({"name": "BrakeBlock", "parent": sub_comp, "grounded": true}));
+        let child_occ = child["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let copy = run(&mut s, "occurrence.copy", json!({"component": sub_comp, "translate": [100, 0, 0]}));
+        let sub_occ2 = copy["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.ground", json!({"occurrence": sub_occ2, "grounded": true}));
+
+        let (_, path) = super::hole_wall(&s, Vec3::new(123.2, 15.0, 10.0)).unwrap().expect("hole wall on second sub-assembly copy");
+        assert_eq!(path, vec![sub_occ2, child_occ]);
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": [123.2, 15.0, 10.0]}));
+        let jid = r["joint"].as_u64().unwrap();
+        let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+        assert_eq!(j.a.occurrence, sub_occ2, "joint anchor must be the second sub-assembly copy");
+        assert_eq!(j.a.inside, vec![child_occ], "joint origin must preserve nested path inside second copy");
+        let (lo, hi) = bbox(&s, "SHCS M6x16");
+        assert!((hi.z - 16.0).abs() < 1e-6 && (lo.z + 6.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        assert!(((lo.x + hi.x) / 2.0 - 120.0).abs() < 1e-6 && ((lo.y + hi.y) / 2.0 - 15.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+
+    /// #24091: picking directly on a tilted (45-degree) or thin (<0.2 mm) cylindrical hole wall
+    /// seats the fastener concentrically on the hole without relying on cardinal axis probes.
+    #[test]
+    fn fastener_seats_on_tilted_and_thin_hole_walls() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "AngledPlate"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 6.4}));
+        run(&mut s, "solid.move", json!({"bodies": ["AngledPlate"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": "45 deg"}));
+
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        let pick = [8.0 * s45, 3.2, 8.0 * s45];
+        let (wall, path) = super::hole_wall(&s, Vec3::new(pick[0], pick[1], pick[2])).unwrap().expect("tilted cylindrical wall hit");
+        assert!(path.is_empty(), "{path:?}");
+        assert!((wall.radius - 3.2).abs() < 1e-3, "{wall:?}");
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16, "at": pick}));
+        assert!(r["joint"].is_number(), "{r}");
+        let dir = vec3(&r["directions"][0]).unwrap();
+        assert!(dir.dist(Vec3::new(s45, 0.0, s45)) < 1e-6, "head must align with the 45-degree bore axis: {r}");
+        let occ = r["occurrence"].as_u64().unwrap();
+        let m = solidcraft_doc::joints::occurrence_world(&s.doc, occ);
+        let seat = Vec3::new(m[3][0], m[3][1], m[3][2]);
+        assert!(seat.dist(Vec3::new(10.0 * s45, 0.0, 10.0 * s45)) < 1e-5, "screw must seat at tilted rim centre: {seat:?}");
+
+        // Thin wall (<0.2 mm) where all cardinal step probes overshoot the plate thickness.
+        let mut thin = Session::default();
+        run(&mut thin, "solid.box", json!({"length": 20, "width": 20, "height": 0.15, "body_name": "Shim"}));
+        run(&mut thin, "solid.hole", json!({"position": [10, 10, 0.15], "diameter": 3.4}));
+        let r = run(&mut thin, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 6, "at": [11.7, 10.0, 0.1]}));
+        assert!(r["joint"].is_number(), "{r}");
+        assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+    }
+
+    /// #27268: a B-rep bore inside the bounding box of an imported hollow mesh body accepts a
+    /// display-mesh pick slightly off the exact cylinder, and `placement_at` scores the mesh by
+    /// its surface distance rather than bounding-box distance.
+    #[test]
+    fn fastener_seats_on_bore_inside_imported_hollow_mesh_frame() {
+        let mut frame = Session::default();
+        run(
+            &mut frame,
+            "solid.box",
+            json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 10.5, "operation": "new", "body_name": "Frame"}),
+        );
+        run(
+            &mut frame,
+            "solid.box",
+            json!({"corner": [-7, -7, -1], "length": 14, "width": 14, "height": 13, "operation": "cut", "targets": ["Frame"]}),
+        );
+        let stl_dir = tempfile::tempdir().unwrap();
+        let stl_path = stl_dir.path().join("frame.stl");
+        run(&mut frame, "file.export", json!({"path": stl_path.to_str().unwrap()}));
+
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": stl_path.to_str().unwrap(), "name": "Imported frame"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let plate = run(&mut s, "component.create", json!({"name": "Bore plate", "grounded": true}));
+        let plate_occ = plate["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 10.5, "operation": "new", "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 2.1, "height": 12, "base": [0, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        // Point on the display-mesh chord (~0.005 mm inside the R2.1 bore), well inside the mesh
+        // frame's bounding box but ~4.9 mm away from its cavity walls.
+        let chord_pick = Vec3::new(2.094, -0.07, 5.25);
+        assert_eq!(super::super::joints::placement_at(&s, chord_pick), Some(vec![plate_occ]));
+        // A point inside the mesh frame's solid wall still resolves to the frame occurrence.
+        assert_ne!(super::super::joints::placement_at(&s, Vec3::new(8.5, 0.0, 5.25)), Some(vec![plate_occ]));
+
+        let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [2.094, -0.07, 5.25]}));
+        let jid = r["joint"].as_u64().unwrap();
+        let j = s.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap();
+        assert_eq!(j.a.occurrence, plate_occ, "joint must attach to the B-rep bore plate, not the mesh frame");
+        let (lo, hi) = bbox(&s, "SHCS M2x10");
+        assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
+    }
+
+    /// #27268: coordinate-only `at` refuses points equidistant from two close or intersecting
+    /// bores, while structured `picks` resolve each bore deterministically and still allow flat
+    /// face picks.
+    #[test]
+    fn fastener_refuses_ambiguous_at_and_resolves_structured_picks() {
+        // Two close bores (0.006 mm web): [0, 0, 4] is 0.003 mm from both bore walls.
+        let mut close = Session::default();
+        run(&mut close, "component.create", json!({"name": "Plate component", "grounded": true}));
+        run(
+            &mut close,
+            "solid.box",
+            json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 6, "operation": "new", "body_name": "Plate"}),
+        );
+        run(
+            &mut close,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [-1.103, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(
+            &mut close,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [1.103, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut close, "component.activate", json!({"component": 0}));
+        let err = close
+            .execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [0, 0, 4]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "expected ambiguous error, got: {err}");
+
+        // Two intersecting bores: [0, 0.754983443527075, 3] lies on their shared seam.
+        let mut overlap = Session::default();
+        run(&mut overlap, "component.create", json!({"name": "Plate component", "grounded": true}));
+        run(
+            &mut overlap,
+            "solid.box",
+            json!({"corner": [-6, -6, 0], "length": 12, "width": 12, "height": 6, "operation": "new", "body_name": "Plate"}),
+        );
+        run(
+            &mut overlap,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [-0.8, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(
+            &mut overlap,
+            "solid.cylinder",
+            json!({"radius": 1.1, "height": 8, "base": [0.8, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut overlap, "component.activate", json!({"component": 0}));
+        let seam = [0.0, 0.754983443527075, 3.0];
+        let err = overlap
+            .execute("parts.fastener", &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": seam}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "expected ambiguous seam error, got: {err}");
+
+        // Structured `picks` on the same seam coordinates select whichever bore face was picked.
+        let world = overlap.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| b.name.ends_with("Plate")).unwrap();
+        let body_name = body.name.clone();
+        let mut left_face = None;
+        let mut right_face = None;
+        let mut top_face = None;
+        for f in 0..body.body.face_count() {
+            match solidcraft_kernel::face_surface(&body.body, f) {
+                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, .. }) if origin.x < 0.0 => left_face = Some(f),
+                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, .. }) if origin.x > 0.0 => right_face = Some(f),
+                Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) if normal.z > 0.9 && (point.z - 6.0).abs() < 1e-6 => {
+                    top_face = Some(f);
+                }
+                _ => {}
+            }
+        }
+        let (left_face, right_face, top_face) = (left_face.unwrap(), right_face.unwrap(), top_face.unwrap());
+        drop(world);
+
+        for (face, want_x) in [(left_face, -0.8), (right_face, 0.8)] {
+            let pick = json!({"type": "face", "body": body_name, "index": face, "point": seam});
+            let r = run(&mut overlap, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "picks": [pick]}));
+            assert!(r["joint"].is_number(), "{r}");
+            let (lo, hi) = bbox(&overlap, "SHCS M2x10");
+            assert!(((lo.x + hi.x) / 2.0 - want_x).abs() < 1e-5, "face {face}: {lo:?} {hi:?}");
+            run(&mut overlap, "edit.undo", json!({}));
+        }
+
+        // Structured `picks` also seats on a flat face, head out of the face.
+        let flat = json!({"type": "face", "body": body_name, "index": top_face, "point": [-4.0, -4.0, 6.0]});
+        let r = run(&mut overlap, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "picks": [flat]}));
+        assert_eq!(r["directions"], json!([[0.0, 0.0, 1.0]]), "{r}");
+        let (lo, hi) = bbox(&overlap, "SHCS M2x10");
+        assert!(((lo.x + hi.x) / 2.0 + 4.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0 + 4.0).abs() < 1e-5 && (hi.z - 8.0).abs() < 1e-5, "{lo:?} {hi:?}");
+
+        // Passing both `at` and `picks` is refused cleanly.
+        assert!(
+            overlap
+                .execute(
+                    "parts.fastener",
+                    &json!({"family": "socket_head_cap_screw", "size": "M2", "length": 10, "at": [-4.0, -4.0, 6.0], "picks": [flat]}),
+                )
+                .is_err()
+        );
+
+        // Structured `picks` on an exterior cylinder (shaft) face and its rim edge still seat
+        // shaft-mounted parts, while `parts.seats` keeps rejecting exterior cylinders.
+        let mut shaft = Session::default();
+        run(&mut shaft, "solid.cylinder", json!({"radius": 3.0, "height": 12.0, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+        let world = shaft.world_state().unwrap();
+        let sb = world.body("Shaft").unwrap();
+        let cyl_face = (0..sb.body.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&sb.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        let rim_edge = solidcraft_kernel::face_edge_indices(&sb.body, cyl_face)
+            .into_iter()
+            .find(|&e| solidcraft_kernel::edge_circle(&sb.body, e).is_some_and(|c| (c.center.z - 12.0).abs() < 1e-6))
+            .unwrap();
+        drop(world);
+        for pick in [
+            json!({"type": "face", "body": "Shaft", "index": cyl_face, "point": [3.0, 0.0, 9.0]}),
+            json!({"type": "edge", "body": "Shaft", "index": rim_edge, "point": [3.0, 0.0, 12.0]}),
+        ] {
+            let r = run(&mut shaft, "parts.fastener", json!({"family": "washer", "size": "M6", "picks": [pick]}));
+            assert!(r["joint"].is_number(), "{r}");
+            let (lo, hi) = bbox(&shaft, "Washer M6");
+            assert!(((lo.x + hi.x) / 2.0).abs() < 1e-5 && ((lo.y + hi.y) / 2.0).abs() < 1e-5, "{lo:?} {hi:?}");
+            run(&mut shaft, "edit.undo", json!({}));
+        }
+
+        // Structured `picks` on a straight box edge fall back deterministically to an incident
+        // planar face instead of failing.
+        let mut block = Session::default();
+        run(&mut block, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 6, "body_name": "Block"}));
+        let world = block.world_state().unwrap();
+        let bb = world.body("Block").unwrap();
+        let straight_edge = (0..bb.body.edge_count())
+            .find(|&e| {
+                solidcraft_kernel::edge_circle(&bb.body, e).is_none()
+                    && bb.body.record().edges.get(e).is_some_and(|edge| {
+                        edge.uses.iter().all(|u| bb.body.point_lies_on_face(u.face as usize, Vec3::new(5.0, 0.0, 6.0), 1e-3).ok().flatten().is_some())
+                    })
+            })
+            .unwrap();
+        drop(world);
+        let r = run(
+            &mut block,
+            "parts.fastener",
+            json!({"family": "socket_head_cap_screw", "size": "M2", "length": 8, "picks": [{"type": "edge", "body": "Block", "index": straight_edge, "point": [5.0, 0.0, 6.0]}]}),
+        );
+        assert!(r["joint"].is_number(), "{r}");
+    }
+
+    /// #29955: a part's sketch is evaluated once, when it is finished, not after every command
+    /// that draws it. The part, the rest of the design and the reply come out the same.
+    mod drawing_a_part {
+        use super::super::{EACH_EVALUATES, insert, resize};
+        use super::*;
+
+        type Command = fn(&mut Session, &Value) -> crate::Result<Value>;
+
+        /// `command` on a scratch session of `s`, as it runs, with the design evaluated after
+        /// every drawing command (as before) and then once per sketch: the same reply, design
+        /// and bodies. Returns the session and how many evaluations it saved.
+        fn same_part(s: &Session, command: Command, p: &Value) -> (Session, usize) {
+            let (_nested, _) = crate::frames::Nested::enter("parts.insert");
+            let [(old, was), (new, now)] = [true, false].map(|each| {
+                let mut c = s.scratch();
+                EACH_EVALUATES.set(each);
+                let reply = command(&mut c, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+                EACH_EVALUATES.set(false);
+                (c, reply)
+            });
+            let bodies = |s: &Session| -> Vec<_> { s.model.state().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect() };
+            assert_eq!((now, bodies(&new)), (was, bodies(&old)), "{p}");
+            assert!(new.doc.to_json() == old.doc.to_json(), "{p}: another design");
+            assert!(!new.sketch_finish_pending && new.leaves_evaluation.is_empty(), "{p}");
+            let saved = old.evaluations - new.evaluations;
+            (new, saved)
+        }
+
+        /// Beside a driven dimension a feature follows, a four-bar whose loop is solved, and a
+        /// screw already seated, which is resized under a later feature.
+        #[test]
+        fn evaluates_the_design_once_per_sketch() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 40]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+            for (name, [x, y]) in [("Ground", [0, 0]), ("Crank", [0, 20]), ("Coupler", [23, 30]), ("Rocker", [46, 40])] {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "component.create", json!({"name": name, "grounded": name == "Ground"}));
+                run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, y, -5]}));
+            }
+            for (a, b, [x, y]) in
+                [("Ground", "Crank", [0, 0]), ("Crank", "Coupler", [0, 20]), ("Coupler", "Rocker", [46, 40]), ("Ground", "Rocker", [45, 0])]
+            {
+                let at = |part: &str| json!({"occurrence": part, "point": [x, y, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.create", json!({"type": "revolute", "name": format!("{a} {b}"), "flip": true, "a": at(a), "b": at(b)}));
+            }
+            run(&mut s, "joint.drive", json!({"joint": "Ground Crank", "value": 37}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new"}));
+            for x in [110, 130] {
+                run(&mut s, "solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4}));
+            }
+            let seated = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [113.2, 15, 10]}));
+            run(&mut s, "solid.box", json!({"corner": [100, 50, 0], "length": 9, "width": 9, "height": 9, "operation": "new", "body_name": "Later"}));
+            for (command, p) in [
+                (insert as Command, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [133.2, 15, 10]})),
+                (resize as Command, json!({"component": seated["component"], "size": "M5", "length": 25})),
+            ] {
+                // The head's outline (three lines, an arc) and the socket's hexagon: nine drawing
+                // commands, two evaluations.
+                assert_eq!(same_part(&s, command, &p).1, 7, "{p}");
+            }
+        }
+
+        /// Every family, inserted and resized. What a drawing command reads of the evaluated model
+        /// (the driven dimensions' values) reaches only dimensions, patterns and placed points,
+        /// and no outline has any.
+        #[test]
+        fn draws_every_family_the_same() {
+            let all = run(&mut Session::default(), "parts.library", json!({}));
+            for (family, sizes) in all["families"].as_array().unwrap().iter().map(|f| (&f["family"], &f["sizes"])) {
+                let (s, inserted) = same_part(&Session::default(), insert, &json!({"family": family, "size": sizes[0]["size"]}));
+                for f in &s.doc.features {
+                    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+                    assert!(sketch.links.is_empty() && sketch.wires.is_empty() && sketch.patterns.is_empty(), "{family} {}", f.name);
+                    assert!(sketch.points.iter().all(|p| p.exprs.is_none()), "{family} {}", f.name);
+                    assert!(!sketch.constraints.iter().any(|c| c.kind.is_dimension()), "{family} {}", f.name);
+                }
+                let part = s.doc.parts.keys().next().unwrap();
+                let (_, resized) = same_part(&s, resize, &json!({"component": part, "size": sizes[1]["size"]}));
+                assert!(inserted > 0 && resized > 0, "{family}: {inserted} {resized}");
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "parts_hole_scene_tests.rs"]
+mod hole_scene_tests;

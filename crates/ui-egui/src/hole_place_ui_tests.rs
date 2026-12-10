@@ -6,8 +6,9 @@
 //! picks behave as before. Either way the dialog shows the hole's sizes beside a
 //! section of it.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
@@ -377,6 +378,28 @@ fn with_several_holes_on_a_face_a_pick_adds_one_and_a_pick_on_a_hole_takes_it_ou
 }
 
 #[test]
+fn with_several_holes_on_a_face_undo_takes_back_the_last_hole_picked() {
+    // Ctrl+Z takes back the last hole picked, as it takes back other picks in a window (#24385),
+    // and leaves the design's history alone.
+    let mut h = block_as_installed();
+    crate::prefs::set(&mut h.app, &json!({"hole_several": true})).unwrap();
+    let depth = h.app.session.undo.len();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let spots = [Vec3::new(30.0, 8.0, 20.0), Vec3::new(32.0, 24.0, 20.0)];
+    for p in spots {
+        let at = screen(&mut h, p);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    }
+    let near = |got: &[Vec3], want: &[Vec3]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.dist(*w) < 0.2);
+    assert!(near(&places(&h), &spots), "two holes on the one face: {:?}", places(&h));
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(4);
+    assert!(near(&places(&h), &spots[..1]), "the last hole goes: {:?}", places(&h));
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+}
+
+#[test]
 fn several_holes_on_a_round_face_are_one_per_pick() {
     // A round face split at its seam is picked whole (both halves), but each pick is one hole.
     let mut h = Harness::new();
@@ -561,7 +584,7 @@ fn editing_a_hole_replaces_its_face_instead_of_adding_one() {
 #[test]
 fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_there() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
         let mut h = Harness::new();
         h.app.set_origin_shown(false);
         h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
@@ -676,6 +699,121 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
     assert!(h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Mixed"}})).is_err());
 }
 
+/// #17948: a folder of clearance holes opens as one, and a new bolt size sizes each hole and its
+/// counterbore for that bolt: ISO 273 normal fit M5 5.5 mm, ISO 4762 M5 (dk 8.5, k 5) with the
+/// 0.5 mm gap Ø9.5 × 5.5. A folder that also holds a hole made from its numbers opens from the
+/// first hole's numbers, as before, so that hole never takes a bolt size it would keep only as a
+/// record.
+#[test]
+fn edit_holes_on_a_folder_of_clearance_holes_sizes_each_for_a_new_bolt() {
+    use solidcraft_engine::doc::HoleKind;
+    let mut h = block_as_installed();
+    for (name, x, y) in [("C1", 25, 8), ("C2", 25, 22), ("C3", 35, 15)] {
+        h.app.run("solid.hole", json!({"position": [x, y, 20], "clearance": "M3", "head": "ISO 4762", "name": name})).unwrap();
+    }
+    h.app
+        .run("solid.hole", json!({"position": [10, 24, 20], "diameter": 3.4, "type": "counterbore", "cb_diameter": 7, "cb_depth": 3, "name": "P"}))
+        .unwrap();
+    h.app.run("timeline.group", json!({"name": "Bolts", "features": ["C1", "C2"]})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Mixed", "features": ["C3", "P"]})).unwrap();
+    let opened = |h: &mut Harness, folder: &str| {
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": folder}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Hole { opts, .. }) => (opts.clearance, opts.head),
+            _ => panic!("the Hole dialog is open"),
+        }
+    };
+    assert_eq!(opened(&mut h, "Mixed"), (false, 0), "P is made from its numbers");
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(opened(&mut h, "Bolts"), (true, 1), "both are M3 socket head clearance holes");
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.clearance_size = "M5".into(),
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let doc = &h.app.session.doc;
+    let sizes = |name: &str| {
+        let f = doc.features.iter().find(|f| f.name == name).unwrap();
+        let mm = |e: &solidcraft_engine::doc::Expr| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        match &f.kind {
+            FeatureKind::Hole { diameter, hole: HoleKind::Counterbore { cb_diameter, cb_depth, .. }, clearance, .. } => {
+                (clearance.as_ref().map(|c| c.size.clone()), [mm(diameter), mm(cb_diameter), mm(cb_depth)])
+            }
+            other => panic!("{name}: not a counterbore: {other:?}"),
+        }
+    };
+    for name in ["C1", "C2"] {
+        assert_eq!(sizes(name), (Some("M5".to_string()), [5.5, 9.5, 5.5]), "{name}");
+    }
+    assert_eq!(sizes("C3"), (Some("M3".to_string()), [3.4, 6.5, 3.5]), "not in the folder");
+}
+
+/// Edit Holes on a folder that mixes a clearance hole sized for a screw head with a hole made
+/// from its numbers opens on the numbers. A Hole Type changed there takes the head off the
+/// clearance hole, whose recess the folder's numbers now size, so neither hole is refused: a
+/// socket head's counterbore becomes a countersink, and a countersunk head's countersink becomes
+/// a counterbore. Each keeps its bolt size and its own clearance diameter.
+#[test]
+fn a_mixed_folder_changes_the_hole_type_of_a_clearance_hole_sized_for_a_head() {
+    use solidcraft_engine::doc::HoleKind;
+    let mut h = block_as_installed();
+    h.app.run("solid.hole", json!({"position": [25, 8, 20], "clearance": "M3", "head": "ISO 4762", "name": "Cap"})).unwrap();
+    h.app
+        .run("solid.hole", json!({"position": [10, 24, 20], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3, "name": "Bored"}))
+        .unwrap();
+    h.app.run("solid.hole", json!({"position": [35, 8, 20], "clearance": "M5", "head": "ISO 10642", "name": "Flat"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [10, 8, 20], "diameter": 4, "type": "countersink", "cs_diameter": 9, "name": "Sunk"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "To countersink", "features": ["Cap", "Bored"]})).unwrap();
+    h.app.run("timeline.group", json!({"name": "To counterbore", "features": ["Flat", "Sunk"]})).unwrap();
+    let edit = |h: &mut Harness, folder: &str, to: usize, recess: [&str; 2]| {
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": folder}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. }) => {
+                assert!(!opts.clearance, "{folder}: a hole in it is made from its numbers");
+                *kind = to;
+                let [d, second] = recess.map(String::from);
+                if to == 1 {
+                    (*cb_diameter, *cb_depth) = (d, second);
+                } else {
+                    (*cs_diameter, *cs_angle) = (d, second);
+                }
+            }
+            _ => panic!("the Hole dialog is open"),
+        }
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{folder}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    };
+    edit(&mut h, "To countersink", 2, ["10", "90"]);
+    edit(&mut h, "To counterbore", 1, ["11", "4"]);
+    let doc = &h.app.session.doc;
+    let mm = |e: &solidcraft_engine::doc::Expr| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    let hole = |name: &str| {
+        let f = doc.features.iter().find(|f| f.name == name).unwrap();
+        match &f.kind {
+            FeatureKind::Hole { diameter, hole, clearance, .. } => {
+                let recess = match hole {
+                    HoleKind::Countersink { cs_diameter, .. } => ("countersink", mm(cs_diameter), 0.0),
+                    HoleKind::Counterbore { cb_diameter, cb_depth, .. } => ("counterbore", mm(cb_diameter), mm(cb_depth)),
+                    other => panic!("{name}: {other:?}"),
+                };
+                (clearance.as_ref().map(|c| (c.size.clone(), c.head.clone())), mm(diameter), recess)
+            }
+            other => panic!("{name}: not a hole: {other:?}"),
+        }
+    };
+    assert_eq!(hole("Cap"), (Some(("M3".into(), None)), 3.4, ("countersink", 10.0, 0.0)));
+    assert_eq!(hole("Bored"), (None, 4.0, ("countersink", 10.0, 0.0)));
+    assert_eq!(hole("Flat"), (Some(("M5".into(), None)), 5.5, ("counterbore", 11.0, 4.0)));
+    assert_eq!(hole("Sunk"), (None, 4.0, ("counterbore", 11.0, 4.0)));
+}
+
 /// Single holes on the block's top and front faces, made with OK; the new Hole features' ids.
 fn holes_on_two_faces(h: &mut Harness) -> Vec<u64> {
     let before = h.app.session.doc.features.len();
@@ -725,4 +863,184 @@ fn holes_made_together_share_a_closed_folder_when_preferences_say_so() {
     h.settle();
     assert_eq!(h.app.session.doc.timeline_groups.len(), 1, "still the one folder");
     assert_eq!(h.app.session.doc.timeline_groups[0].features, made, "holding the same holes");
+}
+
+/// The open Hole dialog's (diameter, depth, counterbore diameter, style, through all).
+fn hole_form(h: &Harness) -> (String, String, String, usize, bool) {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Hole { diameter, depth, cb_diameter, kind, opts, .. }) => (diameter.clone(), depth.clone(), cb_diameter.clone(), *kind, opts.all),
+        other => panic!("the Hole dialog is open, not {other:?}"),
+    }
+}
+
+/// A 7 mm counterbored hole 6 mm deep on the block's top, made with OK.
+fn counterbore_on_top(h: &mut Harness) {
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(h, Vec3::new(30.0, 20.0, 20.0));
+    h.step(&json!({"click": at})).unwrap();
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { diameter, depth, kind, cb_diameter, .. }) => {
+            *diameter = "7 mm".into();
+            *depth = "6 mm".into();
+            *kind = 1;
+            *cb_diameter = "11 mm".into();
+        }
+        _ => panic!("the Hole dialog is open"),
+    }
+    // The counterbore rows move OK down: draw them before clicking it.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+}
+
+/// Remember the last hole's settings (the new Hole dialog's Options, off by default): a new Hole
+/// opens with the type and sizes of the last new hole made, picks empty, and after a restart too.
+/// An edit opens with its own hole's settings and has no such option, and with the option off a
+/// new Hole opens with the usual defaults again.
+#[test]
+fn a_new_hole_opens_with_the_last_hole_s_settings_when_its_option_is_on() {
+    let mut h = block_as_installed();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let defaults = hole_form(&h);
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    // Off (the default): nothing is kept, and the next Hole opens with the defaults.
+    counterbore_on_top(&mut h);
+    assert_eq!(h.app.preferences.hole_last, crate::hole_presets::LastHole::default(), "nothing kept while it is off");
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    assert_eq!(hole_form(&h), defaults);
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    // On, from the dialog's Options: the next new Hole starts from the last one's settings, with
+    // nothing picked yet.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.frames(2);
+    let at = h.widget("Remember the last hole's settings").expect("a new Hole has the option");
+    h.step(&json!({"click": at})).unwrap();
+    assert!(h.app.preferences.hole_remember, "the option is on");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    assert!(h.app.preferences.hole_remember, "and stays on after Cancel");
+    h.app.run("edit.undo", json!({})).unwrap();
+    counterbore_on_top(&mut h);
+    let remembered = ("7 mm".to_string(), "6 mm".to_string(), "11 mm".to_string(), 1, false);
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    assert_eq!(hole_form(&h), remembered);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs.iter().all(|input| input.items.is_empty()), "the picks are not kept: {:?}", d.inputs);
+    assert_eq!(d.active, 0, "the face is picked first");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    // An edit opens with the edited hole's own settings.
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Bore"}})).unwrap();
+    h.frames(3);
+    let (diameter, _, _, kind, all) = hole_form(&h);
+    assert_eq!((diameter.as_str(), kind, all), ("10", 0, true), "Bore is a 10 mm simple hole through all");
+    assert!(h.widget("Remember the last hole's settings").is_none(), "an edit has no such option");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+    // Saved and read back, as after a restart.
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    assert_eq!(saved["hole_last"]["style"], "counterbore", "{}", saved["hole_last"]);
+    let mut restarted = block_as_installed();
+    restarted.app.preferences = crate::prefs::lenient(&saved);
+    restarted.step(&json!({"start": "solid.hole"})).unwrap();
+    assert_eq!(hole_form(&restarted), remembered);
+    restarted.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    // A saved row this version can't read is dropped, and the other preferences stay.
+    let mut corrupt = saved.clone();
+    corrupt["hole_last"] = json!({"style": "oval"});
+    let read = crate::prefs::lenient(&corrupt);
+    assert_eq!(read.hole_last, crate::hole_presets::LastHole::default());
+    assert!(read.hole_remember && read.length_decimals == h.app.preferences.length_decimals);
+    // Off again: the defaults, though the last settings are kept for when it is turned on.
+    crate::prefs::set(&mut h.app, &json!({"hole_remember": false})).unwrap();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    assert_eq!(hole_form(&h), defaults);
+    assert_ne!(h.app.preferences.hole_last, crate::hole_presets::LastHole::default());
+}
+
+/// Edit Holes on a folder changes holes already made, so the last hole's settings stay as they
+/// were.
+#[test]
+fn edit_holes_on_a_folder_leaves_the_last_hole_s_settings() {
+    let mut h = block_as_installed();
+    // A beside Bore, so the two make one run of History for the folder.
+    h.app.run("solid.hole", json!({"position": [30, 8, 20], "diameter": 6, "depth": 4, "name": "A"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore", "A"]})).unwrap();
+    crate::prefs::set(&mut h.app, &json!({"hole_remember": true})).unwrap();
+    counterbore_on_top(&mut h);
+    let last = h.app.preferences.hole_last.clone();
+    assert_ne!(last, crate::hole_presets::LastHole::default(), "the counterbore's settings are kept");
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { diameter, .. }) => *diameter = "4 mm".into(),
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(hole_fields(&h).iter().filter(|(diameter, ..)| diameter == "4 mm").count(), 2, "both holes in the folder were edited");
+    assert_eq!(h.app.preferences.hole_last, last);
+}
+
+/// The block's Hole dialog with a place picked at the middle of the top and the extent To
+/// Object, and the reference under `hit` clicked as the view clicks it: the dialog's candidate,
+/// then its pick. The To Object pick it holds, and the `to` OK sends.
+fn hole_to(h: &mut Harness, hit: Hit) -> (Option<Sel>, serde_json::Value) {
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(h, MIDDLE);
+    h.step(&json!({"click": at})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+    if let Some(sel) = d.candidate(&h.app.session, &hit) {
+        d.pick(&h.app.session, sel);
+    }
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    let to = crate::dialogs::apply_commands(&h.app, &d).map(|c| c[0].1["to"].clone()).unwrap_or_default();
+    h.app.dialog = Some(d);
+    h.frames(2);
+    (picked, to)
+}
+
+/// To Object takes a construction plane (#8527): the hole ends on it and follows it when a
+/// parameter moves it, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_construction_plane_follows_it() {
+    let mut h = block_as_installed();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "8 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Floor"})).unwrap();
+    let floor = h.app.session.doc.find_feature("Floor").unwrap().id;
+    let plane = Sel::Plane { name: "Floor".into(), feature: Some(floor) };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: "Floor".into(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: Some(floor) });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": floor.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    h.app.run("parameters.change", json!({"name": "H", "expression": "4 mm"})).unwrap();
+    h.settle();
+    assert!(
+        !solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 1.0)),
+        "the hole follows the plane to z 4"
+    );
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
+/// To Object takes a construction point (#8527): the hole ends at its depth.
+#[test]
+fn a_hole_to_a_construction_point_ends_at_its_depth() {
+    let mut h = block_as_installed();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [5, 5, 6]}, "name": "Tip"})).unwrap();
+    let tip = h.app.session.doc.find_feature("Tip").unwrap().id;
+    let (picked, to) = hole_to(&mut h, Hit::ConstructionPoint { name: "Tip".into(), feature: Some(tip) });
+    assert_eq!(picked, Some(Sel::ConstructionPoint { name: "Tip".into(), feature: Some(tip) }));
+    assert_eq!(to, json!({"construct_point": tip.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 7.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 3.0)), "the hole ends at z 6");
 }

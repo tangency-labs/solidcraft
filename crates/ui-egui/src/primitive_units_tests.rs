@@ -4,6 +4,7 @@
 //! places the box by its corner or centre, the Cylinder and Cone dialogs by their base and the
 //! Sphere and Torus dialogs by their centre, typed or picked.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
@@ -46,7 +47,7 @@ fn fields(h: &Harness) -> Vec<(&'static str, String)> {
 /// ("Section size"), not the command's parameter name.
 fn assert_shown(h: &Harness, fields: &[(&str, String)]) {
     for (key, text) in fields {
-        let label = solidcraft_ui_text::tr(crate::dialogs::primitive_label(key));
+        let label = solidcraft_ui_text::tr_by_id(crate::dialogs::primitive_label(key));
         assert!(label.starts_with(char::is_uppercase) && !label.contains('_'), "the {key} row is labelled {label:?}");
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
         assert!(
@@ -305,7 +306,7 @@ fn a_saved_design_that_keeps_a_radius_opens_and_edits_it_as_made() {
     h.frames(2);
     let before = volume(&mut h.app.session);
     let pi = std::f64::consts::PI;
-    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.powi(3);
+    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.det_powi(3);
     assert!((before - (pi * 25.0 * 10.0 + ball_volume)).abs() < 1e-3 * before, "{before}");
     let [pin, ball] = [0, 1].map(|i| h.app.session.doc.features[i].id);
     for (id, want, kept) in
@@ -404,7 +405,7 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
 fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     // #3862: Edit Feature on a coil opens the Coil dialog with every setting it was made with,
     // not the command line; OK changes what was edited and keeps the rest.
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{CoilSection, FeatureKind};
     use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
@@ -459,7 +460,7 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
         .run("solid.coil", json!({"axis":{"origin":["axis_x",0,0],"dir":[0,0,1]},"diameter":20,"section_size":1,"revolutions":1,"pitch":8}))
         .unwrap();
     let id = made["feature"].as_u64().unwrap();
-    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into() }];
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }];
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
@@ -477,7 +478,9 @@ fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
 #[test]
 fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     let mut h = design("mm");
-    h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap();
+    let spin = h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
     h.app.run("parameters.add", json!({"name":"offset","expression":"40 mm"})).unwrap();
     let reply = h
         .app
@@ -492,15 +495,15 @@ fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
     h.app.edit_feature(id);
     h.frames(3);
     let d = h.app.dialog.as_ref().unwrap();
-    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into() }]);
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) }]);
     assert_eq!(d.extra["reversed"], true);
-    assert_eq!(d.extra["axis"], "Spin");
+    assert_eq!(d.extra["axis"], spin.to_string());
     type_into(&mut h, "pitch", "10");
     ok(&mut h);
     match &h.app.session.doc.feature(id).unwrap().kind {
         solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
             assert_eq!(base[0].as_str(), "offset");
-            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { name }) if name.as_ref() == "Spin"));
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -530,7 +533,7 @@ fn editing_a_coil_keeps_its_explicit_world_axis_and_saved_base() {
     assert_eq!(command(&d)["base"], json!(["offset", 0.0, 0.0]));
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None });
     assert_eq!(command(&d)["axis"], json!({"type":"world","axis":"Y"}));
     assert_eq!(command(&d)["base"], json!([0.0, 0.0, 0.0]));
 }
@@ -554,7 +557,7 @@ fn editing_a_coil_keeps_a_saved_sketch_coordinate_axis() {
         h.app.edit_feature(id);
         h.frames(3);
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into() }]);
+        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into(), feature: None }]);
         let commands = apply_commands(&h.app, d).unwrap();
         assert_eq!(commands[0].1["params"]["axis"], json!({"type":"sketch_axis","axis":axis}));
         type_into(&mut h, "pitch", "10");
@@ -623,7 +626,7 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], saved_axis);
 
     d.active = 1;
-    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into() });
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None });
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], json!({"type":"world","axis":"Z"}));
     h.app.dialog = Some(d);
     h.frames(2);
@@ -640,10 +643,10 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "2", "1"]),
+        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", ""]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),
@@ -661,13 +664,14 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("surface.thicken", &["2"]),
         ("surface.extend", &["10"]),
         ("surface.stitch", &[""]),
-        ("sheet.flange", &["10", "", "20", ""]),
+        ("sheet.flange", &["10", "", "20", "", "", "", "", "", ""]),
         ("sheet.hem", &["5", ""]),
         ("sheet.fold", &[""]),
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
         ("plastic.lip", &["1.5", "2", ""]),
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
-        ("plastic.rest", &["10", "15", "2", ""]),
+        // Round diameter and rectangular width retain separate drafts across shape changes.
+        ("plastic.rest", &["10", "10", "15", "2", ""]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),
@@ -675,7 +679,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("joint.cam", &["5"]),
         ("sketch.offset", &["2", "2"]),
         ("sketch.move", &["0", "0"]),
-        ("sketch.pattern.rectangular", &["20", "20"]),
+        // Spacing and Spacing 2, then the Extent of each direction (#23878).
+        ("sketch.pattern.rectangular", &["20", "20", "40", "40"]),
         ("sketch.fillet", &["2", "2"]),
         ("sketch.chamfer.two_distance", &["2", "2"]),
     ];
@@ -954,6 +959,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);
@@ -1068,7 +1081,7 @@ fn the_cylinder_dialog_takes_its_base_point() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     // The box made here overlaps Base, which the window would join or cut (#6901): this test is
@@ -1108,7 +1121,7 @@ fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_reads_in_the_design_unit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("in");
     h.app.preferences.auto_operation = false;
@@ -1236,7 +1249,7 @@ fn editing_a_sphere_torus_or_cone_shows_its_placement_and_keeps_it() {
 
 #[test]
 fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
@@ -1315,7 +1328,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         h.app.start(cmd);
         h.frames(3);
         assert!(crate::snap_wake::wanted(&h.app), "{cmd}");
-        let point = solidcore_record::Vec3::new(5.0, 7.5, 0.0);
+        let point = cad_values::Vec3::new(5.0, 7.5, 0.0);
         let hit = crate::viewport::Hit::Vertex { body: String::new(), point };
         let sel = h.app.dialog.as_ref().and_then(|d| d.active_input()).and_then(|i| i.accepts(&hit, None, |_, _| false));
         let Some(sel) = sel else { panic!("{cmd}: the snap point is not taken") };
@@ -1332,7 +1345,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
 /// Whether the open dialog's Body Name row can be typed in (#20776): it is always there for a
 /// feature that can make a body, greyed out unless the operation is New Body.
 fn shows_body_name(h: &Harness) -> bool {
-    let label = solidcraft_ui_text::tr("ui.body_name");
+    let label = tr!("ui.body_name");
     h.output
         .accesskit_update
         .as_ref()
@@ -1398,7 +1411,8 @@ fn editing_a_primitive_shows_the_name_its_body_was_given() {
 }
 
 /// #20674: the Coil dialog sizes the coil by revolutions and pitch (as before), height and pitch,
-/// or height and revolutions; the command gets exactly the chosen pair.
+/// or height and revolutions; the command gets exactly the chosen pair. A height is the centre
+/// line's or, chosen beside it, the coil's end to end (#20736).
 #[test]
 fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
     let mut h = design("mm");
@@ -1409,7 +1423,7 @@ fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
         cmds.into_iter().find(|(id, _)| id == "solid.coil").map(|(_, p)| p).unwrap()
     };
     let shows = |h: &Harness, label: &str| {
-        let label = solidcraft_ui_text::tr(label);
+        let label = solidcraft_ui_text::tr_by_id(label);
         h.output
             .accesskit_update
             .as_ref()
@@ -1457,6 +1471,20 @@ fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
     reference.app.run("solid.coil", json!({"diameter": 40, "revolutions": 4, "pitch": 5, "section_size": 3, "operation": "new"})).unwrap();
     let (got, expected) = (volume(&mut h.app.session), volume(&mut reference.app.session));
     assert!((got - expected).abs() <= expected * 1e-6, "{got} vs {expected}");
+    // #20736: the height measured end to end. The choice is sent only when it is Overall, and the
+    // coil then reaches 20 from end to end: its centre line is 17, a 3 mm section short.
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    assert!(sent(&h).get("height_measure").is_none(), "the centre line is the default");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(sent(&h)["height_measure"], "overall");
+    assert!(shows(&h, "ui.coil_overall_height") && !shows(&h, "ui.coil_path_height"));
+    ok(&mut h);
+    let m = h.app.run("inspect.measure", json!({})).unwrap();
+    let span = m["bodies"][0]["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN) - m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+    assert!((span - 20.0).abs() < 0.02, "{span}");
 }
 
 /// Combine's offset and rounding radius are lengths in the design's unit, as every other

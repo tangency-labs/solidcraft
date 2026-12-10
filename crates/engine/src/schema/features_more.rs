@@ -19,9 +19,9 @@ use super::check::whole;
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, CoilAxis, CoilEndCutParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam, EmbossFacePoint, EmbossModeParam, FaceRef,
-    FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3, ProfilesParam, RibDirectionParam, SketchRef,
-    StringList, TouchingParam, feature_common, present,
+    AngleExpr, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam, EmbossFacePoint,
+    EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3, ProfilesParam,
+    RibDirectionParam, SketchRef, StringList, TouchingParam, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -94,6 +94,15 @@ pub struct RibParams {
     /// the wall reaches the face beyond them. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// Default true: across the plane, the wall's side along its curves follows them exactly,
+    /// one face per spline or ellipse (and the far side too with a depth the part does not cut
+    /// short). False: both sides follow samples of the curves, as ribs saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
+    /// True: the wall grows to both sides of the curves (with `direction: normal`, to both sides
+    /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
+    #[serde(default)]
+    pub symmetric: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -273,6 +282,13 @@ pub struct BoundaryFillParams {
     /// How the filled solid combines with the design's bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// True: the tool bodies are removed once the cells are filled. Default: false.
     #[serde(default)]
     pub remove_tools: Option<bool>,
@@ -289,7 +305,9 @@ pub struct BoundaryFillParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CoilParams {
-    /// The helix's diameter, greater than zero. Required without `sketch`; refused with it.
+    /// The helix's diameter, greater than zero. Refused with `sketch`. Without `sketch` it is
+    /// required unless `axis` is a circular edge, a cylinder face or a flat end face with a round
+    /// outline, whose diameter the coil then takes and follows.
     #[serde(default)]
     pub diameter: Option<LengthExpr>,
     /// The number of turns, greater than zero; it may be fractional.
@@ -302,10 +320,16 @@ pub struct CoilParams {
     /// are both given.
     #[serde(default)]
     pub height: Option<LengthExpr>,
+    /// What `height` measures: the helix's centre line (the default) or the coil overall, end to
+    /// end, where the section reaches past the centre line at both ends. With `overall`, the
+    /// command works out the centre-line height that gives it. Needs `height`, refused with
+    /// `sketch`; with square ends it needs `pitch` too.
+    #[serde(default)]
+    pub height_measure: Option<CoilHeightMeasureParam>,
     /// The distance along `axis` between one turn and the next.
     #[serde(default)]
     pub pitch: Option<LengthExpr>,
-    /// The section's diameter when circular, or its side when square, greater than zero. The
+    /// The section's diameter when circular, or its side when square or triangular, greater than zero. The
     /// section must stay clear of the coil's axis. Required without `sketch`; refused with it.
     #[serde(default)]
     pub section_size: Option<LengthExpr>,
@@ -352,10 +376,26 @@ pub struct CoilParams {
     /// How the coil combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active component.
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -379,8 +419,10 @@ pub struct EmbossParams {
     /// The bodies to emboss, by name. With `face`, only these are searched for it.
     #[serde(default)]
     pub targets: Option<NameList>,
-    /// A world point on the face to emboss: planar, a cylinder wall (either side) or another curved face. Default:
-    /// inferred when exactly one supported tangent cylinder matches the selected profiles.
+    /// A world point on the face to emboss: planar, a cylinder wall (either side) or another curved face. A point on
+    /// a ring of faces tangent to each other (a side of flats and rounds) stands for the ring: when the profiles lie
+    /// on another face of it, that face is taken. Default: inferred when exactly one supported tangent cylinder
+    /// matches the selected profiles.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EmbossFacePoint")]
     pub face: Option<EmbossFacePoint>,
@@ -419,7 +461,3 @@ pub struct DomeParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "features_more_tests.rs"]
-mod tests;

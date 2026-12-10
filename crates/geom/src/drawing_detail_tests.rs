@@ -1,6 +1,6 @@
 use super::*;
 use crate::drawing_view::{NamedView, PRESETS};
-use solidcore_record::{Loop2, Vec3};
+use cad_values::{Loop2, Vec3};
 
 const EPS: f64 = 1e-9;
 
@@ -80,16 +80,6 @@ fn a_rectangular_detail_maps_its_corners() {
     assert!(near(window.center(), Vec2::new(50.0, 60.0)));
 }
 
-#[test]
-fn detail_windows_convert_to_clips_in_sheet_millimetres() {
-    let circle = circle_detail();
-    assert_eq!(Clip::from(circle.window()), Clip::Circle { center: Vec2::new(300.0, 100.0), radius: 10.0 });
-
-    let boundary = Boundary::rectangle(Vec2::new(-10.0, 4.0), Vec2::new(30.0, -8.0)).unwrap();
-    let rect = Detail::new(&parent(), boundary, scale(5.0, 1.0), Vec2::new(50.0, 60.0)).unwrap();
-    assert_eq!(Clip::from(rect.window()), Clip::Rect { min: Vec2::new(-50.0, 30.0), max: Vec2::new(150.0, 90.0) });
-}
-
 /// The outline is one closed counter-clockwise loop whose area is the outline's.
 #[test]
 fn outlines_are_closed_counter_clockwise_loops() {
@@ -165,7 +155,9 @@ fn window_and_outline_agree_at_every_preset_scale() {
             }
         }
     }
-    assert_eq!(checked, 18 * 18 * 2 - 6 * 18 * 2);
+    // 23 presets (ISO 5455's 18 plus 1.5:1, 1:3, 1:4, 1:6, 1:8), every parent with every detail and
+    // both boundaries, less the 6 detail scales at 1:200 and below, where both 1.5 mm wide boundaries are refused.
+    assert_eq!(checked, 23 * 23 * 2 - 6 * 23 * 2);
 }
 
 #[test]

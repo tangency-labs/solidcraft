@@ -36,6 +36,18 @@ impl JsonSchema for BalloonIdParam {
     }
 }
 
+/// Where on its edge a balloon's arrow or a note's leader ends (#22195).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AtEdge {
+    /// The edge's middle.
+    #[default]
+    Middle,
+    /// Where the edge was picked: its `point`, kept as a part of the edge's length from its start,
+    /// so it follows the edge as the model changes.
+    Picked,
+}
+
 /// What `drawing.balloon.add` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +65,9 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TableIdParam")]
     pub parts_list: Option<TableIdParam>,
+    /// Where its arrow ends on the edge: `middle` (the default) or `picked`, the edge's `point`.
+    #[serde(default)]
+    pub at_edge: AtEdge,
 }
 
 /// What `drawing.balloon.inspect` takes.
@@ -72,8 +87,8 @@ pub struct EditParams {
     pub set: BalloonSet,
 }
 
-/// What `drawing.balloon.edit` changes, each only when given. What a balloon points at isn't one
-/// of them: to number another part, add a new one.
+/// What `drawing.balloon.edit` changes, each only when given. The part a balloon numbers stays: to
+/// number another part, add a new one.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -85,6 +100,15 @@ pub struct BalloonSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<TableIdParam>")]
     pub parts_list: Option<Option<TableIdParam>>,
+    /// Where its arrow ends along its edge (0 to 1), or `null` for the edge's middle.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub along: Option<Option<f64>>,
+    /// Manual arrow tip position on paper, in millimetres from its view's centre, or `null` to
+    /// return the arrow tip to its edge.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<[f64; 2]>")]
+    pub tip: Option<Option<[f64; 2]>>,
 }
 
 /// What `drawing.balloon.repair` takes: the balloon, and the edge it points at now (`{edge: …}`), on
@@ -160,7 +184,3 @@ pub struct BalloonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_balloon_tests.rs"]
-mod tests;

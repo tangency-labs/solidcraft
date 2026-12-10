@@ -32,16 +32,16 @@
 //!
 //! [`brep`] converts the record's B-rep to the kernel's body and back; [`cell_grid`] the cell
 //! grid's spec and plan; [`develop`] a sheet metal part's surfaces and its flat pattern; [`frame`]
-//! frame-stock pieces, members and gusset supports.
+//! frame-stock pieces, members and gusset supports; [`shaft_spline`] a shaft spline's numbers,
+//! plan and outlines.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods)]
 
 pub mod blend;
 pub mod brep;
-pub mod cell_grid;
-pub mod develop;
-pub mod frame;
+pub mod sweep;
+pub mod threads;
 
 use solidcore::eval as k;
 use solidcore::prism::profile as kp;
@@ -88,6 +88,12 @@ pub type Table = [[Vec3; k::MAX_PARTIAL_ORDER + 1]; k::MAX_PARTIAL_ORDER + 1];
 #[must_use]
 pub fn record_table(d: &k::Partials) -> Table {
     d.map(|row| row.map(record_vec3))
+}
+
+/// A table of partial derivatives in the record's vectors as the kernel's ([`k::Partials`]).
+#[must_use]
+pub fn table(d: &Table) -> k::Partials {
+    d.map(|row| row.map(vec3))
 }
 
 /// A record frame as the kernel's.
@@ -363,6 +369,11 @@ fn surface_inner(s: &Surface) -> Result<k::Surface, Invalid> {
         Surface::Blend { .. } => {
             return Err(Invalid(
                 "a blend's label: its geometry is the face's NURBS form",
+            ))
+        }
+        Surface::Sweep { .. } => {
+            return Err(Invalid(
+                "a sweep's label: its geometry is the face's NURBS form",
             ))
         }
     })

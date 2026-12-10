@@ -1,23 +1,25 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
-use crate::params::{bad, num, req_vec2, req_vec3, vec3};
+use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
     LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
     NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
-    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, ToolParams, ToolResult, ToolbarResetAll, ToolbarResetAllParams, VisualStyle,
-    VisualStyleParams, VisualStyleResult, ZoomTool,
+    RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
+    ToolbarResetAll, ToolbarResetAllParams, VisualStyle, VisualStyleParams, VisualStyleResult, ZoomTool,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
 
 const ZOOM_TOOL_CONTRACT: TypedContract<ZoomTool> = TypedContract::new();
+const GROUND_SHADOW_CONTRACT: TypedContract<crate::schema::view_navigation::GroundShadowParams> = TypedContract::new();
 const DISPLAY_TOGGLE_CONTRACT: TypedContract<DisplayToggleParams> = TypedContract::new();
 const NAVIGATION_BAR_CONTRACT: TypedContract<NavigationBarParams> = TypedContract::new();
 const FOCUS_CONTRACT: TypedContract<RenderFocus> = TypedContract::new();
@@ -31,6 +33,7 @@ const NORMAL_TO_CONTRACT: TypedContract<NormalToParams> = TypedContract::new();
 const RIBBON_TABS_ONLY_CONTRACT: TypedContract<RibbonTabsOnlyParams> = TypedContract::new();
 const TOOLBAR_RESET_ALL_CONTRACT: TypedContract<ToolbarResetAllParams> = TypedContract::new();
 const BROWSER_TREE_CONTRACT: TypedContract<BrowserTreeParams> = TypedContract::new();
+const TIMELINE_PANEL_CONTRACT: TypedContract<TimelinePanelParams> = TypedContract::new();
 const LAYOUT_CONTRACT: TypedContract<LayoutParams> = TypedContract::new();
 const HISTORY_LAYOUT_CONTRACT: TypedContract<HistoryLayoutParams> = TypedContract::new();
 const GRAPHICS_PRESET_CONTRACT: TypedContract<GraphicsPresetParams> = TypedContract::new();
@@ -78,6 +81,10 @@ CommandSpec::new("view.browser", "Browser Tree", crate::checked!("view.browser",
     .icon("list").noundo().doc_only()
     .contract(&BROWSER_TREE_CONTRACT).output(output_schema_for::<BrowserTreeResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show or hide the Browser tree panel, the design's tree of components, bodies and sketches (window setting)"),
+CommandSpec::new("view.timeline", "History Timeline", crate::checked!("view.timeline", timeline_panel))
+    .icon("list").noundo().doc_only()
+    .contract(&TIMELINE_PANEL_CONTRACT).output(output_schema_for::<TimelinePanelResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show or hide the History timeline bar with the design's features (window setting)"),
 CommandSpec::new("view.fit", "Fit", crate::checked!("view.fit", fit))
     // F6 also fits: the window handles it itself (`keymap::RESERVED`), so End is the key that can change.
     .icon("fit").key("End").noundo().doc_only().any_part()
@@ -121,12 +128,16 @@ CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
     .icon("style").noundo().doc_only()
-    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
-    .params("on?: bool (omitted: toggle) → on?; show the ground shadow"),
+    .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
+    .params("mode: off|ellipse|projected; or on?: bool (omitted: toggle) → mode? or on?; display only, independent of ambient occlusion"),
 CommandSpec::new("view.navigation_bar", "Navigation Bar", crate::checked!("view.navigation_bar", navigation_bar))
     .icon("pan").noundo().doc_only()
     .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show the navigation bar (window setting)"),
+CommandSpec::new("view.review", "Review", crate::checked!("view.review", review))
+    .at("SOLID", "INSPECT").icon("review_mark").noundo().doc_only()
+    .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show the Review list and the review pins on the model, and let M mark (window setting; the markups themselves are markup.*)"),
 CommandSpec::new("view.navigator", "Custom View Navigator", crate::checked!("view.navigator", navigator))
     .icon("nav_settings").noundo().doc_only()
     .contract(&NAVIGATOR_CONTRACT).output(output_schema_for::<NavigatorParams>)
@@ -199,7 +210,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z], factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -262,7 +273,8 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// A view command's `camera` as its handler reads it: a [`Camera`] with finite fields, a positive
 /// distance and a field of view in [0, π). None for anything else, which the handlers refuse as
 /// "invalid camera" (and `CameraParam`, its contract type, too).
-pub(crate) fn camera_form(v: &Value) -> Option<Camera> {
+#[doc(hidden)]
+pub fn camera_form(v: &Value) -> Option<Camera> {
     serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
@@ -295,23 +307,27 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
-fn normal_target(s: &Session) -> Option<(solidcore_record::Vec3, solidcore_record::Vec3)> {
+fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     s.selection.iter().find_map(|selection| match selection {
         Sel::Face { body, index, point } if point.is_finite() => {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
             // design's XY plane before a construction plane of the same name answers (an older
             // design can hold one named `XY`) (#7313 review). A component origin key follows
             // its placement, with a construction plane of the same name still winning over it.
-            let feature = || crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, plane)| plane);
-            let plane = if crate::origins::datum(name).is_some() {
+            let feature = || {
+                crate::view::construction_planes(s).into_iter().find(|(f, n, _)| picked.map_or(n == name, |id| *f == id)).map(|(_, _, plane)| plane)
+            };
+            let plane = if picked.is_some() {
+                feature()
+            } else if crate::origins::datum(name).is_some() {
                 feature().or_else(|| s.origin_plane(name))
             } else {
-                solidcore_record::Plane::named(name).or_else(feature)
+                cad_values::Plane::named(name).or_else(feature)
             };
             plane.map(|plane| (plane.origin, plane.normal()))
         }
@@ -428,10 +444,20 @@ fn grid(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.grid", "on")
 }
 fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(mode) = p.get("mode") {
+        view_params(p, "view.ground_shadow", &["mode"])?;
+        return match mode.as_str() {
+            Some(mode @ ("off" | "ellipse" | "projected")) => Ok(json!({"mode":mode})),
+            _ => Err(bad("view.ground_shadow", "mode must be off, ellipse or projected")),
+        };
+    }
     view_toggle(p, "view.ground_shadow", "on")
 }
 fn navigation_bar(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.navigation_bar", "visible")
+}
+fn review(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.review", "visible")
 }
 fn parts_library(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.parts_library", "visible")
@@ -450,6 +476,19 @@ fn browser_tree(_s: &mut Session, p: &Value) -> Result<Value> {
     };
     let request: BrowserTreeParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
     serde_json::to_value(BrowserTreeResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// `view.timeline`: the History timeline bar is a window setting, so the engine only checks the
+/// request and echoes it. The window opens or closes the panel; the design is not changed.
+fn timeline_panel(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.timeline";
+    let p = match p {
+        Value::Null => json!({}),
+        Value::Object(_) => p.clone(),
+        _ => return Err(bad(cmd, "parameters must be an object")),
+    };
+    let request: TimelinePanelParams = serde_json::from_value(p).map_err(|e| bad(cmd, e.to_string()))?;
+    serde_json::to_value(TimelinePanelResult { visible: request.visible, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn ribbon_tabs_only(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -646,16 +685,18 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
         return continuous(cam, p);
     }
     let mut fit = framed;
+    let pivot = p.get("pivot").map(|_| req_vec3(cmd, p, "pivot")).transpose()?;
+    let keep = pivot.map(|pt| (pt, cam.frame_coords(pt)));
+    let mut is_turn = true;
     if let Some(value) = p.get("direction") {
-        let dir = vec3(value)
+        let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
             .and_then(|v| v.normalized())
             .ok_or_else(|| bad(cmd, "direction must be a finite nonzero vector of length at most 2"))?;
-        let heading = cam.yaw;
-        cam = cam.looking_from(cam.from_frame(dir));
-        if dir.x.abs() < 1e-9 && dir.y.abs() < 1e-9 {
-            cam.yaw = square_heading(heading);
-        }
+        // The view turns the shortest way, so how the screen is turned carries over; a view
+        // along an axis squares up to a quarter turn (#21480). An upright view stays upright.
+        let along_an_axis = [dir.x, dir.y, dir.z].iter().filter(|c| c.abs() > 1e-9).count() == 1;
+        cam = cam.turned_to(cam.from_frame(dir), along_an_axis);
     } else {
         use std::f64::consts::FRAC_PI_2;
         let (r, u, b) = cam.basis();
@@ -666,39 +707,62 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some(d) => d
                 .as_f64()
                 .filter(|d| d.is_finite() && *d > 0.0 && *d <= 180.0)
-                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().sin_cos() })
+                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().det_sin_cos() })
                 .ok_or_else(|| bad(cmd, "degrees must be a number above 0 and at most 180"))?,
         };
         // The navigator's arrows (no `degrees`) turn about the screen's own axis and keep the roll, so
         // four clicks one way go all the way round, over the top too (#15633). The arrow keys'
-        // steps stand the view upright about the world's up axis.
+        // steps stand the view upright about the world's up axis unless the camera is already rolled.
         let quarter = p.get("degrees").is_none();
-        let turn = |toward: solidcore_record::Vec3, about: solidcore_record::Vec3| {
-            if quarter {
+        let step_rad = if quarter { FRAC_PI_2 } else { sin.det_atan2(cos) };
+        let upright = {
+            let roll = cam.roll.rem_euclid(std::f64::consts::TAU);
+            roll < 1e-6 || std::f64::consts::TAU - roll < 1e-6
+        };
+        let turn = |toward: cad_values::Vec3, about: cad_values::Vec3| {
+            if quarter || !upright {
                 let mut to = cam;
-                to.rotate_in_view(about * FRAC_PI_2);
+                to.rotate_in_view(about * step_rad);
                 to
             } else {
                 cam.looking_from(b * cos + toward * sin)
             }
         };
+        // A left or right step turns about the world's up axis alone: the yaw moves and the pitch
+        // stays. Turning toward the camera's right instead also tilts a pitched view, because
+        // that turn runs in a leaning plane (#12995). Left raises the yaw.
+        let step = |sign: f64| {
+            if quarter || !upright {
+                None
+            } else {
+                let yaw = cam.yaw + sign * step_rad;
+                Some(Camera { yaw: yaw.det_sin().det_atan2(yaw.det_cos()), roll: 0.0, ..cam })
+            }
+        };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
-        let (x, y) = (solidcore_record::Vec3::X, solidcore_record::Vec3::Y);
+        let (x, y) = (cad_values::Vec3::X, cad_values::Vec3::Y);
         match p.get("action").and_then(Value::as_str) {
-            Some("left") => cam = turn(-r, -y),
-            Some("right") => cam = turn(r, y),
+            Some("left") => cam = step(1.0).unwrap_or_else(|| turn(-r, -y)),
+            Some("right") => cam = step(-1.0).unwrap_or_else(|| turn(r, y)),
             Some("up") => cam = turn(u, -x),
             Some("down") => cam = turn(-u, x),
-            Some("clockwise") => cam.roll = (cam.roll + FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
-            Some("counterclockwise") => cam.roll = (cam.roll - FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
-            Some("turn_around") => cam.rotate_in_view(solidcore_record::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
+            Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
+            Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
+            Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
+                is_turn = false;
             }
-            Some("fit") => fit = true,
+            Some("fit") => {
+                fit = true;
+                is_turn = false;
+            }
             _ => return Err(bad(cmd, "unknown navigation action")),
         }
+    }
+    if is_turn && let Some((pt, coords)) = keep {
+        cam.place(pt, coords);
     }
     typed_reply(cmd, NavigateResult { camera: cam, fit, continuous: None, param_warnings: Vec::new() })
 }
@@ -725,7 +789,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
             }
             let orbit = |cam: &mut Camera| {
                 if free_orbit {
-                    cam.rotate_in_view(solidcore_record::Vec3::new(-delta.y * 0.008, -delta.x * 0.008, 0.0));
+                    cam.rotate_in_view(cad_values::Vec3::new(-delta.y * 0.008, -delta.x * 0.008, 0.0));
                 } else {
                     cam.orbit(delta.x, delta.y);
                 }
@@ -755,28 +819,11 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
     typed_reply(cmd, NavigateResult { camera: cam, fit: false, continuous: Some(true), param_warnings: Vec::new() })
 }
 
-/// At a halfway tie prefer the heading nearer the front plan view.
-pub(crate) fn square_heading(yaw: f64) -> f64 {
-    if !yaw.is_finite() {
-        return 0.0;
-    }
-    let q = std::f64::consts::FRAC_PI_2;
-    let lo = (yaw / q).floor() * q;
-    let hi = lo + q;
-    if ((yaw - lo) - (hi - yaw)).abs() < 1e-6 {
-        let off_front = |a: f64| ((a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs();
-        if off_front(lo) <= off_front(hi) { lo } else { hi }
-    } else if yaw - lo < hi - yaw {
-        lo
-    } else {
-        hi
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
     use solidcraft_viewport::UpAxis;
 
     #[test]
@@ -811,6 +858,7 @@ mod tests {
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
+            ("view.review", "visible"),
         ] {
             assert_eq!(s.execute(id, &json!({})).unwrap(), json!({}));
             assert_eq!(s.execute(id, &Value::Null).unwrap(), json!({}));
@@ -835,6 +883,7 @@ mod tests {
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
+            "view.review",
         ] {
             for params in [json!(true), json!(1), json!("orbit"), json!([]), json!({"unexpected":true})] {
                 assert!(s.execute(id, &params).is_err(), "{id}: {params}");
@@ -919,10 +968,38 @@ mod tests {
     }
 
     #[test]
+    fn timeline_panel_echoes_the_request_without_editing_the_design() {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        assert_eq!(s.execute("view.timeline", &json!({})).unwrap(), json!({}));
+        assert_eq!(s.execute("view.timeline", &Value::Null).unwrap(), json!({}));
+        for visible in [false, true] {
+            assert_eq!(s.execute("view.timeline", &json!({"visible": visible})).unwrap(), json!({"visible": visible}));
+        }
+        for params in [
+            json!({"visible": 0}),
+            json!({"visible": "true"}),
+            json!({"visible": null}),
+            json!({"visible": []}),
+            json!({"unexpected": true}),
+            json!(true),
+            json!([]),
+        ] {
+            assert!(s.execute("view.timeline", &params).is_err(), "{params}");
+        }
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.undo.is_empty());
+    }
+
+    #[test]
     fn look_at_planes_uses_the_first_supported_selection_and_flips_on_repeat() {
         let original = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
         let mut s = Session {
-            selection: vec![Sel::Plane { name: "missing".into() }, Sel::Plane { name: "XY".into() }, Sel::Plane { name: "YZ".into() }],
+            selection: vec![
+                Sel::Plane { name: "missing".into(), feature: None },
+                Sel::Plane { name: "XY".into(), feature: None },
+                Sel::Plane { name: "YZ".into(), feature: None },
+            ],
             camera: Some(original),
             ..Default::default()
         };
@@ -1070,6 +1147,33 @@ mod tests {
         }
     }
 
+    /// #12995: from a tilted view, a left or right arrow-key step changes only the yaw, by the
+    /// step; up and down change only the pitch. Before, left and right also moved the pitch.
+    #[test]
+    fn arrow_key_steps_from_a_tilted_view_change_one_angle() {
+        let mut s = Session::default();
+        let step = f64::to_radians(15.0);
+        let close = |a: f64, b: f64| {
+            let d = a - b;
+            d.det_sin().det_atan2(d.det_cos()).abs() < 1e-9
+        };
+        let (iso_yaw, iso_pitch) = StandardView::Iso.angles();
+        for (yaw, pitch) in [(iso_yaw, iso_pitch), (0.3, 0.61), (-2.0, -0.9), (3.0, 1.2), (0.0, std::f64::consts::FRAC_PI_2)] {
+            let cam = Camera { yaw, pitch, distance: 100.0, ..Default::default() };
+            for (action, dyaw, dpitch) in [("left", step, 0.0), ("right", -step, 0.0), ("up", 0.0, step), ("down", 0.0, -step)] {
+                // Up from a view this steep goes over the top; that turn is not what this test is about.
+                if action == "up" && pitch + step > std::f64::consts::FRAC_PI_2 {
+                    continue;
+                }
+                let result = s.execute("view.navigate", &json!({"camera": cam, "action": action, "degrees": 15})).unwrap();
+                let to: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
+                assert!(close(to.yaw, yaw + dyaw), "{action} from ({yaw}, {pitch}): yaw {} wanted {}", to.yaw, yaw + dyaw);
+                assert!((to.pitch - (pitch + dpitch)).abs() < 1e-6, "{action} from ({yaw}, {pitch}): pitch {} wanted {}", to.pitch, pitch + dpitch);
+                assert_eq!((to.target, to.distance, to.roll), (cam.target, cam.distance, 0.0));
+            }
+        }
+    }
+
     /// #10091: a turn asked to frame the model reports `fit`, as home does; a motion can't.
     #[test]
     fn a_turn_with_fit_asks_the_window_to_frame_the_model() {
@@ -1144,7 +1248,7 @@ mod tests {
             p["free_orbit"] = json!(true);
             let result = s.execute("view.navigate", &p).unwrap();
             let free: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
-            assert!((free.back().dot(cam.back()) - 0.64_f64.cos()).abs() < 1e-8);
+            assert!((free.back().dot(cam.back()) - 0.64_f64.det_cos()).abs() < 1e-8);
             assert_eq!((free.target, free.distance, free.fov), (cam.target, cam.distance, cam.fov));
             assert_eq!(s.doc.to_json(), design);
             assert!(s.undo.is_empty() && s.selection.is_empty());
@@ -1241,6 +1345,38 @@ mod tests {
         }
     }
 
+    /// #21480: a direction chosen on a navigator turns the view the shortest way, so how the
+    /// screen is turned carries over. A direction along an axis squares up; from a rolled view a
+    /// slanted one keeps the exact tilt. The issue's case: from Front rolled 90°, Top keeps world X where it was.
+    #[test]
+    fn a_chosen_direction_turns_the_view_the_shortest_way() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let mut s = Session::default();
+        let mut look = |cam: Camera, dir: [f64; 3]| -> Camera {
+            let result = navigate(&mut s, &json!({"camera": cam, "direction": dir})).unwrap();
+            serde_json::from_value(result["camera"].clone()).unwrap()
+        };
+        let rolled = Camera { yaw: 0.0, pitch: 0.0, roll: FRAC_PI_2, ..Default::default() };
+        // Rolled on its side, world X runs up the screen, and still does after the turn.
+        let (_, up, _) = rolled.basis();
+        assert!(up.cross(Vec3::X).len() < 1e-9, "{up:?}");
+        let (_, u, b) = look(rolled, [0.0, 0.0, 1.0]).basis();
+        assert!(b.dist(Vec3::Z) < 1e-9 && u.dist(up) < 1e-9, "{u:?} {b:?}");
+        for up in [UpAxis::Z, UpAxis::Y] {
+            for (yaw, pitch) in [(0.0, 0.0), (-0.785, 0.615), (0.4, FRAC_PI_2), (2.0, -FRAC_PI_2)] {
+                for roll in [0.0, FRAC_PI_2, PI, 0.3, -0.7] {
+                    let cam = Camera { up, yaw, pitch, roll, ..Default::default() };
+                    for dir in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.3, -0.9]] {
+                        let along_an_axis = dir.iter().filter(|c| **c != 0.0).count() == 1;
+                        let to = look(cam, dir);
+                        let want = cam.turned_to(cam.from_frame(Vec3::new(dir[0], dir[1], dir[2])), along_an_axis);
+                        assert_eq!(to, want, "{dir:?} from {cam:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn turn_around_reverses_the_view_about_screen_up_without_editing_the_design() {
         for up in [UpAxis::Z, UpAxis::Y] {
@@ -1253,7 +1389,8 @@ mod tests {
             ] {
                 let mut s = Session::default();
                 let before = s.doc.to_json();
-                let cam = Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6 };
+                // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+                let cam = Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6, frame: None };
                 let (right, screen_up, back) = cam.basis();
                 for fit in [false, true] {
                     let result = s.execute("view.navigate", &json!({"camera":cam,"action":"turn_around","fit":fit})).unwrap();
@@ -1271,6 +1408,55 @@ mod tests {
                 assert!(s.undo.is_empty());
             }
         }
+    }
+
+    /// #26176: passing `pivot` to a turn action or `direction` keeps that pivot at the same
+    /// camera-frame coordinates (and screen pixel) instead of orbiting around an off-center target.
+    #[test]
+    fn turns_and_directions_preserve_pivot_in_camera_frame() {
+        let mut s = Session::default();
+        let pivot = Vec3::new(20.0, 10.0, 5.0);
+        // Simulate Home after panel framing: target is offset from the model center.
+        let cam = Camera { yaw: 0.785, pitch: 0.615, target: Vec3::new(15.0, 6.4, 6.4), distance: 60.0, fov: 0.6, ..Default::default() };
+        let coords = cam.frame_coords(pivot);
+        for params in [
+            json!({"camera": cam, "action": "left", "pivot": pivot}),
+            json!({"camera": cam, "action": "up", "pivot": pivot}),
+            json!({"camera": cam, "action": "left", "degrees": 15.0, "pivot": pivot}),
+            json!({"camera": cam, "action": "clockwise", "pivot": pivot}),
+            json!({"camera": cam, "action": "turn_around", "pivot": pivot}),
+            json!({"camera": cam, "direction": [0, 1, 0], "pivot": pivot}),
+        ] {
+            let res = s.execute("view.navigate", &params).unwrap();
+            let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+            assert!(to.frame_coords(pivot).dist(coords) < 1e-8, "{params}: {:?} vs {:?}", to.frame_coords(pivot), coords);
+            let (ax, ay, _) = cam.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            let (bx, by, _) = to.to_screen(pivot, 800.0, 600.0, 200.0).unwrap();
+            assert!((ax - bx).abs() < 1e-6 && (ay - by).abs() < 1e-6, "{params}: ({ax},{ay}) -> ({bx},{by})");
+        }
+        assert!(s.execute("view.navigate", &json!({"camera": cam, "action": "left", "pivot": [1, 2]})).is_err());
+    }
+
+    /// #26173: roll actions honor `degrees` (default 90°), and fine-step turns preserve an existing roll.
+    #[test]
+    fn roll_actions_honor_degrees_and_rolled_views_keep_roll_on_step() {
+        let mut s = Session::default();
+        let cam = Camera { yaw: 0.2, pitch: 0.3, roll: 0.0, distance: 100.0, ..Default::default() };
+        for (action, sign) in [("clockwise", 1.0), ("counterclockwise", -1.0)] {
+            let res = s.execute("view.navigate", &json!({"camera": cam, "action": action, "degrees": 9.0})).unwrap();
+            let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+            let diff =
+                (to.roll - cam.roll - sign * 9.0_f64.to_radians() + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(diff.abs() < 1e-9, "{action}: roll {}", to.roll);
+        }
+        // A rolled camera keeps continuous screen-axis rotation on fine steps instead of snapping roll to 0.
+        let rolled = Camera { yaw: 0.0, pitch: 0.0, roll: std::f64::consts::FRAC_PI_2, distance: 100.0, ..Default::default() };
+        let res = s.execute("view.navigate", &json!({"camera": rolled, "action": "left", "degrees": 9.0})).unwrap();
+        let to: Camera = serde_json::from_value(res["camera"].clone()).unwrap();
+        let mut expected = rolled;
+        expected.rotate_in_view(Vec3::new(0.0, -9.0_f64.to_radians(), 0.0));
+        assert!(to.back().dist(expected.back()) < 1e-9);
+        assert!(to.basis().0.dist(expected.basis().0) < 1e-9);
     }
 
     #[test]
@@ -1479,6 +1665,25 @@ mod ambient_occlusion_tests {
         assert_eq!(s.doc.to_json(), before);
         assert!(s.undo.is_empty());
         assert!(s.camera.is_none(), "a display setting leaves the view where it is");
+    }
+    #[test]
+    fn ground_shadow_modes_validate_without_editing_the_design_or_history() {
+        use crate::schema::ParamCheck;
+        for param_check in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let mut s = Session { param_check, ..Session::default() };
+            let before = s.doc.to_json();
+            for mode in ["off", "ellipse", "projected"] {
+                assert_eq!(s.execute("view.ground_shadow", &json!({"mode":mode})).unwrap(), json!({"mode":mode}));
+            }
+            for params in
+                [json!({"mode":true}), json!({"mode":2}), json!({"mode":"height_bands"}), json!({"mode":null}), json!({"mode":"projected","on":true})]
+            {
+                assert!(s.execute("view.ground_shadow", &params).is_err());
+            }
+            assert_eq!(s.execute("view.ground_shadow", &Value::Null).unwrap(), json!({}));
+            assert_eq!(s.doc.to_json(), before);
+            assert!(s.undo.is_empty());
+        }
     }
     #[test]
     fn validates_display_setting_without_editing_design_or_history() {

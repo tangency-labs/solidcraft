@@ -1,5 +1,6 @@
 //! Mounting plate form. Geometry and validation stay in `frame.plate`.
 
+use crate::dialogs::tool_body::ToolBody;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -10,7 +11,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Kind, shown_expr};
 use crate::selection::{PLANAR_FACES, SelInput};
-use crate::ui_kit::{choice_row, count_row, expr_row};
+use crate::tool_form::Field;
 
 #[derive(Clone, Debug)]
 pub struct Plate {
@@ -61,37 +62,44 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 }
 
 /// The dialog's shape, size, placement and bolt pattern rows; true when Enter was pressed.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, p: &mut Plate) -> bool {
-    let mut enter = false;
-    choice_row(ui, app.tr("ui.plate_shape"), "plate_shape", &mut p.shape, &[app.tr("ui.rectangle"), app.tr("ui.plate_round")]);
-    if p.shape == 0 {
-        enter |= expr_row(ui, app.tr("ui.plate_width"), &mut p.width);
-        enter |= expr_row(ui, app.tr("ui.plate_height"), &mut p.height);
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, p: &mut Plate) -> bool {
+    let mut enter =
+        host.show([Field::choice("plate_shape", tr!(app, "ui.plate_shape"), &mut p.shape, &[tr!(app, "ui.rectangle"), tr!(app, "ui.plate_round")])]);
+    let mut fields = if p.shape == 0 {
+        vec![
+            Field::expr("plate_width", tr!(app, "ui.plate_width"), &mut p.width, ""),
+            Field::expr("plate_height", tr!(app, "ui.plate_height"), &mut p.height, ""),
+        ]
     } else {
-        enter |= expr_row(ui, app.tr("ui.diameter"), &mut p.diameter);
-    }
-    enter |= expr_row(ui, app.tr("ui.thickness"), &mut p.thickness);
-    enter |= expr_row(ui, app.tr("ui.offset"), &mut p.offset);
-    enter |= expr_row(ui, app.tr("ui.plate_x_offset"), &mut p.x_offset);
-    enter |= expr_row(ui, app.tr("ui.plate_y_offset"), &mut p.y_offset);
-    enter |= expr_row(ui, app.tr("ui.angle"), &mut p.angle);
-    choice_row(
-        ui,
-        app.tr("ui.plate_holes"),
-        "plate_holes",
-        &mut p.pattern,
-        &[app.tr("ui.plate_none"), app.tr("ui.plate_rect_pattern"), app.tr("ui.plate_circle_pattern")],
-    );
+        vec![Field::expr("diameter", tr!(app, "ui.diameter"), &mut p.diameter, "")]
+    };
+    let patterns = [tr!(app, "ui.plate_none"), tr!(app, "ui.plate_rect_pattern"), tr!(app, "ui.plate_circle_pattern")];
+    fields.extend([
+        Field::expr("thickness", tr!(app, "ui.thickness"), &mut p.thickness, ""),
+        Field::expr("offset", tr!(app, "ui.offset"), &mut p.offset, ""),
+        Field::expr("plate_x_offset", tr!(app, "ui.plate_x_offset"), &mut p.x_offset, ""),
+        Field::expr("plate_y_offset", tr!(app, "ui.plate_y_offset"), &mut p.y_offset, ""),
+        Field::expr("angle", tr!(app, "ui.angle"), &mut p.angle, ""),
+        Field::choice("plate_holes", tr!(app, "ui.plate_holes"), &mut p.pattern, &patterns),
+    ]);
+    enter |= host.show(fields);
     if p.pattern != 0 {
-        enter |= expr_row(ui, app.tr("ui.plate_hole_diameter"), &mut p.hole_diameter);
+        let mut fields = vec![Field::expr("plate_hole_diameter", tr!(app, "ui.plate_hole_diameter"), &mut p.hole_diameter, "")];
         if p.pattern == 1 {
-            enter |= expr_row(ui, app.tr("ui.plate_pitch_x"), &mut p.pitch_x);
-            enter |= expr_row(ui, app.tr("ui.plate_pitch_y"), &mut p.pitch_y);
+            fields.extend([
+                Field::expr("plate_pitch_x", tr!(app, "ui.plate_pitch_x"), &mut p.pitch_x, ""),
+                Field::expr("plate_pitch_y", tr!(app, "ui.plate_pitch_y"), &mut p.pitch_y, ""),
+            ]);
+            enter |= host.show(fields);
         } else {
-            enter |= expr_row(ui, app.tr("ui.plate_bolt_circle"), &mut p.pitch_diameter);
+            fields.push(Field::expr("plate_bolt_circle", tr!(app, "ui.plate_bolt_circle"), &mut p.pitch_diameter, ""));
+            enter |= host.show(fields);
             let count = |text: &str| text.parse::<f64>().ok();
-            enter |= count_row(ui, app.tr("ui.plate_count"), &mut p.count, &crate::ui_kit::Count { min: 2, max: 128, eval: &count });
-            enter |= expr_row(ui, app.tr("ui.plate_pattern_angle"), &mut p.pattern_angle);
+            enter |= host.show([Field::control(
+                "plate_count",
+                crate::tool_form::Control::Count { label: tr!(app, "ui.plate_count"), value: &mut p.count, range: 2..=128, evaluate: &count },
+            )]);
+            enter |= host.show([Field::expr("plate_pattern_angle", tr!(app, "ui.plate_pattern_angle"), &mut p.pattern_angle, "")]);
         }
     }
     enter
@@ -99,7 +107,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, p: &mut Plate) -> bool {
 
 /// The `frame.plate` call the dialog's face and values make, or the message saying what is missing.
 pub fn commands(app: &SolveApp, p: &Plate, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    let [Sel::Face { body, index, point }] = crate::selection::items(inputs, 0) else { return Err(app.tr("error.plate_support").into()) };
+    let [Sel::Face { body, index, point }] = crate::selection::items(inputs, 0) else { return Err(tr!(app, "error.plate_support").into()) };
     let mut args = json!({"face":point,"body":body,"index":index,"thickness":p.thickness,"offset":p.offset,"x_offset":p.x_offset,"y_offset":p.y_offset,"angle":p.angle});
     match p.shape {
         0 => {
@@ -110,15 +118,15 @@ pub fn commands(app: &SolveApp, p: &Plate, inputs: &[SelInput], extra: &Map<Stri
             args["shape"] = json!("round");
             args["diameter"] = json!(p.diameter);
         }
-        _ => return Err(app.tr("error.plate_shape").into()),
+        _ => return Err(tr!(app, "error.plate_shape").into()),
     }
     args["holes"] = match p.pattern {
         0 => json!({"pattern":"none"}),
         1 => json!({"pattern":"rectangle","diameter":p.hole_diameter,"pitch_x":p.pitch_x,"pitch_y":p.pitch_y}),
         2 => {
-            json!({"pattern":"circle","diameter":p.hole_diameter,"pitch_diameter":p.pitch_diameter,"count":p.count.trim().parse::<u32>().map_err(|_| app.tr("error.plate_count"))?,"angle":p.pattern_angle})
+            json!({"pattern":"circle","diameter":p.hole_diameter,"pitch_diameter":p.pitch_diameter,"count":p.count.trim().parse::<u32>().map_err(|_| tr!(app, "error.plate_count"))?,"angle":p.pattern_angle})
         }
-        _ => return Err(app.tr("error.plate_pattern").into()),
+        _ => return Err(tr!(app, "error.plate_pattern").into()),
     };
     if let Value::Object(object) = &mut args {
         for (key, value) in extra {

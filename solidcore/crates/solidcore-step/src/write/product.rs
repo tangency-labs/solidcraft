@@ -7,7 +7,8 @@
 //! written in), a product per part with its shape representation, named solids, surface and
 //! face colours, and assemblies as
 //! next-assembly-usage occurrences placed by item-defined transformations (the structure the
-//! CAx-IF recommends and our reader follows). Identical geometric entities (points, directions,
+//! CAx-IF recommends and our reader follows), and each body's presentation layer as a
+//! `PRESENTATION_LAYER_ASSIGNMENT` of its solids and surface model. Identical geometric entities (points, directions,
 //! placements, curves, surfaces) are written once and referenced; ids are dense from `#1`.
 //!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
@@ -49,6 +50,9 @@ pub struct ExportBody<'a> {
     /// Faces with colours of their own: an index into the record's faces (one out of range is
     /// refused, [`ExportError::Face`]) and its colour.
     pub faces: Vec<(usize, Colour)>,
+    /// The presentation layer the body is on, empty for none: bodies with the same layer name,
+    /// in any product, are assigned to one `PRESENTATION_LAYER_ASSIGNMENT` named so.
+    pub layer: String,
 }
 
 /// A part or assembly: its own bodies and placed child products.
@@ -61,7 +65,7 @@ pub struct ExportProduct<'a> {
     pub children: Vec<(usize, [[f64; 4]; 4], String)>,
 }
 
-/// STEP text with the exact correspondence from input faces to written entities.
+/// STEP text with the exact correspondence from input faces and edges to written entities.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exported {
     /// The complete Part 21 exchange structure.
@@ -69,6 +73,12 @@ pub struct Exported {
     /// `ADVANCED_FACE` entity ids, indexed by input product, body and record face.
     /// An unreachable product has no body maps; a face used by no shell has id 0.
     pub face_ids: Vec<Vec<Vec<u64>>>,
+    /// `EDGE_CURVE` entity ids, indexed as `face_ids` by product and body, then record edge.
+    /// An edge used by no written face has id 0.
+    pub edge_ids: Vec<Vec<Vec<u64>>>,
+    /// `VERTEX_POINT` entity ids, indexed as `face_ids` by product and body, then record vertex.
+    /// A vertex no written edge ends at has id 0.
+    pub vertex_ids: Vec<Vec<Vec<u64>>>,
 }
 
 /// Header fields. Each is written as given; an empty field is written as an empty string.
@@ -203,12 +213,27 @@ pub fn products(products: &[ExportProduct], root: usize, header: &Header) -> Res
     products_with_face_ids(products, root, header).map(|written| written.text)
 }
 
-/// [`products`] with the written entity id of every input record face.
+/// [`products`] with the written entity id of every input record face and edge.
 ///
 /// # Errors
 ///
 /// As [`products`].
 pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &Header) -> Result<Exported> {
+    products_with_face_names(products, root, header, |_, _, _| String::new())
+}
+
+/// Write AP242 products, naming each ADVANCED_FACE from its product, body and record face index.
+/// An empty string leaves a face unnamed. Several faces can have the same name.
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn products_with_face_names(
+    products: &[ExportProduct],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
     }
@@ -305,7 +330,11 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
     let mut shape_rep = vec![0u64; products.len()];
     let mut product_ids = Vec::new();
     let mut styled = Vec::new();
+    // Layers by name, in the order they are first met, with the items assigned to each.
+    let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
     let mut face_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
+    let mut edge_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
+    let mut vertex_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
         let prod = w.add_distinct("PRODUCT", &[s(&name), s(&name), s(""), refs(&[pctx])]);
@@ -331,9 +360,11 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
         // position), and a file whose bodies are all as accurate is written as it was.
         let (mut solid_runs, mut sheet_runs): (Vec<(u64, Vec<u64>)>, Vec<(u64, Vec<u64>)>) = (Vec::new(), Vec::new());
         let mut product_faces = Vec::new();
-        for b in &p.bodies {
+        let mut product_edges = Vec::new();
+        let mut product_vertices = Vec::new();
+        for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep(&mut GeomWriter::new(&mut w), b.record, &b.name)
+            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi))
                 .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
@@ -344,6 +375,13 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
                     styled.push(style(&mut w, *item, c));
                 }
             }
+            let layer = b.layer.trim();
+            if !layer.is_empty() && !items.is_empty() {
+                match layers.iter_mut().find(|(name, _)| *name == layer) {
+                    Some((_, assigned)) => assigned.extend(&items),
+                    None => layers.push((layer, items.clone())),
+                }
+            }
             // Faces with colours of their own.
             for (index, c) in &b.faces {
                 if let Some(&face) = written.faces.get(*index).filter(|id| **id != 0) {
@@ -351,6 +389,8 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
                 }
             }
             product_faces.push(written.faces);
+            product_edges.push(written.edges);
+            product_vertices.push(written.vertices);
             let own = accuracy(b.record);
             let body_ctx = if own < uncertainty {
                 match finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
@@ -376,6 +416,12 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
         }
         if let Some(slot) = face_ids.get_mut(pi) {
             *slot = product_faces;
+        }
+        if let Some(slot) = edge_ids.get_mut(pi) {
+            *slot = product_edges;
+        }
+        if let Some(slot) = vertex_ids.get_mut(pi) {
+            *slot = product_vertices;
         }
         let solids = solid_runs.into_iter().rev().map(|run| ("ADVANCED_BREP_SHAPE_REPRESENTATION", run));
         let sheets = sheet_runs.into_iter().rev().map(|run| ("MANIFOLD_SURFACE_SHAPE_REPRESENTATION", run));
@@ -414,6 +460,9 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
     if !styled.is_empty() {
         w.add_distinct("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION", &[s(""), refs(&styled), r(ctx)]);
     }
+    for (name, assigned) in &layers {
+        w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(assigned)]);
+    }
 
     let mut text = String::new();
     text.push_str("ISO-10303-21;\nHEADER;\n");
@@ -431,7 +480,7 @@ pub fn products_with_face_ids(products: &[ExportProduct], root: usize, header: &
     text.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
     text.push_str(&w.data());
     text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(Exported { text, face_ids })
+    Ok(Exported { text, face_ids, edge_ids, vertex_ids })
 }
 
 /// A body's accuracy: the loosest tolerance of its record, edges and vertices, at least
@@ -547,16 +596,25 @@ pub fn bodies(bodies: Vec<ExportBody<'_>>, header: &Header) -> Result<String> {
     bodies_with_face_ids(bodies, header).map(|written| written.text)
 }
 
-/// [`bodies`] with face entity ids under its one product, in input body order.
+/// [`bodies`] with face and edge entity ids under its one product, in input body order.
 ///
 /// # Errors
 ///
 /// As [`products`].
 pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Result<Exported> {
+    bodies_with_face_names(bodies, header, |_, _| String::new())
+}
+
+/// Write a flat STEP product with names for the supplied record faces and return their entity IDs.
+///
+/// # Errors
+///
+/// As [`products`].
+pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { name, bodies, children: Vec::new() };
-    products_with_face_ids(&[p], 0, header)
+    products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.
@@ -585,7 +643,7 @@ pub fn solidcore_bodies(named: &[(&str, &solidcore_ops::Body)], header: &Header)
     let list = named
         .iter()
         .zip(&records)
-        .map(|((name, _), record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new() })
+        .map(|((name, _), record)| ExportBody { name: (*name).to_string(), record, color: None, faces: Vec::new(), layer: String::new() })
         .collect();
     bodies(list, header)
 }
@@ -635,7 +693,7 @@ mod tests {
         let (record, _) = bx.to_record().unwrap();
         let part = ExportProduct {
             name: "Part".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new() }],
+            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
             children: vec![],
         };
         let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, m, String::new())] };
@@ -687,7 +745,7 @@ mod tests {
         let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![] };
         let stray = ExportProduct {
             name: "Stray".into(),
-            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new() }],
+            bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
             children: vec![],
         };
         let list = [root, stray];
@@ -724,7 +782,76 @@ mod tests {
         solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap().to_record().unwrap().0
     }
     fn body<'a>(name: &str, record: &'a Brep) -> ExportBody<'a> {
-        ExportBody { name: name.into(), record, color: None, faces: Vec::new() }
+        ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new() }
+    }
+
+    /// Each layer is one `PRESENTATION_LAYER_ASSIGNMENT` naming the solids of every body on it, in
+    /// any product; a body with no layer is on none, and a blank name is no layer.
+    #[test]
+    fn bodies_on_a_layer_are_assigned_to_it() {
+        let record = box_record();
+        let on = |name: &str, layer: &str| ExportBody { layer: layer.into(), ..body(name, &record) };
+        let list = [
+            ExportProduct {
+                name: "Root".into(),
+                bodies: vec![on("A", "Panels"), on("B", "Frame/Rails"), on("C", ""), on("D", "  ")],
+                children: vec![(1, IDENTITY, String::new())],
+            },
+            ExportProduct { name: "Child".into(), bodies: vec![on("E", "Panels")], children: vec![] },
+        ];
+        let text = products(&list, 0, &Header::default()).unwrap();
+        let ex = p21::parse(&text).unwrap();
+        let solid = |name: &str| {
+            ex.entities
+                .iter()
+                .find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP" && e.params().first().and_then(p21::Param::as_str) == Some(name))
+                .map(|(id, _)| *id)
+                .unwrap()
+        };
+        let mut layers: Vec<(String, Vec<u64>)> = ex
+            .entities
+            .values()
+            .filter(|e| e.name() == "PRESENTATION_LAYER_ASSIGNMENT")
+            .map(|e| {
+                let name = e.params().first().and_then(p21::Param::as_str).unwrap().to_string();
+                let items = e.params().get(2).and_then(p21::Param::as_list).unwrap().iter().filter_map(p21::Param::as_ref_id).collect();
+                (name, items)
+            })
+            .collect();
+        layers.sort();
+        assert_eq!(layers, vec![("Frame/Rails".to_string(), vec![solid("B")]), ("Panels".to_string(), vec![solid("A"), solid("E")])]);
+    }
+
+    #[test]
+    fn exported_face_names_follow_record_faces_and_keep_body_names() {
+        let mut record = box_record();
+        let solidcore_record::brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { panic!("box shell") };
+        faces.reverse();
+        let list = [
+            ExportProduct {
+                name: "Root".into(),
+                bodies: vec![body("Air", &record), body("Steel", &record)],
+                children: vec![(1, IDENTITY, String::new())],
+            },
+            ExportProduct { name: "Insert".into(), bodies: vec![body("Magnet", &record)], children: vec![] },
+        ];
+        let header = Header::default();
+        let original = products_with_face_ids(&list, 0, &header).unwrap();
+        let written = products_with_face_names(&list, 0, &header, |product, body, face| match (product, body, face) {
+            (0, 0, 2 | 4) => "outer".into(),
+            (1, 0, 1) => "probe's face".into(),
+            _ => String::new(),
+        })
+        .unwrap();
+        let ids = &original.face_ids;
+        let mut expected = original.text;
+        for (id, encoded) in [(ids[0][0][2], "outer"), (ids[0][0][4], "outer"), (ids[1][0][1], "probe''s face")] {
+            let prefix = format!("#{id}=ADVANCED_FACE(''");
+            assert!(expected.contains(&prefix));
+            expected = expected.replace(&prefix, &format!("#{id}=ADVANCED_FACE('{encoded}'"));
+        }
+        assert_eq!(written.face_ids, *ids);
+        assert_eq!(written.text, expected);
     }
 
     #[test]
@@ -756,6 +883,63 @@ mod tests {
             // Faces are written in shell traversal order, not record order.
             let traversal: Vec<_> = order.iter().map(|&index| ids[index]).collect();
             assert!(traversal.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    #[test]
+    fn edge_ids_name_the_edge_curve_of_each_record_edge() {
+        let record = box_record();
+        let list = [
+            ExportProduct { name: "Unused".into(), bodies: vec![body("Unused", &record)], children: vec![] },
+            ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] },
+        ];
+        let written = products_with_face_ids(&list, 1, &Header::default()).unwrap();
+        assert_eq!(written.edge_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![0, 2]);
+        let ex = p21::parse(&written.text).unwrap();
+        let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
+        let point = |vertex: u64| -> [f64; 3] {
+            let xyz = param(param(vertex, 1).unwrap().as_ref_id().unwrap(), 1).unwrap().as_list().unwrap();
+            [0, 1, 2].map(|i| xyz[i].as_f64().unwrap())
+        };
+        let mut unique = std::collections::BTreeSet::new();
+        for ids in written.edge_ids.iter().flatten() {
+            assert_eq!(ids.len(), record.edges.len());
+            for (edge, &id) in record.edges.iter().zip(ids) {
+                assert!(unique.insert(id), "each body owns its written edge");
+                assert_eq!(ex.get(id).unwrap().name(), "EDGE_CURVE");
+                // The EDGE_CURVE runs from the record edge's start vertex to its end vertex.
+                for (at, v) in [(1, edge.vertices[0]), (2, edge.vertices[1])] {
+                    let written = point(param(id, at).unwrap().as_ref_id().unwrap());
+                    let own = record.vertices[v as usize].point;
+                    assert!((0..3).all(|i| (written[i] - own[i]).abs() < 1e-12), "edge end {written:?} is the record's {own:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vertex_ids_name_the_vertex_point_of_each_record_vertex() {
+        let record = box_record();
+        let list = [ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] }];
+        let written = products_with_face_ids(&list, 0, &Header::default()).unwrap();
+        assert_eq!(written.vertex_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![2]);
+        let ex = p21::parse(&written.text).unwrap();
+        let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
+        let mut unique = std::collections::BTreeSet::new();
+        for (ids, edges) in written.vertex_ids.iter().flatten().zip(written.edge_ids.iter().flatten()) {
+            assert_eq!(ids.len(), record.vertices.len());
+            for (vertex, &id) in record.vertices.iter().zip(ids) {
+                assert!(unique.insert(id), "each body owns its written vertex");
+                assert_eq!(ex.get(id).unwrap().name(), "VERTEX_POINT");
+                let xyz = param(param(id, 1).unwrap().as_ref_id().unwrap(), 1).unwrap().as_list().unwrap();
+                assert!((0..3).all(|i| (xyz[i].as_f64().unwrap() - vertex.point[i]).abs() < 1e-12));
+            }
+            // The same VERTEX_POINTs the body's EDGE_CURVEs end at.
+            for (edge, &curve) in record.edges.iter().zip(edges) {
+                for (at, v) in [(1, edge.vertices[0]), (2, edge.vertices[1])] {
+                    assert_eq!(param(curve, at).unwrap().as_ref_id(), Some(ids[v as usize]));
+                }
+            }
         }
     }
 
@@ -913,7 +1097,7 @@ mod tests {
         let faces = record.faces.len();
         let ok = Colour { rgb: [0.0, 0.5, 1.0], opacity: 0.25, name: String::new() };
         let with = |color: Option<Colour>, face: Vec<(usize, Colour)>| {
-            bodies(vec![ExportBody { name: "B".into(), record: &record, color, faces: face }], &Header::default())
+            bodies(vec![ExportBody { name: "B".into(), record: &record, color, faces: face, layer: String::new() }], &Header::default())
         };
         assert!(with(Some(ok.clone()), vec![(faces - 1, ok.clone())]).is_ok());
         for bad in [[f32::NAN, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, -0.1, 0.0], [0.0, 0.0, f32::INFINITY]] {

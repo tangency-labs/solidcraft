@@ -1,10 +1,12 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
-    ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams, InfiniteLineParams, LineTypeResult,
-    MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
-    SplineRemovePointResult, SplineReverseParams, SplineReverseResult, TextResult, ThreeTangentCircleParams, TwoTangentCircleParams,
+    ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
+    InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineInsertPointParams,
+    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineReverseParams, SplineReverseResult, TextResult,
+    ThreeTangentCircleParams, TwoTangentCircleParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -243,8 +245,9 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EllipseParams>(), &["axes", "center", "construction", "major", "minor", "minor_radius", "sketch"]);
     assert_keys(input_schema_for::<FitPointSplineParams>(), &["construction", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
+    assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
-    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "continuity", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "construction", "continuity", "sketch"]);
     assert_keys(input_schema_for::<CenterlineParams>(), &["curves", "sketch", "value"]);
     assert_keys(input_schema_for::<InfiniteLineParams>(), &["curves", "sketch", "value"]);
     // The texts go into the sketch being edited; `sketch` only picks what `created` compares.
@@ -265,6 +268,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     assert_keys(
@@ -288,6 +292,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -382,6 +387,17 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.spline.fit_point", json!({"periodic": 1, "points": [[0, 0], [1, 1]]})),
         ("sketch.spline.control_point", json!({"periodic": true, "points": [[0, 0], [1, 1]]})),
         ("sketch.spline.control_point", json!({"periodic": null})),
+        // #12323: a degree that is not a whole number from 1 to 9.
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 0})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 10})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": -1})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 2.5})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 6.0})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": "6"})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": true})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": 1e300})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": [3]})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [1, 1]], "degree": null})),
         ("sketch.spline.control_point_5", json!({"periodic": true})),
         ("sketch.blend_curve", json!({"continuity": "g9"})),
         ("sketch.blend_curve", json!({"continuity": "g0"})),
@@ -427,9 +443,12 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "reverse": []})),
         ("sketch.text", json!({"at": at, "text": "x", "align": "up"})),
         ("sketch.text", json!({"at": at, "text": "x", "align": 5})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
-        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "2"})),
+        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
+        ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "no_such_parameter"})),
         ("sketch.text", json!({"at": at, "text": "x", "path": 5})),
     ]);
 }
@@ -539,6 +558,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "font": false})),
         ("sketch.edit_text", json!({"link": t, "bold": "no"})),
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
+        ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
@@ -742,6 +762,9 @@ fn creation_replies_match_the_output_schema() {
     let expr = text(&mut s, json!({"text": "Param", "at": ["1 + 1", 230], "height": "tall", "angle": "30 deg"}));
     // An expression that names no parameter is the number it comes to.
     assert_eq!(expr["exprs"], json!({"height": "tall"}), "{expr}");
+    for word in ["baseline", "top", "middle", "center", "centre", "bottom", " TOP "] {
+        text(&mut s, json!({"text": "Up", "at": [0, 240], "vertical_align": word}));
+    }
     let on_path = text(&mut s, json!({"text": "Curve", "at": [0, 0], "path": "l1", "align": " RIGHT ", "reverse": true}));
     assert_eq!(on_path["guide"], json!("l1"), "{on_path}");
     let other = text(&mut s, json!({"text": "Other", "at": [0, 260]}));
@@ -900,6 +923,18 @@ fn the_creation_schemas_take_what_the_handlers_read() {
         &[(json!({"points": [[0, 0], [1, 1]], "periodic": false}), true), (json!({"points": [[0, 0]]}), false)],
     );
     takes(
+        input_schema_for::<ControlPointDegreeSplineParams>(),
+        &[
+            (json!({"points": [[0, 0], [1, 1]], "degree": 6, "periodic": false}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 1}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 9}), true),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 0}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 10}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": 2.5}), false),
+            (json!({"points": [[0, 0], [1, 1]], "degree": "6"}), false),
+        ],
+    );
+    takes(
         input_schema_for::<BlendCurveParams>(),
         &[
             (json!({"a": "l1.end", "b": "l2.start", "continuity": "G3"}), true),
@@ -922,6 +957,9 @@ fn the_creation_schemas_take_what_the_handlers_read() {
             (json!({"text": "x", "at": [0, 0]}), true),
             (json!({"text_expression": "'x'", "at": ["w / 2", "5"]}), true),
             (json!({"text": "x", "at": {"x": 1, "y": 2}, "height": "h", "angle": "30 deg", "align": "CENTRE", "path": ""}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": "middle"}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": " Centre "}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": 5}), false),
             (json!({"text": "x"}), false),
             (json!({"at": [0, 0]}), false),
             (json!({"text": "x", "at": [0, 0], "height": 0}), false),
@@ -932,6 +970,7 @@ fn the_creation_schemas_take_what_the_handlers_read() {
         &[
             (json!({"link": "j1", "text": "y"}), true),
             (json!({"entity": "n1", "at": [1, 2]}), true),
+            (json!({"link": "j1", "vertical_align": "bottom"}), true),
             (json!({"edits": [{"link": "j1"}, {"entity": "n1", "height": 4}], "live": false}), true),
             (json!({"edits": []}), false),
             (json!({"edits": [{"text": "y"}]}), false),

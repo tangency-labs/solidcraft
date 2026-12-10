@@ -146,7 +146,7 @@ impl ModifierCombo {
     pub fn shown_label(self) -> String {
         let platform = Platform::host();
         if self == Self::CTRL_ALT {
-            return solidcraft_ui_text::format("ui.modifiers_either", &[("first", ctrl_name_for(platform)), ("second", alt_name_for(platform))]);
+            return tr!("ui.modifiers_either", first = ctrl_name_for(platform), second = alt_name_for(platform));
         }
         if self == Self::NONE {
             return solidcraft_ui_text::tr_label("None").to_string();
@@ -205,10 +205,10 @@ impl PreviewModifier {
 
     pub fn shown_label(self, platform: Platform, app: &crate::SolveApp) -> &'static str {
         if self == Self::PrimaryAtLeast {
-            app.tr(match platform {
-                Platform::Mac => "prefs.preview_reselect_primary_at_least_mac",
-                Platform::Other => "prefs.preview_reselect_primary_at_least",
-            })
+            match platform {
+                Platform::Mac => tr!(app, "prefs.preview_reselect_primary_at_least_mac"),
+                Platform::Other => tr!(app, "prefs.preview_reselect_primary_at_least"),
+            }
         } else {
             app.tr_label(self.label(platform))
         }
@@ -299,6 +299,7 @@ pub enum ModAction {
     ExtendPair = 10,
     KeepSnapPoints = 11,
     SquareRectangle = 12,
+    TraceTolerance = 13,
 }
 
 impl ModAction {
@@ -316,6 +317,7 @@ impl ModAction {
         Self::ExtendPair,
         Self::KeepSnapPoints,
         Self::SquareRectangle,
+        Self::TraceTolerance,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -333,6 +335,7 @@ impl ModAction {
             Self::ExtendPair => "extend_pair",
             Self::KeepSnapPoints => "keep_snap_points",
             Self::SquareRectangle => "square_rectangle",
+            Self::TraceTolerance => "trace_tolerance",
         }
     }
 
@@ -397,6 +400,8 @@ pub enum Scope {
     /// Point inputs that take snap points (Move, Align, Measure, joints): a held key keeps the
     /// shown points while the pointer moves.
     PointPick,
+    /// Transient image-region tracing controls.
+    CanvasTrace,
 }
 
 impl Scope {
@@ -407,9 +412,18 @@ impl Scope {
             Self::Manipulator => MANIPULATOR_BINDINGS,
             Self::FeaturePreview => FEATURE_PREVIEW_BINDINGS,
             Self::PointPick => POINT_PICK_BINDINGS,
+            Self::CanvasTrace => TRACE_BINDINGS,
         }
     }
 }
+
+const TRACE_BINDINGS: &[Binding] = &[Binding {
+    action: ModAction::TraceTolerance,
+    defaults: &[ModifierCombo::ALT],
+    matching: Match::Exact,
+    trigger: Trigger::Live,
+    rebindable: true,
+}];
 
 const SELECTION_BINDINGS: &[Binding] = &[
     Binding { action: ModAction::SelectAdd, defaults: &[ModifierCombo::SHIFT], matching: Match::AtLeast, trigger: Trigger::Press, rebindable: true },
@@ -803,6 +817,35 @@ mod tests {
         }
         let line = resolve(&scopes, descriptor("sketch.line"), held, Trigger::Live);
         assert!(!line.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
+    fn rounded_and_three_point_rectangles_share_the_square_action() {
+        let held = Held { shift: true, ..Default::default() };
+        let scopes = [Scope::SketchDraw, Scope::SketchDrag];
+        for tool in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+            let live = resolve(&scopes, descriptor(tool), held, Trigger::Live);
+            assert!(live.contains(ModAction::SquareRectangle), "{tool}");
+            assert!(!live.contains(ModAction::TargetMidpoint), "{tool}");
+            let plain = resolve(&scopes, descriptor(tool), Held::default(), Trigger::Live);
+            assert!(!plain.contains(ModAction::SquareRectangle), "{tool}");
+        }
+        let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
+        assert!(!edge_center.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
+    fn canvas_trace_alt_wheel_leaves_selection_and_zoom_combinations_alone() {
+        let action = |held| resolve(&[Scope::CanvasTrace], None, held, Trigger::Live).contains(ModAction::TraceTolerance);
+        assert!(action(Held { alt: true, ..Default::default() }));
+        for held in [
+            Held::default(),
+            Held { primary: true, ..Default::default() },
+            Held { alt: true, primary: true, ..Default::default() },
+            Held { alt: true, shift: true, ..Default::default() },
+        ] {
+            assert!(!action(held));
+        }
     }
 
     #[test]

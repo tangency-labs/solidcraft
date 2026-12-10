@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.insert_pcb.filter_any": "All supported PCB files",
+    "ui.insert_pcb.filter_fabrication": "Gerber fabrication files",
+    "ui.insert_pcb.filter_kicad": "KiCad board",
+    "ui.insert_pcb.web_project": "Insert PCB on the web takes the board's own file (.kicad_pcb): a project file stands for a board beside it, which the browser cannot read",
+    "ui.insert_pcb.design_gone": "The design that asked for this board is no longer shown: insert the board again"
+  },
+  "de": {
+    "ui.insert_pcb.filter_any": "Alle unterstützten PCB-Dateien",
+    "ui.insert_pcb.filter_fabrication": "Gerber-Fertigungsdateien",
+    "ui.insert_pcb.filter_kicad": "KiCad-Platine",
+    "ui.insert_pcb.web_project": "Insert PCB im Browser nimmt die Platine selbst (.kicad_pcb): eine Projektdatei steht für die Platine daneben, die der Browser nicht lesen kann",
+    "ui.insert_pcb.design_gone": "Die Platine wurde für ein Design angefordert, das nicht mehr angezeigt wird: fügen Sie sie erneut ein"
+  },
+  "ar": {
+    "ui.insert_pcb.filter_any": "كل ملفات PCB المدعومة",
+    "ui.insert_pcb.filter_fabrication": "ملفات التصنيع بصيغة Gerber",
+    "ui.insert_pcb.filter_kicad": "لوحة KiCad",
+    "ui.insert_pcb.web_project": "لا يقبل زر Insert PCB في المتصفح إلا ملف اللوحة نفسه (.kicad_pcb): ملف المشروع يمثل لوحة بجانبه لا يستطيع المتصفح قراءتها",
+    "ui.insert_pcb.design_gone": "لم يعد التصميم الذي طلب هذه اللوحة معروضا: أدرجها من جديد"
+  },
+  "he": {
+    "ui.insert_pcb.filter_any": "כל קובצי ה-PCB הנתמכים",
+    "ui.insert_pcb.filter_fabrication": "קובצי ייצור Gerber",
+    "ui.insert_pcb.filter_kicad": "לוח KiCad",
+    "ui.insert_pcb.web_project": "Insert PCB בדפדפן מקבל את קובץ הלוח עצמו (.kicad_pcb): קובץ פרויקט מייצג לוח שלצידו, והדפדפן אינו יכול לקרוא אותו",
+    "ui.insert_pcb.design_gone": "התכן שביקש את הלוח הזה אינו מוצג עוד: הוסף אותו שוב"
+  },
+  "ja": {
+    "ui.insert_pcb.filter_any": "対応するすべての PCB ファイル",
+    "ui.insert_pcb.filter_fabrication": "Gerber 製作ファイル",
+    "ui.insert_pcb.filter_kicad": "KiCad 基板",
+    "ui.insert_pcb.web_project": "ブラウザーの Insert PCB は基板そのもののファイル（.kicad_pcb）を取ります。プロジェクトファイルは隣の基板を表すもので、ブラウザーはそれを読めません",
+    "ui.insert_pcb.design_gone": "この基板を求めた設計は表示されていません。もう一度挿入してください"
+  },
+  "vi": {
+    "ui.insert_pcb.filter_any": "Mọi tệp PCB được hỗ trợ",
+    "ui.insert_pcb.filter_fabrication": "Tệp chế tạo Gerber",
+    "ui.insert_pcb.filter_kicad": "Bo mạch KiCad",
+    "ui.insert_pcb.web_project": "Insert PCB trên trình duyệt nhận chính tệp bo mạch (.kicad_pcb): tệp dự án đại diện cho bo mạch bên cạnh, mà trình duyệt không đọc được",
+    "ui.insert_pcb.design_gone": "Thiết kế đã yêu cầu bo mạch này không còn được hiển thị: hãy chèn lại"
+  },
+  "zh": {
+    "ui.insert_pcb.filter_any": "所有受支持的 PCB 文件",
+    "ui.insert_pcb.filter_fabrication": "Gerber 制造文件",
+    "ui.insert_pcb.filter_kicad": "KiCad 电路板",
+    "ui.insert_pcb.web_project": "浏览器中的 Insert PCB 只取电路板本身的文件（.kicad_pcb）：项目文件代表它旁边的电路板，浏览器无法读取",
+    "ui.insert_pcb.design_gone": "请求此电路板的设计已不再显示：请重新插入"
+  },
+  "ko": {
+    "ui.insert_pcb.filter_any": "지원되는 모든 PCB 파일",
+    "ui.insert_pcb.filter_fabrication": "Gerber 제작 파일",
+    "ui.insert_pcb.filter_kicad": "KiCad 기판",
+    "ui.insert_pcb.web_project": "웹에서 Insert PCB는 기판 파일 자체(.kicad_pcb)를 받습니다. 프로젝트 파일은 옆에 있는 기판을 가리키며, 브라우저는 그것을 읽을 수 없습니다",
+    "ui.insert_pcb.design_gone": "이 기판을 요청한 설계가 더 이상 표시되지 않습니다. 다시 삽입하세요"
+  }
+}

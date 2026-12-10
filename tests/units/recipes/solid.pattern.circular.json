@@ -1,0 +1,397 @@
+[
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "axis": {
+          "edge": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 3
+      }
+    },
+    "field": ".axis<PatternAxis>.edge",
+    "note": "a pick on the cylinder's circular edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.circular): invalid parameters for `solid.pattern.circular`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "1.5 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "axis": {
+          "face": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 3
+      }
+    },
+    "field": ".axis<PatternAxis>.face",
+    "note": "a pick on the cylinder face; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.circular): invalid parameters for `solid.pattern.circular`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "1.5 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "angle": "180 deg",
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 2
+      }
+    },
+    "field": ".axis<PatternAxis>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -37.6,
+        "text": -37.6,
+        "unit": -25.4
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "1 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "angle": "180 deg",
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 2
+      }
+    },
+    "field": ".axis<PatternAxis>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -37.6,
+        "text": -37.6,
+        "unit": -25.4
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "1 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "angle": "180 deg",
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 2
+      }
+    },
+    "field": ".axis<PatternAxis>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -37.6,
+        "text": -37.6,
+        "unit": -25.4
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            "1 in",
+            "1 in"
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "angle": "180 deg",
+        "axis": {
+          "dir": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 2
+      }
+    },
+    "field": ".axis<PatternAxis>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -37.6,
+        "text": -37.6,
+        "unit": -25.4
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            "1 in",
+            "1 in"
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.circular",
+      "params": {
+        "angle": "180 deg",
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "bodies": [
+          "P"
+        ],
+        "count": 2
+      }
+    },
+    "field": ".axis<PatternAxis>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -37.6,
+        "text": -37.6,
+        "unit": -25.4
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            "1 in",
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

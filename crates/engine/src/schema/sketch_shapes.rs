@@ -3,15 +3,15 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
-use super::types::{LengthExpr, Point2, Point3, present};
+use super::types::{Direction2, LengthExpr, Point2, Point3, present};
 use crate::params;
 
 /// What the coordinates of a point typed as text must be.
@@ -238,10 +238,19 @@ impl JsonSchema for PointOrSnap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawId(pub String);
 
-/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named).
-fn id_problem(id: &str) -> Option<String> {
-    (!solidcraft_doc::persistent_name::text_fits_name(id))
-        .then(|| format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"))
+/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named): an
+/// id that cannot be written into a face name whole, and an id a design file cannot keep. A
+/// feature that picks a profile by its curves saves their ids, and the file's reader takes no
+/// id there that holds a control character. An id with a line break was taken here, and a
+/// design that extruded its profile could no longer be saved.
+pub(crate) fn id_problem(id: &str) -> Option<String> {
+    if !solidcraft_doc::persistent_name::text_fits_name(id) {
+        return Some(format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"));
+    }
+    if id.chars().any(char::is_control) {
+        return Some(format!("the id {id:?} holds a control character (a line break or a tab, say), which a design file cannot keep in an id"));
+    }
+    None
 }
 
 impl<'de> Deserialize<'de> for DrawId {
@@ -405,10 +414,15 @@ pub struct PointParams {
     /// Where the point goes, or the snap that makes it.
     pub point: PointOrSnap,
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
+    /// The point keeps it when it lands on an existing point: it is never merged into that point.
+    /// With `connect` on and a point not placed by expressions, it is made coincident with it.
     #[serde(default)]
     pub id: Option<DrawId>,
-    /// Make the new point coincident with an existing point it lands exactly on (the origin
-    /// too). Default: true. Ignored when `point` is a snap.
+    /// Join the new point to an existing point it lands exactly on (the origin too): merged into
+    /// it when no `id` is given and neither point is special (the origin, linked, fixed, placed
+    /// by or named in expressions, owned by a pattern or offset), otherwise made coincident with
+    /// it. A point placed by expressions is not joined. Default: true. Ignored when `point` is a
+    /// snap.
     #[serde(default)]
     pub connect: Option<bool>,
 }
@@ -788,8 +802,14 @@ pub struct RectTwoPointParams {
     /// One corner. A coordinate typed as an expression holds the corner where the parameters put
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub p0: CornerOrSnap,
-    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y.
+    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y, or in
+    /// at least one coordinate when `equal` is true.
     pub p1: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -797,6 +817,11 @@ pub struct RectTwoPointParams {
     /// it. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,
+    /// Hold the sides parallel and perpendicular, with only the bottom side horizontal, so that
+    /// deleting that one constraint lets the rectangle turn (#21467). Default: false, each side
+    /// held horizontal or vertical.
+    #[serde(default)]
+    pub rotatable: Option<bool>,
 }
 
 /// Draw a rectangle from one edge and a point on the opposite edge, at any angle.
@@ -812,8 +837,13 @@ pub struct RectThreePointParams {
     /// The other end of the first edge. Not the same point as `p0`.
     pub p1: PlainPoint,
     /// A point on the opposite edge: its distance from the first edge is the rectangle's width.
-    /// Not on the first edge's line.
+    /// Not on the first edge's line, unless `equal` is true (then a point on the line selects
+    /// the left side, looking from `p0` to `p1`).
     pub p2: PlainPoint,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The first edge keeps its length and direction; `p2` chooses the side of that edge.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -835,8 +865,13 @@ pub struct RectCenterParams {
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub center: CornerOrSnap,
     /// One corner, in any quadrant round the centre, given as `center` is. It must differ from
-    /// `center` in both x and y.
+    /// `center` in both x and y, or in at least one coordinate when `equal` is true.
     pub corner: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger center-to-corner offset sets half the side length, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -844,6 +879,11 @@ pub struct RectCenterParams {
     /// it. Default: true.
     #[serde(default)]
     pub connect: Option<bool>,
+    /// Hold the sides parallel and perpendicular, with only the bottom side horizontal, so that
+    /// deleting that one constraint lets the rectangle turn (#21467). Default: false, each side
+    /// held horizontal or vertical.
+    #[serde(default)]
+    pub rotatable: Option<bool>,
 }
 
 /// Draw a rectangle from the middle of one edge and a corner of the opposite edge (#4798). The
@@ -863,8 +903,8 @@ pub struct RectEdgeCenterParams {
     pub corner: PlainPoint,
     /// The direction the first edge runs, `[dx, dy]`, any length but not zero. Wins over `line`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PlainPoint")]
-    pub direction: Option<PlainPoint>,
+    #[schemars(with = "Direction2")]
+    pub direction: Option<Direction2>,
     /// A line the first edge runs parallel to, by id. Used when `direction` is not given. One of
     /// `direction`, `line` or a `"mid:<line>"` anchor is needed.
     #[serde(default)]
@@ -889,12 +929,17 @@ pub struct RectRoundedParams {
     /// One corner of the rectangle before rounding. A coordinate typed as an expression holds the
     /// corner where the parameters put it. A snap is not taken.
     pub p0: CornerPoint,
-    /// The opposite corner. It must differ from `p0` in both x and y.
+    /// The opposite corner. It must differ from `p0` in both x and y, or in at least one
+    /// coordinate when `equal` is true.
     pub p1: CornerPoint,
     /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
     /// and less than half the shorter side. One radius dimension holds it; the other arcs are
     /// equal to it.
     pub radius: LengthExpr,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -1138,7 +1183,3 @@ pub struct PolygonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_shapes_tests.rs"]
-mod tests;

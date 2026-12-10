@@ -5,6 +5,8 @@
 //! oscillating follower's roller sits where its arm's circle meets the circle of radius R + r.
 
 use super::*;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::Coupling;
 use solidcraft_doc::joints::Size;
 use solidcraft_doc::joints::cam::{CamProfile, Follower};
@@ -28,7 +30,7 @@ fn shown(s: &mut Session, joint: &str) -> f64 {
 /// cam's centre turned by `deg`.
 fn knife(deg: f64, h: f64, r: f64) -> f64 {
     let t = deg.to_radians();
-    E * t.cos() + (r * r - (h - E * t.sin()).powi(2)).sqrt()
+    E * t.det_cos() + (r * r - (h - E * t.det_sin()).det_powi(2)).sqrt()
 }
 
 /// A grounded base, and a cam: a disc of radius `rc` (a parameter, 30 mm) about (10, 0), 5 mm thick,
@@ -139,12 +141,12 @@ fn rollers_and_flat_faces_ride_their_offset_circles() {
     run(&mut s, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": "flat"}));
     for deg in [60.0f64, 150.0, 250.0] {
         run(&mut s, "joint.drive", json!({"joint": "Cam", "value": deg}));
-        let want = E * deg.to_radians().cos() - E;
+        let want = E * deg.to_radians().det_cos() - E;
         assert!(close(shown(&mut s, "Tappet"), want, 1e-3), "flat θ {deg}: {} vs {want}", shown(&mut s, "Tappet"));
     }
     // Editing the profile: the table is worked out again.
     run(&mut s, "parameters.change", json!({"name": "rc", "expression": "32 mm"}));
-    let want = E * 250f64.to_radians().cos() - E + 2.0;
+    let want = E * 250f64.to_radians().det_cos() - E + 2.0;
     assert!(close(shown(&mut s, "Tappet"), want, 1e-3), "after the edit: {} vs {want}", shown(&mut s, "Tappet"));
 }
 
@@ -195,12 +197,12 @@ fn picked_edges_give_the_sketch_s_table() {
 #[test]
 fn an_oscillating_roller_follower_swings_to_the_offset_circle() {
     let (pivot, arm, roller) = (Vec3::new(-50.0, 40.0, 2.5), 50.0, 5.0);
-    let away = pivot.y.atan2(pivot.x);
+    let away = pivot.y.det_atan2(pivot.x);
     let wrap = |a: f64| (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    let angle = |p: Vec3| (p.y - pivot.y).atan2(p.x - pivot.x);
+    let angle = |p: Vec3| (p.y - pivot.y).det_atan2(p.x - pivot.x);
     // Where the roller's centre is at cam angle `deg`, turning the way `turn` says.
     let centre = |deg: f64, turn: f64| {
-        let c = Vec3::new(E * deg.to_radians().cos(), E * deg.to_radians().sin(), 2.5);
+        let c = Vec3::new(E * deg.to_radians().det_cos(), E * deg.to_radians().det_sin(), 2.5);
         let [p, q] = meet(pivot, arm, c, R + roller);
         let swept = |x: Vec3| (turn * (angle(x) - away)).rem_euclid(std::f64::consts::TAU);
         if swept(p) < swept(q) { p } else { q }
@@ -549,9 +551,9 @@ fn cam_capture_position_and_suppress_preserve_cam_and_follower_baselines() {
 fn cam_oscillating_roller_and_flat_follower_capture_position_and_suppress() {
     // 1. Oscillating roller follower.
     let (pivot, arm, roller) = (Vec3::new(-50.0, 40.0, 2.5), 50.0, 5.0);
-    let away = pivot.y.atan2(pivot.x);
+    let away = pivot.y.det_atan2(pivot.x);
     let wrap = |a: f64| (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    let angle = |p: Vec3| (p.y - pivot.y).atan2(p.x - pivot.x);
+    let angle = |p: Vec3| (p.y - pivot.y).det_atan2(p.x - pivot.x);
     let [p, q] = meet(pivot, arm, Vec3::new(E, 0.0, 2.5), R + roller);
     let start = if wrap(angle(p) - away).abs() < wrap(angle(q) - away).abs() { p } else { q };
 
@@ -647,7 +649,7 @@ fn cam_oscillating_roller_and_flat_follower_capture_position_and_suppress() {
     run(&mut s_flat, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": "flat"}));
     run(&mut s_flat, "joint.drive", json!({"joint": "Cam", "value": 90}));
     assert_eq!(s_flat.doc.occurrences.iter().find(|o| o.id == tappet_occ).unwrap().base_transform, flat_base);
-    let want_90 = E * 90.0_f64.to_radians().cos() - E;
+    let want_90 = E * 90.0_f64.to_radians().det_cos() - E;
     assert!(close(shown(&mut s_flat, "Tappet"), want_90, 1e-3), "{} vs {want_90}", shown(&mut s_flat, "Tappet"));
 
     let flat_cp2 = run(&mut s_flat, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
@@ -673,4 +675,71 @@ fn cam_oscillating_roller_and_flat_follower_capture_position_and_suppress() {
     assert_eq!(s_flat.doc.assembly.joints.iter().find(|j| j.id == tappet_jid).unwrap().exprs.value(0), Some("tappet_gap"));
     run(&mut s_flat, "timeline.delete", json!({"feature": flat_cp1}));
     assert_eq!(s_flat.doc.occurrences.iter().find(|o| o.id == tappet_occ).unwrap().base_transform, None);
+}
+
+/// A flexible occurrence of a linked design has that design's cam (#5526): the follower rides
+/// the travel the linked design worked out, in each occurrence at its own cam angle, and Update
+/// Links reads the travel again when the cam changes there.
+#[test]
+fn a_flexible_occurrence_of_a_linked_design_has_its_cam() {
+    let h = 6.0;
+    let tip = knife(0.0, h, R);
+    let mut made = cam_on_base();
+    tappet(&mut made, h, tip);
+    run(&mut made, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-linked-cam-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("press.sc");
+    run(&mut made, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file, "flexible": true}));
+    assert_eq!(first["joints"], 2, "{first}");
+    assert!(!first.to_string().contains("not carried"), "{first}");
+    let second = run(&mut s, "component.insert_design", json!({"path": file, "reuse": true, "translate": [0, 0, 100], "flexible": true}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": second["occurrence"], "grounded": true}));
+    // Each occurrence has the cam as a link of its own, with the travel and no definition here.
+    let listed = run(&mut s, "joint.list", json!({"quiet": true}));
+    let links = listed["links"].as_array().cloned().unwrap_or_default();
+    assert_eq!(links.len(), 2, "{listed}");
+    let over_a_turn: Vec<f64> = (0..3600).map(|k| knife(f64::from(k) / 10.0, h, R)).collect();
+    let rise = over_a_turn.iter().fold(f64::MIN, |a, b| a.max(*b)) - over_a_turn.iter().fold(f64::MAX, |a, b| a.min(*b));
+    for link in &links {
+        assert!(link["carried_cam"] == true && link.get("coupling").is_none() && link.get("ratio").is_none(), "{link}");
+        assert!(close(link["lift"]["rise"].as_f64().unwrap_or(f64::NAN), rise, 2e-3), "{link} vs {rise}");
+    }
+    // Each follower rides its own cam.
+    for (cam, follower, deg) in [("Cam", "Tappet", 90.0f64), ("press:2: Cam", "press:2: Tappet", 200.0)] {
+        let d = run(&mut s, "joint.drive", json!({"joint": cam, "value": deg}));
+        assert_eq!(d["conflicts"].as_array().map(Vec::len), Some(0), "{d}");
+        let want = knife(deg, h, R) - tip;
+        assert!(close(shown(&mut s, follower), want, 1e-3), "{follower} at {deg}: {} vs {want}", shown(&mut s, follower));
+    }
+    assert!(close(shown(&mut s, "Tappet"), knife(90.0, h, R) - tip, 1e-3), "the first follower stays with its own cam");
+    // The cam can't be changed here: it is the linked design's.
+    let refused = s.execute("joint.motion_link", &json!({"a": "Cam", "b": "Tappet", "ratio": 1})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("linked subassembly"), "{refused}");
+
+    // Saved and opened again, the travel is in the file.
+    let top = dir.join("line.sc");
+    run(&mut s, "file.save", json!({"path": top}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": top}));
+    run(&mut back, "joint.drive", json!({"joint": "Cam", "value": 300}));
+    assert!(close(shown(&mut back, "Tappet"), knife(300.0, h, R) - tip, 1e-3), "{}", shown(&mut back, "Tappet"));
+
+    // A larger cam in the linked design: Update Links reads its travel.
+    run(&mut made, "parameters.change", json!({"name": "rc", "expression": "32 mm"}));
+    run(&mut made, "file.save", json!({"path": file}));
+    run(&mut back, "component.update_links", json!({}));
+    let larger = |deg: f64| knife(deg, h, 32.0);
+    let at_rest = shown(&mut made, "Tappet");
+    run(&mut back, "joint.drive", json!({"joint": "Cam", "value": 0}));
+    run(&mut back, "joint.drive", json!({"joint": "Cam", "value": 120}));
+    run(&mut made, "joint.drive", json!({"joint": "Cam", "value": 120}));
+    let there = shown(&mut made, "Tappet");
+    assert!(close(there - at_rest, larger(120.0) - larger(0.0), 1e-3), "the linked design itself: {there} from {at_rest}");
+    assert!(close(shown(&mut back, "Tappet"), there, 1e-3), "{} vs {there}", shown(&mut back, "Tappet"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
