@@ -1528,8 +1528,9 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
     /// inputs' certificates (validity §8). `true` for a construction, whose curves and
     /// surfaces stand for the same exact entities within their stored tolerances; `false`
     /// for the seam merge, the curve imprint (which also serves read-time healing of
-    /// imported data) and a read-only adapter, which keep upstream's growth
-    /// (`BrepSeamObjects`, `MergeCurvesWorld`). A bounded merge refuses a gap past the
+    /// imported data), the self-merge of a body's own self-intersection curves, and a
+    /// read-only adapter, which keep upstream's growth (`BrepSeamObjects`,
+    /// `MergeCurvesWorld`, `SelfMergeObjects`). A bounded merge refuses a gap past the
     /// sum.
     fn growth_is_bounded(&self) -> bool {
         true
@@ -1649,8 +1650,9 @@ pub(super) trait Imprint<O: ClassObject> {
     /// Not upstream (#23891): whether the merge's tolerance growth is bounded by the two
     /// inputs' certificates (validity §8). If it is, the merge refuses a measured gap past
     /// the sum of the two entities' tolerances (`EdgeMergeOverreaches`) instead of growing
-    /// an edge to cover it. Imported data, a read-only adapter and an adapter whose
-    /// construction does not carry its own approximation error keep upstream's growth
+    /// an edge to cover it. Imported data, a self-merge of the body's own
+    /// self-intersection curves, a read-only adapter and an adapter whose construction
+    /// does not carry its own approximation error keep upstream's growth
     /// ([`MergeIntervalBrep::growth_is_bounded`]).
     fn growth_is_bounded(&self) -> bool;
     /// `pVertex->SetExact(exact)`.
