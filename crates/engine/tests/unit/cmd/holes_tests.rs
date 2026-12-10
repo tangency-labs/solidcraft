@@ -69,6 +69,31 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+/// A tapped hole's thread is reported as the hole is cut: a thread given as a text parameter by
+/// the size the parameter comes to now (not its name), and a left-hand designation as left-hand.
+#[test]
+fn a_tapped_holes_thread_is_reported_as_it_is_cut() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "bolt", "depth": 8, "name": "Sized"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let left = at(&r, 15.0, 20.0);
+    assert_eq!(left["thread"]["hand"], "left", "{left}");
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M6", "{sized}");
+    // Two specifications: the right-hand M6 and the left-hand one.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    // The parameter changed, the hole follows it, and so does what is reported.
+    run(&mut s, "parameters.change", json!({"name": "bolt", "expression": "M8"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M8", "{sized}");
+    assert!(close(&sized["diameter"], 6.8), "the M8 tap drill: {sized}");
+    assert!(r["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["thread"] == "M8")), "{r}");
+}
+
 /// #27480: an extruded ring's inward cylinder exchanges the axial and angular
 /// NURBS directions. Its bore and a cut plate bore have the same physical depth.
 #[test]

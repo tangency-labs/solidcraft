@@ -602,17 +602,19 @@ fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, names: &mut Option<Arc<
     let id = name.made_by().or_else(|| name.feature())?.0;
     let feature = doc.feature(id)?;
     let thread = match &feature.kind {
-        FeatureKind::Hole { thread: Some(designation), hand, thread_class, modeled, .. } => Some(HoleThread {
-            designation: designation.clone(),
-            hand: match hand {
+        FeatureKind::Hole { thread: Some(source), hand, thread_class, modeled, .. } => {
+            // The thread the hole is cut with: a text parameter or expression by the size it comes
+            // to now, and left-hand where its designation ends in `LH`, whatever hand is saved.
+            let designation = doc.eval_thread_designation(source, &doc.param_values().0);
+            let left = solidcraft_doc::read_thread(&designation).is_ok_and(|t| t.left_hand);
+            let hand = match hand {
+                _ if left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Right => "right",
                 solidcraft_doc::thread_forms::ThreadHand::Left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Both => "both",
-            }
-            .into(),
-            class: thread_class.clone(),
-            modeled: *modeled,
-        }),
+            };
+            Some(HoleThread { designation, hand: hand.into(), class: thread_class.clone(), modeled: *modeled })
+        }
         _ => None,
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
