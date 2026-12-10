@@ -305,6 +305,25 @@ fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
+/// with no named product it is the file's name, flattened or not.
+#[test]
+fn a_translators_made_up_name_gives_way_to_the_files() {
+    let dir = temp_dir("translator-name");
+    let path = bracket_step(&dir, StepHeader::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let made_up = "'Open CASCADE STEP translator 7.8 1'";
+    let text = text.replace("'Bracket'", made_up).replace("'Wspornik'", "''");
+    std::fs::write(&path, text).unwrap();
+    for flatten in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(body_names(&s), ["bracket"], "flatten: {flatten}");
+        assert!(s.doc.components.iter().all(|c| !c.name.contains("translator")), "{:?}", s.doc.components);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The import's bodies by name, sorted.
 fn body_names(s: &Session) -> Vec<String> {
     let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
@@ -395,7 +414,7 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     let mut s = Session::default();
     let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
-    assert!(plain["bodies"].to_string().contains("translator"), "nested, the reader's name stays: {plain}");
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
     assert_eq!(body_names(&s), ["U1", "U1 (2)"]);

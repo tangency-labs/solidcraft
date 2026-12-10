@@ -692,7 +692,11 @@ pub(crate) fn add_into_component(
             batch.add(s.doc_mut(), comp, parent_comp, place.transform)?
         } else {
             let slot = plan.slots.get(place.slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?;
-            let label = if slot.name.is_empty() { None } else { Some(slot.name.as_str()) };
+            // A translator's made-up name gives way to the component holding this one (#30206).
+            let holder = solidcraft_io::translator_name(&slot.name)
+                .then(|| s.doc.components.iter().find(|c| c.id == parent_comp).map(|c| c.name.clone()))
+                .flatten();
+            let label = holder.as_deref().or(Some(slot.name.as_str()).filter(|n| !n.is_empty()));
             let comp = s.doc_mut().add_component(label, parent_comp)?;
             if seed_metadata {
                 seed_component_metadata(s.doc_mut(), comp, &slot.metadata);
