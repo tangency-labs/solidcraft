@@ -5250,6 +5250,10 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     // The middle along is the middle of the edge: the view's centre on the sheet.
     let along = snaps["along"][0]["at_mm"].as_f64().unwrap();
     assert!((along.abs() - 200.0).abs() < 1e-9, "{snaps}");
+    // Its text's centre is where the drag starts from: centred, so on the middle; its line is one piece.
+    let unit = xy(&snaps["unit"]);
+    assert!((xy(&snaps["text_mm"]).dot(unit) - along).abs() < 1e-9, "{snaps}");
+    assert_eq!(snaps["lines_mm"].as_array().map(Vec::len), Some(1), "{snaps}");
 }
 
 /// Beside two parallel dimensions, a dimension snaps a spacing short of the nearer one and to the

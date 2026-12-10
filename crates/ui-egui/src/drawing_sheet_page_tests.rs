@@ -1872,6 +1872,55 @@ fn a_drawing_dimensions_text_drags_like_a_sketch_dimensions() {
     assert!((back - from).len() < 1e-6, "undo puts it back: {from:?} {back:?}");
 }
 
+/// A dimension's text dragged near its part offset lands on it exactly, while it slides freely
+/// along; with Alt held it goes where the pointer goes. Each drag is one undo step.
+#[test]
+fn a_dragged_dimension_snaps_to_its_part_offset_and_alt_drags_it_freely() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (from, before) = text_of(&mut h, id);
+    let part_offset = number(&before["record"]["offset_mm"]);
+    let undo = h.app.session.undo.len();
+    let to = from + Vec2::new(12.0, 0.8);
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(to.x, to.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (snapped, after) = text_of(&mut h, id);
+    assert!((number(&after["record"]["offset_mm"]) - part_offset).abs() < 1e-9, "on the part offset: {after}");
+    assert!((snapped.x - to.x).abs() < 0.5, "free along: {from:?} -> {snapped:?}");
+    let to = snapped + Vec2::new(12.0, 0.8);
+    h.step(&json!({"drag": [on_screen(snapped.x, snapped.y), on_screen(to.x, to.y)], "steps": 6, "alt": true})).unwrap();
+    h.frames(2);
+    let (_, free) = text_of(&mut h, id);
+    assert!((number(&free["record"]["offset_mm"]) - (part_offset + 0.8)).abs() < 0.2, "Alt drags freely: {free}");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step a drag");
+}
+
+/// A dimension's text let go near the middle of its line is centred there, so it follows the
+/// model; the drag and the centring are one undo step.
+#[test]
+fn a_dimension_text_let_go_on_the_middle_is_centred_in_one_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (middle, _) = text_of(&mut h, id);
+    // Off to one side and up, away from every snap: the text sits at a point of its own.
+    let aside = middle + Vec2::new(20.0, 6.0);
+    h.step(&json!({"drag": [on_screen(middle.x, middle.y), on_screen(aside.x, aside.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (aside, placed) = text_of(&mut h, id);
+    assert!(placed["record"]["text"].get("at").is_some(), "{placed}");
+    let undo = h.app.session.undo.len();
+    let near = Vec2::new(middle.x + 1.0, aside.y);
+    h.step(&json!({"drag": [on_screen(aside.x, aside.y), on_screen(near.x, near.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (centred, read) = text_of(&mut h, id);
+    assert_eq!(read["record"]["text"], "centred", "{read}");
+    assert!((centred.x - middle.x).abs() < 1e-6, "on the middle: {middle:?} {centred:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the drag and the centring are one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let (back, read) = text_of(&mut h, id);
+    assert!(read["record"]["text"].get("at").is_some() && (back - aside).len() < 1e-6, "undo puts it back: {read}");
+}
+
 /// A note drags by the same drag: it follows the pointer, a sheet's note and a view's alike, and
 /// the whole drag is one undo step.
 #[test]
