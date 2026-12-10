@@ -3083,10 +3083,10 @@ mod tests {
         use crate::topology::topology::NotifyRecords;
         use crate::topology::{edge as ed, vertex as vx};
 
-        let setup_boxes_and_split = |split_dist: f64| {
+        let setup_boxes_and_split = |a_origin: Point3, split_dist: f64| {
             let mut k = Kernel::default();
             let mut other_k = Kernel::default();
-            let mut a = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+            let mut a = create_box(&mut k, a_origin, 2.0, 2.0, 2.0).unwrap();
             a.set_editing_enabled(true);
             let mut b = create_box(&mut other_k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
             b.set_editing_enabled(true);
@@ -3094,7 +3094,7 @@ mod tests {
             let v_shared_id = bp1::vertices(&a, None)
                 .unwrap()
                 .into_iter()
-                .find(|&v| vx::point(&a, v).unwrap().distance(Point3::ZERO) < 1e-9)
+                .find(|&v| vx::point(&a, v).unwrap().distance(a_origin) < 1e-9)
                 .expect("a origin vertex");
             let (w1_id, split_edge_id) = bp1::edges(&b, None)
                 .unwrap()
@@ -3219,7 +3219,7 @@ mod tests {
         // grown ball: combines `w2` into `w1` and relates `v_shared` to `w1`.
         {
             let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
-                setup_boxes_and_split(6.89e-5);
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
             let b_v_before = bp1::vertices(&b, None).unwrap().len();
             let b_e_before = bp1::edges(&b, None).unwrap().len();
             let mut mgr =
@@ -3259,7 +3259,7 @@ mod tests {
         // 2a. Without absorbed points covering 6.89e-5: refuses to combine outside vertex tolerance.
         {
             let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
-                setup_boxes_and_split(6.89e-5);
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
             let mut mgr =
                 ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
                     .unwrap();
@@ -3293,11 +3293,12 @@ mod tests {
             );
         }
 
-        // 2b. With absorbed point covering 6.89e-5, but another vertex definition sits at 5e-5
-        // inside the grown ball: `growth_reaches_another` blocks combining.
-        {
+        // 2b. With absorbed point covering 6.89e-5, a foreign vertex definition inside the
+        // post-combination ball `2 * 6.89e-5 = 1.378e-4` (at 5e-5 inside 6.89e-5, or at 1.0e-4 in
+        // the outer interval) blocks combining before any B-rep edit occurs.
+        for foreign_y in [5.0e-5, 1.0e-4] {
             let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
-                setup_boxes_and_split(6.89e-5);
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
             let mut mgr =
                 ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
                     .unwrap();
@@ -3321,7 +3322,7 @@ mod tests {
                     NotificationKeys::Namespace(11),
                 );
                 let w2_pt = pair.vertex_point(w2)?;
-                let foreign_pt = Point3::new(0.0, 5.0e-5, 0.0);
+                let foreign_pt = Point3::new(0.0, foreign_y, 0.0);
                 populate_mgr(
                     &*k,
                     &pair,
@@ -3338,7 +3339,57 @@ mod tests {
             .unwrap();
             assert!(
                 res.is_err(),
-                "expected refusal when foreign vertex sits inside grown ball"
+                "expected refusal when foreign vertex at y={foreign_y:e} sits inside post-combination ball"
+            );
+        }
+
+        // 2c. When `survivor` (`w2`, 2 edges) moves to `deleted` (`w1`, 3 edges) at `(0, 0, 0)`,
+        // its moved ball reaches `(-1e-4, 0, 0)` even though `shared` at `(6.89e-5, 0, 0)` is
+        // `1.689e-4 > 1.378e-4` away: `growth_reaches_another` refuses before combining.
+        {
+            let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
+                setup_boxes_and_split(Point3::new(6.89e-5, 0.0, 0.0), 6.89e-5);
+            let mut mgr =
+                ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
+                    .unwrap();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, ctx| {
+                let settings = cache_kernels(k, Some(&other_k), ctx);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    ctx,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(12),
+                );
+                let w1_pt = pair.vertex_point(w1)?;
+                let foreign_pt = Point3::new(-1.0e-4, 0.0, 0.0);
+                populate_mgr(
+                    &*k,
+                    &pair,
+                    &mut mgr,
+                    v_shared,
+                    w2,
+                    w1,
+                    &[w1_pt],
+                    Some((foreign_pt, v_shared, w2)),
+                );
+                ti.set_proto_topology_manager(Some(mgr));
+                ti.set_relationships(k, &mut pair)
+            })
+            .unwrap();
+            assert!(
+                res.is_err(),
+                "expected refusal when moved survivor ball reaches foreign vertex at -1e-4"
             );
         }
     }

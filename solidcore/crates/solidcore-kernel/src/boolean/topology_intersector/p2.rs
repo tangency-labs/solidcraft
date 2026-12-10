@@ -436,6 +436,27 @@ fn curve_of<O: Copy>(geometry: &impl ClassGeometry<O>, curve: Option<O>) -> Resu
         .ok_or(invalid(OP, "curve handle cannot be resolved"))
 }
 
+/// The prospective position and tolerance of combining `survivor` and `deleted` on one B-rep.
+fn coincident_target_of<O: ClassObject>(
+    brep: &impl IntersectorBrepP2<O>,
+    survivor: O,
+    deleted: O,
+) -> Result<Option<crate::topology::brep::p5::CoincidentVertexTarget>> {
+    match (
+        ClassGeometry::topology_entity(brep, survivor),
+        ClassGeometry::topology_entity(brep, deleted),
+    ) {
+        (Some((b1, EntityRef::Vertex(s))), Some((b2, EntityRef::Vertex(d))))
+            if core::ptr::eq(b1, b2) =>
+        {
+            Ok(Some(crate::topology::brep::p5::coincident_vertex_target(
+                b1, s, d,
+            )?))
+        }
+        _ => Ok(None),
+    }
+}
+
 impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     // ---- the intersection table ------------------------------------------------------
 
@@ -2496,7 +2517,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         if !absorbed_bound.is_finite() {
             return Ok(false);
         }
-        let mut needed_tol = shared_tol;
         let mut grew_for_absorbed = false;
         for v in [survivor, deleted] {
             let apart = at.distance(brep.vertex_point(v)?);
@@ -2509,22 +2529,36 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             if apart > local_tol {
                 grew_for_absorbed = true;
             }
-            needed_tol = max2(needed_tol, apart);
         }
         if grew_for_absorbed {
             if let Some(mgr) = self.proto_topo_mgr.as_ref() {
+                let Some(target) = coincident_target_of(&*brep, survivor, deleted)? else {
+                    return Ok(false);
+                };
+                let final_tol = max2(shared_tol, target.tolerance);
+                if !(final_tol.is_finite()
+                    && target.point.x.is_finite()
+                    && target.point.y.is_finite()
+                    && target.point.z.is_finite())
+                {
+                    return Ok(false);
+                }
+                let survivor_before = brep.vertex_point(survivor)?;
+                let survivor_tol = tol_of(brep, survivor)?;
                 let pv_vds = mgr
                     .proto_vertex(pv)
                     .map_or(&[][..], |v| v.vertex_definitions());
-                if mgr.growth_reaches_another(
-                    k,
-                    at,
-                    shared_tol,
-                    at,
-                    needed_tol,
-                    Some(pv),
-                    pv_vds,
-                )? {
+                if mgr.growth_reaches_another(k, at, shared_tol, at, final_tol, Some(pv), pv_vds)?
+                    || mgr.growth_reaches_another(
+                        k,
+                        survivor_before,
+                        survivor_tol,
+                        target.point,
+                        final_tol,
+                        Some(pv),
+                        pv_vds,
+                    )?
+                {
                     return Ok(false);
                 }
             }
