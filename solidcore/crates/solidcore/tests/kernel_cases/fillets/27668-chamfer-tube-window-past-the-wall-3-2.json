@@ -189,7 +189,7 @@
    }
   },
   {
-   "error": "too large: it builds at a Distance of 2.9",
+   "error": "too large: it builds at a Distance of 2.989999999999988",
    "inputs": [
     "b5"
    ],
@@ -229,12 +229,12 @@
     ],
     "turn": "auto"
    },
-   "refused_as": "too large: it builds at a Distance of 2.9"
+   "refused_as": "too large: it builds at a Distance of 2.98999"
   }
  ],
  "case": "27668-chamfer-tube-window-past-the-wall-3-2",
  "expected": {
-  "method": "The rail of an equal chamfer d of the edge (radius 45.5, z = 165) on the ceiling is the circle of radius 45.5 - d, which stays on the ceiling (radii 42.5 to 45.5) for d <= 3, the wall's thickness. Open bound less the fit margin, 1000 x the edge's tolerance 1e-5: 2.99.",
+  "method": "The rail of an equal chamfer d of the edge (radius 45.5, z = 165) on the ceiling is the circle of radius 45.5 - d, which stays on the ceiling (radii 42.5 to 45.5) for d <= 3, the wall's thickness. Open bound less the fit margin, 1000 x the edge's tolerance 1e-5: 2.99. The kernel names 2.989999999999988: the bound 3 less 0.01, so the edge keeps the tolerance 1e-5 through the extrusions and the subtraction, less 1.2e-14 of floating-point noise. The refusal is checked to five decimals, 2.98999, which 2.9, 2.95 and 2.99 do not contain.",
   "outcome": "refused",
   "refusal": "too large",
   "source": "analytic",
