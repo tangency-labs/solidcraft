@@ -69,6 +69,7 @@ impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
 impl Answer for Vec<(usize, [f64; 3])> {}
+impl Answer for Vec<[[f64; 3]; 2]> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -324,6 +325,31 @@ pub fn locate_points(
     points
         .iter()
         .map(|&p| locate(k, &mut classifier, tol, p))
+        .collect()
+}
+
+/// Like [`locate_points`], with each point carrying its own 3D zone tolerance (for example, a
+/// witness vertex of another operand whose vertex tolerance may be coarser than `b`'s). Each
+/// point is classified at the larger of its own tolerance and `b`'s zone tolerance, matching
+/// the intersection band between a vertex and `b`'s boundary.
+#[must_use]
+pub(crate) fn locate_points_with_tolerances(
+    k: &Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Vec<std::result::Result<Located, LocateFailure>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    points
+        .iter()
+        .map(|&(p, tol)| {
+            let tol = if tol.is_finite() && tol > body_tol {
+                tol
+            } else {
+                body_tol
+            };
+            locate(k, &mut classifier, tol, p)
+        })
         .collect()
 }
 
@@ -1027,6 +1053,58 @@ impl Body {
             return Err(Error::Status(crate::error::INVALID_INPUT));
         }
         Ok((lo, hi))
+    }
+
+    /// A box around the whole body, not tight (`SmBrep::CalculateBoundingBox`): the union of its
+    /// vertices and of its edges' and faces' own enclosing boxes, each grown by the entity's
+    /// tolerance, the box the ray tracer's grid is built on. No extremum is solved for it, so it
+    /// costs far less than [`Body::bounds`]; every point of the body lies inside it.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn loose_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("loose_bounds", self, |k, b| brep_bounding_box(k, b, false))?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
+    /// Which way a closed shell faces, told by a ray: `Some(true)` where the first face a ray
+    /// from outside [`Body::loose_bounds`] meets, inside the face (not at an edge or a vertex)
+    /// and clear of grazing it (`|n . d|` above `1e-3` past the normal's bound), faces against
+    /// the ray, so out of what the shell encloses; `Some(false)` where it faces along it. Up to
+    /// three skew rays at the box's middle; `None` where none tells. For a closed shell that
+    /// its faces use each edge of once each way round (so it faces out everywhere or nowhere),
+    /// the sign of the volume it encloses.
+    ///
+    /// # Errors
+    /// Those of [`Body::loose_bounds`] and [`Body::face_normal_at_point`]; a ray the kernel
+    /// cannot fire tells nothing.
+    pub fn faces_out_by_ray(&self, order: &Order) -> Result<Option<bool>> {
+        let (lo, hi) = self.loose_bounds()?;
+        let (lo, hi) = (point(lo)?, point(hi)?);
+        for i in 0..3 {
+            let Some((origin, dir)) = solidcore::math::skew_ray_at_box(lo, hi, i) else {
+                continue;
+            };
+            let Ok(Some(hit)) = self.fire_ray(order, array(origin), array(dir)) else {
+                continue;
+            };
+            let RayEntity::Face(face) = hit.entity else {
+                continue;
+            };
+            let at = solidcore::math::ray_point(origin, dir, hit.distance);
+            let Some(n) = self.face_normal_at_point(order, face, array(at))? else {
+                continue;
+            };
+            if let Some(out) = solidcore::math::faces_against_ray(point(n.value)?, n.bound, dir) {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
     }
 
     /// How far the body reaches along the normal of the plane through `origin` with axes `x`
@@ -1835,6 +1913,30 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// Each record face's box, least corner then greatest, in record order
+    /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
+    /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
+    /// the zone tolerance the closest-point solve works to. A point further than `r` from a face's
+    /// box is further than `r` from the face, by any distance the kernel measures to it
+    /// ([`Body::closest_to_point`]). The body is only read.
+    ///
+    /// # Errors
+    /// The kernel's error for a face it cannot box.
+    pub fn face_boxes(&self, order: &Order) -> Result<Vec<[[f64; 3]; 2]>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("face_boxes", self, |k, b| {
+            faces
+                .iter()
+                .map(|&f| {
+                    let x = q::face_reach_box(k, b, f)?;
+                    Ok([array(x.min()), array(x.max())])
+                })
+                .collect::<solidcore::Result<Vec<_>>>()
         })
     }
 
@@ -4700,6 +4802,23 @@ pub(crate) mod tests {
     /// A box's reach along a plane's normal, from the plane: away from the origin, and on a
     /// plane whose normal is not a world axis's direction (its world box would overstate it).
     /// The box itself does not move; axes that make no plane are refused.
+    /// A box faces out by a ray from outside its loose box, which holds it.
+    #[test]
+    fn a_box_faces_out_by_a_ray() {
+        all_fixes();
+        let b = make_box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+        let (lo, hi) = b.loose_bounds().unwrap();
+        assert!(
+            lo.iter().zip([1.0, 2.0, 3.0]).all(|(l, c)| *l <= c),
+            "{lo:?}"
+        );
+        assert!(
+            hi.iter().zip([11.0, 22.0, 33.0]).all(|(h, c)| *h >= c),
+            "{hi:?}"
+        );
+        assert_eq!(b.faces_out_by_ray(&b.own_order()).unwrap(), Some(true));
+    }
+
     #[test]
     fn levels_along_a_plane_are_the_bodys_own() {
         all_fixes();
@@ -4812,6 +4931,44 @@ pub(crate) mod tests {
         })
         .unwrap()
         .unwrap();
+    }
+
+    /// The boxes are the kernel's (`face_reach_box`, tested there), one per record face in record
+    /// order: each holds the point the kernel finds nearest on its own face, and the hole's wall
+    /// is boxed on its own, not as the plate (#28826).
+    #[test]
+    fn face_boxes_forward_the_kernels_box_of_each_record_face() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = kernel_order(&body);
+        let boxes = body.face_boxes(&order).unwrap();
+        assert_eq!(boxes.len(), order.faces.len());
+        let holds =
+            |[lo, hi]: [[f64; 3]; 2], p: [f64; 3]| (0..3).all(|i| lo[i] <= p[i] && p[i] <= hi[i]);
+        let mut walls = 0;
+        for (f, &b) in boxes.iter().enumerate() {
+            for p in [
+                [0.0, 0.0, 0.5],
+                [3.0, 1.0, 1.0],
+                [-7.0, 2.0, 4.0],
+                [0.5, -9.0, -2.0],
+            ] {
+                let d = body
+                    .closest_to_point(&order, &[f], &[], p)
+                    .unwrap()
+                    .unwrap();
+                assert!(holds(b, d.to), "face {f} {b:?} {p:?}: {d:?}");
+            }
+            if body.face_plane_normal(&order, f).unwrap().is_none() {
+                walls += 1;
+                assert!(b[0][0] > -2.001 && b[1][0] < 2.001, "{b:?}");
+            }
+        }
+        assert!(walls > 0);
     }
 
     #[test]

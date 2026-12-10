@@ -179,8 +179,8 @@ fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
             state.sketch(*sketch).is_some_and(|s| s.sketch.curve_index(id).is_some())
         }
         Sel::Vertex { body, .. } => state.body(body).is_some_and(|b| !b.body.is_mesh()),
-        Sel::Plane { name } => crate::cmd::measure_sel::plane_named(session, name).is_some(),
-        Sel::Axis { name } => crate::cmd::measure_sel::axis_named(session, name).is_some(),
+        Sel::Plane { name, feature } => crate::cmd::measure_sel::plane_named(session, name, *feature).is_some(),
+        Sel::Axis { name, feature } => crate::cmd::measure_sel::axis_named(session, name, *feature).is_some(),
         Sel::Occurrence { path } => !path.is_empty() && session.occurrence_placement(path).is_ok(),
         _ => false,
     }

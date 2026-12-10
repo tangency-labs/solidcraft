@@ -4,6 +4,7 @@
 //! face on the sheet's surface; a cut through a pocket takes it with the material; what the
 //! sheet can't keep is refused, and the sheet stays as it was.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{PI, SQRT_2};
 
@@ -359,10 +360,10 @@ fn a_round_on_an_outline_edge_across_the_thickness_says_to_round_the_corner_inst
 fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     let mut s = plate();
     let (r, tilt) = (4.0, 30f64.to_radians());
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     let base = [50.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
-    let hole = PI * r * r / tilt.cos() + 2.0 * r * T * tilt.tan();
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
     let want = (100.0 * 60.0 - hole) * T;
     // The outline is a curve through exact points, within the model's tolerance of them.
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
@@ -379,10 +380,10 @@ fn a_hole_at_a_slant_in_a_plate_over_a_metre_long_is_cut_as_its_shadow() {
     run(&mut s, "solid.box", json!({"length": 1500, "width": 60, "height": T, "body_name": "Plate"}));
     run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [750, 30, T]}));
     let (r, tilt) = (4.0, 30f64.to_radians());
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     let base = [750.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
-    let hole = PI * r * r / tilt.cos() + 2.0 * r * T * tilt.tan();
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
     let want = (1500.0 * 60.0 - hole) * T;
     assert!((exact_volume(&s) - want).abs() < 1e-3 * hole * T, "{} vs {want}", exact_volume(&s));
 }
@@ -566,7 +567,7 @@ fn a_rolls_flat_has_lines_where_it_starts_and_ends_and_halfway_between() {
     let mut kinds: Vec<&str> = lines.iter().map(|l| l.0.as_str()).collect();
     kinds.sort_unstable();
     assert_eq!(kinds, ["end", "middle", "start"], "{flat}");
-    let length = |l: &(String, [f64; 2], [f64; 2])| (l.2[0] - l.1[0]).hypot(l.2[1] - l.1[1]);
+    let length = |l: &(String, [f64; 2], [f64; 2])| (l.2[0] - l.1[0]).det_hypot(l.2[1] - l.1[1]);
     assert!(lines.iter().all(|l| (length(l) - 40.0).abs() < 1e-6), "{lines:?}");
     // The middle line lies halfway across the roll's flat, which is half a turn round its neutral
     // surface wide. A roll's neutral surface lies at mid-thickness (K 0.5, not the rule's 0.44):
@@ -619,7 +620,8 @@ fn a_hole_drilled_through_a_roll_is_cut_as_its_shadow() {
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [0, 40, 20], "axis": "Y", "operation": "cut"}));
     // sin(angle) = (r / 48) sin(phi): the rim's length r cos(phi) either side, at each angle.
     let k = r / 48.0;
-    let area = simpson(|phi: f64| 2.0 * r * phi.cos() * k * phi.cos() / (1.0 - (k * phi.sin()).powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
+    let area =
+        simpson(|phi: f64| 2.0 * r * phi.det_cos() * k * phi.det_cos() / (1.0 - (k * phi.det_sin()).det_powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -633,7 +635,7 @@ fn a_ball_through_a_roll_is_cut_where_it_turns_edge_on() {
     let v0 = exact_volume(&s);
     run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, 49, 20], "operation": "cut"}));
     // At height 6 sin(phi) from its middle, its section 6 cos(phi) across, 49 from the axis.
-    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.cos() / 49.0).asin() * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 2000);
+    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.det_cos() / 49.0).det_asin() * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -646,7 +648,7 @@ fn a_ball_centred_on_a_rolls_face_is_cut_where_it_turns_edge_on() {
     let mut s = half_roll();
     let v0 = exact_volume(&s);
     run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, 50, 20], "operation": "cut"}));
-    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.cos() / 50.0).asin() * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 2000);
+    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.det_cos() / 50.0).det_asin() * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -665,9 +667,9 @@ fn spread(s: f64, d: f64) -> f64 {
     } else if edge_on < 48.0 {
         48.0
     } else {
-        return (s / d).asin();
+        return (s / d).det_asin();
     };
-    ((d * d + rho * rho - s * s) / (2.0 * d * rho)).clamp(-1.0, 1.0).acos()
+    ((d * d + rho * rho - s * s) / (2.0 * d * rho)).clamp(-1.0, 1.0).det_acos()
 }
 
 /// Across the tangency: a ball's centre stepped through the roll's outside face, where its fold
@@ -681,7 +683,7 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
         let mut s = half_roll();
         let v0 = exact_volume(&s);
         run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, d, 20], "operation": "cut"}));
-        let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.cos(), d) * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 20000);
+        let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.det_cos(), d) * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 20000);
         let want = v0 - roll_prism(area);
         assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{d}: {} vs {want}", exact_volume(&s));
     }
@@ -706,7 +708,7 @@ fn shadows_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let v = exact_volume(&s);
     let tilt = 30f64.to_radians();
     let e = s
-        .execute("solid.cylinder", &json!({"radius": 5, "height": 40, "base": [50.0, 20.0 * tilt.sin(), -20.0 * tilt.cos()], "axis": [0.0, -tilt.sin(), tilt.cos()], "operation": "cut"}))
+        .execute("solid.cylinder", &json!({"radius": 5, "height": 40, "base": [50.0, 20.0 * tilt.det_sin(), -20.0 * tilt.det_cos()], "axis": [0.0, -tilt.det_sin(), tilt.det_cos()], "operation": "cut"}))
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -834,7 +836,7 @@ fn a_hole_across_a_tangent_line_is_cut_from_the_plate_and_the_bend() {
     let (w, (v0, _)) = (f.width, f.cut(Vec::new()));
     // Its center 1 into the plate: the cap past the tangent line lies in the bend.
     let (r, d): (f64, f64) = (2.5, 1.0);
-    let cap = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     let across = Region2 { outer: disc(f.at(70.0, -d), r), holes: Vec::new() };
     let inside = Region2 { outer: disc(f.at(20.0, w / 2.0), 1.0), holes: Vec::new() };
     let (v, _) = f.cut(vec![across, inside]);
@@ -881,7 +883,7 @@ fn a_drill_through_a_bend_is_cut_as_its_shadow() {
     let (r, inside) = (2.0, 10.0);
     let d = std::f64::consts::FRAC_1_SQRT_2;
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, 12, 12], "axis": [0, -d, -d], "operation": "cut"}));
-    let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).asin(), -r, r, 20000) * T * (2.0 * inside + T);
+    let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).det_asin(), -r, r, 20000) * T * (2.0 * inside + T);
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
 }
@@ -896,16 +898,61 @@ fn a_hole_through_a_plate_that_runs_into_its_bend_is_cut_from_both() {
     // Its center 1 into the plate from the tangent line y = 12.
     let (r, d, inside): (f64, f64, f64) = (3.0, 1.0, 10.0);
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 30, "base": [50, 12.0 + d, -5], "axis": "Z", "operation": "cut"}));
-    let cap = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     // In the bend, the fiber turned phi meets the drill where its inside end comes within the
     // drill's half chord s of its center: 10 sin phi <= s - 1.
     let reach = (r * r - d * d).sqrt();
     let bend =
-        simpson(|x: f64| (((r * r - x * x).max(0.0).sqrt() - d) / inside).clamp(0.0, 1.0).asin(), -reach, reach, 20000) * T * (2.0 * inside + T)
+        simpson(|x: f64| (((r * r - x * x).max(0.0).sqrt() - d) / inside).clamp(0.0, 1.0).det_asin(), -reach, reach, 20000) * T * (2.0 * inside + T)
             / 2.0;
     let removed = (PI * r * r - cap) * T + bend;
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
+}
+
+/// #15881: a 100 x 60 base flange sketched on XY (2.5 mm sheet up from z = 0, R 2.5, K 0.44)
+/// with a 20 mm flange down from its edge y = 60, and a 12 mm circle sketched on its top at
+/// (50, 56), cut 10 mm down, failed: the cut is square to the plate but runs on through the bend
+/// into the flange. The bend's axis runs along x at y = 55, z = -2.5, its metal 2.5 to 5 from it;
+/// the flange's metal is y 57.5 to 60. The cut takes its shadow: through the plate, the disc's
+/// cap short of the tangent line y = 55; in the bend, each fibre the drill meets, which loses the
+/// drill's widest chord over it; in the flange, down to z = -7.5, the drill's chord at y = 57.5
+/// through its thickness.
+#[test]
+fn a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each() {
+    let mut s = session();
+    rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 20}));
+    let v0 = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 56], "radius": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Hole", "profiles": [0], "operation": "cut", "direction": "negative", "distance": "10 mm", "exact_regions": true}),
+    );
+    let (r, d, t): (f64, f64, f64) = (6.0, 1.0, 2.5);
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    // the fibre turned phi from the plate runs from 2.5 to 5 from the axis, y - 56 = rho cos phi - 1
+    // along it; the drill meets it with its chord at the fibre's nearest point to its centre
+    let chord = |phi: f64| {
+        let (near, far) = (2.5 * phi.det_cos() - d, 5.0 * phi.det_cos() - d);
+        let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+        2.0 * (r * r - gap * gap).max(0.0).sqrt()
+    };
+    let bend = simpson(chord, 0.0, PI / 2.0, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+    let flange = 2.0 * (r * r - 1.5f64.det_powi(2)).sqrt() * 5.0 * t;
+    let removed = cap * t + bend + flange;
+    let v = exact_volume(&s);
+    assert!(((v0 - v) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - v);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
 }
 
 /// A drill that stops inside a bend is refused, and the sheet stays as it was.
@@ -1059,7 +1106,7 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
     let c = place.point(Vec3::new(f.at(1.0, f.width / 2.0).x, f.at(1.0, f.width / 2.0).y, 0.0));
     let tilt = 30f64.to_radians();
     let along = place.vector(Vec3::new(f.along.x, f.along.y, 0.0));
-    let axis = Vec3::new(0.0, 0.0, tilt.cos()) + along * tilt.sin();
+    let axis = Vec3::new(0.0, 0.0, tilt.det_cos()) + along * tilt.det_sin();
     let base = c - axis * 10.0;
     let drill = json!({"radius": 3, "height": 20, "base": [base.x, base.y, base.z], "axis": [axis.x, axis.y, axis.z], "operation": "cut"});
     let (lo, hi) = edge_notch(&f);
@@ -1101,7 +1148,7 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
 fn cuts_take_what_each_takes_alone_in_any_order_folded_or_flat() {
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let tilt = 30f64.to_radians();
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     // Through the plate to y = 20, the bend's quarter (its axis at y = z = 12) and the flange
     // to z = 20.
     let slot = |x: f64| ("solid.box", json!({"corner": [x, -10, -10], "length": 4, "width": 30, "height": 30, "operation": "cut"}));
@@ -1757,7 +1804,7 @@ fn a_mirrored_sheet_copy_keeps_its_hardware() {
 fn hardware_in_a_sheet_drawn_at_an_angle_is_found_through_every_rebuild() {
     let mut s = session();
     rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
-    let (sin, cos) = 33f64.to_radians().sin_cos();
+    let (sin, cos) = 33f64.to_radians().det_sin_cos();
     let turned = |x: f64, y: f64| json!([x * cos - y * sin, x * sin + y * cos]);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Skew"}));
     run(&mut s, "sketch.line", json!({"points": [turned(0.0, 0.0), turned(100.0, 0.0), turned(100.0, 60.0), turned(0.0, 60.0)], "closed": true}));
@@ -1857,7 +1904,7 @@ fn the_flat_pattern_lists_each_hardware_hole() {
 /// Volume removed by a through countersunk hole of bore radius `r`, outer countersink radius `rc`,
 /// included angle `angle_deg` through a flat panel `t` thick.
 fn countersink_volume(r: f64, rc: f64, angle_deg: f64, t: f64) -> f64 {
-    let tan_h = (angle_deg.to_radians() / 2.0).tan();
+    let tan_h = (angle_deg.to_radians() / 2.0).det_tan();
     let cs_depth = ((rc - r) / tan_h).min(t);
     let r_end = (rc - cs_depth * tan_h).max(r);
     let frustum = PI * cs_depth / 3.0 * (rc * rc + rc * r_end + r_end * r_end);
@@ -2255,7 +2302,7 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
         let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
         let outline: Vec<[f64; 2]> =
             p[0]["outline"].as_array().into_iter().flatten().filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?])).collect();
-        assert!(!outline.is_empty() && outline.iter().all(|q| ((q[0] - c[0]).hypot(q[1] - c[1]) - r).abs() < 2e-3), "{case}: {outline:?}");
+        assert!(!outline.is_empty() && outline.iter().all(|q| ((q[0] - c[0]).det_hypot(q[1] - c[1]) - r).abs() < 2e-3), "{case}: {outline:?}");
         let corners: Vec<[f64; 2]> = flat(&mut s)["outline"]
             .as_array()
             .into_iter()

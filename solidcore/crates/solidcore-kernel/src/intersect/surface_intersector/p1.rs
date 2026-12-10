@@ -376,6 +376,13 @@ impl TsectPnt {
         self.corner = other.corner;
     }
 
+    /// Not upstream (#27201): true when the UV point on surface `srf` is classified on a
+    /// side of its domain (start, end or both, in u or in v).
+    #[must_use]
+    pub const fn is_on_domain_side(&self, srf: SrfIndex) -> bool {
+        is_boundary_type(self.u_param_type(srf)) || is_boundary_type(self.v_param_type(srf))
+    }
+
     /// True when either UV point is classified on a natural domain boundary or
     /// outside it (`IsBounded`).
     #[must_use]
@@ -728,6 +735,12 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) points: Vec<TsectPnt>,
     /// `m_pStartPoint`.
     pub start_point: Option<TsectId>,
+    /// Not upstream: the boundary start point the trace running now began at. A closed curve
+    /// that only touches the domain's boundary, at that point, comes back round to it, and the
+    /// trace closes there as one from [`Self::start_point`] does; without it the trace went round
+    /// the curve until it reached [`MAX_TRACE_POINTS`](super::p4::MAX_TRACE_POINTS) (a sphere
+    /// cut touching a cylinder's seam went round nine times).
+    pub boundary_start: Option<TsectId>,
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
     /// `m_vCurvePoints`.
@@ -951,6 +964,7 @@ impl<'s> SurfaceIntersector<'s> {
             do_boundary_point_on_curve_test: true,
             points: Vec::new(),
             start_point: None,
+            boundary_start: None,
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),

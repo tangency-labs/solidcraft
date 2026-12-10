@@ -495,7 +495,7 @@ pub enum TrimCacheSlot {
 }
 
 /// What a [`CacheSlot`] holds.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SlotState {
     trim: TrimCacheSlot,
     /// The face was modified while the trimmed cache was in use.
@@ -504,6 +504,31 @@ struct SlotState {
     /// entry per active clearing, innermost last; see
     /// [`Surface::begin_owner_cleared`]).
     cleared_for: Vec<FaceId>,
+    /// A trimmed cache copy this slot is still owed ([`Surface::defer_cache_copy_of`]):
+    /// made from the source slot's stored cache the first time either slot is used.
+    pending: Option<PendingCopy>,
+    /// The slots owed a copy of this slot's stored cache, made before this slot is
+    /// next used ([`CacheSlot::with`]).
+    dependents: Vec<std::sync::Weak<Mutex<SlotState>>>,
+}
+
+/// A trimmed cache copy a slot is owed: the source slot, and the owner the copied
+/// cache's surface takes, as the surface owed the copy had it when the copy was
+/// deferred ([`Surface::adopt_owner_of`] of [`Surface::copy_cache_slot_of`]).
+struct PendingCopy {
+    source: Arc<Mutex<SlotState>>,
+    owner: Option<ObjectRef>,
+    owner_chain_face: Option<ObjectRef>,
+    owner_zone_tol_3d: Option<(ObjectRef, f64)>,
+}
+
+impl core::fmt::Debug for PendingCopy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // (not the source slot: it can be large)
+        f.debug_struct("PendingCopy")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The cache slot of a surface. Upstream keeps a surface's cache on the surface object
@@ -515,8 +540,32 @@ struct SlotState {
 /// itself ([`TrimCacheSlot`]). `Clone` (the copy constructor, which leaves `m_pCacheObj` null)
 /// starts an empty slot. Single-threaded use only orders the accesses, so the result
 /// is deterministic.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CacheSlot(Arc<Mutex<SlotState>>);
+
+/// The fields a slot printed before deferred copies existed, in the same form: a
+/// surface's `Debug` text (which some tests hash) does not change with them.
+/// (`pending` and `dependents` are left out on purpose, and `finish_non_exhaustive`
+/// would change the text.)
+#[allow(clippy::missing_fields_in_debug)]
+impl core::fmt::Debug for SlotState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotState")
+            .field("trim", &self.trim)
+            .field("face_modified_while_out", &self.face_modified_while_out)
+            .field("cleared_for", &self.cleared_for)
+            .finish()
+    }
+}
+
+/// The slot as it reads ([`CacheSlot::with`]): the copies it owes or is owed are
+/// made first, so it prints what it would hold had they been made when deferred.
+impl core::fmt::Debug for CacheSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.settle();
+        f.debug_tuple("CacheSlot").field(&self.0).finish()
+    }
+}
 
 impl CacheSlot {
     /// The same slot (an evaluation copy stands for the same surface object).
@@ -531,11 +580,73 @@ impl CacheSlot {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut SlotState) -> R) -> R {
-        // a poisoned lock only means a panic unwound through `with`; every write
-        // leaves the state consistent, so it stays usable
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard)
+        self.settle();
+        f(&mut lock_slot(&self.0))
     }
+
+    /// Makes the deferred copies that involve this slot: the one it is owed, then the
+    /// ones it owes, so that every slot reads, and is read, as if the copies had been
+    /// made when they were deferred. Neither slot changed in between: each change goes
+    /// through [`CacheSlot::with`], which settles first.
+    fn settle(&self) {
+        let (owed, owes) = {
+            let s = lock_slot(&self.0);
+            (
+                s.pending.as_ref().map(|p| Arc::clone(&p.source)),
+                !s.dependents.is_empty(),
+            )
+        };
+        if let Some(source) = owed {
+            Self(source).make_owed_copies();
+        }
+        if owes {
+            self.make_owed_copies();
+        }
+    }
+
+    /// Gives every slot owed a copy of this slot's stored cache its copy (the copy
+    /// [`Surface::copy_cache_slot_of`] makes with an identity map), with no two slot
+    /// locks held at once.
+    fn make_owed_copies(&self) {
+        let owed_here = lock_slot(&self.0)
+            .pending
+            .as_ref()
+            .map(|p| Arc::clone(&p.source));
+        if let Some(source) = owed_here {
+            // (not reached: a slot owed a copy is settled before it is copied from)
+            Self(source).make_owed_copies();
+        }
+        let dependents = core::mem::take(&mut lock_slot(&self.0).dependents);
+        for dependent in dependents.iter().filter_map(std::sync::Weak::upgrade) {
+            let pending = lock_slot(&dependent).pending.take();
+            let Some(pending) = pending.filter(|p| Arc::ptr_eq(&p.source, &self.0)) else {
+                continue;
+            };
+            let copied = match &lock_slot(&self.0).trim {
+                TrimCacheSlot::Stored(cache) => cache.map_handles(Ok),
+                TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => continue,
+            };
+            // (the copy's errors were checked when it was deferred)
+            let Ok(mut copy) = copied else {
+                continue;
+            };
+            let surface = copy.base_mut().surface_mut();
+            surface.cache_slot = Self(Arc::clone(&dependent));
+            surface.owner = pending.owner;
+            surface.owner_chain_face = pending.owner_chain_face;
+            surface.owner_zone_tol_3d = pending.owner_zone_tol_3d;
+            surface.update_owned_bases();
+            if copy.base_mut().rekey_trimmed_face().is_ok() {
+                Surface::store_trim_cache(copy);
+            }
+        }
+    }
+}
+
+/// Locks a slot's state. A poisoned lock only means a panic unwound through
+/// [`CacheSlot::with`]; every write leaves the state consistent, so it stays usable.
+fn lock_slot(slot: &Mutex<SlotState>) -> std::sync::MutexGuard<'_, SlotState> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `GetOrCreateGwNurbPointer` called from a `const` method of a cone (or cylinder),
@@ -1518,6 +1629,28 @@ impl Surface {
         piece
     }
 
+    /// [`Self::carry_definition`] after moving a surface's periodic seam: drops any exact
+    /// round definition that no longer re-certifies on the reframed net (such as a canal round
+    /// whose leader map moved with the seam).
+    pub(crate) fn carry_reframed_definition(&self, k: &Kernel, piece: Self) -> Result<Self> {
+        let mut out = self.carry_definition(piece);
+        let recertify = match out.definition.as_deref() {
+            Some(KeptDefinition::Round(round)) => Some(round.recertify(k, &out)),
+            _ => None,
+        };
+        if let Some(res) = recertify {
+            match res {
+                Ok(_) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {
+                    out.definition = None;
+                    out.fitted_net = self.net_is_fitted();
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Takes this surface's trimmed surface cache out of its cache slot (shared with its
     /// evaluation copies) for use, leaving [`TrimCacheSlot::CheckedOut`] until
     /// [`Surface::store_trim_cache`] returns it: [`TrimCacheSlot::Stored`] with the cache,
@@ -1730,6 +1863,53 @@ impl Surface {
         Ok(())
     }
 
+    /// [`Surface::copy_cache_slot_of`] with an identity map, made the first time this
+    /// surface's slot or `src`'s is used rather than now (not upstream): a trial copy
+    /// of a B-rep ([`crate::topology::Brep::clone_for_trial`]) reads few of its faces'
+    /// caches. The copy is the one this call would make now, whenever it is made: the
+    /// owner it takes is this surface's now, and neither slot changes before it is made
+    /// ([`CacheSlot::settle`]). Its errors are found now, without copying
+    /// ([`TrimSrfCache::mapped_state`]). `self` must have a slot of its own, with no
+    /// cache yet ([`Surface::detach_for_edit`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::copy_cache_slot_of`].
+    pub(crate) fn defer_cache_copy_of(&self, src: &Self) -> Result<()> {
+        let dependent = Arc::downgrade(&self.cache_slot.0);
+        let deferred = src.cache_slot.with(|s| {
+            let deferred = match &s.trim {
+                TrimCacheSlot::Empty => false,
+                TrimCacheSlot::CheckedOut => {
+                    return Err(SolidError::invalid_input(
+                        "surface::copy_cache_slot_of",
+                        "the trimmed surface cache is in use",
+                    ))
+                }
+                TrimCacheSlot::Stored(cache) => {
+                    cache.mapped_state(|o| o)?;
+                    true
+                }
+            };
+            if deferred {
+                s.dependents.retain(|d| d.strong_count() > 0);
+                s.dependents.push(dependent);
+            }
+            Ok(deferred)
+        })?;
+        if deferred {
+            self.cache_slot.with(|s| {
+                s.pending = Some(PendingCopy {
+                    source: Arc::clone(&src.cache_slot.0),
+                    owner: self.owner,
+                    owner_chain_face: self.owner_chain_face,
+                    owner_zone_tol_3d: self.owner_zone_tol_3d,
+                });
+            });
+        }
+        Ok(())
+    }
+
     /// Makes this surface share `other`'s cache slot: `self` is a copy that stands for
     /// the same surface object (a private snapshot of a B-rep standing for the B-rep
     /// itself).
@@ -1757,6 +1937,21 @@ impl Surface {
     /// The boundary curve memo of `CoincidenceCheck` (see `BoundaryMemo`).
     pub(crate) const fn boundary_memo(&self) -> &BoundaryMemo {
         &self.boundary_memo
+    }
+
+    /// Not upstream: the digest `digest` makes of this surface's exact net
+    /// ([`crate::surface::surface::exact_pieces::exact_nurbs_surface`], the net
+    /// `NetSurface::of_exact` reads), made once and kept (`BoundaryMemo`; a copy starts
+    /// without it, an edit drops it). Kept as it is first made: the net is this surface's
+    /// own data (a B-spline's, a ball patch's) or the NURB its kind makes once and keeps
+    /// ([`Self::kind_with_nurb`], a plane's or an extrusion's NURB slot), so every later
+    /// read of the net, through any kernel, reads the same bits, and the digest of those
+    /// bits is the one `digest` would make again.
+    pub(crate) fn exact_net_digest(
+        &self,
+        digest: impl FnOnce() -> crate::geom::content::ContentId,
+    ) -> crate::geom::content::ContentId {
+        *self.boundary_memo.1.get_or_init(digest)
     }
 
     /// The memo of the singular sides `GetSingularities` finds (see `SingularitiesMemo`).
@@ -8470,6 +8665,13 @@ impl Surface {
                     stack.push(&pb.def.supports[1]);
                     stack.push(&pb.def.supports[0]);
                 }
+                // check-once: an offset (a shell's or a thicken's face), as it evaluates: its
+                // distance, flags and extension, then its base
+                SurfaceKind::OffsetSurface(s) => {
+                    d.tag(9);
+                    s.content_head(d, Surface::eval_content)?;
+                    stack.push(s.base_surface());
+                }
                 _ => return None,
             }
         }
@@ -8484,7 +8686,8 @@ impl Surface {
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
 /// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
 /// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
-/// of revolution or extrusion has its generator curve's (none for a curve kind with none).
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none), and
+/// an offset its base's (none for a base with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8575,6 +8778,15 @@ impl crate::geom::content::Content for Surface {
                     support.content(d)?;
                 }
                 Some(())
+            }
+            // check-once: an offset (a shell's or a thicken's face): its distance, flags and
+            // extension ([`OffsetSurface::content_head`]) and its base's own digest, under the
+            // tag [`Surface::eval_content`] writes it with. So an edge's gap to such a face is
+            // sampled once (`FitGapMemo`) and the body check keeps the face clean.
+            SurfaceKind::OffsetSurface(s) => {
+                d.tag(9);
+                s.content_head(d, crate::geom::content::Content::content)?;
+                s.base_surface().content(d)
             }
             _ => None,
         }

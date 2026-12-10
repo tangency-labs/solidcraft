@@ -89,7 +89,7 @@ fn the_cap_round_a_thin_tab_lies_over_its_clearance() {
     let (p, t) = (top(&plate, [0.0, 5.0, 5.0]), top(&tab, [0.0, 0.0, 5.0]));
     let slot = tab_in_slot(&plate, p, [0.0, 5.0, 0.0], &tab, t).unwrap().expect("a tab in a slot");
     // 0.32 wide: the toes on the tab (0.01 each) stay clear of each other across its 0.05
-    let cap = slot_cap(&slot, &plate, Some(0.32), false).unwrap();
+    let cap = slot_cap(&slot, &plate, Some(0.32), None, EdgeCorner::Wrap).unwrap();
     assert_eq!(cap.lumps().unwrap().len(), 1);
     let b = cap.exact_bounds().unwrap();
     // the gap 0.3, the toe (0.32 − 0.3) / 2 past it on the plate
@@ -106,11 +106,11 @@ fn the_cap_bridges_the_widest_gap_along_a_side() {
     let step = cuboid([2.0, 3.0, -7.0], [10.3, 4.3, 1.0]);
     let plate = boolean(&plate, &step, BoolOp::Cut).unwrap().unwrap();
     let slot = tab_in_slot(&plate, p, BESIDE, &tab, t).unwrap().expect("a tab in a slot");
-    match slot_cap(&slot, &plate, Some(1.0), false) {
+    match slot_cap(&slot, &plate, Some(1.0), None, EdgeCorner::Wrap) {
         Err(SlotRefusal::CapTooNarrow { gap, .. }) => close(gap, 1.3, "the widest gap"),
         other => panic!("{other:?}"),
     }
-    let cap = slot_cap(&slot, &plate, None, false).unwrap();
+    let cap = slot_cap(&slot, &plate, None, None, EdgeCorner::Wrap).unwrap();
     close(cap.exact_bounds().unwrap().max.z, 7.3 / 4.0, "the default cap's height");
 }
 
@@ -120,10 +120,26 @@ fn the_cap_bridges_the_widest_gap_along_a_side() {
 fn with_no_clearance_the_butt_weld_is_a_flat_mark_round_the_tab() {
     let (slot, [plate, _]) = read(0.0);
     assert!(slot_groove(&slot, None).unwrap().is_none());
-    let mark = slot_cap(&slot, &plate, None, true).unwrap();
+    let mark = slot_cap(&slot, &plate, None, Some(EdgeFace::Flush), EdgeCorner::Wrap).unwrap();
     let b = mark.exact_bounds().unwrap();
     close(b.max.z, crate::weld_edge::FLUSH_MARK, "the mark's top");
     assert_eq!(mark.lumps().unwrap().len(), 1);
+}
+
+/// Asked sharp, the flat mark round the tab comes to a point at each of its four corners, the
+/// plate's square corners covered: at each the outer half, 3 wide, runs on to the mitre where the
+/// wrap turned it, (1 − π/4) × 3² × the mark's thickness more.
+#[test]
+fn a_cap_round_the_tab_asked_sharp_meets_at_mitres() {
+    let (slot, [plate, _]) = read(0.0);
+    let wrap = slot_cap(&slot, &plate, None, Some(EdgeFace::Flush), EdgeCorner::Wrap).unwrap();
+    let sharp = slot_cap(&slot, &plate, None, Some(EdgeFace::Flush), EdgeCorner::Material).unwrap();
+    assert_eq!(sharp.lumps().unwrap().len(), 1);
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    let more = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 9.0 * crate::weld_edge::FLUSH_MARK;
+    close(volume(&sharp) - volume(&wrap), more, "sharp against wrap");
+    let covers = |b: &Body| !b.face_hits_by_ray([12.9, 5.9, 5.0], [0.0, 0.0, -1.0]).unwrap().is_empty();
+    assert!(covers(&sharp) && !covers(&wrap), "the plate's corner beside the tab's");
 }
 
 /// The cap: as wide as the clearance and the plate's thickness (6.3 mm) unless asked, a quarter of
@@ -132,16 +148,16 @@ fn with_no_clearance_the_butt_weld_is_a_flat_mark_round_the_tab() {
 #[test]
 fn the_edge_weld_caps_the_clearance_round_the_tab_in_one_piece() {
     let (slot, [plate, _]) = read(0.3);
-    let cap = slot_cap(&slot, &plate, None, false).unwrap();
+    let cap = slot_cap(&slot, &plate, None, None, EdgeCorner::Wrap).unwrap();
     assert_eq!(cap.lumps().unwrap().len(), 1);
     let b = cap.exact_bounds().unwrap();
     close(b.min.z, 0.0, "it stands on the top");
     close(b.max.z, 6.3 / 4.0, "its height");
     close(b.max.x, 10.3 + 3.0, "past the slot's end");
     close(b.max.y, 3.3 + 3.0, "past the slot's side");
-    let narrow = slot_cap(&slot, &plate, Some(2.0), false).unwrap();
+    let narrow = slot_cap(&slot, &plate, Some(2.0), None, EdgeCorner::Wrap).unwrap();
     close(narrow.exact_bounds().unwrap().max.x, 10.3 + 0.85, "a cap 2 wide");
-    assert!(matches!(slot_cap(&slot, &plate, Some(0.3), false), Err(SlotRefusal::CapTooNarrow { .. })));
+    assert!(matches!(slot_cap(&slot, &plate, Some(0.3), None, EdgeCorner::Wrap), Err(SlotRefusal::CapTooNarrow { .. })));
 }
 
 /// Welding all the joints found round the flush tab: its four seams get one butt weld, or one edge
@@ -188,6 +204,7 @@ fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings()
         index: Some(index),
         name: None,
         from_edges: None,
+        source: None,
     };
     let tops = vec![pick("plate", p, BESIDE), pick("tab", t, [9.0, 0.0, 0.0])];
     let settings = |weld_type: &str, group: &str, size: &[(&str, f64)]| WeldSettings {
