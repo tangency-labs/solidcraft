@@ -1,6 +1,8 @@
 //! What surface a face lies on (plane, cylinder, cone, sphere, torus), for construction
 //! geometry: axes through round faces, centres of spheres and tori.
 
+use cad_geom::det::DetMath;
+
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
 use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
@@ -329,7 +331,7 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
             let h = to_axis.dot(axis);
             let radial = to_axis - axis * h;
             let d = radial.len();
-            let dist = ((d - major).powi(2) + h.powi(2)).sqrt();
+            let dist = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
             if (dist - minor).abs() > tol * 5.0 {
                 return None;
             }
@@ -593,7 +595,7 @@ fn circle_through(s: &[Vec3], tol: f64) -> Option<EdgeCircle> {
     let y = axis.cross(x);
     let turn = |p: Vec3| {
         let d = p - center;
-        let t = d.dot(y).atan2(d.dot(x));
+        let t = d.dot(y).det_atan2(d.dot(x));
         if t < 0.0 { t + std::f64::consts::TAU } else { t }
     };
     // Accumulate the turn sample to sample so the span is right whichever way the curve runs.
@@ -729,6 +731,7 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
         a.is_some_and(|a| a.dist(b) < 1e-12)
@@ -752,7 +755,7 @@ mod tests {
                 let w = p - apex;
                 let out = (w - axis * w.dot(axis)).normalized()?;
                 // The cone's line through the apex that p is nearest, in the plane of the axis and p.
-                let line = axis * half_angle.cos() + out * half_angle.sin();
+                let line = axis * half_angle.det_cos() + out * half_angle.det_sin();
                 Some(apex + line * w.dot(line).max(0.0))
             }
             FaceSurface::Sphere { center, radius } => Some(center + (p - center).normalized()? * radius),
@@ -1015,7 +1018,7 @@ mod tests {
     /// Two tubes end to end (bore 40, wall 8): a 60° V, a land 2 and a gap 2, the right tube's
     /// axis `lift` above the left one's.
     fn v_tubes(lift: f64) -> (Body, Body) {
-        let o = 6.0 * 30.0_f64.to_radians().tan();
+        let o = 6.0 * 30.0_f64.to_radians().det_tan();
         let left = tube(&[(-30.0, 40.0), (-1.0, 40.0), (-1.0, 42.0), (-1.0 - o, 48.0), (-30.0, 48.0)], 0.0);
         let right = tube(&[(1.0, 40.0), (30.0, 40.0), (30.0, 48.0), (1.0 + o, 48.0), (1.0, 42.0)], lift);
         (left, right)

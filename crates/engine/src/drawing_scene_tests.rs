@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -1859,7 +1860,7 @@ fn an_overlay_that_moves_alone_draws_its_view_again() {
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 60}));
     run(&mut s, "drawing.open", drawing);
     // At 60°: 20 cos 60° across the plate, and 2 sin 60° of its thickness.
-    let at_60 = 20.0 * 60f64.to_radians().cos() + 2.0 * 60f64.to_radians().sin();
+    let at_60 = 20.0 * 60f64.to_radians().det_cos() + 2.0 * 60f64.to_radians().det_sin();
     assert!((height(&mut s) - at_60).abs() < 1e-6, "{}", height(&mut s));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
 }
@@ -2278,7 +2279,7 @@ fn a_dimension_on_a_posed_view_is_drawn_and_follows_its_position() {
     assert!(run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)})).get("out_of_date").is_none());
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"pose": [{"joint": "Hinge", "values": [30]}]}}));
     let after = settled(&mut s, sheet);
-    let turned = 20.0 + 20.0 * 30f64.to_radians().cos() - 2.0 * 30f64.to_radians().sin();
+    let turned = 20.0 + 20.0 * 30f64.to_radians().det_cos() - 2.0 * 30f64.to_radians().det_sin();
     assert!((tips_apart(group_of(&after.scene, id)) - turned).abs() < 1e-6, "{turned}");
     assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
 }
@@ -3751,7 +3752,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         .map(|i| {
             let at = |j| {
                 let a = std::f64::consts::TAU * f64::from(j % 38) / 38.0;
-                centre(i) + Vec2::new(0.5 * a.cos(), 0.3 * a.sin())
+                centre(i) + Vec2::new(0.5 * a.det_cos(), 0.3 * a.det_sin())
             };
             stroke((0..38).map(|j| Seg2::Line { a: at(j), b: at(j + 1) }).collect())
         })
@@ -7469,7 +7470,7 @@ fn a_turned_views_sketch_turns_with_it() {
         let (path, _, _) = stroke_path(&cached_sketch_group(&shown.scene, id).items[0]);
         let (start, end) = (path[0].start(), path[0].end());
         assert!(start.dist(at(0.0)) < 1e-9 && end.dist(at(50.0)) < 1e-9, "{degrees}: over the model: {start:?} {end:?}");
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         assert!((end - start).dist(Vec2::new(cos, sin) * 25.0) < 1e-9, "{degrees}: {:?}", end - start);
     }
     run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":0}}));
@@ -8110,7 +8111,7 @@ fn sheet_fill_dots_are_physical_disks_and_unrepresentable_widths_refuse() {
     for item in &group.items {
         let Item::Fill { region } = item else { panic!("a dot became a stroke") };
         assert!(region.holes.is_empty());
-        assert!((region.area() - std::f64::consts::PI * 0.125f64.powi(2)).abs() < 1e-10);
+        assert!((region.area() - std::f64::consts::PI * 0.125f64.det_powi(2)).abs() < 1e-10);
         let Seg2::Arc { center, radius, .. } = region.outer.segs[0] else { panic!("a disk was sampled") };
         assert_eq!(radius, 0.125);
         centers.push((center.x as i32, center.y as i32));
@@ -9808,7 +9809,7 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     let v = Vec2::new;
     assert_eq!(wide_pieces_of(cut), vec![vec![(v(150.0, 140.0), v(150.0, 146.0))], vec![(v(150.0, 174.0), v(150.0, 180.0))]]);
     // An arrow at each end: its base on the line's end, its tip 3 mm the arrows' way (+x on paper).
-    let side = 3.0 * (std::f64::consts::PI / 18.0).tan();
+    let side = 3.0 * (std::f64::consts::PI / 18.0).det_tan();
     let fills: Vec<Vec<Vec2>> = cut
         .items
         .iter()
@@ -10294,7 +10295,7 @@ fn odd_angle_cross_bores_export_no_sub_micron_stroke() {
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
         run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 32, "base": [20, 15, -1], "operation": "cut", "targets": ["Block"]}));
         let a = f64::to_radians(degrees);
-        let (cos_a, sin_a) = (a.cos(), a.sin());
+        let (cos_a, sin_a) = (a.det_cos(), a.det_sin());
         let base = [20.0 - 40.0 * cos_a, 15.0 - 40.0 * sin_a, 10.0];
         run(
             &mut s,
@@ -10354,7 +10355,7 @@ fn cross_bore_two_point_length(d: &str) -> Option<f64> {
     let (x0, y0, rest) = cross_bore_xy(rest)?;
     let rest = rest.strip_prefix('L')?;
     let (x1, y1, rest) = cross_bore_xy(rest)?;
-    rest.is_empty().then_some((x1 - x0).hypot(y1 - y0))
+    rest.is_empty().then_some((x1 - x0).det_hypot(y1 - y0))
 }
 
 /// Length of the straight pieces of `d` (`L`, and `Z` back to the subpath start). An arc or curve
@@ -10370,7 +10371,7 @@ fn cross_bore_straight_length(d: &str) -> f64 {
                 let Some((x, y, next)) = cross_bore_xy(&rest[cmd.len_utf8()..]) else { break };
                 if cmd == 'L' {
                     if let Some((px, py)) = pen {
-                        total += (x - px).hypot(y - py);
+                        total += (x - px).det_hypot(y - py);
                     }
                 } else {
                     start = Some((x, y));
@@ -10380,7 +10381,7 @@ fn cross_bore_straight_length(d: &str) -> f64 {
             }
             'Z' | 'z' => {
                 if let (Some((px, py)), Some((sx, sy))) = (pen, start) {
-                    total += (sx - px).hypot(sy - py);
+                    total += (sx - px).det_hypot(sy - py);
                 }
                 pen = start;
                 rest = &rest[cmd.len_utf8()..];
@@ -10586,7 +10587,7 @@ fn a_ring_of_mixed_hole_sizes_draws_one_bolt_circle() {
         (0..n)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / n as f64;
-                [50.0 + r * a.cos(), 50.0 + r * a.sin(), size(i)]
+                [50.0 + r * a.det_cos(), 50.0 + r * a.det_sin(), size(i)]
             })
             .collect()
     };
@@ -10651,7 +10652,7 @@ fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
     let scene = settled(&mut s, sheet).scene;
     let (crosses, circles) = crosses_and_circles(&scene, detail);
     assert_eq!((crosses.len(), circles.len()), (1, 1), "{crosses:?} {circles:?}");
-    assert!((circles[0].2 - 2.0 * 0.4f64.asin()).abs() < 1e-6, "{circles:?}");
+    assert!((circles[0].2 - 2.0 * 0.4f64.det_asin()).abs() < 1e-6, "{circles:?}");
     assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
 }
 
@@ -10770,7 +10771,7 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     let arc_pts: Vec<Vec2> = (0..=n)
         .map(|i| {
             let a = FRAC_PI_2 * i as f64 / n as f64;
-            Vec2::new(100.0 + r * a.cos(), 100.0 + r * a.sin())
+            Vec2::new(100.0 + r * a.det_cos(), 100.0 + r * a.det_sin())
         })
         .collect();
     let arc_path: Vec<Seg2> = arc_pts.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();

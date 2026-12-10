@@ -450,6 +450,7 @@ impl crate::walk::Walk for Definition {
 mod tests {
     use super::*;
     use crate::kernel::history::BodyHistory;
+    use cad_geom::det::DetMath;
 
     fn assert_surface_cell_owners(fit: &ProfileFit, cage: &Cage) {
         let roots = fit.patch_roots.as_ref().expect("the fitted surface must retain its CAD cells");
@@ -792,7 +793,7 @@ mod tests {
         let points = (0..=24)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / 24.0;
-                Vec3::new(a.cos() * 10.0, a.sin() * 10.0, (2.0 * a).sin())
+                Vec3::new(a.det_cos() * 10.0, a.det_sin() * 10.0, (2.0 * a).det_sin())
             })
             .collect();
         let network = Network::new(vec![PathEdge { key: "closed".into(), points }]).unwrap();
@@ -843,7 +844,7 @@ mod tests {
         let source = serde_json::to_value((&profile, &cage)).unwrap();
         let interior: Vec<_> = (0..cage.points.len()).filter(|i| !profile.boundary().contains(i)).collect();
         assert_eq!(interior.len(), 2);
-        assert!(interior.iter().all(|&i| cage.points[i].x.hypot(cage.points[i].y) < 3.0));
+        assert!(interior.iter().all(|&i| cage.points[i].x.det_hypot(cage.points[i].y) < 3.0));
         let ring = cage.boundary_loops().unwrap().pop().unwrap();
         let perimeter: std::collections::BTreeSet<_> =
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
@@ -951,7 +952,7 @@ mod tests {
             for curve in &curves {
                 for point in curve {
                     assert!(
-                        (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                        (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                         "every perimeter sample must stay on the original exact circle"
                     );
                 }
@@ -1023,7 +1024,7 @@ mod tests {
             let boundary = profile.boundary();
             let centre = (0..cage.points.len())
                 .filter(|id| !boundary.contains(id))
-                .min_by(|&a, &b| cage.points[a].x.hypot(cage.points[a].y).total_cmp(&cage.points[b].x.hypot(cage.points[b].y)))
+                .min_by(|&a, &b| cage.points[a].x.det_hypot(cage.points[a].y).total_cmp(&cage.points[b].x.det_hypot(cage.points[b].y)))
                 .unwrap();
             let ring = cage.boundary_loops().unwrap().pop().unwrap();
             let perimeter: std::collections::BTreeSet<_> =
@@ -1067,7 +1068,7 @@ mod tests {
                     if perimeter.contains(&edge) {
                         for point in curve {
                             assert!(
-                                (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                                (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                                 "all perimeter samples remain on the fixed original circle"
                             );
                         }
@@ -1089,7 +1090,7 @@ mod tests {
         let polygon: Vec<_> = (0..9)
             .map(|i| {
                 let angle = std::f64::consts::TAU * i as f64 / 9.0;
-                Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin())
+                Vec2::new(3.0 * angle.det_cos(), 3.0 * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&polygon), holes: vec![] };
@@ -1724,7 +1725,7 @@ mod tests {
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
         for (edge, curve) in edges.iter().zip(&mesh.edges).filter(|(edge, _)| perimeter.contains(*edge)) {
             for point in curve {
-                assert!(((point.x - 7.0).hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
+                assert!(((point.x - 7.0).det_hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
             }
             for t in rim.stations(*edge).unwrap() {
                 let fixed = rim.sample(*edge, t).unwrap().unwrap();
@@ -1761,7 +1762,7 @@ mod tests {
         let body = &state.bodies[0].body;
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         let (profile, cage) = Profile::seed(&state.bodies[0], top, [3, 2], 0).unwrap();
-        assert!(cage.points.iter().any(|p| p.x.hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
+        assert!(cage.points.iter().any(|p| p.x.det_hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
         let definition = Definition {
             imported: None,
             pipe: None,
@@ -1779,7 +1780,7 @@ mod tests {
         let support = profile.source.resolve(&state).unwrap();
         for anchor in &profile.chart.as_ref().unwrap().anchors {
             let point = support.at_coordinate(&anchor.coordinate).unwrap().0;
-            assert!((point.x.hypot(point.y) - 3.0).abs() < 1e-9);
+            assert!((point.x.det_hypot(point.y) - 3.0).abs() < 1e-9);
         }
         let motion = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [7.0, -4.0, 9.0, 1.0]];
         doc.add_feature(
@@ -1888,7 +1889,7 @@ mod tests {
                     let uv = face.parameters(point, None, 1e-7).unwrap();
                     let jet = face.surface.jet(uv[0], uv[1]).map(solidcraft_geom::tess::SurfaceJet::from_kernel).unwrap();
                     let normal = if (point.x.abs() - 1.0).abs() < 1e-5 { Vec3::X } else { Vec3::Y };
-                    assert!(jet.normal().unwrap().dot(normal).abs().acos().to_degrees() < 0.11);
+                    assert!(jet.normal().unwrap().dot(normal).abs().det_acos().to_degrees() < 0.11);
                     if order == 2 {
                         let along = normal.cross(Vec3::Z);
                         for (a, b) in [(along, along), (along, Vec3::Z), (Vec3::Z, Vec3::Z)] {
@@ -2076,7 +2077,7 @@ mod tests {
         use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
         let sheet = |radius: f64, sweep: f64| {
             let a = Vec2::new(radius, 0.0);
-            let b = Vec2::new(radius * sweep.cos(), radius * sweep.sin());
+            let b = Vec2::new(radius * sweep.det_cos(), radius * sweep.det_sin());
             let outer = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep }, Seg2::Line { a: b, b: a }] };
             crate::kernel::patch_region(&Plane::XY, &Region2 { outer, holes: Vec::new() }).unwrap()
         };
@@ -3428,8 +3429,8 @@ mod tests {
             assert!(report.sampled_deviation_mm <= tolerance, "{segments:?}");
             // The closed form: a 40 mm sphere holds 4/3 * pi * 20^3, and a fit no further than
             // `tolerance` from it changes the volume by at most its surface area times that.
-            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.powi(3);
-            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).powi(2) * tolerance;
+            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.det_powi(3);
+            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).det_powi(2) * tolerance;
             let volume = crate::kernel::measure(&body).unwrap().volume;
             assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
         }

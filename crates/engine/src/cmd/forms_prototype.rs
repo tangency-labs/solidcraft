@@ -1338,6 +1338,7 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn cancelled_form_command_restores_source_and_edit_history() {
@@ -3086,7 +3087,7 @@ mod tests {
                 points: (0..sides)
                     .map(|i| {
                         let angle = std::f64::consts::TAU * i as f64 / sides as f64;
-                        solidcraft_kernel::api::Vec3::new(4.0 * angle.cos(), 4.0 * angle.sin(), 0.0)
+                        solidcraft_kernel::api::Vec3::new(4.0 * angle.det_cos(), 4.0 * angle.det_sin(), 0.0)
                     })
                     .collect(),
                 faces: vec![(0..sides).collect()],
@@ -6843,7 +6844,7 @@ mod tests {
             .iter()
             .map(|&p| {
                 let q = p - center;
-                let (sn, cs) = 30_f64.to_radians().sin_cos();
+                let (sn, cs) = 30_f64.to_radians().det_sin_cos();
                 let p = center + solidcraft_kernel::api::Vec3::new(q.x * cs - q.y * sn, q.x * sn + q.y * cs, q.z);
                 [p.x, p.y, p.z]
             })

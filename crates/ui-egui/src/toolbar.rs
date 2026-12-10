@@ -1011,7 +1011,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "document.metadata" => FileAction::Command("document.metadata").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
-        "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
+        "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),

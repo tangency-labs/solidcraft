@@ -1065,6 +1065,7 @@ fn centroid(section: &[CurveN<4>]) -> Option<Vec3> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod unify_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec2;
 
     fn plane(z: f64) -> Plane {
@@ -1086,7 +1087,7 @@ mod unify_tests {
         ];
         // Arc against line, line against line, quarter arc against third-of-a-turn arc.
         let pie = |sweep: f64| {
-            let end = Vec2::new(10.0 * sweep.cos(), 10.0 * sweep.sin());
+            let end = Vec2::new(10.0 * sweep.det_cos(), 10.0 * sweep.det_sin());
             [
                 Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep },
                 Seg2::Line { a: end, b: Vec2::ZERO },
