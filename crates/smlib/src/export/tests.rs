@@ -553,10 +553,7 @@ mod mapped_tests {
             knots: vec![3.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0],
             points: vec![[0.0, 0.0], [1.0, 2.0], [9.0, 9.0], [2.0, -1.0], [3.0, 0.0]],
         };
-        let want = b::Curve2::Spline {
-            knots: vec![3.0, 3.0, 4.0, 4.0, 5.0, 5.0],
-            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.0, 0.0]],
-        };
+        let want = b::Curve2::Spline { knots: vec![3.0, 3.0, 4.0, 4.0, 5.0, 5.0], points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.0, 0.0]] };
         let out = mapped(&trim, true, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
         check_curve2(&out, &mut Budget::input()).unwrap();
         assert_eq!(out, want);

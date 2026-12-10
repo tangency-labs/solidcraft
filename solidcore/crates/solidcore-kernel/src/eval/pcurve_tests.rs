@@ -4130,4 +4130,3 @@ fn snapping_end_knots_never_passes_the_degree_plus_one() {
         }
     }
 }
-
