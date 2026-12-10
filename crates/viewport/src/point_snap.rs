@@ -11,7 +11,7 @@
 
 use cad_geom::aabb2::Aabb2;
 use cad_geom::plane_geom::PlaneGeom;
-use cad_geom::vector::{distance_along, dot, unit, unit_ortho_vectors};
+use cad_geom::vector::{distance_along, dot, length, unit, unit_ortho_vectors};
 use cad_values::{Plane, Vec3};
 
 /// A point taking part in a snap, in world coordinates: whether it snaps as a point, and its
@@ -129,7 +129,7 @@ pub fn snap_faces(
 ) -> Option<FaceFound> {
     let view = unit(view.into())?;
     let side: Vec3 = unit_ortho_vectors(view, None).ok()?[1].into();
-    let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+    let dist = |a: (f32, f32), b: (f32, f32)| length([f64::from(a.0 - b.0), f64::from(a.1 - b.1), 0.0]) as f32;
     let mut best: Option<(f32, FaceFound)> = None;
     for (j, f) in fixed.iter().enumerate() {
         let Some(plane) = f.outline.first().and_then(|on| Plane::from_normal(*on, f.normal)) else { continue };
@@ -218,11 +218,12 @@ mod tests {
         let bottom = square(12.0, false);
         let top = square(10.0, true);
         let view = Vec3::new(0.0, -1.0, 0.0);
-        let found = snap_faces(&[bottom.clone()], &[top.clone()], Vec3::new(3.0, 0.0, -0.5), view, 3.0, side_on).expect("in reach");
+        let found =
+            snap_faces(std::slice::from_ref(&bottom), std::slice::from_ref(&top), Vec3::new(3.0, 0.0, -0.5), view, 3.0, side_on).expect("in reach");
         assert_eq!(found.delta, Vec3::new(3.0, 0.0, -2.0));
         // Out of reach, facing the same way, or beside it with no overlap: nothing.
-        assert!(snap_faces(&[bottom.clone()], &[top.clone()], Vec3::new(0.0, 0.0, 5.0), view, 3.0, side_on).is_none());
-        assert!(snap_faces(&[square(12.0, true)], &[top.clone()], Vec3::ZERO, view, 3.0, side_on).is_none());
+        assert!(snap_faces(std::slice::from_ref(&bottom), std::slice::from_ref(&top), Vec3::new(0.0, 0.0, 5.0), view, 3.0, side_on).is_none());
+        assert!(snap_faces(&[square(12.0, true)], std::slice::from_ref(&top), Vec3::ZERO, view, 3.0, side_on).is_none());
         assert!(snap_faces(&[bottom], &[top], Vec3::new(20.0, 0.0, -1.0), view, 3.0, side_on).is_none());
     }
 
