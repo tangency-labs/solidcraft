@@ -7932,7 +7932,7 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 
 /// The pick input an extent of To Object adds (a face, vertex or point to go to).
 pub(crate) const TO_OBJECT: &str = "To Object";
-/// `Dialog::extra` key: where an edited Revolve's To Object (a planar face's plane) is shown.
+/// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
 const REVOLVE_TO_FACE: &str = "revolve_to_face";
 const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
@@ -9857,9 +9857,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if to_object_on(&d.inputs) {
                 p["to"] = to_object_point(&d.inputs).ok_or("select the object to turn to")?;
-                // The To Object an edit opened with, a planar face's plane, still ends the solid in it.
-                if d.extra.get(REVOLVE_TO_FACE) == Some(&p["to"]) {
-                    p["to"] = json!({"face": p["to"]});
+                // The To Object an edit opened with, a plane or face the pick only shows as a point,
+                // keeps its reference when the pick is unchanged.
+                if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
+                    p["to"] = kept.clone();
                 }
             }
             ("solid.revolve", p)
@@ -12789,10 +12790,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     // A plane or construction point To Object shows as itself (#8527).
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
                     let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
-                    // A planar face's plane shows at its point; OK unchanged sends it as the
-                    // face again, not as turning to the point.
-                    if pick.is_none() && to_ref.as_ref().is_some_and(|r| matches!(r.0, solidcraft_engine::doc::construct::GeoRef::Plane { .. })) {
-                        d.extra.insert(REVOLVE_TO_FACE.into(), pt(shown));
+                    // A reference the dialog cannot show (a planar face's plane, a fixed or script
+                    // plane) shows at its point; OK unchanged sends it as it was: a face as `face`,
+                    // any other as its saved form, so it keeps its kind.
+                    if pick.is_none() {
+                        let send = match to_ref.as_ref().map(|r| &r.0) {
+                            Some(solidcraft_engine::doc::construct::GeoRef::Plane { plane: solidcraft_engine::doc::PlaneRef::Face { .. } }) => {
+                                Some(json!({"face": pt(shown)}))
+                            }
+                            Some(reference) => serde_json::to_value(reference).ok(),
+                            None => None,
+                        };
+                        if let Some(send) = send {
+                            d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(shown), "send": send}));
+                        }
                     }
                     input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }

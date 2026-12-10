@@ -532,29 +532,52 @@ fn to_object_takes_a_parts_origin_plane_and_edit_shows_it_again() {
     assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
 }
 
+/// Turn's To Object reference as stored.
+fn stored_to_ref(h: &Harness) -> Option<solidcraft_engine::doc::ObjectRef> {
+    let FeatureKind::Revolve { to_ref, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    to_ref.clone()
+}
+
+/// A Revolve whose To Object is `to`, over a box with its -z face on z=8 at `corner` (if any):
+/// Edit Feature with the To Object untouched sends the `to` that keeps the stored reference
+/// (`sent` says it, from the stored reference when `None`), and OK leaves the reference and the
+/// volume as they were. The angle is dormant under To Object; changing it makes OK redefine.
+fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>) {
+    let mut h = Harness::new();
+    if let Some(corner) = corner {
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":corner,"body_name":"Stop"})).unwrap();
+    }
+    let mut h = fixture(h, json!({ "to": to }));
+    let before = stored_to_ref(&h);
+    assert!(before.is_some(), "{to}: the reference is stored");
+    let volume_before = volume(&h);
+    open(&mut h);
+    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "45 deg".into();
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let want = sent.unwrap_or_else(|| serde_json::to_value(&before.as_ref().unwrap().0).unwrap());
+    assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the stored reference, not the point");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{to}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(stored_to_ref(&h), before, "{to}: an unchanged OK keeps the reference");
+    assert!((volume(&h) - volume_before).abs() < 1e-6, "{to}: {} != {volume_before}", volume(&h));
+}
+
 /// A Revolve that ends in a planar face's plane (`to: {face: [..]}`) keeps that face when Edit
 /// Feature is opened and OK is pressed unchanged: it is not turned into "turn to that point".
 #[test]
 fn edit_feature_ok_keeps_a_revolves_face_to_object() {
-    let mut h = Harness::new();
-    h.app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":[-20,-20,8],"body_name":"Stop"})).unwrap();
-    let mut h = fixture(h, json!({"to": {"face": [12, 2, 8]}}));
-    let stored = |h: &Harness| {
-        let FeatureKind::Revolve { to_ref, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
-        to_ref.clone()
-    };
-    let before = stored(&h);
-    assert!(before.is_some(), "the face form stores its plane");
-    let volume_before = volume(&h);
-    open(&mut h);
-    // The angle is dormant under To Object; changing it makes OK redefine the feature.
-    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        *angle = "45 deg".into();
-    }
-    let sent = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(sent[0].1["params"]["to"], json!({"face": [12.0, 2.0, 8.0]}), "OK sends the face, not the point");
-    h.step(&json!({"widget":"OK"})).unwrap();
-    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
-    assert_eq!(stored(&h), before, "an unchanged OK keeps the face reference");
-    assert!((volume(&h) - volume_before).abs() < 1e-6, "{} != {volume_before}", volume(&h));
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8]}), Some(json!({"face": [12.0, 2.0, 8.0]})));
+}
+
+/// A fixed plane from a face (its origin is not on the face), a script plane over a face and one
+/// with an expression keep their kind: none is refused or re-attached to the face.
+#[test]
+fn edit_feature_ok_keeps_a_revolves_fixed_and_script_plane_to_object() {
+    edit_keeps_to_object(Some([5, -20, 8]), json!({"face": [12, 2, 8], "fixed": true}), None);
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8], "fixed": true}), None);
+    edit_keeps_to_object(Some([5, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
+    edit_keeps_to_object(None, json!({"plane": {"origin": [0, 0, "8 mm"], "normal": [0, 0, 1]}}), None);
 }
