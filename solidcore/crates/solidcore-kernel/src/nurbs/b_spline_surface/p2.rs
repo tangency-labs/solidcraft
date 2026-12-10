@@ -1038,10 +1038,12 @@ impl BSplineSurface {
         // A generator control point on the revolution axis can still carry O(eps * max_radius)
         // radial rounding (for example a semicircle of radius 10000 has |cos(270 deg)| * R ~=
         // 1.84e-12 even when its south pole sits at the world origin). Scaling by only
-        // `pnt.max_dimension()` shrinks the on-axis threshold by 10^4 when the pole sits near
-        // the origin, turning the pole into an inverted micro-circle (#30032). Including the
-        // generator's maximum radial extent keeps the on-axis check translation-invariant
-        // without widening thin rods parallel to the axis.
+        // `pnt.max_dimension()` shrinks the on-axis threshold to 1e-12 there, turning the pole
+        // into an inverted micro-circle (#30032). Using the IEEE-754 construction/projection
+        // rounding bound `8 * eps * max_radius` (Higham 2002 §3.1, Theorem 3.1) rather than
+        // `EFF_ZERO * max_radius` keeps the threshold identical to upstream up to R ~= 562 and
+        // ~560x tighter above it, preserving genuine small off-axis rows in mixed-radius
+        // generators (e.g. r = 5e-5 alongside r = 1e8).
         let max_radius = crv_ctrl_pts.iter().fold(0.0_f64, |acc, &p| {
             let v = p - origin;
             let radial = (v - v.dot(axis_dir) * axis_dir).length();
@@ -1051,6 +1053,7 @@ impl BSplineSurface {
                 acc
             }
         });
+        let pole_round_tol = 8.0 * f64::EPSILON * max_radius;
 
         // when given an option SweepCurve
         if let Some(sweep) = opt_sweep_curve {
@@ -1067,7 +1070,7 @@ impl BSplineSurface {
             // Rotate each control point about the axis to get a circle: find the first
             // non-degenerate one to size the circles' control points and knots
             for &pnt in crv_ctrl_pts {
-                let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension().max(max_radius));
+                let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
                 // Get sPnt/RotationAxis Distance
                 let mut x_vec = pnt - origin;
@@ -1129,7 +1132,7 @@ impl BSplineSurface {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
         for (j, &pnt) in crv_ctrl_pts.iter().enumerate() {
-            let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension().max(max_radius));
+            let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
             // Calculate this sweep circles new controlPoint weights
             for ii in 0..num_cir_ctrl_pts {
@@ -2931,6 +2934,38 @@ mod tests {
         assert!(
             (radial - 1e-6).abs() < 1e-11,
             "thin rod radius must stay 1e-6 mm, got {radial:e}"
+        );
+
+        // Negative control (mixed-radius generator): a line from (5e-5, 0, 0) to (1e8, 0, 1)
+        // revolved about Z through the origin has max_radius = 1e8, yet the first row's
+        // genuine r = 5e-5 circle must be preserved (reaching (-5e-5, 0, 0) at half turn).
+        let funnel_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(5e-5, 0.0, 0.0),
+            Point3::new(1e8, 0.0, 1.0),
+        )
+        .unwrap();
+        let funnel = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &funnel_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let funnel_surf = crate::surface::surface::Surface::from(funnel);
+        let dom = funnel_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        // v = 0 is the (5e-5, 0, 0) row; u = 0.5 is half turn (180 deg).
+        let half_turn = funnel_surf
+            .evaluate_point(&k, dom.evaluate(0.5, 0.0))
+            .unwrap();
+        assert!(
+            (half_turn.x - (-5e-5)).abs() < 1e-9
+                && half_turn.y.abs() < 1e-9
+                && half_turn.z.abs() < 1e-9,
+            "mixed-radius generator's r = 5e-5 row must reach (-5e-5, 0, 0) at half turn, got {half_turn:?}"
         );
     }
 }
