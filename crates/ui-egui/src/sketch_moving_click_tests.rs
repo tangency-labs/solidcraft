@@ -1283,6 +1283,30 @@ fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance()
     assert!(sketch(&h).curves.iter().any(|c| matches!(c.kind, CurveKind::Arc { .. })));
 }
 
+/// A shake that stays near the press, then a half-second pause to look at the arc: the pause
+/// is not a held selection, so the arc stays and the lift places it.
+#[test]
+fn pen_wiggle_a_pause_after_a_small_shake_keeps_the_arc() {
+    use crate::input_sources::Phase;
+    let mut h = chain_with_a_line(false);
+    let at = h.call("ui.at", json!({"sketch":[0.,0.]}))["result"].clone();
+    let a = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let b = a + egui::vec2(0., -10.);
+    pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+    pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+    for (i, x) in [6., 0., 6.].into_iter().enumerate() {
+        pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+    }
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    h.frames(45);
+    assert!(!crate::select_other::holding(&h.app), "the pause armed a held selection");
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"), "the pause threw the arc away");
+    pen_wiggle_frame(&mut h, Phase::Up, b, 1.0);
+    h.settle();
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert!(sketch(&h).curves.iter().any(|c| matches!(c.kind, CurveKind::Arc { .. })));
+}
+
 #[test]
 fn pen_wiggle_the_final_real_samples_on_lift_can_complete_a_shake() {
     use crate::input_sources::{Phase, Sample, Source};

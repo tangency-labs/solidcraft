@@ -97,6 +97,10 @@ pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::Poi
         switch(app);
         app.viewport.pen_line_wiggle.switched = true;
     }
+    // A small shake stays inside the hold slop, and a pause after it must not end the stroke.
+    if detected > 0 {
+        crate::select_other::forget_hold(app);
+    }
 }
 
 /// Where a Line tool's chain has got to.

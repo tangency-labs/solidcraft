@@ -1268,6 +1268,11 @@ pub fn track_hold(
     (consumed || opened || app.viewport.select_other.held, area)
 }
 
+/// The press has shaken a Line tool's pen stroke, so it is drawing and no longer a still hold.
+pub(crate) fn forget_hold(app: &mut SolveApp) {
+    app.viewport.select_other.hold = None;
+}
+
 /// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
     app.viewport.select_other.armed.is_some() || app.viewport.select_other.held_spline_point
