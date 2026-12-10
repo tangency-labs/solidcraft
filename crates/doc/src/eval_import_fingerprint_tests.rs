@@ -201,7 +201,7 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
         ("suppressed", true, Box::new(|f: &mut Feature| f.suppressed = true)),
         ("component", true, Box::new(|f: &mut Feature| f.component = 3)),
-        ("inserted", true, Box::new(|f: &mut Feature| f.inserted = true)),
+        ("made component", true, Box::new(|f: &mut Feature| f.made_component = Some(3))),
         ("link threads", true, Box::new(|f: &mut Feature| f.link_threads = vec![Vec::new()])),
         (
             "file name",
