@@ -1,0 +1,13 @@
+{
+  "en": {
+    "ALIGN FACES": "ALIGN FACES",
+    "align_faces.face_to_meet": "Face to meet",
+    "align_faces.face_to_move": "Face to move",
+    "help.occurrence.align": "Moves a part so one of its flat faces lies flush on a flat face of another part, facing it; Flip puts them back to back. Pick the face on the part to move, then the face to meet. Use it to line parts up exactly before joining them.",
+    "ui.align_faces_not_a_part": "That face is on no part that can move: it is grounded, or in no component",
+    "ui.align_faces_pick_moving": "Pick a flat face on the part to move",
+    "ui.align_faces_pick_target": "Pick a flat face on another part for it to meet",
+    "ui.align_faces_same_part": "Pick the second face on another part: both faces are on the part that moves",
+    "ui.assemble_snap_faces": "Faces"
+  }
+}

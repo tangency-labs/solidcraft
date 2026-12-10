@@ -113,8 +113,16 @@ centers of its holes and round edges (a pin's end centers) land exactly on the s
 points of another part when you bring them within a few pixels. Center to center, center to middle
 and corner to corner all snap, and a hole's or pin's center also slides onto another part's
 parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
-in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
-Corners and Axes on or off.
+in the drag's one undo step. While you drag or turn a part it is drawn see-through, so you can see
+the faces behind it. A flat face of the dragged part that comes within a few pixels of a flat face
+of another part that it faces and overlaps lands flush on it: both faces light up and the part goes
+on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
+Middles, Corners, Axes and Faces on or off.
+
+**Align Faces.** On the Assemble Mode tab, **Align** asks for a flat face of the part to move, then
+a flat face of another part. The part turns and moves so the first face lies flush on the second,
+facing it; tick **Flip** to put them back to back in one plane instead. It is one undo step, made
+with `occurrence.align` (`from_face`, `to_face`, `flip`).
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
