@@ -2966,14 +2966,23 @@ impl BSplineCurve {
                     let scaled_zero = EFF_ZERO * (1.0 + end_cpt.max_dimension());
                     if is_zero_speed_tangent_end(self, end, scaled_zero, ovr.edge_ends)? {
                         if let Some(s) = zero_speed_radius_stretch(copy_curve, end, radius_tol)? {
-                            let certified = match ovr.trim_surface {
-                                Some(surface) => stretch_clears_on_surface(
-                                    k, self, surface, &domain, end, s, radius_tol,
-                                )?,
-                                None => stretch_clears(
-                                    k, copy_curve, None, &domain, end, s, radius_tol,
-                                )?,
-                            };
+                            // Preserve WR-668 for tangent supports: their endpoint
+                            // stretch is the existing contract, including singular UV
+                            // trims of tangent end ribs. Only the new planar-outline
+                            // exemption needs the additional whole-stretch certificate.
+                            let tangent = ovr
+                                .edge_ends
+                                .and_then(|edge| edge.faces_tangent.get(end))
+                                .is_some_and(|t| matches!(t, Ok(true)));
+                            let certified = tangent
+                                || match ovr.trim_surface {
+                                    Some(surface) => stretch_clears_on_surface(
+                                        k, self, surface, &domain, end, s, radius_tol,
+                                    )?,
+                                    None => stretch_clears(
+                                        k, copy_curve, None, &domain, end, s, radius_tol,
+                                    )?,
+                                };
                             if certified {
                                 *slot = s;
                             }
