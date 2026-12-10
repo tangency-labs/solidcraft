@@ -245,6 +245,7 @@ fn standard_views_are_laid_out_together_in_the_drawings_projection() {
     assert!((boundary(&top).1.x - boundary(&main).1.x).abs() < 1e-6 && (boundary(&right).1.y - boundary(&main).1.y).abs() < 1e-6, "lined up");
     assert!(min(&iso).x > max(&main).x && min(&iso).y > max(&main).y, "the iso view in the corner between: {iso}");
     assert_eq!((top["kind"].clone(), top["side"].clone(), right["side"].clone()), (json!("projected"), json!("above"), json!("right")));
+    assert_eq!(iso["direction"]["named"], "iso_front_right");
     assert_eq!(
         (iso["kind"].clone(), iso["side"].clone(), iso["direction"]["named"].clone()),
         (json!("pictorial"), json!("above_right"), json!("iso_front_right"))
