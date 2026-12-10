@@ -6190,16 +6190,16 @@ impl Feature {
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
-    /// component's bodies (no To / From Object or taper; Through All only when it names its
-    /// target bodies), a pipe along curves of a sketch of its component on the same bodies, a
+    /// component's bodies (no To / From Object or taper; Through All with no target bodies reads
+    /// every body), a pipe along curves of a sketch of its component on the same bodies, a
     /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
     /// model), a boundary surface through curves of a sketch of its component, a hole at points of
     /// a sketch of its component on the bodies it names and those about its axes
-    /// ([`hole_axis_reads`]). Construction geometry it names is in its key already
-    /// ([`construct_digest`]). Never with a face picked by name, or an edge picked by name outside
-    /// a fillet or chamfer; everything else may read anything (faces, To Object, `*` for every
-    /// body).
+    /// ([`hole_axis_reads`]), or on every body when it is tapped or names none. Construction
+    /// geometry it names is in its key already ([`construct_digest`]). Never with a face picked by
+    /// name, or an edge picked by name outside a fillet or chamfer; everything else may read
+    /// anything (faces, To Object, `*` for every body).
     fn reads(&self, doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Reads> {
         let no_edge_names = |f: &Feature| f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty();
         let no_face_names = |f: &Feature| f.face_names.iter().all(String::is_empty);
@@ -6271,8 +6271,8 @@ impl Feature {
             }
         };
         // Bodies read by `through_all_side_reaches` / `through_all_distance` (#25703): when
-        // `targets` is empty those helpers measure every body in `st`, so caching must stay off;
-        // when `targets` names bodies explicitly (not `*`), only bodies with those names are read.
+        // `targets` names bodies explicitly (not `*`), only bodies with those names are read; when
+        // it is empty those helpers measure every body in `st`, which the caller reads or refuses.
         let through_all_bodies = |targets: &[crate::BodyName]| -> Option<Vec<usize>> {
             if targets.is_empty() || targets.iter().any(|n| n.as_ref() == "*") {
                 return None;
@@ -6478,9 +6478,14 @@ impl Feature {
             {
                 let mut read_bodies = operated(self, feature_op(self))?;
                 if extent.through_all || extent.through_all2 {
-                    read_bodies.extend(through_all_bodies(targets)?);
-                    read_bodies.sort_unstable();
-                    read_bodies.dedup();
+                    if targets.is_empty() {
+                        // Every body, whichever it cuts, says how far it runs.
+                        read_bodies = (0..st.bodies.len()).collect();
+                    } else {
+                        read_bodies.extend(through_all_bodies(targets)?);
+                        read_bodies.sort_unstable();
+                        read_bodies.dedup();
+                    }
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
             }
@@ -6531,13 +6536,22 @@ impl Feature {
             FeatureKind::SurfaceBoundary { sketch: s, .. } => sketch(s),
             // A hole at points of a sketch of its component that names the bodies it cuts reads
             // that sketch, those bodies (where it drills, which way, where each spot starts) and
-            // the other bodies its tools look at, all about its axes ([`hole_axis_reads`]). Not
-            // tapped, not to a face, not at a free position or by reference edges, each of which
-            // looks further. Without, every hole was drilled again after any change before it,
-            // whatever it read.
+            // the other bodies its tools look at, all about its axes ([`hole_axis_reads`]). Tapped,
+            // it looks for its thread's wall on any body ([`hole_threads`]), and naming none it may
+            // drill and start on any: it then reads them all. Not with a modelled thread (its
+            // faces may take names from the bodies they lie on), not to a face, not at a free
+            // position or by reference edges, each of which looks further. Without, every hole was
+            // drilled again after any change before it, whatever it read.
             FeatureKind::Hole {
-                points: Some(sp), thread: None, to: None, from_position: false, position_in_component: false, references, ..
-            } if !sp.single && references.is_empty() && !self.participants.is_empty() && !self.participants.iter().any(|n| n == "*") => {
+                points: Some(sp),
+                thread,
+                modeled: false,
+                to: None,
+                from_position: false,
+                position_in_component: false,
+                references,
+                ..
+            } if !sp.single && references.is_empty() && !self.participants.iter().any(|n| n == "*") => {
                 let mut read = Reads { bodies: operated(self, feature_op(self))?, ..sketch(&sp.sketch)? };
                 // The bodies it cuts are moved into its tools' frame to be drilled when placed
                 // otherwise ([`targets_as_shown`]), where the bodies about its axes are not.
@@ -6545,9 +6559,13 @@ impl Feature {
                 if read.bodies.iter().any(|&i| st.bodies.get(i).is_none_or(|b| body_world(doc, b) != frame)) {
                     return None;
                 }
-                read.bodies.extend(hole_axis_reads(self, vals, st)?);
-                read.bodies.sort_unstable();
-                read.bodies.dedup();
+                if thread.is_some() || self.participants.is_empty() {
+                    read.bodies = (0..st.bodies.len()).collect();
+                } else {
+                    read.bodies.extend(hole_axis_reads(self, vals, st)?);
+                    read.bodies.sort_unstable();
+                    read.bodies.dedup();
+                }
                 // What else its result depends on, as for a hole at a position ([`hole_reads`]).
                 let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
                 let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
@@ -6585,6 +6603,8 @@ struct ModelChange {
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
+    /// What a cut that split a body says about the pieces.
+    cut_split: Option<String>,
     /// A Delete Face's faces deleted beyond its pick.
     grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
@@ -7017,6 +7037,7 @@ impl ModelState {
             && others_same(&self.fitted, &before.fitted, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
+            && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
@@ -7086,6 +7107,7 @@ impl ModelState {
             fitted: self.fitted.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
+            cut_split: self.cut_splits.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
@@ -7225,6 +7247,10 @@ impl ModelState {
         next.kept_separate.remove(&feature);
         if let Some(k) = change.kept_separate {
             next.kept_separate.insert(feature, k);
+        }
+        next.cut_splits.remove(&feature);
+        if let Some(note) = &change.cut_split {
+            next.cut_splits.insert(feature, note.clone());
         }
         next.grown_pick.remove(&feature);
         if let Some(g) = &change.grown {
