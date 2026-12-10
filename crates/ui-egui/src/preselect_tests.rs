@@ -2973,6 +2973,29 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
+/// found again, so OK never fills a cell of the tools as they were.
+#[test]
+fn boundary_fill_finds_the_cells_again_when_the_tools_change() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"}}
+    ]));
+    let mut d = start(&mut app, vec![], "solid.boundary_fill");
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    let count = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.len(),
+        _ => panic!("open"),
+    };
+    assert_eq!(count(&app), 3);
+    app.run("solid.move", json!({"bodies": ["Body2"], "translate": [100, 0, 0]})).unwrap();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    assert_eq!(count(&app), 2, "apart, the tools make two cells: no overlap is left to fill");
+}
+
 #[test]
 fn align_snaps_to_centres_and_edge_middles() {
     let mut app = boxed();

@@ -521,6 +521,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 operation: usize,
                 cells: Vec<(Vec3, String, bool)>,
                 of: Vec<Sel>,
+                /// The design the cells were found in ([`measured_design`]).
+                at: Option<(String, usize, u64)>,
             },
             /// Move bodies or component occurrences so a face or point meets another.
             Align {
@@ -578,6 +580,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 spacing: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
+                /// The design `result` measured ([`measured_design`]).
+                at: Option<(String, usize, u64)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -1585,9 +1589,10 @@ impl Dialog {
                 vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::new("Target", PLANES | PLANAR_FACES, false)],
             ),
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true)]),
-            "solid.boundary_fill" => {
-                Dialog::new(Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new() }, vec![SelInput::new("Tools", FILL_TOOLS, true)])
-            }
+            "solid.boundary_fill" => Dialog::new(
+                Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
+                vec![SelInput::new("Tools", FILL_TOOLS, true)],
+            ),
             "solid.align" => {
                 let components = s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
@@ -1686,7 +1691,7 @@ impl Dialog {
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), show: None, labels: Default::default() },
+                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -6256,14 +6261,22 @@ fn shown_error(error: &str) -> String {
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
 }
 
-/// Find the Boundary Fill cells again when the tool bodies changed (keeping the choices of
-/// cells that are still there).
+/// The design as the quick readout keys its measurement: the document, its address and the
+/// model's revision (selecting or hiding an item leaves it).
+pub(crate) fn measured_design(s: &solidcraft_engine::Session) -> (String, usize, u64) {
+    (s.document_id.clone(), std::sync::Arc::as_ptr(&s.doc) as usize, s.model_revision())
+}
+
+/// Find the Boundary Fill cells again when the tool bodies or the design changed (keeping the
+/// choices of cells that are still there): OK never fills cells of the tools as they were.
 fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     let tools: Vec<Sel> = sels(d, 0).to_vec();
-    let Kind::BoundaryFill { cells, of, .. } = &mut d.kind else { return };
-    if *of == tools {
+    let now = Some(measured_design(&app.session));
+    let Kind::BoundaryFill { cells, of, at, .. } = &mut d.kind else { return };
+    if *of == tools && *at == now {
         return;
     }
+    *at = now;
     let names: Vec<String> = tools.body_names();
     // Editing: the tools as they were before this feature (it may have removed them).
     let st = match d.editing {
@@ -6506,16 +6519,21 @@ fn fill_cells_between(
 /// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
 const MEASURE_SPACING_ITEMS: usize = 64;
 
-/// Measure again when the picked items changed.
+/// Measure again when the picked items or the design changed (a parameter edited, undo, a script
+/// or an agent), as the quick readout does: the panel never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
-    if let Kind::Measure { result, of, labels, .. } = &mut d.kind
-        && *of != items
+    let now = Some(measured_design(&app.session));
+    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
+        && (*of != items || *at != now)
     {
         // Another measurement: its labels start in their own places.
-        *labels = Default::default();
+        if *of != items {
+            *labels = Default::default();
+        }
         *result = if items.is_empty() { None } else { Some(app.session.measure_items(&items)) };
         *of = items;
+        *at = now;
     }
 }
 
@@ -7645,9 +7663,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *of = fresh_of.clone();
             *side = fresh_side.clone();
         }
-        (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
+        (Kind::BoundaryFill { cells, of, at, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, at: fresh_at, .. }) => {
             *cells = fresh_cells.clone();
             *of = fresh_of.clone();
+            *at = fresh_at.clone();
         }
         (
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, z, .. }),
@@ -13534,6 +13553,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 operation: op_index(operation),
                 cells: found.into_iter().map(|(p, l)| (p, l.clone(), filled.contains(&l))).collect(),
                 of: items.clone(),
+                at: Some(measured_design(s)),
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = items;
