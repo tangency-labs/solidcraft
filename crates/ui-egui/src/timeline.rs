@@ -268,7 +268,7 @@ pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
             | Hit::SketchCurve { sketch, .. }
             | Hit::Profile { sketch, .. },
         ) => sketch_feature(app, *sketch),
-        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name, .. } | Hit::ConstructionPoint { name, .. }) => construction_feature(app, name),
         _ => None,
     }
 }
@@ -292,7 +292,9 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
             .as_ref()
             .filter(|(sketch, _)| app.session.active_sketch == Some(*sketch))
             .and_then(|(sketch, _)| sketch_feature(app, *sketch)),
-        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
+        // The picked feature itself when the pick carries its id: another can share its name (#28984).
+        Sel::Plane { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::ConstructionPoint { feature: Some(id), .. } => Some(*id),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -614,14 +616,23 @@ pub(crate) fn delete_params(features: &[u64], groups: &[u64]) -> Value {
 
 /// The feature a selection item stands for in the Features list and the History: a picked
 /// feature itself, or the construction plane, axis or point the 3D view or the Construction
-/// folder picked by name. One mapping for both directions with [`viewport_sel_of_feature`], so
+/// folder picked. One mapping for both directions with [`viewport_sel_of_feature`], so
 /// the lists, the History and the 3D view agree on a construction feature (#17000).
 pub(crate) fn feature_of_sel(doc: &Document, sel: &solidcraft_engine::Sel) -> Option<u64> {
     use solidcraft_engine::Sel;
     match sel {
         Sel::Feature { id } => Some(*id),
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } => {
-            doc.features.iter().find(|f| f.kind.is_construction() && solidcraft_engine::browser_find::construction_sel(f) == *sel).map(|f| f.id)
+        Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+            let same_kind = |f: &solidcraft_engine::doc::Feature| {
+                f.kind.is_construction()
+                    && std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
+            };
+            match feature {
+                // The picked feature by its id (#28984).
+                Some(id) => doc.feature(*id).filter(|f| same_kind(f)).map(|f| f.id),
+                // A pick that names it (`select.set`): the first of its kind with that name.
+                None => doc.features.iter().find(|f| f.name == *name && same_kind(f)).map(|f| f.id),
+            }
         }
         _ => None,
     }
@@ -1056,22 +1067,34 @@ const OPEN_REBUILD_IDLE: f32 = 1.5;
 
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
-/// the window has been idle a moment (no input, no file being read or saved), so it never
-/// competes with what the user does first, and taken on an idle frame too. The running rebuild
-/// asks for no frames: it wakes the window once when it ends, and a body that came out
-/// differently is said on the status line with the feature that made it.
+/// the window has been idle a moment (no input, no file being read or saved, no feature editor
+/// open), so it never competes with what the user does first, and taken on an idle frame too.
+/// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
+/// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
     // written, for OPEN_REBUILD_IDLE since the last of them.
     let (now, active) =
         ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
     let busy = active || app.file_load.busy() || app.saving.is_some();
+    // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
+    // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
+    // then would change it (#29683). The window is not idle while one is open.
+    let editing = app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
-    if busy {
+    if busy || editing {
         ctx.data_mut(|d| d.insert_temp(last, now));
     }
     // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
     if !app.session.rechecking() {
+        return;
+    }
+    if editing {
+        // Looked at again once the editor has closed, without asking for frames meanwhile: the
+        // click or key that closes it asks for the next frame, which waits out the idle time.
         return;
     }
     let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
@@ -1194,9 +1217,13 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
         && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
     {
         let hit = match &construction {
-            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
-            solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
-            solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
+            solidcraft_engine::Sel::Plane { name, feature } => {
+                Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default(), feature: *feature })
+            }
+            solidcraft_engine::Sel::Axis { name, feature } => Some(crate::viewport::Hit::Axis { name: name.clone(), feature: *feature }),
+            solidcraft_engine::Sel::ConstructionPoint { name, feature } => {
+                Some(crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
             _ => None,
         };
         if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
@@ -3434,9 +3461,9 @@ mod tests {
         assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
         h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
-        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default() });
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default(), feature: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
-        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default() });
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default(), feature: None });
         assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
         h.app.viewport.hover = None;
 

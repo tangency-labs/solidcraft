@@ -14,7 +14,7 @@
 
 use core::ops::{Add, Div, Mul, Sub};
 
-use cad_nurbs::next_up;
+use solidcore_numerics::next_up;
 
 /// The unit roundoff of `f64`, `2^-53` (half [`f64::EPSILON`]), for rounding to nearest.
 pub const UNIT: f64 = f64::EPSILON * 0.5;
@@ -253,6 +253,18 @@ impl Ivl {
             crate::vector::non_negative_sqrt(cmax(self.lo, 0.0)),
             crate::vector::non_negative_sqrt(self.hi),
         )
+    }
+
+    /// The range of the square, with zero as its lower bound where the interval spans zero.
+    #[must_use]
+    #[inline]
+    pub fn square(self) -> Self {
+        if !self.is_finite() {
+            return Self::whole();
+        }
+        let lower = Self::from(self.mig()) * Self::from(self.mig());
+        let upper = Self::from(self.mag()) * Self::from(self.mag());
+        Self::new(lower.lo.max(0.0), upper.hi)
     }
 
     /// `sm_Mag`: the largest magnitude in it.
@@ -557,6 +569,24 @@ pub fn sin_cos_certified(angle: Ivl) -> (Ivl, Ivl) {
     }
 }
 
+/// Tangent on an interval inside [-1.5, 1.5]. Monotonic endpoint evaluation uses
+/// the local Taylor enclosures for sine and cosine. If the interval exceeds the
+/// local range or a positive cosine cannot be proved, return the whole line.
+#[must_use]
+pub fn tan_certified(x: Ivl) -> Ivl {
+    if !x.is_finite() || x.mag() > 1.5 {
+        return Ivl::whole();
+    }
+    let endpoint = |x: f64| {
+        let (s, c) = sin_cos_local(Ivl::from(x));
+        (c.lo > 0.0).then(|| s / c)
+    };
+    match (endpoint(x.lo), endpoint(x.hi)) {
+        (Some(lo), Some(hi)) => Ivl::new(lo.lo, hi.hi),
+        _ => Ivl::whole(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +838,19 @@ mod tests {
         assert_eq!(next_up(-0.0), f64::from_bits(1));
         assert_eq!(next_up(-f64::from_bits(1)), -0.0);
         assert_eq!(next_up(f64::MAX), f64::INFINITY);
+    }
+
+    #[test]
+    fn certified_tangent_refuses_intervals_outside_its_local_range() {
+        assert_eq!(tan_certified(Ivl::new(0.0, 2.0)), Ivl::whole());
+        let zero = tan_certified(Ivl::from(0.0));
+        assert!(zero.is_finite() && zero.lo <= 0.0 && zero.hi >= 0.0);
+    }
+
+    #[test]
+    fn square_leaves_undefined_bounds_unbounded() {
+        assert_eq!(Ivl::new(1.0, f64::NAN).square(), Ivl::whole());
+        assert_eq!(Ivl::new(2.0, 1.0).square(), Ivl::whole());
     }
 
     #[test]

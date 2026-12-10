@@ -63,13 +63,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); name?, body_name?"),
+        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); name?, body_name?"),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); targets?"),
+        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?"),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -1081,7 +1081,8 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies = bodies_param(s, p, cmd)?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
-    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, form_seam: None })
+    let allow_open = bool_(p, "allow_open").unwrap_or(false);
+    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, allow_open, form_seam: None })
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1363,6 +1364,7 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Session;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
@@ -1653,7 +1655,7 @@ mod tests {
         }
         let mut s = mk();
         run(&mut s, "surface.chamfer", json!({"a": {"body": "T", "point": [-4.5, 0, 4.5]}, "b": {"body": "Box", "point": [7, 0, 0]}, "distance": 2}));
-        let want = (up - 2.0) * 10.0 + 4.0 * (3.0 * pi / 8.0).sin() * 10.0;
+        let want = (up - 2.0) * 10.0 + 4.0 * (3.0 * pi / 8.0).det_sin() * 10.0;
         let got = area(&s, "T");
         assert!((got - want).abs() < 1e-3, "{got} vs {want}");
         assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9);
@@ -1963,7 +1965,7 @@ mod tests {
         // To the rod's curved underside: the wall at x = 0 for |y| <= 3 ends at
         // z = 20 - sqrt(25 - y^2). Area: 6 * 20 - (3 * 4 + 25 * asin(3/5)).
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["across"], "to": [0, 0, 15], "body_name": "ToRod"}));
-        let want = 120.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 120.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "ToRod") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "ToRod"));
         // Its top runs from z = 15 in the middle to z = 16 at the ends; nothing inside or past the rod is kept.
         let bb = bounds(&s, "ToRod");
@@ -1977,7 +1979,7 @@ mod tests {
         run(&mut s, "sketch.line", json!({"points": [[0, -3], [0, 3]], "ids": ["raised"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "Up", "curves": ["raised"], "to": [5, 0, 15], "body_name": "FromRaised"}));
-        let want = 90.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 90.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "FromRaised") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "FromRaised"));
         let bb = bounds(&s, "FromRaised");
         assert!((bb.min.z - 5.0).abs() < 1e-6 && (bb.max.z - 16.0).abs() < 1e-4, "{bb:?}");
@@ -2083,7 +2085,7 @@ mod tests {
         // Up to the rod's curved underside: the wall at x = 0 for |y - 40| <= 3 ends at
         // z = 20 - sqrt(25 - (y - 40)^2). Area: 6 * 20 - (3 * 4 + 25 * asin(3/5)).
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["at_rod"], "to_next": true, "body_name": "ToRod"}));
-        let want = 120.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 120.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "ToRod") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "ToRod"));
         let bb = bounds(&s, "ToRod");
         assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 16.0).abs() < 1e-4, "{bb:?}");
@@ -2168,21 +2170,21 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         let bounds = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
         let (h, alpha) = (10.0, 10f64.to_radians());
-        let grow = h * alpha.tan();
+        let grow = h * alpha.det_tan();
         let reply = run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 10, "taper": "10 deg", "body_name": "Walls"}));
         assert!(reply["warning"].is_null(), "{reply}");
         let st = s.world_state().unwrap();
         let walls = &st.body("Walls").unwrap().body;
         assert!(walls.is_surface() && walls.face_count() == 4);
         assert_eq!(walls.open_edge_count().unwrap(), 8);
-        let want = 4.0 * (20.0 + grow) * h / alpha.cos();
+        let want = 4.0 * (20.0 + grow) * h / alpha.det_cos();
         assert!((area(&s, "Walls") - want).abs() < want * 1e-9, "{} vs {want}", area(&s, "Walls"));
         // The loop at the far end is the square grown by h tan α on every side.
         let bb = bounds(&s, "Walls");
         assert!((bb.min.x + grow).abs() < 1e-9 && (bb.max.y - 20.0 - grow).abs() < 1e-9 && (bb.max.z - h).abs() < 1e-9, "{bb:?}");
         // The solid Extrude of the same profile and taper has these walls and two caps.
         run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 10, "taper": "10 deg", "operation": "new", "body_name": "Solid"}));
-        let caps = 400.0 + (20.0 + 2.0 * grow).powi(2);
+        let caps = 400.0 + (20.0 + 2.0 * grow).det_powi(2);
         assert!((area(&s, "Solid") - caps - want).abs() < want * 1e-9, "{} vs {want}", area(&s, "Solid") - caps);
         // Flipped, leaning in, from 3 above the sketch: the square as drawn at z = 3, smaller at -7.
         run(
@@ -2190,7 +2192,7 @@ mod tests {
             "surface.extrude",
             json!({"sketch": "R", "distance": 10, "direction": "negative", "start_offset": "3 mm", "taper": "-10 deg", "body_name": "Down"}),
         );
-        let want_down = 4.0 * (20.0 - grow) * h / alpha.cos();
+        let want_down = 4.0 * (20.0 - grow) * h / alpha.det_cos();
         assert!((area(&s, "Down") - want_down).abs() < want_down * 1e-9, "{} vs {want_down}", area(&s, "Down"));
         let bb = bounds(&s, "Down");
         assert!((bb.max.z - 3.0).abs() < 1e-9 && (bb.min.z + 7.0).abs() < 1e-9 && bb.min.x.abs() < 1e-9, "{bb:?}");
@@ -2209,7 +2211,7 @@ mod tests {
         run(&mut s, "sketch.line", json!({"points": [[70, 0], [80, 0], [80, 10]], "ids": ["a", "b"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": [circle], "distance": 10, "taper": "10 deg", "body_name": "Cone"}));
-        let want_cone = PI * (10.0 + grow) * h / alpha.cos();
+        let want_cone = PI * (10.0 + grow) * h / alpha.det_cos();
         assert!((area(&s, "Cone") - want_cone).abs() < want_cone * 1e-3, "{} vs {want_cone}", area(&s, "Cone"));
         assert!((bounds(&s, "Cone").max.x - 55.0 - grow).abs() < 1e-6);
         let open = s.execute("surface.extrude", &json!({"sketch": "C", "curves": ["a", "b"], "distance": 10, "taper": "10 deg"})).unwrap_err();
@@ -2235,19 +2237,48 @@ mod tests {
         // triangles on a base of 20, the apex 10 / tan 80° up and 10 / sin 80° along each slope.
         run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 10, "taper": "-80 deg", "body_name": "Pyramid"}));
         let steep = 80f64.to_radians();
-        let want_pyramid = 4.0 * 0.5 * 20.0 * 10.0 / steep.sin();
+        let want_pyramid = 4.0 * 0.5 * 20.0 * 10.0 / steep.det_sin();
         assert!((area(&s, "Pyramid") - want_pyramid).abs() < want_pyramid * 1e-9, "{} vs {want_pyramid}", area(&s, "Pyramid"));
-        assert!((bounds(&s, "Pyramid").max.z - 10.0 / steep.tan()).abs() < 1e-9);
+        assert!((bounds(&s, "Pyramid").max.z - 10.0 / steep.det_tan()).abs() < 1e-9);
         // So does a circle: leaning in by 60°, radius 5 closes 5 / tan 60° up, and the sheet is the
         // cone to that apex, π · 5 · 5 / sin 60°, as the solid's is.
         run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": [circle], "distance": 10, "taper": "-60 deg", "body_name": "Apex"}));
         let lean = 60f64.to_radians();
-        let want_apex = PI * 25.0 / lean.sin();
+        let want_apex = PI * 25.0 / lean.det_sin();
         assert!((area(&s, "Apex") - want_apex).abs() < want_apex * 1e-3, "{} vs {want_apex}", area(&s, "Apex"));
-        assert!((bounds(&s, "Apex").max.z - 5.0 / lean.tan()).abs() < 1e-6);
+        assert!((bounds(&s, "Apex").max.z - 5.0 / lean.det_tan()).abs() < 1e-6);
         // Refused: a taper that is no angle, and a corner rule that is none of the three.
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "5 mm"})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "10 deg", "corner": "sharp"})).is_err());
+    }
+
+    #[test]
+    fn stitch_accepts_an_intentionally_open_sheet() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        let bad = json!({"bodies": ["A", "Missing"], "allow_open": true});
+        assert!(s.execute("surface.stitch", &bad).is_err());
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Join", "allow_open": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let id = s.doc.features.last().unwrap().id;
+        let check = |s: &Session| {
+            let state = s.world_state().unwrap();
+            assert_eq!(state.bodies.len(), 1);
+            let body = &state.body("A").unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count(), body.open_edge_count().unwrap()), (2, 7, 6));
+            assert!((area(s, "A") - 200.0).abs() < 1e-9);
+            assert!(s.model.result(id).unwrap().warning.is_none());
+        };
+        check(&s);
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"]}}));
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"], "allow_open":false}}));
+        assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
     }
 
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
@@ -2634,7 +2665,7 @@ mod tests {
             json!({"sketch": "S", "curves": ["side"], "axis": "y", "angle": "90 deg", "symmetric": true, "body_name": "Both"}),
         );
         let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Both").unwrap().body).unwrap().bbox;
-        let z = 3.0 * (PI / 4.0).sin();
+        let z = 3.0 * (PI / 4.0).det_sin();
         assert!((bb.min.z + z).abs() < 1e-3 && (bb.max.z - z).abs() < 1e-3, "{bb:?}");
         run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant"], "axis": "y", "body_name": "Cone"}));
         close(area(&s, "Cone"), PI * 3.0 * 5.0);
@@ -3116,12 +3147,12 @@ mod tests {
     /// end speed exceeds twice the local gap, a quadratic run retraces itself.
     #[test]
     fn surface_loft_g1_does_not_double_back_at_a_tilted_cap() {
-        let q = 1.0_f64.hypot(0.5);
+        let q = 1.0_f64.det_hypot(0.5);
         for continuity in [["g1", "g0"], ["g0", "g1"]] {
             for crown in [-0.9, 0.0, 3.0] {
                 let mut s = Session::default();
                 for (name, z, slope, width) in [("A", 0.0, 0.0, 10.0), ("B", 5.5, 0.5, 10.0 * q)] {
-                    let scale = 1.0_f64.hypot(slope);
+                    let scale = 1.0_f64.det_hypot(slope);
                     run(&mut s, "sketch.create", json!({"name":name, "plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1.0/scale,slope/scale]}}));
                     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-width],"p1":[10,width]}));
                     run(&mut s, "sketch.finish", json!({}));
@@ -3230,7 +3261,7 @@ mod tests {
     /// order holds at every crown, which only changes how fast the end leaves.
     #[test]
     fn a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked() {
-        let crease = (5.0_f64 / 20.0).atan().to_degrees();
+        let crease = (5.0_f64 / 20.0).det_atan().to_degrees();
         let mut seen = Vec::new();
         for crown in [0.0, -0.9, 3.0] {
             for g in ["g0", "g1", "g2", "g3"] {
@@ -3718,7 +3749,7 @@ mod tests {
                 "surface.loft",
                 json!({"sections": [{"sketch": "Low", "curves": ["a"]}, {"sketch": "High", "curves": [line]}], "continuity": ["g1", "g1"], "body_name": line}),
             );
-            let (got, want) = (area(&s, line), 10.0 * gap.hypot(10.0));
+            let (got, want) = (area(&s, line), 10.0 * gap.det_hypot(10.0));
             assert!((got - want).abs() < want * 1e-6, "{line}: area {got} vs a flat strip's {want}");
         }
     }
@@ -4025,7 +4056,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         assert!((area(&s, "Half") - (150.0 * pi - 100.0)).abs() < 150.0 * pi * 1e-3, "{}", area(&s, "Half"));
         let name = solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first().cloned().unwrap();
-        let on = [10.0 * 2.5f64.cos(), 10.0 * 2.5f64.sin(), 5.0];
+        let on = [10.0 * 2.5f64.det_cos(), 10.0 * 2.5f64.det_sin(), 5.0];
         assert!(s.execute("surface.untrim", &json!({"face": {"body": "Half", "point": on}})).is_err(), "no holes, outer kept");
         run(&mut s, "surface.untrim", json!({"face": {"body": "Half", "point": on}, "outer": true, "in_place": true}));
         let st = s.world_state().unwrap();
@@ -4078,7 +4109,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
-        let top = [10.0 * (pi / 4.0).cos(), 10.0 * (pi / 4.0).sin(), 20.0];
+        let top = [10.0 * (pi / 4.0).det_cos(), 10.0 * (pi / 4.0).det_sin(), 20.0];
         run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [top], "distance": "5 mm", "name": "Up"}));
         let want = 10.0 * pi / 2.0 * 25.0;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip"));
@@ -4133,7 +4164,7 @@ mod tests {
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
         let before = s.doc.features.len();
-        let top = [10.0 * (std::f64::consts::PI / 4.0).cos(), 10.0 * (std::f64::consts::PI / 4.0).sin(), 20.0];
+        let top = [10.0 * (std::f64::consts::PI / 4.0).det_cos(), 10.0 * (std::f64::consts::PI / 4.0).det_sin(), 20.0];
         for p in [
             json!({"body": "Strip", "edges": [top]}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "sideways"}),
@@ -4179,7 +4210,7 @@ mod tests {
         assert!((area(&s, "Sheet") - 150.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         let bb = bbox(&s, "Sheet");
         assert!(
-            (bb.max.x - (10.0 + 5.0 * 30f64.to_radians().cos())).abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9 && bb.min.z.abs() < 1e-9,
+            (bb.max.x - (10.0 + 5.0 * 30f64.to_radians().det_cos())).abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9 && bb.min.z.abs() < 1e-9,
             "{bb:?}"
         );
         let saved = s.doc.to_json();
@@ -4226,7 +4257,7 @@ mod tests {
         assert!((bbox(&s, "S").min.x + 25.0).abs() < 1e-9, "{:?}", bbox(&s, "S"));
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 5]], "mode": "law", "angle": "30 deg", "up_to": {"body": "Wall"}}));
-        let want = 200.0 + 10.0 * 25.0 / 30f64.to_radians().cos();
+        let want = 200.0 + 10.0 * 25.0 / 30f64.to_radians().det_cos();
         assert!((area(&s, "S") - want).abs() < 1e-6, "{} vs {want}", area(&s, "S"));
         // The mode and target are saved and read back.
         let saved = s.doc.to_json();
@@ -4242,7 +4273,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
-        let top = [10.0 * (pi / 4.0).cos(), 10.0 * (pi / 4.0).sin(), 20.0];
+        let top = [10.0 * (pi / 4.0).det_cos(), 10.0 * (pi / 4.0).det_sin(), 20.0];
         run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law"}));
         let want = 125.0 * pi;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip")); // (measured on meshes)
@@ -4251,7 +4282,7 @@ mod tests {
         let want = 100.0 * pi + pi / 4.0 * 22.5 * 5.0;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip")); // (measured on meshes)
         let bb = bbox(&s, "Strip");
-        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().cos())).abs() < 1e-6 && (bb.max.x - 12.5).abs() < 1e-6, "{bb:?}");
+        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().det_cos())).abs() < 1e-6 && (bb.max.x - 12.5).abs() < 1e-6, "{bb:?}");
     }
 
     /// A trimmed edge (#17384): the square sheet cut to the quarter disc of radius 8 by a sketch
@@ -4287,7 +4318,7 @@ mod tests {
         quarter_cylinder(&mut s, "Strip");
         run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
         let before = s.doc.features.len();
-        let top = [10.0 * (std::f64::consts::PI / 4.0).cos(), 10.0 * (std::f64::consts::PI / 4.0).sin(), 20.0];
+        let top = [10.0 * (std::f64::consts::PI / 4.0).det_cos(), 10.0 * (std::f64::consts::PI / 4.0).det_sin(), 20.0];
         for p in [
             json!({"body": "Strip", "edges": [top], "distance": 5, "angle": "10 deg"}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "90 deg"}),
@@ -4436,7 +4467,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         let (r, a): (f64, f64) = (10.0, 3.0);
         let n = 4000;
-        let f = |phi: f64| 2.0 * a * a * phi.cos().powi(2) * r / (r * r - (a * phi.sin()).powi(2)).sqrt();
+        let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
         let h = pi / n as f64;
         let ends = (0..=n)
             .map(|k| {
@@ -4451,7 +4482,7 @@ mod tests {
             .sum::<f64>()
             * h
             / 3.0;
-        let inside = 16.0 * 2.0 * r * (a / r).asin() + ends;
+        let inside = 16.0 * 2.0 * r * (a / r).det_asin() + ends;
         run(&mut s, "surface.trim", json!({"body": "Half", "curves": {"sketch": "Slot"}, "keep": [0, 10, 20]}));
         // (Measured on meshes.)
         assert!((area(&s, "Half") - inside).abs() < inside * 1e-3, "{} vs {inside}", area(&s, "Half"));
@@ -4496,7 +4527,7 @@ mod tests {
         run(&mut s, "sketch.slot.overall", json!({"p0": [0, -9], "p1": [0, -31], "width": 6}));
         run(&mut s, "sketch.finish", json!({}));
         let (r, a, d): (f64, f64, f64) = (10.0, 3.0, 20.0);
-        let inside = 32.0 * r * (a / d).atan() + 2.0 * pi * r * ((a * a + d * d).sqrt() - d);
+        let inside = 32.0 * r * (a / d).det_atan() + 2.0 * pi * r * ((a * a + d * d).sqrt() - d);
         let all = pi * r * 40.0;
         let bound = 45e-6 * 2.0 * pi * a;
         // The kernel's own integral over the trimmed faces, to a relative 1e-8.
@@ -4729,7 +4760,7 @@ mod tests {
         // The cover is a smooth surface on the rim, close to the cylinder that cut it (its area
         // within 1% of the cylinder's inside the rim).
         let area = solidcraft_kernel::measure(cover).unwrap().area;
-        let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).asin();
+        let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).det_asin();
         assert!((area - want).abs() < want * 1e-2, "{area} vs {want}");
         assert!(s.execute("surface.thicken", &json!({"bodies": ["Nope"], "thickness": 1})).is_err());
         assert!(s.execute("surface.trim", &json!({"body": "Sheet"})).is_err());
@@ -5317,7 +5348,7 @@ mod tests {
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 40], "body_name": "High"}));
         run(&mut s, "surface.unstitch", json!({"body": "High", "faces": [[0, 0, 40]]}));
         let rim = |z: f64| -> Value {
-            json!((0..8).map(|k| f64::from(k) * 0.785 + 0.1).map(|a| json!([10.0 * a.cos(), 10.0 * a.sin(), z])).collect::<Vec<_>>())
+            json!((0..8).map(|k| f64::from(k) * 0.785 + 0.1).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), z])).collect::<Vec<_>>())
         };
         // Unstitching keeps the wall under the body's own name.
         let blend = json!({"from": {"body": "Low", "edges": rim(30.0)}, "to": {"body": "High", "edges": rim(40.0)}, "continuity": ["g1", "g1"], "body_name": "Neck"});
@@ -5330,7 +5361,7 @@ mod tests {
             grid.iter()
                 .map(|row| {
                     let (a, b) = (row[0], row[row.len() - 1]);
-                    (a.y.atan2(a.x) - b.y.atan2(b.x)).rem_euclid(std::f64::consts::TAU).to_degrees()
+                    (a.y.det_atan2(a.x) - b.y.det_atan2(b.x)).rem_euclid(std::f64::consts::TAU).to_degrees()
                 })
                 .map(|d| d.min(360.0 - d))
                 .fold(0.0, f64::max)
@@ -5361,7 +5392,7 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Tube"}));
         run(&mut s, "surface.unstitch", json!({"body": "Tube", "faces": [[0, 0, 30]]}));
-        let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.cos(), 10.0 * a.sin(), 30.0])).collect();
+        let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), 30.0])).collect();
         (s, json!(rim))
     }
 

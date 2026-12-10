@@ -1,4 +1,6 @@
 //! Each ribbon feature form keeps its parameter builder while sharing the dense layout.
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
@@ -288,8 +290,8 @@ fn point_at_edge_and_plane_accepts_preselected_axes() {
     for (name, expected) in [("TestAxis", Vec3::new(20.0, 10.0, 0.0)), ("Z", Vec3::ZERO)] {
         let mut h = Harness::new();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"TestAxis"})).unwrap();
-        let axis = Sel::Axis { name: name.into() };
-        h.app.session.selection = vec![axis.clone(), Sel::Plane { name: "XY".into() }];
+        let axis = Sel::Axis { name: name.into(), feature: None };
+        h.app.session.selection = vec![axis.clone(), Sel::Plane { name: "XY".into(), feature: None }];
         let d = Dialog::for_command(&h.app, "construct.point.edge_plane").unwrap();
         assert_eq!(d.inputs[0].items, vec![axis], "{name}: the preselected axis fills Edge");
         let commands = apply_commands(&h.app, &d).unwrap();
@@ -309,13 +311,15 @@ fn point_at_edge_and_plane_picks_a_construction_axis() {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.tree.collapsed.insert("c0/features".into());
-        h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"TestAxis"})).unwrap();
-        h.app.session.selection = vec![Sel::Plane { name: "XY".into() }];
+        let id =
+            h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"TestAxis"})).unwrap()["feature"]
+                .as_u64();
+        h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("construct.point.edge_plane");
         h.frames(4);
-        let axis = Sel::Axis { name: "TestAxis".into() };
+        let axis = Sel::Axis { name: "TestAxis".into(), feature: id };
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "TestAxis".into() }), Some(axis.clone()));
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "TestAxis".into(), feature: id }), Some(axis.clone()));
         assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
         assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
         let target = if browser { json!({"handle":"row:TestAxis"}) } else { json!({"world":[20,10,-20]}) };
@@ -336,15 +340,18 @@ fn point_through_two_edges_accepts_preselected_axes() {
         let mut h = Harness::new();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
-        let a = Sel::Axis { name: first.into() };
-        let b = Sel::Axis { name: second.into() };
+        // A construction axis as the view picks it, with its feature id (#28984); X and Y have none.
+        let feature = |name: &str| h.app.session.doc.find_feature(name).map(|f| f.id);
+        let (fa, fb) = (feature(first), feature(second));
+        let a = Sel::Axis { name: first.into(), feature: fa };
+        let b = Sel::Axis { name: second.into(), feature: fb };
         h.app.session.selection = vec![a.clone(), b.clone()];
         let d = Dialog::for_command(&h.app, "construct.point.two_edges").unwrap();
         assert_eq!(d.inputs[0].items, vec![a], "{first}, {second}: First edge takes axis");
         assert_eq!(d.inputs[1].items, vec![b], "{first}, {second}: Second edge takes axis");
         let commands = apply_commands(&h.app, &d).unwrap();
-        assert_eq!(commands[0].1["a"], json!({"axis": first}));
-        assert_eq!(commands[0].1["b"], json!({"axis": second}));
+        assert_eq!(commands[0].1["a"], json!({"axis": Sel::pick_key(first, fa)}));
+        assert_eq!(commands[0].1["b"], json!({"axis": Sel::pick_key(second, fb)}));
         for (command, params) in commands {
             h.app.run(&command, params).unwrap();
         }
@@ -362,12 +369,14 @@ fn point_through_two_edges_picks_construction_axes() {
         h.app.tree.collapsed.insert("c0/features".into());
         h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,20]},"b":{"point":[60,40,20]},"name":"DiagA"})).unwrap();
         h.app.run("construct.axis.two_points", json!({"a":{"point":[60,0,20]},"b":{"point":[0,40,20]},"name":"DiagB"})).unwrap();
-        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into() }];
+        let feature = |name: &str| h.app.session.doc.find_feature(name).map(|f| f.id);
+        let (diag_a, diag_b) = (feature("DiagA"), feature("DiagB"));
+        h.app.session.selection = vec![Sel::Axis { name: "DiagA".into(), feature: diag_a }];
         h.app.start("construct.point.two_edges");
         h.frames(4);
-        let axis_b = Sel::Axis { name: "DiagB".into() };
+        let axis_b = Sel::Axis { name: "DiagB".into(), feature: diag_b };
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into() }), Some(axis_b.clone()));
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "DiagB".into(), feature: diag_b }), Some(axis_b.clone()));
         assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
         assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
         let target = if browser { json!({"handle":"row:DiagB"}) } else { json!({"world":[60,0,20]}) };
@@ -725,7 +734,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             // sit on different components: face snaps keep each side on its own component.
             vec![face_sel(s, point).unwrap()]
         } else if input.accept & PLANES != 0 {
-            vec![Sel::Plane { name: if index == 1 { "XZ" } else { "XY" }.into() }]
+            vec![Sel::Plane { name: if index == 1 { "XZ" } else { "XY" }.into(), feature: None }]
         } else if input.accept & crate::selection::SKETCH_LINES != 0 {
             vec![Sel::ExternalSketchCurve { sketch: crate::open_meshing::session_world(s).sketches.last().unwrap().feature, id: path.clone() }]
         } else if input.accept & CURVES != 0 || matches!(command, "sheet.fold" | "sheet.jog") && index == 0 {
@@ -733,7 +742,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
         } else if input.accept & AXES != 0 {
             // The Revolve fixture's profile is in XY; its preview needs an axis in that plane.
             let axis = if command == "solid.revolve" { "Y" } else { "Z" };
-            vec![Sel::Axis { name: axis.into() }]
+            vec![Sel::Axis { name: axis.into(), feature: None }]
         } else if input.accept & (FACES | PLANAR_FACES) != 0 {
             vec![face_sel(s, point).unwrap()]
         } else if command == "surface.match" && index == 2 {
@@ -1151,13 +1160,30 @@ fn mirror_object_type_switch_back_restores_preselected_feature() {
     mirror_object_type(&mut h, "Features");
     let d = h.app.dialog.as_mut().unwrap();
     assert_eq!(d.inputs[0].items, picked);
-    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["features"], json!(["Extrude1"]));
     for (command, params) in commands {
         h.app.run(&command, params).unwrap();
     }
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
+}
+
+/// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
+/// keeps that plane (#28984).
+#[test]
+fn mirror_sends_a_picked_construction_plane_by_its_id() {
+    let (mut h, _) = mirror_preselection();
+    let mid = h.app.session.execute("construct.plane.offset", &json!({"base":"YZ","offset":10,"name":"Mid"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Mid".into(), feature: Some(mid) }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["plane"], json!(mid.to_string()));
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let mirror = h.app.session.doc.features.last().unwrap();
+    let kept = serde_json::to_string(mirror).unwrap();
+    assert!(kept.contains(&format!("\"plane\":{{\"type\":\"construction\",\"feature\":{mid}}}")), "{kept}");
 }
 
 #[test]
@@ -1202,7 +1228,7 @@ fn rectangular_pattern_takes_features_from_every_history_layout() {
         assert_eq!(d.inputs[0].items, vec![Sel::Feature { id }], "{dock}: the dialog receives the History feature");
         assert_eq!(d.active, 0, "{dock}: Features stays active so more features can be picked");
         assert!(h.app.session.selection.is_empty(), "{dock}: a dialog pick does not replace the ordinary selection");
-        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["features"], json!(["Cylinder1"]), "{dock}: the command receives the chosen feature");
     }
@@ -1682,10 +1708,10 @@ fn cell_grid_anchor_takes_a_construction_point() {
     h.app.run("construct.point.vertex", json!({"point": {"point": [5, 7, 0]}, "name": "Peg"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.cell_grid").unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Peg".into() }];
+    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Peg".into(), feature: None }];
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].1.get("anchor"), Some(&crate::selection::point_value(Vec3::new(5.0, 7.0, 0.0))), "{commands:?}");
-    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Nowhere".into() }];
+    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Nowhere".into(), feature: None }];
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), String::from(tr!(h.app, "error.cell_grid_anchor")));
 }
 
@@ -1706,7 +1732,7 @@ fn cell_grid_anchor_takes_a_construction_point_of_a_moved_component_where_it_sho
     assert!((shown.x - 25.0).abs() < 1e-9, "the point is placed by the move: {shown:?}");
     let mut d = Dialog::for_command(&h.app, "solid.cell_grid").unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Peg".into() }];
+    d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Peg".into(), feature: None }];
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].1.get("anchor"), Some(&crate::selection::point_value(shown)), "{commands:?}");
 }
@@ -2573,7 +2599,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     let (index, _) = naming::face_on_body(body, &name, point).unwrap();
     h.app.session.selection = vec![Sel::Face { body: target.clone(), index, point }];
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
-    d.inputs[1].items = vec![Sel::Plane { name: "XY".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     d.kind = Kind::Draft { angle: "5 deg".into() };
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
@@ -2705,7 +2731,7 @@ fn draft_rejects_faces_from_different_bodies() {
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[0].items =
         vec![Sel::Face { body: "First".into(), index: 0, point: Vec3::ZERO }, Sel::Face { body: "Second".into(), index: 0, point: Vec3::X }];
-    d.inputs[1].items = vec![Sel::Plane { name: "XY".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), "pick faces of one body");
 }
 
@@ -2720,7 +2746,7 @@ fn solid_pattern_quantity_arrows_step_the_count_the_command_receives() {
     ] {
         let mut d = representative(&h, command);
         if command == "solid.pattern.rectangular" {
-            d.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+            d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
         }
         h.app.dialog = Some(d);
         h.settle();
@@ -3048,7 +3074,7 @@ fn coil_plane_pick_uses_an_offset_construction_plane() {
 fn coil_missing_plane_error_uses_the_interface_language() {
     let h = Harness::new();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
-    d.inputs[0].items = vec![Sel::Plane { name: "RemovedCoilPlane".into() }];
+    d.inputs[0].items = vec![Sel::Plane { name: "RemovedCoilPlane".into(), feature: None }];
     for (language, expected) in
         [("en", "The selected plane is unavailable. Pick a plane again."), ("ja", "選択した平面は使用できません。平面を選び直してください。")]
     {
@@ -3067,7 +3093,7 @@ fn coil_plane_direction_shows_its_normal_and_keeps_a_later_typed_direction() {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("construct.plane.offset", json!({"base":"YZ", "offset":50, "name":"Plane1"})).unwrap();
-        let plane = Sel::Plane { name: "Plane1".into() };
+        let plane = Sel::Plane { name: "Plane1".into(), feature: None };
         let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
         d.extra.insert("axis".into(), json!("Y"));
         match selection {
@@ -3113,10 +3139,10 @@ fn coil_axis_pick_keeps_its_origin_and_direction_with_a_plane_selected() {
     h.app.run("construct.plane.offset", json!({"base":"XY", "offset":50, "name":"Plane1"})).unwrap();
     h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[40,10,-20]},"name":"CoilAxis"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
-    d.inputs[0].items = vec![Sel::Plane { name: "Plane1".into() }];
+    d.inputs[0].items = vec![Sel::Plane { name: "Plane1".into(), feature: None }];
     d.active = 1;
-    d.pick(&h.app.session, Sel::Axis { name: "CoilAxis".into() });
-    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "Plane1".into() }]);
+    d.pick(&h.app.session, Sel::Axis { name: "CoilAxis".into(), feature: None });
+    assert_eq!(d.inputs[0].items, vec![Sel::Plane { name: "Plane1".into(), feature: None }]);
     for commands in [crate::dialogs::preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
         let (_, p) = commands.iter().find(|(id, _)| id == "solid.coil").expect("the Coil command");
         assert_eq!(p["axis"], json!("CoilAxis"), "the explicit axis stays linked: {p}");
@@ -3171,8 +3197,8 @@ fn editing_a_coil_in_a_moved_component_uses_the_picked_world_plane() {
             assert!(dialog.editing.is_some_and(|(edited, _)| edited == id));
             assert_eq!(dialog.extra["base"].as_array().map(Vec::len), Some(3), "saved placement uses its existing coordinate-list form");
             assert_eq!(dialog.extra["axis"].as_array().map(Vec::len), Some(3));
-            dialog.pick(&h.app.session, Sel::Plane { name: "XY".into() });
-            assert_eq!(dialog.inputs[0].items, vec![Sel::Plane { name: "XY".into() }]);
+            dialog.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+            assert_eq!(dialog.inputs[0].items, vec![Sel::Plane { name: "XY".into(), feature: None }]);
         }
         let commands = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands.len(), 1);
@@ -3210,8 +3236,8 @@ fn rectangular_pattern_distance_type_sends_what_it_uses_and_reopens() {
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-    d.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
-    d.inputs[2].items = vec![Sel::Axis { name: "Y".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     d.extra.insert("distance1".into(), json!("count_extent"));
     d.extra.insert("distance2".into(), json!("spacing_extent"));
     d.extra.insert("copy_at_end2".into(), json!(true));
@@ -3261,7 +3287,7 @@ fn rectangular_pattern_spacing_list_sends_its_gaps_and_reopens() {
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-    d.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     d.extra.insert("distance1".into(), json!("count_list"));
     if let Kind::PatternRect { count, list, .. } = &mut d.kind {
         *count = "5".into();
@@ -3435,16 +3461,19 @@ fn coil_picks_reference_axes_in_the_browser_and_viewport() {
         h.app.home.open = false;
         h.app.preferences.placement_handles = true;
         h.app.tree.collapsed.insert("c0/features".into());
-        h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"CoilAxis"})).unwrap();
+        let axis =
+            h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"CoilAxis"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
         h.app.start("solid.coil");
         h.call("ui.dialogInput", json!({"index":1}));
         h.frames(4);
         let target = if browser { json!({"handle":"row:CoilAxis"}) } else { json!({"world":[20,10,-20]}) };
         h.step(&json!({"click":target})).unwrap();
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into() }], "browser: {browser}");
+        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into(), feature: Some(axis) }], "browser: {browser}");
         let commands = apply_commands(&h.app, d).unwrap();
-        assert_eq!(commands[0].1["axis"], "CoilAxis");
+        assert_eq!(commands[0].1["axis"], axis.to_string());
         assert_eq!(commands[0].1["base"], json!([20.0, 10.0, -20.0]));
         h.call("ui.dialogInput", json!({"index":0}));
         h.frames(2);
@@ -3690,7 +3719,7 @@ fn coil_picks_origin_axes_and_reverses_without_changing_clockwise() {
     h.frames(4);
     assert!(h.app.origin_visible());
     h.step(&json!({"click":{"axis":"X"}})).unwrap();
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: "X".into() }]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: "X".into(), feature: None }]);
     h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["axis"], json!({"type":"world","axis":"X"}));
@@ -3927,7 +3956,7 @@ fn coil_reverse_direction_keeps_the_picked_plane_normal_and_origin() {
     h.app.run("construct.plane.offset", json!({"base":"XY", "offset":50, "name":"Plane1"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
     d.extra.insert("axis".into(), json!([1.0, 0.0, 0.0]));
-    d.pick(&h.app.session, Sel::Plane { name: "Plane1".into() });
+    d.pick(&h.app.session, Sel::Plane { name: "Plane1".into(), feature: None });
     assert!(d.extra.get("axis").is_none(), "the new plane replaces the saved direction");
     d.extra.insert("reversed".into(), json!(true));
     for commands in [crate::dialogs::preview_commands(&h.app, &d).unwrap(), apply_commands(&h.app, &d).unwrap()] {
@@ -3978,7 +4007,10 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {
-    let mut h = fixture();
+    // An empty design. With bodies shown, the window works out its operation by building each
+    // coil it is given beside the design (up to 1500 turns, about 100 s), which the arrows don't
+    // need.
+    let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name":"turns","expression":"3","unit":""})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
     d.preview_enabled = false; // Count arrows exercise command parameters, not preview geometry.
@@ -4619,7 +4651,7 @@ fn circular_pattern_dialog_shows_one_active_field_at_a_time() {
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.pattern.circular").unwrap();
-    d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     h.app.dialog = Some(d);
     h.settle();
     let active = |label: &str| crate::scenario::count_of(&format!("dialog:selection:{label}:active")) == Some(1.0);
@@ -4923,7 +4955,7 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
         assert_eq!(d.inputs[0].label, "Components");
         assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![first] }, Sel::Occurrence { path: vec![second] }]);
         assert!(!d.pattern_skip_active());
-        d.inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     }
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].0, "solid.pattern.rectangular");
@@ -4977,7 +5009,7 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     h.app.session.selection = component.clone();
     h.app.start("solid.pattern.rectangular");
     h.frames(2);
-    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["components"], json!(["Bracket"]));
     assert!(commands[0].1.get("bodies").is_none());
@@ -4998,7 +5030,7 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES);
     assert_eq!(d.inputs[0].items, component);
     assert_eq!(d.inputs[1].accept, crate::selection::PLANES | crate::selection::PLANAR_FACES);
-    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
     // What Join was set to for bodies is not sent with components.
     d.extra.insert("combine".into(), json!(true));
     d.extra.insert("name".into(), json!("Twin"));
@@ -5151,7 +5183,7 @@ fn coil_plane_pick_keeps_a_construction_plane_named_like_an_origin_alias() {
         let authored = h.app.session.doc.to_json();
         let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
         d.preview_enabled = false;
-        d.pick(&h.app.session, Sel::Plane { name: alias.into() });
+        d.pick(&h.app.session, Sel::Plane { name: alias.into(), feature: None });
         h.app.dialog = Some(d);
         h.frames(3);
         let d = h.app.dialog.as_ref().unwrap();
@@ -5177,7 +5209,7 @@ fn coil_plane_pick_replaces_the_previous_point_placement_and_clears_to_origin() 
         h.app.session.selection = vec![vertex.clone()];
         let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
         assert!(matches!(&d.kind, Kind::Primitive { at: Some((point, _)), .. } if *point == Vec3::new(7.0, 8.0, 9.0)));
-        let plane = Sel::Plane { name: "Plane1".into() };
+        let plane = Sel::Plane { name: "Plane1".into(), feature: None };
         match selection {
             0 => d.pick(&h.app.session, plane),
             1 => d.take_box(&h.app.session, vec![plane], false),
@@ -5233,7 +5265,7 @@ fn editing_a_coil_plane_then_clearing_profile_uses_the_origin() {
             assert_eq!(coil_plane_coordinates(&h, &p["axis"]), [0.0, 0.0, 1.0]);
         }
         d.active = 0;
-        let plane = Sel::Plane { name: "Plane1".into() };
+        let plane = Sel::Plane { name: "Plane1".into(), feature: None };
         if boxed {
             d.take_box(&h.app.session, vec![plane], false);
         } else {
@@ -5276,16 +5308,16 @@ fn editing_a_coil_plane_then_clearing_profile_keeps_the_explicit_axis() {
     assert_eq!(coil_plane_coordinates(&h, &d.extra["base"]), [7.0, 8.0, 9.0]);
     assert_eq!(coil_plane_coordinates(&h, &d.extra["axis"]), [0.0, 0.0, 1.0]);
     d.active = 0;
-    d.pick(&h.app.session, Sel::Plane { name: "Plane1".into() });
+    d.pick(&h.app.session, Sel::Plane { name: "Plane1".into(), feature: None });
     d.active = 1;
-    d.pick(&h.app.session, Sel::Axis { name: "CoilAxis".into() });
+    d.pick(&h.app.session, Sel::Axis { name: "CoilAxis".into(), feature: None });
     h.app.dialog = Some(d);
     h.frames(3);
     h.step(&json!({"click":{"handle":"dialog:clear:Profile"}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
     assert!(d.inputs[0].items.is_empty());
-    assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into() }]);
+    assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into(), feature: None }]);
     for commands in [preview_commands(&h.app, d).unwrap(), apply_commands(&h.app, d).unwrap()] {
         assert_eq!(commands[0].0, "timeline.redefine");
         let p = &commands[0].1["params"];
@@ -5472,7 +5504,7 @@ fn rectangular_pattern_reference_keeps_its_pick_and_offset_on_edit() {
     {
         let d = h.app.dialog.as_mut().unwrap();
         d.inputs[0].items.push(Sel::Feature { id: seed });
-        d.inputs[1].items.push(Sel::Axis { name: "X".into() });
+        d.inputs[1].items.push(Sel::Axis { name: "X".into(), feature: None });
         if let Kind::PatternRect { count, .. } = &mut d.kind {
             *count = "7".into();
         }

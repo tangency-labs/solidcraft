@@ -701,15 +701,20 @@ impl FileLoad {
             cancelled: false,
             waiting: false,
         };
-        let running = self.running.as_ref().map(|r| FileOperation {
-            steps: steps(r),
-            importer_status: if r.cancelled() { None } else { importer_status(&r.progress) },
-            percent: r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
-            text: open_text(r),
-            queued: false,
-            cancelled: r.cancelled(),
-            waiting: r.ready.as_ref().is_some_and(Result::is_ok),
-            ..entry(&r.request)
+        let running = self.running.as_ref().map(|r| {
+            let importer = if r.cancelled() { None } else { importer_status(&r.progress) };
+            FileOperation {
+                // A plugin import is as far as the plugin says, and the row counts its time.
+                steps: importer.as_ref().and_then(|i| i.fraction).or_else(|| steps(r)),
+                percent: importer.as_ref().is_some_and(|i| i.fraction.is_some())
+                    || r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+                text: importer.as_ref().map(|i| i.elapsed.clone()).or_else(|| open_text(r)),
+                importer_status: importer,
+                queued: false,
+                cancelled: r.cancelled(),
+                waiting: r.ready.as_ref().is_some_and(Result::is_ok),
+                ..entry(&r.request)
+            }
         });
         let waiting = self.waiting.iter().map(|r| FileOperation {
             steps: steps(r),
@@ -729,7 +734,7 @@ pub(crate) struct FileOperation {
     pub command: &'static str,
     pub name: String,
     pub steps: Option<(usize, usize)>,
-    pub importer_status: Option<String>,
+    pub importer_status: Option<ImporterStatus>,
     /// The steps are bytes (the file being read).
     pub percent: bool,
     /// The count over the bar, when it says more than the steps ([`open_text`]).
@@ -2943,11 +2948,40 @@ pub(crate) fn phase(app: &SolveApp) -> Option<&'static str> {
 /// (the kernel's `converting`), then the model is built and shown; a design is read, its
 /// features rebuilt, then shown. `work` is the kernel's last report, which stays at its end
 /// once the step is over; `features` is (built, total).
-fn importer_status(progress: &solidcraft_engine::doc::progress::Progress) -> Option<String> {
+fn importer_status(progress: &solidcraft_engine::doc::progress::Progress) -> Option<ImporterStatus> {
     progress.importer().map(|(plugin, preparing)| {
-        let key = if preparing { "file_load.plugin_preparing" } else { "file_load.plugin_importing" };
-        solidcraft_ui_text::format(key, &[("plugin", &plugin)])
+        // The stage the plugin last reported with `control.progress(fraction, message)`, held as
+        // the progress item (a percent of 100); before it reports one, that it imports.
+        let reported = progress.item().filter(|_| !preparing);
+        let text = match reported.as_ref().map(|(step, _, _)| step.trim()).filter(|step| !step.is_empty()) {
+            Some(step) => solidcraft_ui_text::format("file_load.plugin_step", &[("plugin", &plugin), ("step", step)]),
+            None => {
+                let key = if preparing { "file_load.plugin_preparing" } else { "file_load.plugin_importing" };
+                solidcraft_ui_text::format(key, &[("plugin", &plugin)])
+            }
+        };
+        let seconds = progress.importer_elapsed().unwrap_or_default().as_secs();
+        ImporterStatus {
+            text,
+            fraction: reported.map(|(_, done, total)| (done, total.max(1))),
+            elapsed: solidcraft_ui_text::format("file_load.elapsed", &[("time", &clock(seconds))]),
+        }
     })
+}
+
+/// What a plugin import is doing, for the card and the operations row: the plugin's own stage (or
+/// that it imports), how far it says it is as (done, total), and the time it has taken so far.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImporterStatus {
+    pub text: String,
+    pub fraction: Option<(usize, usize)>,
+    pub elapsed: String,
+}
+
+/// `seconds` as a clock reads: `0:07`, `12:34`, `1:02:03`.
+fn clock(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 fn load_steps(
@@ -3097,8 +3131,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let stepped = !cancelled
                 && !reading_configurations
                 && matches!(r.request.kind, Kind::Open | Kind::Insert | Kind::InsertDesign | Kind::Recover { .. });
-            if let Some(status) = (!cancelled).then(|| importer_status(&r.progress)).flatten() {
-                ui_kit::steps(ui, "file_load", &[status.as_str()], 0, None);
+            let importer = (!cancelled).then(|| importer_status(&r.progress)).flatten();
+            if let Some(status) = &importer {
+                ui_kit::steps(ui, "file_load", &[status.text.as_str()], 0, Some(status.elapsed.as_str()));
             } else if stepped {
                 let cad = matches!(r.request.kind, Kind::Open | Kind::Insert)
                     && (solidcraft_engine::io::is_step_path(&r.request.path) || solidcraft_engine::io::is_iges_path(&r.request.path));
@@ -3149,6 +3184,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Linked designs read again: how far through them, the one being read in part.
             let fraction = match r.progress.item().filter(|_| r.request.kind == Kind::UpdateLinks && !cancelled) {
                 Some((_, i, n)) => (i as f32 + fraction.clamp(0.0, 1.0)) / n.max(1) as f32,
+                None => fraction,
+            };
+            // A plugin import: as far as the plugin says it is.
+            let fraction = match importer.as_ref().and_then(|i| i.fraction) {
+                Some((done, total)) => done as f32 / total as f32,
                 None => fraction,
             };
             ui_kit::progress(ui, "file_load", fraction);
@@ -3992,6 +4032,63 @@ M30
         );
     }
 
+    /// A plugin import's row shows the plugin's own last step and percent with the time so far, and
+    /// before the plugin reports one, that it is importing.
+    #[test]
+    fn a_plugin_import_shows_the_plugins_own_step_and_percent() {
+        let mut h = crate::scenario::Harness::new();
+        let mut running = |progress: Arc<Progress>| {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            h.app.file_load.running = Some(Running {
+                request: Request::new("part.sldprt", Kind::Open),
+                base: h.app.session.doc.clone(),
+                base_revision: h.app.session.revision,
+                before: Vec::new(),
+                rx,
+                phase: Arc::new(AtomicU8::new(0)),
+                progress,
+                preview_rx: None,
+                preview: None,
+                partial_rx: None,
+                built: None,
+                provisional: Default::default(),
+                staged: None,
+                ready: None,
+                sketch: None,
+            });
+            h.app.file_load.operations().remove(0)
+        };
+
+        let progress = Arc::new(Progress::default());
+        solidcraft_engine::doc::progress::watch(progress.clone(), || {
+            solidcraft_engine::doc::progress::importer_stage(Some(("Dutchman", false)));
+        });
+        let row = running(progress.clone());
+        let status = row.importer_status.expect("a running importer has a status");
+        assert_eq!(status.text, "Importing with Dutchman...");
+        assert_eq!(status.fraction, None);
+
+        solidcraft_engine::doc::progress::watch(progress.clone(), || {
+            solidcraft_engine::doc::progress::item(Some(("Rebuilding feature 3 of 12", 25, 100)));
+        });
+        let row = running(progress);
+        let status = row.importer_status.expect("a running importer has a status");
+        assert_eq!(status.text, "Dutchman: Rebuilding feature 3 of 12");
+        assert_eq!(status.fraction, Some((25, 100)));
+        assert!(status.elapsed.ends_with("so far"), "{}", status.elapsed);
+        assert_eq!(row.steps, Some((25, 100)));
+        assert!(row.percent);
+        assert!(row.text.is_some_and(|t| t.ends_with("so far")));
+    }
+
+    /// The time a plugin import has taken reads as a clock: minutes and seconds, hours only once there are some.
+    #[test]
+    fn the_time_so_far_reads_as_a_clock() {
+        assert_eq!(clock(7), "0:07");
+        assert_eq!(clock(754), "12:34");
+        assert_eq!(clock(3723), "1:02:03");
+    }
+
     #[test]
     fn an_export_keeps_frames_alive_and_never_adopts_a_worker_document() {
         // The view DXF and a sheet written to a file go the same way.
@@ -4814,6 +4911,24 @@ M30
         let status = status_line(&h.app);
         assert_eq!(status, format!("Gespeichert: {path}"));
         assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    #[test]
+    fn plugin_data_load_warning_is_shown_even_when_no_file_was_read() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let _language = solidcraft_ui_text::scope("en");
+        for i in 0..2048 {
+            app.session.doc_mut().plugin_data.read_file(&format!("tool/broken-{i:04}.bin"), || Err("unreadable fixture".into()));
+        }
+        app.messages.clear();
+        app.say_plugin_data();
+        let status = &app.status.as_ref().expect("omitted plugin data must set a warning").0;
+        assert_eq!(app.messages.iter().len(), 1, "omissions must not flood the message log");
+        assert!(status.contains("2048 plugin files") && status.contains("tool/broken-0000.bin"), "{status}");
+        assert!(status.contains("Use Save As") && !status.contains("Saving would lose plugin data"), "{status}");
+        let message = app.messages.iter().next().unwrap();
+        assert_eq!(&message.text, status);
+        assert_eq!(message.count, 1, "the warning is recorded once");
     }
 
     /// `recovered` names the path it brought back. A blank design has nothing for

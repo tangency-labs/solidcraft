@@ -2,6 +2,7 @@
 //! restores the opening snapshot, Apply keeps editing, and Defaults affects the current page.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -1155,7 +1156,7 @@ impl SketchExitView {
 /// Whether two cameras look the same way: pans and zooms move a camera without turning it.
 /// Half a degree absorbs rounding in the animation that turned the view to face the sketch.
 fn same_orientation(a: Camera, b: Camera) -> bool {
-    let near = 0.5_f64.to_radians().cos();
+    let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
@@ -1546,7 +1547,7 @@ pub(crate) fn follow_view_fov(app: &mut SolveApp) {
     }
     let old = std::mem::replace(&mut app.prefs_window.drawn_fov, fov);
     if old > 0.0 && old != fov {
-        let k = (old * 0.5).tan() / (fov * 0.5).tan();
+        let k = (old * 0.5).det_tan() / (fov * 0.5).det_tan();
         app.cam.distance *= k;
         if let Some(anim) = &mut app.cam_anim {
             anim.from.distance *= k;
@@ -2709,7 +2710,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         3 => "³",
         _ => "",
     };
-    let value = v * k.powi(power);
+    let value = v * k.det_powi(power);
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
@@ -2723,7 +2724,7 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
     let (_, unit) = unit_scale(&app.session.doc.units);
     let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
     let (scale, suffix) = unit_scale(secondary);
-    let value = v * scale.powi(power);
+    let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
     let sup = match power {
         2 => "²",
@@ -4676,6 +4677,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::wheel_zoom_speed(&p) {
         p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
     }
+    if !accepted::look_at_speed(&p) {
+        p.look_at_speed = Prefs::default().look_at_speed;
+    }
     if !accepted::home_fit_size(&p) {
         p.home_fit_size = Prefs::default().home_fit_size;
     }
@@ -4992,6 +4996,9 @@ fn prepare_preferences(
     if !accepted::wheel_zoom_speed(&new) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
     }
+    if !accepted::arcball_sensitivity(&new) {
+        return Err("`arcball_sensitivity` must be 0.25…4".into());
+    }
     // Before `migrate`, which puts a template this version doesn't have back to the default.
     for (key, chosen, assembly) in
         [("part_drawing_template", &new.part_drawing_template, false), ("assembly_drawing_template", &new.assembly_drawing_template, true)]
@@ -5021,6 +5028,10 @@ fn prepare_preferences(
     }
     if !accepted::mass_decimals(&new) {
         return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // Before `migrate`, which puts a saved speed out of range back to the default.
+    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
+        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
@@ -5138,9 +5149,6 @@ fn prepare_preferences(
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     if !once(&new.hidden_toolbar_tabs, &allowed) {
         return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
-    }
-    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
-        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());
@@ -12758,7 +12766,7 @@ mod tests {
         h.call("ui.start", json!({"command":"construct.plane.offset"}));
         h.step(&json!({"click":{"browser":"Front"}})).unwrap();
         let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone());
-        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }]));
+        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]));
         assert!(painted_texts(&mut h).iter().any(|t| t == "Front"), "the chip shows the plane's name");
         h.step(&json!({"widget":"OK"})).unwrap();
         h.frames(2);
@@ -14916,6 +14924,36 @@ mod tests {
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
     }
 
+    /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
+    /// speed does, so a view change never takes minutes.
+    #[test]
+    fn a_saved_look_at_speed_out_of_range_reads_as_the_default() {
+        for bad in [0.001, 0.1, 40.0] {
+            assert_eq!(lenient(&json!({"look_at_speed": bad})).look_at_speed, 1.0, "{bad}");
+        }
+        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).look_at_speed, 2.5, "a value in range is kept");
+        // `ui.prefs` still refuses one out of range, and keeps the value it had.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"look_at_speed": 2.5})).unwrap();
+        for bad in [0.1, 40.0] {
+            assert!(set(&mut app, &json!({"look_at_speed": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.look_at_speed, 2.5, "a refused value changes nothing");
+    }
+
+    /// The Rounded Arcball's speed takes only 0.25…4 through `ui.prefs`, as the wheel zoom speed
+    /// does: a value out of range is refused and changes nothing.
+    #[test]
+    fn arcball_sensitivity_out_of_range_is_refused() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"arcball_sensitivity": 3.0})).unwrap();
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0);
+        for bad in [0.1, 4.5, -1.0, 100.0] {
+            assert!(set(&mut app, &json!({"arcball_sensitivity": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0, "a refused value changes nothing");
+    }
+
     #[test]
     fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
         // A fresh profile, and a file with no texture.
@@ -15664,6 +15702,7 @@ mod graphics_preset_tests {
 #[cfg(test)]
 mod perspective_fov_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
 
     fn press(h: &mut crate::scenario::Harness, at: egui::Pos2, pressed: bool) {
@@ -15822,7 +15861,7 @@ mod perspective_fov_tests {
         h.app.cam_anim = Some(solidcraft_viewport::CameraAnim::new(h.app.cam, to, h.app.now));
         let from = h.app.cam;
         set(&mut h.app, &json!({"perspective_fov": 1.0})).unwrap();
-        let k = (0.6f64 * 0.5).tan() / 0.5f64.tan();
+        let k = (0.6f64 * 0.5).det_tan() / 0.5f64.det_tan();
         let anim = h.app.cam_anim.as_ref().expect("still animating");
         assert!((anim.to.distance - 300.0 * k).abs() < 1e-9 && (anim.from.distance - from.distance * k).abs() < 1e-9, "{:?}", (anim.from, anim.to));
     }

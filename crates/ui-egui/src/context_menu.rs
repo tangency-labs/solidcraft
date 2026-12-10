@@ -775,6 +775,13 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         _ => {}
                     }
                 }
+                // Remove takes every selected body that is not locked, as Delete leaves the locked
+                // ones (#29449).
+                let unlocked: Vec<&String> = selected.iter().filter(|b| !app.session.visibility.locked_bodies.contains(*b)).collect();
+                if let Some(item) = v.iter_mut().find(|i| i.id == "solid.remove") {
+                    item.enabled = !unlocked.is_empty();
+                    item.params = Some(json!({ "bodies": unlocked }));
+                }
                 // Remove N Tubes, when the selection is all members of this Frame Member.
                 // With a locked one among them, the row keeps Remove Tube for its own tube.
                 if let Some(item) = v.iter_mut().find(|i| i.id == "frame.remove_member")
@@ -783,6 +790,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     item.label = all.label;
                     item.params = all.params;
                 }
+            }
+            if selected.contains(name) {
+                delete_selected(app, &mut v);
             }
             v
         }
@@ -1277,9 +1287,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
-        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
-        // the sketch's usual menu (#26649).
-        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+        // A dimension, circle or arc being placed: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649, #26227).
+        if let Some(diameter) = crate::tools::placing_radial_switch(app) {
             let label =
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
@@ -1459,7 +1469,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A construction plane or axis under the pointer, or one picked, or a construction point
         // picked, has a row in its component's Construction folder (#15355).
         let picked = match sel {
-            [Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }] => Some(name.as_str()),
+            [Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }] => Some(name.as_str()),
             _ => None,
         };
         if let Some(id) = app.menu.plane.as_deref().or(app.menu.axis.as_deref()).or(picked).and_then(|name| construction_feature(app, name)) {
@@ -1527,6 +1537,20 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
                 )
         })
         .map(|f| f.id)
+}
+
+/// Delete on a Browser row that is part of a selection of more than one acts on the selection,
+/// with the parameters the Del key sends (#29449): locked bodies left out, a whole-body
+/// selection as its scope, picked components as their placements.
+fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
+    let several = app.session.all_bodies_selected() || app.session.selection.len() + app.tree.picked_components.len() > 1;
+    if !several {
+        return;
+    }
+    if let Some(item) = menu.iter_mut().find(|i| i.id == "ui.delete") {
+        item.params = Some(crate::delete::selection_params(app));
+        item.enabled = !crate::delete::nothing_to_delete(app);
+    }
 }
 
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
@@ -1966,6 +1990,9 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         _ => {}
     });
+    if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
+        delete_selected(app, &mut entries);
+    }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
@@ -2242,6 +2269,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     // the selection, and added an empty group to this component instead (#27732).
     let picked = &app.tree.picked_components;
     let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    if id != 0 && picked.contains(&id) {
+        delete_selected(app, &mut v);
+    }
     let mut organize = Vec::new();
     if !several {
         organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
@@ -2465,7 +2495,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -2925,7 +2957,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.togglePlacementDiameter" => {
-            crate::dim_view::toggle_radial_placement(app);
+            if !crate::dim_view::toggle_radial_placement(app)
+                && let Some(t) = app.tool.as_mut()
+            {
+                crate::sketch_dims::toggle_radial(t);
+            }
         }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
@@ -3154,7 +3190,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         .selection
         .iter()
         .filter_map(|s| match s {
-            Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => Some(name.clone()),
+            Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => Some(name.clone()),
             Sel::Vertex { body, .. } if body.is_empty() => Some("O".to_string()),
             Sel::Feature { id } => app.session.doc.feature(*id).filter(|f| f.kind.is_construction()).map(|f| f.name.clone()),
             _ => None,
@@ -3228,10 +3264,12 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
             Ok(p) => RenameWhat::Component(p.component),
             Err(_) => return false,
         },
-        ([Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }], [], []) => match app.session.doc.find_feature(name) {
-            Some(f) => RenameWhat::Feature(f.id),
-            None => return false,
-        },
+        ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
+            match app.session.doc.find_feature(&Sel::pick_key(name, *feature)) {
+                Some(f) => RenameWhat::Feature(f.id),
+                None => return false,
+            }
+        }
         ([], [c], []) => RenameWhat::Component(*c),
         ([], [], [c]) => RenameWhat::Canvas(*c),
         _ => return false,
@@ -3435,11 +3473,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
     app.menu.plane = under.as_ref().and_then(|sel| match sel {
-        Sel::Plane { name } => Some(name.clone()),
+        Sel::Plane { name, .. } => Some(name.clone()),
         _ => None,
     });
     app.menu.axis = match &under {
-        Some(Sel::Axis { name }) => Some(name.clone()),
+        Some(Sel::Axis { name, .. }) => Some(name.clone()),
         _ => None,
     };
     app.menu.ink_sketch = under.as_ref().and_then(|sel| crate::brush_3d::stroke_sketch(app, sel));
@@ -4033,6 +4071,7 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn view_family_handles_its_menu_items() {
@@ -4076,6 +4115,7 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
@@ -4672,7 +4712,11 @@ mod tests {
                 .map(|i| sk.curves[i].id.clone())
         }
         .expect("the box's edge along y = 0 is projected");
-        assert!(h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).is_err(), "a linked edge is not trimmed");
+        // Trim cuts a live copy of a projected edge and hides the edge itself (#8979); undo brings
+        // the edge back so Break Link below starts from the whole projection.
+        let live = h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+        assert_eq!(live["result"]["follows"], json!(edge), "a linked edge is trimmed live: {live}");
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
@@ -4883,7 +4927,7 @@ mod tests {
         let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
         let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
         let corner = sk.point(corner).unwrap();
-        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        assert!((corner.x - 25.0).det_hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
         h.settle();

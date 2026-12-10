@@ -1,5 +1,6 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -478,7 +479,7 @@ fn move_copy_shows_the_triad_for_a_picked_3d_line() {
         }
         let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
         let middle = h.at(&json!({"world":[10,5,7.5]})).unwrap();
-        assert!((ball[0] - middle[0]).hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
+        assert!((ball[0] - middle[0]).det_hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
         h.step(&json!({"key":"Escape"})).unwrap();
     }
 }
@@ -1166,8 +1167,10 @@ fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
 #[test]
 fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     let (mut h, sketch, ids) = two_skew_3d_lines("Axis3d");
-    h.app.session.selection =
-        vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }, solidcraft_engine::Sel::Axis { name: "X".into() }];
+    h.app.session.selection = vec![
+        solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None },
+        solidcraft_engine::Sel::Axis { name: "X".into(), feature: None },
+    ];
     h.app.start("sketch.constraint.tangent");
     h.frames(2);
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);

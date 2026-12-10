@@ -14940,6 +14940,127 @@ fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user
 }
 
 #[test]
+fn plugin_panels_docked_alone_follow_a_drag_of_their_edge() {
+    // #27762: a docked plugin panel showed the resize cursor on its edge, but a drag of the edge
+    // left its height as it was. A table before other controls has the panel ask for the frame
+    // again at each step of the drag, and the host dropped the drag in the frame it discarded.
+    use solidcraft_engine::plugin::ui::DockZone;
+    for zone in [DockZone::Right, DockZone::Bottom] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        // Taller: down for a side panel's bottom edge, up for the bottom dock's top edge.
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let result = h.call("ui.drag", serde_json::json!({"x0":base.x,"y0":base.y,"x1":base.x,"y1":base.y+by,"steps":8}));
+        assert_eq!(result["ok"], true);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}: a drag of 100 makes the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+#[test]
+fn plugin_panels_keep_a_height_released_in_a_frame_drawn_again() {
+    // #27762 review: egui runs a discarded frame again without its input events. When the last
+    // move and the release of an edge drag arrive in one frame, the table's height changes, the
+    // panel asks for the frame again, and the release must still end the drag at its height.
+    use solidcraft_engine::plugin::ui::DockZone;
+    // Three and four moves: the frames a panel asks to draw again alternate with the moves.
+    for (zone, moves) in [(DockZone::Right, 3), (DockZone::Right, 4), (DockZone::Bottom, 3), (DockZone::Bottom, 4)] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let button = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame_with(vec![egui::Event::PointerMoved(base)]);
+        h.frame_with(vec![button(base, true)]);
+        for step in 1..=moves {
+            h.frame_with(vec![egui::Event::PointerMoved(base + egui::vec2(0.0, by * step as f32 / 8.0))]);
+        }
+        let end = base + egui::vec2(0.0, by);
+        h.frame_with(vec![egui::Event::PointerMoved(end), button(end, false)]);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}, {moves} moves: a release with the last move keeps the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+/// The #27762 report's plugin panel (a toolbar, a table of 15 rows, a text and a form), docked
+/// alone in `zone`: the harness, the panel's card and the centre of its edge's resize handle.
+fn lone_docked_plugin_panel(
+    zone: solidcraft_engine::plugin::ui::DockZone,
+) -> (crate::scenario::Harness, impl Fn(&crate::scenario::Harness) -> HostSection, egui::Pos2) {
+    use solidcraft_engine::plugin::ui::*;
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![zone];
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..15)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    panel.panel.layout = Layout {
+        root: 0,
+        nodes: vec![
+            Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node {
+                widget: Widget::Table(TableSpec {
+                    bind: "/tools".into(),
+                    row_id: "id".into(),
+                    columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+                    select: SelectionMode::Single,
+                    on_select: None,
+                    on_edit: None,
+                }),
+            },
+            Node { widget: Widget::Text("15 tools".into()) },
+            Node {
+                widget: Widget::Form(FormSpec {
+                    bind: "/settings".into(),
+                    fields: vec![Field { key: "name".into(), label: "Name".into(), kind: FieldKind::Text, choices: Vec::new(), on_change: None }],
+                }),
+            },
+        ],
+    };
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(4);
+    let card = move |h: &crate::scenario::Harness| {
+        let frame = h.app.universal_panel_frame().unwrap();
+        frame.layout.sections.iter().find(|card| card.instance == instance).expect("the plugin panel is presented").clone()
+    };
+    let section = card(&h).section;
+    let edge = if zone == DockZone::Bottom { HostResizeEdge::Top } else { HostResizeEdge::Bottom };
+    let target = HostControlTarget::Pointer(HostPointerTarget::Resize { section, edge });
+    let frame = h.app.universal_panel_frame().unwrap();
+    let handle = frame.controls.iter().find(|control| control.target == target).expect("the lone docked panel has a handle on its edge");
+    let base = egui_rect(handle.bounds).center();
+    (h, card, base)
+}
+
+#[test]
 fn plugin_panels_failed_open_does_not_starve_a_later_close() {
     let mut h = plugin_panel_harness();
     let closing = plugin_table_snapshot();
@@ -16911,6 +17032,271 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
         assert_ne!(card.origin, origin.origin, "{scale}: it does not snap back");
         assert!((card.origin.y - cap.top()).abs() < 1.0, "{scale}: just below the band: {card:?} vs {cap:?}");
         assert!(card.origin.x <= last.x && right(card) >= last.x, "{scale}: under the pointer's x");
+    }
+}
+
+/// A 1400 x 900 fixture whose axis navigator place is the top-right 120 x 120.
+fn keep_clear_fixture(direction: Direction, zone: Zone) -> (LayoutService, HostLayout, LogicalRect) {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(
+        &mut service,
+        vec![
+            fixture_open("fixture.log", "other", "other", Zone::Left, 0).unwrap(),
+            fixture_open("fixture.log", "moving", "moving", zone, 1).unwrap(),
+        ],
+    );
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    policy.navigator = Some(keep);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, direction, &policy);
+    (service, host, keep)
+}
+
+#[test]
+fn a_column_under_the_axis_navigator_starts_below_it_and_others_keep_the_top() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let (_, host, keep) = keep_clear_fixture(direction, Zone::Right);
+        let card = |instance: &str| host.sections.iter().find(|card| card.instance == id(instance)).unwrap().outer;
+        let (under, beside) = if direction == Direction::Ltr { ("moving", "other") } else { ("other", "moving") };
+        assert_eq!(card(under).origin.y, bottom(keep) + host.metrics.gap, "{direction:?}: the column on the navigator's side starts below it");
+        assert_eq!(card(beside).origin.y, host.capacity.origin.y, "{direction:?}: the far column keeps the top");
+        assert!(intersect_rect(card(under), keep).is_none());
+        assert!(host.painted.iter().all(|paint| intersect_rect(*paint, keep).is_none()), "{direction:?}: the navigator's place stays free");
+    }
+}
+
+#[test]
+fn in_a_short_window_a_column_keeps_its_height_and_covers_the_axis_navigator() {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(&mut service, vec![fixture_open("fixture.log", "moving", "moving", Zone::Right, 0).unwrap()]);
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 300.0 }, Direction::Ltr, &policy);
+    let card = host.sections.iter().find(|card| card.instance == id("moving")).unwrap().outer;
+    assert_eq!(card.origin.y, host.capacity.origin.y, "below the navigator it would lose over a third of its height");
+}
+
+#[test]
+fn a_float_let_go_near_the_axis_navigator_lands_below_it_and_only_one_let_go_on_it_covers_it() {
+    let (service, host, keep) = keep_clear_fixture(Direction::Ltr, Zone::Left);
+    let scope = fixture_scope(&service);
+    let moving = HostPointerTarget::Header { instance: id("moving") };
+    let mut interaction = floating_interaction();
+
+    // Just left of the navigator: the card would overlap it, so it lands below it.
+    let near = Point { x: keep.origin.x - 20.0, y: keep.origin.y + 40.0 };
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, near);
+    assert!(floats(&preview), "{preview:?}");
+    assert_eq!(float_origin(&preview).y, bottom(keep) + host.metrics.gap);
+    assert!(intersect_rect(preview.bounds, keep).is_none(), "{:?}", preview.bounds);
+    let landed = interaction.update(&service, &scope, &host, HostPointerEvent::Release { at: near }).candidate.unwrap();
+    let section = landed.prepared().layout().containing(&id("moving")).unwrap();
+    assert!(matches!(section.location, SectionLocation::Floating { origin } if origin.y == bottom(keep) + host.metrics.gap));
+
+    // Far from it nothing changes.
+    let far = Point { x: 700.0, y: 400.0 };
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, far);
+    assert!(preview.bounds.contains(far), "{preview:?}");
+    interaction.cancel();
+
+    // Right on it: a deliberate drop covers it.
+    let on = middle(keep);
+    fixture_press(&service, &host, &mut interaction, moving);
+    let preview = fixture_move(&service, &host, &mut interaction, on);
+    assert!(floats(&preview) && preview.bounds.contains(on), "{preview:?}");
+    assert!(intersect_rect(preview.bounds, keep).is_some());
+    assert!(interaction.update(&service, &scope, &host, HostPointerEvent::Release { at: on }).candidate.is_some());
+}
+
+/// Where the navigator is drawn, including while it glides.
+fn app_axis(h: &crate::scenario::Harness) -> egui::Rect {
+    crate::viewport::axis_rect(&h.app, h.app.viewport.rect.unwrap())
+}
+
+#[test]
+fn docking_a_panel_right_leaves_the_axis_navigator_and_covering_it_glides_it_aside() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.frames(4);
+        let home = app_axis(&h);
+        assert!(home.is_positive(), "{scale}: the navigator shows");
+
+        // Docked on the right, the Browser goes below the navigator, which stays put.
+        let frame = h.app.universal_panel_frame().unwrap();
+        let targets = host_drop_targets(h.app.panel_runtime().unwrap().layout(), &frame.layout, &id("browser")).unwrap();
+        let band =
+            middle(targets.iter().rev().find(|target| target.id == HostDropTargetId::Dock { zone: Zone::Right, before: None }).unwrap().bounds);
+        let from = app_header(&h, "browser");
+        app_drag(&mut h, from, egui::pos2(band.x, band.y + 200.0));
+        h.frames(30);
+        assert_eq!(app_zone(&h, "browser"), Zone::Right, "{scale}");
+        let browser = egui_rect(app_card(&h, "browser").outer);
+        assert_eq!(app_axis(&h), home, "{scale}: the navigator keeps its place");
+        assert!(browser.top() >= home.bottom(), "{scale}: {browser:?} is below {home:?}");
+
+        // Floated right on the navigator, the History covers it and the navigator glides aside.
+        let on = home.center();
+        let from = app_header(&h, "history");
+        app_drag(&mut h, from, on);
+        assert_eq!(app_zone(&h, "history"), Zone::Floating, "{scale}");
+        let history = egui_rect(app_card(&h, "history").outer);
+        assert!(history.intersects(home), "{scale}: a drop on the navigator covers its place");
+        let mut seen = vec![app_axis(&h)];
+        for _ in 0..30 {
+            h.frame();
+            seen.push(app_axis(&h));
+        }
+        let settled = *seen.last().unwrap();
+        assert_ne!(settled, home, "{scale}: the navigator moved");
+        assert!(!settled.intersects(history), "{scale}: clear of the panel");
+        assert!(seen.iter().any(|rect| *rect != home && *rect != settled), "{scale}: it passes through between places instead of jumping: {seen:?}");
+    }
+}
+
+#[test]
+fn a_dialog_opening_beside_a_right_docked_panel_neither_covers_the_navigator_nor_moves_the_column() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.app.preferences.view_confirm_corner = true;
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
+        h.frames(4);
+        let frame = h.app.universal_panel_frame().unwrap();
+        let targets = host_drop_targets(h.app.panel_runtime().unwrap().layout(), &frame.layout, &id("browser")).unwrap();
+        let band =
+            middle(targets.iter().rev().find(|target| target.id == HostDropTargetId::Dock { zone: Zone::Right, before: None }).unwrap().bounds);
+        let from = app_header(&h, "browser");
+        app_drag(&mut h, from, egui::pos2(band.x, band.y + 200.0));
+        h.frames(30);
+        assert_eq!(app_zone(&h, "browser"), Zone::Right, "{scale}");
+        let docked = app_card(&h, "browser").outer;
+
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(30);
+        assert!(crate::view_confirm::rect(&h.app).is_some(), "{scale}: the dialog shows its OK and Cancel pair");
+        let navigator = h.app.viewport.layout.as_ref().unwrap().axis_view;
+        assert!(navigator.is_positive(), "{scale}");
+        let browser = app_card(&h, "browser").outer;
+        assert_eq!(browser.origin, docked.origin, "{scale}: the column does not move when the dialog opens");
+        for card in &h.app.universal_panel_frame().unwrap().layout.sections {
+            assert!(!egui_rect(card.outer).intersects(navigator), "{scale}: {:?} covers the navigator {navigator:?}", card.instance);
+        }
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(30);
+        assert_eq!(app_card(&h, "browser").outer.origin, docked.origin, "{scale}: nor when it closes");
+    }
+}
+
+#[test]
+fn a_held_panel_stays_drawn_across_the_toolbar_band_and_all_around_the_navigator() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
+        h.frames(4);
+        let home = app_axis(&h);
+        let frame = h.app.universal_panel_frame().unwrap();
+        let (cap, domain) = (egui_rect(frame.layout.capacity), egui_rect(frame.layout.render_domain));
+        let from = app_header(&h, "parts-library");
+        h.frame_with(vec![egui::Event::PointerMoved(from)]);
+        h.frame_with(vec![button_event(from, true)]);
+        let band = (cap.top() - 18.0).max(domain.top() + 2.0);
+        let mut path = vec![("empty canvas", cap.center()), ("just inside the workspace", egui::pos2(cap.center().x, cap.top() + 3.0))];
+        for step in 0..=8 {
+            let x = cap.center().x + (home.left() - 12.0 - cap.center().x) * step as f32 / 8.0;
+            path.push(("the gap over the workspace", egui::pos2(x, cap.top() - 2.0)));
+            path.push(("the toolbar band", egui::pos2(x, band)));
+        }
+        path.extend([
+            ("left of the navigator", egui::pos2(home.left() - 12.0, home.center().y)),
+            ("the navigator's edge", egui::pos2(home.left() + 2.0, home.top() + 2.0)),
+            ("on the navigator", home.center()),
+            ("its top edge", egui::pos2(home.center().x, home.top() - 3.0)),
+            ("right of it", egui::pos2((home.right() + 2.0).min(domain.right() - 1.0), home.center().y)),
+            ("below it", egui::pos2(home.center().x, home.bottom() + 10.0)),
+            ("near its corner", egui::pos2(home.left() - 4.0, home.bottom() + 4.0)),
+        ]);
+        for (name, at) in path {
+            assert!(domain.contains(at), "{scale} {name}: {at:?} is in the window's canvas");
+            h.frame_with(vec![egui::Event::PointerMoved(at)]);
+            let shown = crate::scenario::rect_of("panel_drag:card");
+            let shown = shown.unwrap_or_else(|| panic!("{scale} {name}: the held panel is not drawn at {at:?}"));
+            assert!(shown.is_positive() && domain.intersects(shown), "{scale} {name}: {shown:?}");
+            h.frame();
+            assert!(crate::scenario::rect_of("panel_drag:card").is_some(), "{scale} {name}: drawn on the next frame too");
+        }
+        h.frame_with(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        h.frame_with(vec![button_event(home.center(), false)]);
+        h.frames(2);
+        assert!(crate::scenario::rect_of("panel_drag:card").is_none(), "{scale}: nothing is held after Escape");
+    }
+}
+
+#[test]
+fn only_a_drop_on_the_navigators_own_place_covers_it_not_one_on_the_dialog_pairs_place() {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(&mut service, vec![fixture_open("fixture.log", "moving", "moving", Zone::Left, 0).unwrap()]);
+    // keep_clear also holds the place the navigator takes below a dialog's OK and Cancel.
+    let navigator = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let keep = LogicalRect { origin: navigator.origin, size: Size { width: 120.0, height: 180.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    policy.navigator = Some(navigator);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, Direction::Ltr, &policy);
+    let mut interaction = floating_interaction();
+    let moving = HostPointerTarget::Header { instance: id("moving") };
+    let below_navigator = Point { x: 1340.0, y: 180.0 };
+    assert!(keep.contains(below_navigator) && !navigator.contains(below_navigator));
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, below_navigator);
+    assert!(floats(&preview) && intersect_rect(preview.bounds, keep).is_none(), "the pair's place is a near miss: {preview:?}");
+    interaction.cancel();
+    fixture_press(&service, &host, &mut interaction, moving);
+    let preview = fixture_move(&service, &host, &mut interaction, middle(navigator));
+    assert!(floats(&preview) && intersect_rect(preview.bounds, navigator).is_some(), "on the navigator it covers it: {preview:?}");
+}
+
+#[test]
+fn a_float_a_resize_leaves_over_the_navigators_place_moves_below_it_but_one_let_go_on_it_stays() {
+    let navigator = LogicalRect { origin: Point { x: 1340.0, y: 30.0 }, size: Size { width: 60.0, height: 60.0 } };
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 170.0 } };
+    for (origin, stays) in [(Point { x: 1050.0, y: 120.0 }, false), (Point { x: 1110.0, y: 40.0 }, true)] {
+        let mut service = fixture_service(false).unwrap();
+        apply_fixture(
+            &mut service,
+            vec![Mutation::Open {
+                kind: PanelKind::new("fixture.log").unwrap(),
+                instance: id("floater"),
+                destination: Some(Destination::NewSection {
+                    section: section("floater"),
+                    index: 0,
+                    location: SectionLocation::Floating { origin },
+                    size: Size { width: 280.0, height: 240.0 },
+                }),
+            }],
+        );
+        let mut policy = fixture_metric_policy(&service);
+        policy.keep_clear = Some(keep);
+        policy.navigator = Some(navigator);
+        let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, Direction::Ltr, &policy);
+        let card = host.sections.iter().find(|card| card.instance == id("floater")).unwrap().outer;
+        if stays {
+            assert_eq!(card.origin.y, origin.y, "it covers the navigator: let go on it deliberately");
+        } else {
+            assert!(intersect_rect(card, keep).is_none(), "{card:?} moved below {keep:?}");
+        }
     }
 }
 

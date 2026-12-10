@@ -1,5 +1,8 @@
 // Exact occurrence workflows through the same commands used by the Browser.
+use std::sync::Arc;
+
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -77,7 +80,7 @@ fn component_origin_picks_use_world_geometry_and_follow_the_placement() {
     let expected = Vec3::new(20., 30., 40.);
     assert!(s.origin_plane(&plane).unwrap().origin.dist(expected) < 1e-8);
     assert!(s.origin_plane(&plane).unwrap().normal().dist(-Vec3::Y) < 1e-8);
-    s.selection = vec![crate::Sel::Plane { name: plane.clone() }];
+    s.selection = vec![crate::Sel::Plane { name: plane.clone(), feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(expected) < 1e-8);
@@ -492,6 +495,35 @@ fn placed_body_names_match_naming_each_body_alone() {
     check(&s, "the fallback marker");
 }
 
+/// A copy adds a placement, not geometry: it must keep the evaluated model instead of paying
+/// for every unrelated body in the design (#1147).
+#[test]
+fn copying_a_placement_keeps_the_evaluated_model() {
+    let mut s = Session::default();
+    for i in 0..8 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": 1,
+                "width": 1,
+                "height": 1,
+                "operation": "new",
+                "body_name": format!("L{i}"),
+                "corner": [100 + 2 * (i % 4), 100 + 2 * (i / 4), 0],
+            }),
+        );
+    }
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "operation": "new", "body_name": "M"}));
+    let (component, _) = created(&mut s, "C");
+    run(&mut s, "component.move_bodies", json!({"bodies": ["M"], "component": component}));
+    let state = s.model.state();
+    let evaluations = s.evaluation_count();
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
+    assert!(Arc::ptr_eq(&state, &s.model.state()), "a copy must keep the evaluated model");
+    assert_eq!(s.evaluation_count(), evaluations, "a copy must not evaluate the timeline");
+}
+
 #[test]
 fn instance_copy_uses_selected_source_transform() {
     let mut s = Session::default();
@@ -794,7 +826,7 @@ fn hostile_moves_copies_and_reused_ids_do_not_leak_state() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.pending_moves.is_empty());
     let (_, other) = created(&mut s, "Other");
-    assert_eq!(first, other);
+    assert_ne!(first, other, "an occurrence made after an undo takes a new id (#28014)");
     assert_eq!(s.occurrence_placement(&[other]).unwrap().world[3][0], 0.0);
     run(&mut s, "occurrence.move", json!({"occurrence":other,"translate":[20,0,0],"capture":false}));
     run(&mut s, "component.capture_position", json!({}));
@@ -1368,7 +1400,7 @@ fn a_stood_up_nested_step_part_is_cut_and_joined_from_its_face() {
 fn matrix_move_orthonormalises_rounding_and_refuses_what_is_not_rigid() {
     let mut s = Session::default();
     let (_, occ) = created(&mut s, "Block");
-    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
     let e = 3e-10;
     let nearly = json!([cos + e, -sin, 0, 5, sin, cos - e, e, 0, 0, -e, 1.0 + e, 0]);
     let r = run(&mut s, "occurrence.move", json!({"occurrence": occ, "matrix": nearly, "space": "world"}));
@@ -2744,11 +2776,12 @@ fn resolver_order_is_feature_first_at_every_site() {
     run(&mut s, "construct.axis.two_planes", json!({"a": "XY", "b": "XZ", "name": &axis_key}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "2 mm", "name": &plane_key}));
 
-    // construct.geo: a saved reference keeps the feature's name.
+    // construct.geo: a saved reference keeps the feature's id.
+    let axis_id = s.doc.find_feature(&axis_key).unwrap().id;
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XY", "line": {"axis": &axis_key}, "name": "Geo axis"}));
     let f = s.doc.features.iter().find(|f| f.name == "Geo axis").unwrap();
     let FeatureKind::ConstructionPlane { plane: PlaneRef::Perpendicular { line, .. } } = &f.kind else { panic!("{:?}", f.kind) };
-    assert!(matches!(line.as_ref(), solidcraft_doc::construct::GeoRef::Axis { name } if *name == axis_key), "{line:?}");
+    assert!(matches!(line.as_ref(), solidcraft_doc::construct::GeoRef::Axis { feature } if *feature == axis_id), "{line:?}");
 
     // named_axis_line: the axis is where the feature is now (the root origin), not the datum's.
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": &axis_key, "angle": "30 deg", "name": "Axis line"}));
@@ -2756,14 +2789,14 @@ fn resolver_order_is_feature_first_at_every_site() {
     let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { axis_origin, .. } } = &f.kind else { panic!("{:?}", f.kind) };
     assert!(s.doc.eval_point(axis_origin).unwrap().dist(Vec3::ZERO) < 1e-9, "{axis_origin:?}");
 
-    // axis_param: a revolve saves the construction axis by name, not the datum.
+    // axis_param: a revolve saves the construction axis by its id, not the datum.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": &axis_key, "angle": "180 deg", "name": "Revolved"}));
     let f = s.doc.features.iter().find(|f| f.name == "Revolved").unwrap();
-    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } = &f.kind else { panic!("{:?}", f.kind) };
-    assert_eq!(name.to_string(), axis_key);
+    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert_eq!(feature.0, axis_id);
 
     // plane_param: a sketch on the named plane is attached to the feature, not the datum.
     let sid = run(&mut s, "sketch.create", json!({"plane": &plane_key, "name": "On the feature"}))["sketch"].as_u64().unwrap();
@@ -2819,12 +2852,12 @@ fn look_at_keeps_the_world_planes_for_their_names() {
     // The commands refuse a plane named like a world plane today; an older design predates
     // that check, so the fixture renames it by hand.
     s.doc_mut().features.iter_mut().find(|f| f.name == "Old plane").unwrap().name = "XY".into();
-    s.selection = vec![crate::Sel::Plane { name: "XY".into() }];
+    s.selection = vec![crate::Sel::Plane { name: "XY".into(), feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(Vec3::ZERO) < 1e-9, "the design's XY plane, not the construction plane of the same name at {:?}", camera.target);
     let key = origins::key(&[occurrence], "XY");
-    s.selection = vec![crate::Sel::Plane { name: key }];
+    s.selection = vec![crate::Sel::Plane { name: key, feature: None }];
     run(&mut s, "view.normal_to", json!({}));
     let camera = s.camera.unwrap();
     assert!(camera.target.dist(Vec3::new(0., 0., 5.)) < 1e-9, "the datum follows its placement: {:?}", camera.target);

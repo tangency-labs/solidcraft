@@ -950,6 +950,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -1041,6 +1042,29 @@ mod tests {
         // Without `reply`, an edit still replies with the whole table.
         let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
         assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
+    }
+
+    /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
+    /// rename, as the text parameter's own expression does, and keeps the parameter from being
+    /// deleted while it reads it.
+    #[test]
+    fn a_text_cell_built_from_a_parameter_follows_its_rename() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "'STRIP-' + number(k, 0)", "unit": "text"}));
+        run(&mut s, "parameters.add", json!({"name": "tag", "expression": "'T'", "unit": "text"}));
+        run(&mut s, "config.configure", json!({"params": ["code", "tag"]}));
+        run(&mut s, "config.row", json!({"name": "Long", "values": {"code": "'LONG-' + number(k, 0)", "tag": "k plain"}}));
+        run(&mut s, "parameters.rename", json!({"name": "k", "new_name": "n"}));
+        let long = s.doc.configs.row(solidcraft_doc::config::RowKey::Name("Long")).map(|r| r.cells.clone());
+        assert_eq!(long, Some(vec!["'LONG-' + number(n, 0)".to_string(), "k plain".to_string()]), "a text as typed is not renamed");
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        assert_eq!(s.doc.text_value("code", &s.doc.param_values().0).ok().as_deref(), Some("LONG-4"));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        // Only the row reads n now: deleting it is refused, naming the row.
+        run(&mut s, "parameters.change", json!({"name": "code", "expression": "'X'"}));
+        let e = s.execute("parameters.delete", &json!({"name": "n"})).unwrap_err().to_string();
+        assert!(e.contains("Long"), "{e}");
     }
 
     #[test]
@@ -1769,6 +1793,35 @@ mod tests {
         assert_eq!(s.doc.configs.rows[0].cells[0], "10");
     }
 
+    /// A row's value typed with a decimal comma, as a mixed number or after a formula's `=` is a
+    /// bare number as much as `12.5` is: it keeps its millimetres on a switch.
+    #[test]
+    fn configuration_numbers_typed_with_a_comma_or_as_a_fraction_keep_physical_units_on_switch() {
+        for typed in ["12,5", "=12.5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let kept = format!("{typed} mm");
+            assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept.as_str()));
+            run(&mut s, "config.activate", json!({"row":"Long"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
+        // A design in inches captures a box's length typed that way in millimetres, as it is stored.
+        for typed in ["12,5", "12 1/2"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":typed,"width":10,"height":10}));
+            run(&mut s, "document.units", json!({"units":"in"}));
+            let length = s.doc.features[0].param_names[0].clone();
+            run(&mut s, "config.configure", json!({"params":[length]}));
+            assert_eq!(s.doc.configs.rows[0].cells[0], format!("{typed} mm"));
+            run(&mut s, "config.activate", json!({"row":"Default"}));
+            assert!((volume(&mut s) - 1250.0).abs() < 1e-6, "{typed}: still 12.5 mm long");
+        }
+    }
+
     #[test]
     fn configuration_mixed_rule_expressions_keep_authoring_units_without_rewriting_source() {
         let mut s = Session::default();
@@ -1798,6 +1851,29 @@ mod tests {
         assert_eq!(rule["length_unit"], "mm");
         let preview = run(&mut s, "config.preview", json!({"row":"Default"}));
         assert_eq!(preview["trace"][1]["matched"], true);
+    }
+
+    /// A rule keeps the unit it was written in. Edited after the design went to inches, its bare
+    /// number for a feature length is still read in mm, so the next unit change writes `mm` after
+    /// it, not the inches the design had.
+    #[test]
+    fn a_rule_with_its_own_unit_keeps_its_feature_length_through_two_unit_changes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":20,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        let rule = |value: &str| json!({"rule":{"id":"drive","name":"Stock","condition":{"type":"always"},"effect":{"type":"drive_parameter","parameter":length,"expression":value}}});
+        run(&mut s, "config.rule", rule("12"));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "config.rule", rule("13"));
+        assert_eq!(s.doc.configs.rules[0].length_unit.as_deref(), Some("mm"));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "13 mm long in the inch design");
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        let rule = serde_json::to_value(&s.doc.configs.rules[0]).unwrap();
+        assert_eq!(rule["effect"]["expression"], "13 mm");
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "still 13 mm long in the cm design");
     }
 
     #[test]
@@ -2338,7 +2414,7 @@ mod tests {
 
     fn arm_angle_deg(s: &Session, arm_occ: u64) -> f64 {
         let m = solidcraft_doc::joints::occurrence_world(&s.doc, arm_occ);
-        m[0][1].atan2(m[0][0]).to_degrees().rem_euclid(360.0)
+        m[0][1].det_atan2(m[0][0]).to_degrees().rem_euclid(360.0)
     }
 
     #[test]
@@ -2617,6 +2693,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         };

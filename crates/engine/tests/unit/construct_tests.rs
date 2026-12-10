@@ -1,6 +1,7 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -97,18 +98,18 @@ fn redefining_a_construction_plane_keeps_its_existing_name() {
 #[test]
 fn renamed_construction_references_survive_edits_and_reopening() {
     let mut s = crate::session();
-    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": "Spine"}, "name": "Fence"}));
-    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}));
+    let pin = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "Pin"}, "b": {"point": [30, 30, 30]}, "name": "Brace"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"construct_point": "Pin"}, "name": "Copy"}));
     let before = (*s.doc).clone();
     run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
     run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
     let fence = run(&mut s, "timeline.inspect", json!({"feature": "Fence"}));
-    assert_eq!(fence["definition"]["plane"]["line"]["name"], "Mast");
+    assert_eq!(fence["definition"]["plane"]["line"]["feature"], spine);
     let brace = run(&mut s, "timeline.inspect", json!({"feature": "Brace"}));
-    assert_eq!(brace["definition"]["def"]["a"]["name"], "Peg");
+    assert_eq!(brace["definition"]["def"]["a"]["feature"], pin);
     let renamed = (*s.doc).clone();
     for _ in 0..2 {
         run(&mut s, "edit.undo", json!({}));
@@ -118,6 +119,16 @@ fn renamed_construction_references_survive_edits_and_reopening() {
         run(&mut s, "edit.redo", json!({}));
     }
     assert_eq!(*s.doc, renamed);
+    // An edit may still name a construction point or axis: it is kept by its id.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a": {"type": "construct_point", "name": "Peg"}}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line": {"type": "axis", "name": "mast"}}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
+    // So may an edit of just the name: `plane.line.name` is read as the stored reference's.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a.name": "Peg"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line.name": "Mast"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
     run(&mut s, "timeline.edit", json!({"feature": "Mast", "set": {"def.b": {"type": "plane", "plane": {"type": "origin", "name": "XY"}}}}));
     let saved = serde_json::to_vec(&*s.doc).unwrap();
     let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
@@ -127,6 +138,67 @@ fn renamed_construction_references_survive_edits_and_reopening() {
         assert!(parallel(plane(session, "Fence").normal(), Vec3::Z));
         assert!(parallel(axis(session, "Brace").1, Vec3::new(1.0, 1.0, 1.0)));
         assert!(near(point(session, "Copy"), Vec3::ZERO));
+    }
+}
+
+/// A construction pick given by its id, or by its name in another letter case, is kept by the
+/// feature's id: a rename leaves it alone and the rebuild finds it, also after reopening (#28984,
+/// #28953).
+#[test]
+fn construction_picks_by_id_or_letter_case_keep_the_features_id() {
+    let mut s = part();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let pin = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}))["feature"].as_u64().unwrap();
+    let wall = run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": spine.to_string()}, "name": "Fence"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "pin"}, "b": {"point": [30, 30, 30]}, "name": "Brace"}));
+    let ring = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cyl"], "axis": "spine", "count": 3}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"plane": wall.to_string()}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let kept = |s: &Session, feature: &str| serde_json::to_string(s.doc.find_feature(feature).unwrap()).unwrap();
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    let axis_kept = format!("\"axis_feature\":{spine}");
+    let plane_kept = format!("{{\"type\":\"construction_plane\",\"feature\":{wall}}}");
+    assert!(kept(&s, &ring.to_string()).contains(&axis_kept), "{}", kept(&s, &ring.to_string()));
+    assert!(kept(&s, "Trace").contains(&plane_kept), "{}", kept(&s, "Trace"));
+    run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Wall", "name": "Side"}));
+    assert!(kept(&s, &ring.to_string()).contains(&axis_kept));
+    assert!(kept(&s, "Trace").contains(&plane_kept));
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        assert!(parallel(axis(session, "Brace").1, Vec3::new(1.0, 1.0, 1.0)));
+        assert_eq!(session.model.state().bodies.iter().filter(|b| b.name.starts_with("Cyl")).count(), 3);
+    }
+}
+
+/// A construction axis is kept by its id (#28953). Two axes may share a name: the name alone is
+/// refused, listing both ids, and an id picks one. Deleted, the axis is named in the error of the
+/// feature built on it, also after reopening.
+#[test]
+fn construction_axes_sharing_a_name_are_told_apart_by_id_and_named_when_deleted() {
+    let mut s = crate::session();
+    let first = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let second = run(&mut s, "construct.axis.two_planes", json!({"a": "XY", "b": "XZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let error =
+        s.execute("construct.plane.perpendicular", &json!({"plane": "XZ", "line": {"axis": "Spine"}, "name": "Fence"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("ids {first}, {second}")), "{error}");
+    run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": first.to_string()}, "name": "Fence"}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], first);
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        let fence = session.doc.find_feature("Fence").unwrap().id;
+        let error = session.model.results.iter().find(|r| r.id == fence).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("Spine"), "the deleted axis is named: {error}");
     }
 }
 
@@ -177,15 +249,16 @@ fn plane_through_axis_and_point_contains_both_and_rejects_an_on_axis_point() {
 #[test]
 fn plane_through_axis_and_point_follows_renamed_sources_edits_undo_and_reopen() {
     let mut s = crate::session();
-    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}));
+    let spine =
+        run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}))["feature"].as_u64().unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.axis_point", json!({"axis":{"axis":"Spine"},"point":{"construct_point":"Pin"},"name":"Fence"}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::Y));
     run(&mut s, "timeline.rename", json!({"feature":"Spine","name":"Mast"}));
     run(&mut s, "timeline.rename", json!({"feature":"Pin","name":"Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature":"Fence"}));
-    assert_eq!(definition["definition"]["plane"]["axis"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["axis"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature":"Peg","set":{"def.point":{"type":"point","p":[5,16,7]}}}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::X), "point edit rotates the dependent plane");
     run(&mut s, "edit.undo", json!({}));
@@ -254,15 +327,17 @@ fn plane_through_point_square_to_line_accepts_a_model_edge_a_face_axis_and_a_ske
 #[test]
 fn plane_through_point_square_to_line_follows_renamed_sources_edits_undo_and_reopen() {
     let mut s = crate::session();
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}));
+    let spine = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Spine"}, "point": {"construct_point": "Pin"}, "name": "Ward"}));
     assert!(parallel(plane(&s, "Ward").normal(), Vec3::Z));
     run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
     run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature": "Ward"}));
-    assert_eq!(definition["definition"]["plane"]["line"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["line"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature": "Peg", "set": {"def.point": {"type": "point", "p": [5, 16, 17]}}}));
     let pl = plane(&s, "Ward");
     assert!(parallel(pl.normal(), Vec3::Z), "the plane stays square to the axis when the point moves");
@@ -610,7 +685,7 @@ fn point_along_a_path() {
     let path = json!({"sketch": "Round", "curve": arc});
     run(&mut s, "construct.point.along_path", json!({"path": path, "t": "1/3", "name": "Third"}));
     let third = point(&s, "Third");
-    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).cos(), 5.0, 0.0);
+    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).det_cos(), 5.0, 0.0);
     assert!(third.dist(want) < 1e-12, "{third:?} is {:e} off", third.dist(want));
     for t in [json!(1.5), json!(-0.25), json!("2")] {
         let e = s.execute("construct.point.along_path", &json!({"path": path, "t": t})).unwrap_err();
@@ -1523,7 +1598,7 @@ fn plane_at_angle_from_one_sketch_line_is_square_to_its_sketch_and_turns_about_i
     let square = plane(&s, "Square");
     assert!(parallel(square.normal(), Vec3::Y), "square to XY through the line: {square:?}");
     // The square plane's normal, ±Y, turned 30 degrees about +X.
-    let (c, n) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c, n) = (30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     let turned = plane(&s, "Turned");
     assert!(parallel(turned.normal(), Vec3::new(0.0, c, n)), "{turned:?}");
     for p in [Vec3::ZERO, Vec3::X * 30.0] {
@@ -1687,7 +1762,7 @@ fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
     // the plane as it was built before this check, from the stored angle `a`.
     let as_before = |angle: &str| {
         let a = Document::eval_in(&vals, angle, Kind::Angle).unwrap();
-        (Vec3::ZERO, Vec3::new(a.cos(), 0.0, -a.sin()), Vec3::Y)
+        (Vec3::ZERO, Vec3::new(a.det_cos(), 0.0, -a.det_sin()), Vec3::Y)
     };
     let cases = [
         ("1e308 deg", "1.000e308 deg"),
@@ -2235,8 +2310,8 @@ fn feature_named_like_a_datum_key_stays_reachable() {
     let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Perpendicular { line, .. } } = &f.kind else {
         panic!("{:?}", f.kind)
     };
-    let solidcraft_doc::construct::GeoRef::Axis { name } = line.as_ref() else { panic!("{:?}", line) };
-    assert_eq!(name.to_string(), key);
+    let solidcraft_doc::construct::GeoRef::Axis { feature } = line.as_ref() else { panic!("{:?}", line) };
+    assert_eq!(feature.0, s.doc.find_feature(&key).unwrap().id);
     // Without the feature the same pick is the component origin axis, saved as its datum: it
     // follows the placement instead of staying where it was picked.
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XY", "line": {"axis": crate::origins::key(&[child], "Y")}, "name": "Q"}));
@@ -2485,11 +2560,11 @@ fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
 #[test]
 fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
     let mut s = crate::session();
-    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    let (sin, cos) = (1.0_f64.to_radians().det_sin(), 1.0_f64.to_radians().det_cos());
     run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
     let m = plane(&s, "M");
     let half = 0.5_f64.to_radians();
-    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.det_sin(), half.det_cos())), "{m:?}");
 }
 
 /// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
