@@ -1415,7 +1415,7 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     // nearer far edge; starting at the farther-out bend line, y = 1.242640687, left the strip
     // y 1.242640687…3 joined.
     let inner = Vec2::new(50.0, 3.0);
-    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).tan());
+    let farther_out = Vec2::new(50.0, 3.0 * (std::f64::consts::SQRT_2 - 1.0));
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
@@ -2237,7 +2237,7 @@ fn a_two_setback_junction_relief_clears_both_bend_lines() {
             {"from":0.5,"to":1,"angle":"45 deg","height":"15 mm"}]}],
             "height":"20 mm","angle":"90 deg"}),
     );
-    let setback = 3.0 * (PI / 8.0).tan();
+    let setback = 3.0 * (std::f64::consts::SQRT_2 - 1.0);
     let step = setback - (PI / 2.0 + (15.0 - setback));
     assert!((step - -14.085514952556325).abs() < 1e-9, "the far edge of the 45 degree stretch is at {step}");
     let (ld, rd) = (Vec2::new(49.0, 4.0), Vec2::new(51.0, 4.0));
