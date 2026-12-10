@@ -2568,6 +2568,50 @@ fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material()
     Ok(())
 }
 
+/// A Thicken cut and a Boundary Fill cut whose tool lies clear of the body remove nothing and
+/// say so, naming what to move, as a primitive cut does. Over the body each removes material and
+/// warns of nothing. `Base` is a 10 mm cube at the origin.
+#[test]
+fn a_thicken_or_boundary_fill_cut_that_misses_the_body_says_it_removes_no_material() -> crate::Result<()> {
+    for command in ["surface.thicken", "solid.boundary_fill"] {
+        for x in [0.0, 20.0] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            let (params, removed, hint) = if command == "surface.thicken" {
+                // A sheet half across the cube at x + 5, 10 high, made a slab 2 thick about it.
+                s.execute("sketch.create", &json!({"plane":"XY","name":"S"}))?;
+                s.execute("sketch.line", &json!({"points":[[x + 5.0,-5],[x + 5.0,5]],"ids":["l1"]}))?;
+                s.execute("sketch.finish", &json!({}))?;
+                s.execute("surface.extrude", &json!({"sketch":"S","curves":["l1"],"distance":10,"body_name":"Sheet"}))?;
+                (
+                    json!({"bodies":["Sheet"],"thickness":2,"symmetric":true,"operation":"cut"}),
+                    100.0,
+                    "check that the thickened surface overlaps a body",
+                )
+            } else {
+                // The cell two cubes share, x + 5 to x + 10.
+                s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"A","operation":"new"}))?;
+                s.execute("solid.box", &json!({"corner":[x + 5.0,0,0],"length":10,"width":10,"height":10,"body_name":"B","operation":"new"}))?;
+                (
+                    json!({"tools":["A","B"],"cells":[[x + 7.0,5,5]],"remove_tools":true,"operation":"cut"}),
+                    500.0,
+                    "check that the cells overlap a body",
+                )
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if x > 10.0 {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}");
+                assert!(said.contains(&format!("the cut removes no material; {hint}")), "{command}: {said:?}");
+            } else {
+                assert!((volume(&s, "Base") - (1000.0 - removed)).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("removes no material"), "{command}: {said:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn empty_intersection_in_a_saved_design_fails_and_keeps_the_target() -> crate::Result<()> {
     let mut s = crate::session();
