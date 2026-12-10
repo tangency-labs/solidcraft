@@ -162,6 +162,17 @@ fn listing_key(protocol: Protocol, base_url: &str, with_key: bool, allow_insecur
     Some((protocol, url, with_key, allow_insecure_http))
 }
 
+/// Models already listed for an added API endpoint, if any.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn cached_endpoint_models<'a>(app: &'a SolveApp, entry: &agents::Entry) -> Option<&'a [acp::ModelInfo]> {
+    let protocol = entry.kind.protocol()?;
+    let key = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http)?;
+    match app.agent_chat.settings.endpoint_models.get(&key) {
+        Some(Ok(models)) if !models.is_empty() => Some(models.as_slice()),
+        _ => None,
+    }
+}
+
 /// The models listed for `key`, and the note for under them: still listing, or why it could not.
 fn listed_for<'a>(
     listings: &'a std::collections::HashMap<ListingKey, Result<Vec<acp::ModelInfo>, String>>,

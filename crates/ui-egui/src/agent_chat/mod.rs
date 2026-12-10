@@ -4938,6 +4938,633 @@ fn send_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, mo
 
 /// Synthetic config option ID representing legacy ACP `session/set_mode` options.
 pub(super) const LEGACY_MODE_OPTION_ID: &str = "__legacy_mode__";
+/// Synthetic config option ID representing an API endpoint's `reasoning_effort` setting.
+pub(super) const API_EFFORT_OPTION_ID: &str = "__api_reasoning_effort__";
+/// Synthetic config option ID representing an API endpoint's `ServiceTier` setting.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) const API_SERVICE_TIER_OPTION_ID: &str = "__api_service_tier__";
+
+/// Whether an ACP config option controls reasoning / thinking effort.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn is_effort_option(option: &acp::ConfigOption) -> bool {
+    option.category == "thought_level" || matches!(option.id.as_str(), "effort" | "reasoning_effort" | "thought_level" | "thinking_level")
+}
+
+/// Whether `option` represents a Fast mode / speed control (e.g. Claude Code's `fast`, Codex's `fast-mode`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_fast_mode_option(option: &acp::ConfigOption) -> bool {
+    if is_model_option(option) || is_effort_option(option) {
+        return false;
+    }
+    let id = option.id.trim().to_ascii_lowercase();
+    let name = option.name.trim().to_ascii_lowercase();
+    #[cfg(not(target_arch = "wasm32"))]
+    let speed = panel::is_service_tier_option(option);
+    #[cfg(target_arch = "wasm32")]
+    let speed = matches!(option.category.as_str(), "speed" | "service_tier" | "service-tier");
+    speed || matches!(id.as_str(), "fast" | "fast_mode" | "fast-mode") || matches!(name.as_str(), "fast mode" | "fast")
+}
+
+/// Whether `option` represents a binary Ultracode control (e.g. Claude Code's `ultracode` config option).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_ultracode_option(option: &acp::ConfigOption) -> bool {
+    if is_model_option(option) || is_effort_option(option) {
+        return false;
+    }
+    let id = option.id.trim().to_ascii_lowercase();
+    let name = option.name.trim().to_ascii_lowercase();
+    matches!(id.as_str(), "ultracode" | "ultra_code" | "ultra-code") || matches!(name.as_str(), "ultracode" | "ultra code")
+}
+
+/// Extract `(on_value, off_value)` from a 2-choice binary ACP select option (never session modes).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn binary_toggle_values(option: &acp::ConfigOption) -> Option<(String, String)> {
+    if option.options.len() != 2 || is_mode_option(option) {
+        return None;
+    }
+    let mut on_val: Option<String> = None;
+    let mut off_val: Option<String> = None;
+    for c in &option.options {
+        let v = c.value.trim().to_ascii_lowercase();
+        let n = c.name.trim().to_ascii_lowercase();
+        if on_val.is_none() && (matches!(v.as_str(), "on" | "true" | "enabled" | "fast" | "1") || matches!(n.as_str(), "on" | "enabled" | "fast")) {
+            on_val = Some(c.value.clone());
+        } else if off_val.is_none()
+            && (matches!(v.as_str(), "off" | "false" | "disabled" | "default" | "standard" | "0")
+                || matches!(n.as_str(), "off" | "disabled" | "default" | "standard"))
+        {
+            off_val = Some(c.value.clone());
+        }
+    }
+    on_val.zip(off_val)
+}
+
+/// Visual kind for binary toggle rows surfaced inside a harness's options submenu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerToggleKind {
+    FastMode,
+    Ultracode,
+    Generic,
+}
+
+/// Toggleable binary option (Fast mode, Ultracode, or custom binary option) for any harness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerConfigToggle {
+    pub agent_id: String,
+    pub option_id: String,
+    pub kind: ComposerToggleKind,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+    pub on_value: String,
+    pub off_value: String,
+}
+
+/// One selectable reasoning / thinking effort value in the composer model menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerEffortChoice {
+    pub value: String,
+    pub label: String,
+}
+
+/// One model row in the cross-harness composer model selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerModelEntry {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub model_id: String,
+    pub model_label: String,
+    pub description: String,
+    pub effort_option_id: Option<String>,
+    pub current_effort_value: Option<String>,
+    pub current_effort_label: Option<String>,
+    pub effort_choices: Vec<ComposerEffortChoice>,
+    pub active: bool,
+}
+
+/// Whether `option` represents a session/permission mode control (`Manual`, `Accept edits`, `Plan`, `Auto`, etc.).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_mode_option(option: &acp::ConfigOption) -> bool {
+    option.category == "mode" || option.id.trim().eq_ignore_ascii_case("mode") || option.id == LEGACY_MODE_OPTION_ID
+}
+
+/// One selectable value inside a multi-choice harness option (Mode, Agent, Speed, Sandbox, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerChoiceItem {
+    pub value: String,
+    pub label: String,
+    pub description: String,
+    pub group: Option<String>,
+}
+
+/// Multi-choice option (Mode, Agent, Speed, Sandbox, etc.) inside a harness's options submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerChoiceOption {
+    pub option_id: String,
+    pub label: String,
+    pub current_value: String,
+    pub current_label: String,
+    pub is_mode: bool,
+    pub choices: Vec<ComposerChoiceItem>,
+}
+
+/// Harness-specific controls grouped into one submenu category below that harness's models.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerHarnessOptions {
+    pub agent_id: String,
+    pub label: String,
+    pub toggles: Vec<ComposerConfigToggle>,
+    pub selects: Vec<ComposerChoiceOption>,
+}
+
+/// Cross-harness catalog of models and thinking effort choices shown by the composer selector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerModelCatalog {
+    pub entries: Vec<ComposerModelEntry>,
+    pub harness_options: Vec<ComposerHarnessOptions>,
+    pub current_agent_id: String,
+    pub current_agent_name: String,
+    pub current_model_id: String,
+    pub current_model_label: String,
+    pub current_effort_label: Option<String>,
+    pub probing: bool,
+    pub has_missing_metadata: bool,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn api_effort_label(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => tr!("ui.standard").to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" | "extra_high" | "extra-high" => "Extra High".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Collect models and effort options across all configured harnesses for the composer quick selector.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn composer_model_catalog(app: &SolveApp) -> ComposerModelCatalog {
+    let all = agents::entries(app);
+    let running = app.agent_chat.state().running();
+    let current_entry = if running && !app.agent_chat.running_id.is_empty() {
+        all.iter().find(|e| e.id == app.agent_chat.running_id).cloned().or_else(|| agents::current(app))
+    } else {
+        agents::current(app)
+    };
+    let current_agent_id = if running && !app.agent_chat.running_id.is_empty() {
+        app.agent_chat.running_id.clone()
+    } else {
+        current_entry.as_ref().map(|e| e.id.clone()).unwrap_or_default()
+    };
+    let current_agent_name = current_entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+    let current_model_id = if running && !app.agent_chat.model.is_empty() {
+        app.agent_chat.model.clone()
+    } else if !current_agent_id.is_empty() {
+        app.preferences
+            .agent_models
+            .get(&current_agent_id)
+            .cloned()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| current_entry.as_ref().map(|e| e.model.clone()).filter(|m| !m.trim().is_empty()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut entries = Vec::new();
+    let mut harness_options = Vec::new();
+    let mut has_missing_metadata = false;
+    let mut active_fallback_effort: Option<String> = None;
+
+    for agent in &all {
+        let is_running_agent = running && app.agent_chat.running_id == agent.id;
+        let runnable = if agent.kind.is_api() { !agent.base_url.trim().is_empty() } else { !agent.argv.is_empty() };
+        if runnable {
+            let needs_models = app.preferences.agent_model_cache.get(&agent.id).is_none_or(|c| c.is_empty())
+                && !(is_running_agent && !app.agent_chat.models.is_empty());
+            let needs_configs = !agent.kind.is_api()
+                && app.preferences.agent_config_cache.get(&agent.id).is_none_or(|c| c.is_empty())
+                && !(is_running_agent && app.agent_chat.config_options.is_some());
+            if needs_models || needs_configs {
+                has_missing_metadata = true;
+            }
+        }
+
+        let effective_opts = if agent.kind.is_api() { Vec::new() } else { effective_config_options(app, &agent.id) };
+
+        let (effort_option_id, current_effort_value, current_effort_label, effort_choices) = if agent.kind.is_api() {
+            let cur = agents::reasoning_effort(&agent.reasoning_effort);
+            let mut choices = vec![
+                ComposerEffortChoice { value: String::new(), label: tr!("ui.standard").to_string() },
+                ComposerEffortChoice { value: "low".into(), label: "Low".into() },
+                ComposerEffortChoice { value: "medium".into(), label: "Medium".into() },
+                ComposerEffortChoice { value: "high".into(), label: "High".into() },
+                ComposerEffortChoice { value: "xhigh".into(), label: "Extra High".into() },
+            ];
+            if !cur.is_empty() && !choices.iter().any(|c| c.value.eq_ignore_ascii_case(&cur)) {
+                choices.push(ComposerEffortChoice { value: cur.clone(), label: api_effort_label(&cur) });
+            }
+            let matched = choices.iter().find(|c| c.value.eq_ignore_ascii_case(&cur));
+            let cur_val = matched.map(|c| c.value.clone()).unwrap_or_else(|| cur.clone());
+            let cur_lbl = (!cur.is_empty()).then(|| matched.map(|c| c.label.clone()).unwrap_or_else(|| api_effort_label(&cur)));
+            (Some(API_EFFORT_OPTION_ID.to_string()), Some(cur_val), cur_lbl, choices)
+        } else if let Some(opt) = effective_opts.iter().find(|o| is_effort_option(o) && !o.options.is_empty()) {
+            let has_non_default = opt.options.iter().any(|c| !c.value.trim().eq_ignore_ascii_case("default"));
+            let choices: Vec<ComposerEffortChoice> = opt
+                .options
+                .iter()
+                .filter(|c| !has_non_default || !c.value.trim().eq_ignore_ascii_case("default"))
+                .map(|c| ComposerEffortChoice {
+                    value: c.value.clone(),
+                    label: if c.name.trim().is_empty() { c.value.clone() } else { c.name.trim().to_string() },
+                })
+                .collect();
+            let cur_val = (!opt.current_value.is_empty() && (!has_non_default || !opt.current_value.trim().eq_ignore_ascii_case("default")))
+                .then(|| opt.current_value.clone());
+            let cur_lbl = cur_val.as_deref().map(|v| choices.iter().find(|c| c.value == v).map(|c| c.label.clone()).unwrap_or_else(|| v.to_string()));
+            (Some(opt.id.clone()), cur_val, cur_lbl, choices)
+        } else {
+            (None, None, None, Vec::new())
+        };
+
+        let harness_opts = {
+            let mut toggles = Vec::new();
+            let mut selects = Vec::new();
+            if !agent.kind.is_api() {
+                for opt in &effective_opts {
+                    if is_model_option(opt) || is_effort_option(opt) || opt.options.is_empty() {
+                        continue;
+                    }
+                    if let Some((on_value, off_value)) = binary_toggle_values(opt) {
+                        let kind = if is_fast_mode_option(opt) {
+                            ComposerToggleKind::FastMode
+                        } else if is_ultracode_option(opt) {
+                            ComposerToggleKind::Ultracode
+                        } else {
+                            ComposerToggleKind::Generic
+                        };
+                        let label = if opt.name.trim().is_empty() {
+                            match kind {
+                                ComposerToggleKind::FastMode => agents::ServiceTier::Fast.label().to_string(),
+                                ComposerToggleKind::Ultracode => "Ultracode".to_string(),
+                                ComposerToggleKind::Generic => opt.id.trim().to_string(),
+                            }
+                        } else {
+                            opt.name.trim().to_string()
+                        };
+                        toggles.push(ComposerConfigToggle {
+                            agent_id: agent.id.clone(),
+                            option_id: opt.id.clone(),
+                            kind,
+                            label,
+                            description: opt.description.trim().to_string(),
+                            enabled: opt.current_value.eq_ignore_ascii_case(&on_value),
+                            on_value,
+                            off_value,
+                        });
+                    } else {
+                        let choices: Vec<ComposerChoiceItem> = opt
+                            .options
+                            .iter()
+                            .map(|c| {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let raw_name = panel::config_choice_name(opt, c);
+                                #[cfg(target_arch = "wasm32")]
+                                let raw_name = c.name.as_str();
+                                let label = if raw_name.trim().is_empty() { c.value.clone() } else { raw_name.trim().to_string() };
+                                ComposerChoiceItem {
+                                    value: c.value.clone(),
+                                    label,
+                                    description: c.description.trim().to_string(),
+                                    group: c.group.as_deref().map(str::trim).filter(|g| !g.is_empty()).map(ToOwned::to_owned),
+                                }
+                            })
+                            .collect();
+                        let current_value = opt.current_value.clone();
+                        let current_label =
+                            choices.iter().find(|c| c.value == current_value).map(|c| c.label.clone()).unwrap_or_else(|| current_value.clone());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let label = if panel::is_service_tier_option(opt) {
+                            tr!("ui.agent_chat_service_tier").to_string()
+                        } else {
+                            panel::config_name(opt).trim().to_string()
+                        };
+                        #[cfg(target_arch = "wasm32")]
+                        let label = if opt.name.trim().is_empty() { opt.id.clone() } else { opt.name.trim().to_string() };
+                        selects.push(ComposerChoiceOption {
+                            option_id: opt.id.clone(),
+                            label,
+                            current_value,
+                            current_label,
+                            is_mode: is_mode_option(opt),
+                            choices,
+                        });
+                    }
+                }
+                toggles.sort_by_key(|tg| match tg.kind {
+                    ComposerToggleKind::FastMode => 0u8,
+                    ComposerToggleKind::Ultracode => 1u8,
+                    ComposerToggleKind::Generic => 2u8,
+                });
+                selects.sort_by_key(|s| u8::from(!s.is_mode));
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let tiers = agent.service_tiers();
+                    if tiers.len() >= 2 {
+                        let tier = if is_running_agent {
+                            app.agent_chat.service_tier(agent)
+                        } else {
+                            app.preferences.agent_service_tiers.get(&agent.id).copied().unwrap_or_default()
+                        };
+                        if tiers == [agents::ServiceTier::Default, agents::ServiceTier::Fast] {
+                            toggles.push(ComposerConfigToggle {
+                                agent_id: agent.id.clone(),
+                                option_id: API_SERVICE_TIER_OPTION_ID.to_string(),
+                                kind: ComposerToggleKind::FastMode,
+                                label: agents::ServiceTier::Fast.label().to_string(),
+                                description: String::new(),
+                                enabled: tier == agents::ServiceTier::Fast,
+                                on_value: agents::ServiceTier::Fast.id().to_string(),
+                                off_value: agents::ServiceTier::Default.id().to_string(),
+                            });
+                        } else {
+                            let choices = tiers
+                                .iter()
+                                .map(|&t| ComposerChoiceItem {
+                                    value: t.id().to_string(),
+                                    label: t.label().to_string(),
+                                    description: String::new(),
+                                    group: None,
+                                })
+                                .collect();
+                            selects.push(ComposerChoiceOption {
+                                option_id: API_SERVICE_TIER_OPTION_ID.to_string(),
+                                label: tr!("ui.agent_chat_service_tier").to_string(),
+                                current_value: tier.id().to_string(),
+                                current_label: tier.label().to_string(),
+                                is_mode: false,
+                                choices,
+                            });
+                        }
+                    }
+                }
+            }
+            if !toggles.is_empty() || !selects.is_empty() {
+                let label = if agent.name.trim().is_empty() { agent.id.clone() } else { agent.name.trim().to_string() };
+                Some(ComposerHarnessOptions { agent_id: agent.id.clone(), label, toggles, selects })
+            } else {
+                None
+            }
+        };
+
+        if agent.id == current_agent_id {
+            active_fallback_effort = current_effort_label.clone();
+        }
+
+        // Gather known models for this harness.
+        let mut raw_models: Vec<(String, String, String)> = Vec::new();
+        let push_raw = |raw_models: &mut Vec<(String, String, String)>, id: &str, name: &str, desc: &str| {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || raw_models.iter().any(|(existing, _, _)| existing == trimmed) {
+                return;
+            }
+            let label = if name.trim().is_empty() { trimmed.to_owned() } else { name.trim().to_owned() };
+            raw_models.push((trimmed.to_owned(), label, desc.trim().to_owned()));
+        };
+
+        if is_running_agent && !app.agent_chat.models.is_empty() {
+            for m in &app.agent_chat.models {
+                push_raw(&mut raw_models, &m.id, &m.name, &m.description);
+            }
+        } else if let Some(cached) = app.preferences.agent_model_cache.get(&agent.id)
+            && !cached.is_empty()
+        {
+            for m in cached {
+                push_raw(&mut raw_models, &m.id, &m.name, &m.description);
+            }
+        } else if agent.kind.is_api()
+            && !agent.base_url.is_empty()
+            && let Some(cached) = app.agent_chat.models_cache.get(&agent.base_url)
+            && !cached.is_empty()
+        {
+            for m in cached {
+                push_raw(&mut raw_models, &m.id, &m.name, &m.description);
+            }
+        } else if let Some(listed) = settings::cached_endpoint_models(app, agent) {
+            for m in listed {
+                push_raw(&mut raw_models, &m.id, &m.name, &m.description);
+            }
+        }
+        if raw_models.is_empty() && !agent.model.trim().is_empty() {
+            push_raw(&mut raw_models, &agent.model, &agent.model, "");
+        }
+        if raw_models.is_empty()
+            && let Some(saved) = app.preferences.agent_models.get(&agent.id)
+            && !saved.trim().is_empty()
+        {
+            push_raw(&mut raw_models, saved, saved, "");
+        }
+
+        // Respect Preferences -> Assistant visible model filter when configured.
+        let filtered: Vec<(String, String, String)> = match app.preferences.agent_visible_models.get(&agent.id) {
+            Some(visible) if !visible.is_empty() => {
+                let mut kept: Vec<(String, String, String)> = raw_models
+                    .into_iter()
+                    .filter(|(id, _, _)| {
+                        visible.iter().any(|v| v == id) || (agent.id == current_agent_id && !current_model_id.is_empty() && id == &current_model_id)
+                    })
+                    .collect();
+                for id in visible {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() && !kept.iter().any(|(existing, _, _)| existing == trimmed) {
+                        kept.push((trimmed.to_owned(), trimmed.to_owned(), String::new()));
+                    }
+                }
+                kept
+            }
+            _ => raw_models,
+        };
+
+        if filtered.is_empty() {
+            // Keep every configured harness reachable in the composer menu even before its models are discovered.
+            let label = if agent.name.trim().is_empty() { agent.id.clone() } else { agent.name.trim().to_string() };
+            entries.push(ComposerModelEntry {
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                model_id: String::new(),
+                model_label: label,
+                description: agent.detail(),
+                effort_option_id: effort_option_id.clone(),
+                current_effort_value: current_effort_value.clone(),
+                current_effort_label: current_effort_label.clone(),
+                effort_choices: effort_choices.clone(),
+                active: agent.id == current_agent_id,
+            });
+        } else {
+            for (model_id, model_label, description) in filtered {
+                let active = agent.id == current_agent_id && !current_model_id.is_empty() && model_id == current_model_id;
+                entries.push(ComposerModelEntry {
+                    agent_id: agent.id.clone(),
+                    agent_name: agent.name.clone(),
+                    model_id,
+                    model_label,
+                    description,
+                    effort_option_id: effort_option_id.clone(),
+                    current_effort_value: current_effort_value.clone(),
+                    current_effort_label: current_effort_label.clone(),
+                    effort_choices: effort_choices.clone(),
+                    active,
+                });
+            }
+        }
+        if let Some(opts) = harness_opts {
+            harness_options.push(opts);
+        }
+    }
+
+    let active_entry = entries.iter().find(|e| e.active);
+    let current_model_label = active_entry
+        .map(|e| e.model_label.clone())
+        .or_else(|| (!current_model_id.is_empty()).then(|| current_model_id.clone()))
+        .or_else(|| (!current_agent_name.is_empty()).then(|| current_agent_name.clone()))
+        .unwrap_or_default();
+    let current_effort_label = active_entry.and_then(|e| e.current_effort_label.clone()).or(active_fallback_effort);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let probing = app.agent_chat.active_model_probe.is_some() || !app.agent_chat.pending_model_probes.is_empty();
+    #[cfg(target_arch = "wasm32")]
+    let probing = false;
+
+    ComposerModelCatalog {
+        entries,
+        harness_options,
+        current_agent_id,
+        current_agent_name,
+        current_model_id,
+        current_model_label,
+        current_effort_label,
+        probing,
+        has_missing_metadata,
+    }
+}
+
+/// Select a model (and optionally thinking effort) from the composer quick selector,
+/// switching harnesses automatically when the chosen model belongs to another harness.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn select_composer_model(app: &mut SolveApp, ctx: &egui::Context, agent_id: &str, model_id: &str, effort: Option<(&str, &str)>) {
+    if agent_id.is_empty() || (!model_id.is_empty() && !model_id_valid(model_id)) {
+        return;
+    }
+    if !model_id.is_empty() {
+        app.preferences.agent_models.insert(agent_id.to_string(), model_id.to_string());
+        if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind.is_api()) {
+            a.model = model_id.to_string();
+        }
+    }
+    if let Some((opt_id, val)) = effort {
+        if opt_id == API_EFFORT_OPTION_ID {
+            let cleaned = agents::reasoning_effort(val);
+            if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == agent_id && a.kind.is_api()) {
+                a.reasoning_effort = cleaned;
+            }
+        } else {
+            record_saved_config_value(&mut app.preferences, agent_id, opt_id, val);
+        }
+    }
+
+    let same_running = app.agent_chat.state().running() && app.agent_chat.running_id == agent_id;
+    if same_running {
+        if let Some((opt_id, val)) = effort {
+            if opt_id == API_EFFORT_OPTION_ID {
+                let cleaned = agents::reasoning_effort(val);
+                if let Some(b) = app.agent_chat.backend.as_mut() {
+                    b.set_reasoning_effort(&cleaned);
+                }
+            } else {
+                app.agent_chat.applied_saved_configs.remove(&(opt_id.to_string(), val.to_string()));
+            }
+        }
+        if !model_id.is_empty() && app.agent_chat.model != model_id {
+            if app.agent_chat.models.iter().any(|m| m.id == model_id)
+                || app
+                    .agent_chat
+                    .config_options
+                    .as_ref()
+                    .is_some_and(|opts| opts.iter().any(|o| is_model_option(o) && o.options.iter().any(|c| c.value == model_id)))
+            {
+                set_model(app, model_id);
+            } else if custom_models_accepted(app) {
+                set_custom_model(app, model_id);
+            }
+        }
+        if let Some((opt_id, val)) = effort
+            && opt_id != API_EFFORT_OPTION_ID
+            && !app.agent_chat.config_pending
+        {
+            set_config_option(app, opt_id, val);
+        }
+    } else {
+        disconnect(app);
+        app.agent_chat.agent_id = Some(agent_id.to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        connect(app, ctx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+}
+
+/// Apply a harness option (binary toggle or multi-choice select) from the composer model popover,
+/// persisting in Preferences and applying immediately when the target harness is currently running.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn set_composer_config_toggle(app: &mut SolveApp, agent_id: &str, option_id: &str, value: &str) {
+    if agent_id.is_empty() || option_id.is_empty() || value.is_empty() {
+        return;
+    }
+    if option_id == API_SERVICE_TIER_OPTION_ID {
+        let tier = match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => agents::ServiceTier::Fast,
+            "ultrafast" => agents::ServiceTier::Ultrafast,
+            _ => agents::ServiceTier::Default,
+        };
+        if tier == agents::ServiceTier::Default {
+            app.preferences.agent_service_tiers.remove(agent_id);
+        } else {
+            app.preferences.agent_service_tiers.insert(agent_id.to_string(), tier);
+        }
+        if let Some(entry) = agents::entries(app).into_iter().find(|e| e.id == agent_id)
+            && app.agent_chat.running_id == entry.id
+            && app.agent_chat.running_endpoint == entry.base_url
+        {
+            if let Some(b) = app.agent_chat.backend.as_mut() {
+                b.set_service_tier(tier);
+            }
+            app.agent_chat.api_service_tier =
+                (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice { agent_id: entry.id, endpoint: entry.base_url, tier });
+        }
+        return;
+    }
+
+    record_saved_config_value(&mut app.preferences, agent_id, option_id, value);
+    if app.agent_chat.state().running() && app.agent_chat.running_id == agent_id {
+        if option_id == LEGACY_MODE_OPTION_ID {
+            set_mode(app, value);
+        } else {
+            app.agent_chat.applied_saved_configs.remove(&(option_id.to_string(), value.to_string()));
+            if !app.agent_chat.config_pending {
+                set_config_option(app, option_id, value);
+            }
+        }
+    }
+}
 
 /// Persist the discovered model list for `agent_id` in preferences so Preferences remembers each
 /// harness's models across restarts.
@@ -5014,7 +5641,7 @@ pub(super) fn effective_config_options(app: &SolveApp, agent_id: &str) -> Vec<ac
         } else if !app.agent_chat.modes.is_empty() {
             vec![legacy_mode_config_option(&app.agent_chat.modes, &app.agent_chat.mode)]
         } else {
-            Vec::new()
+            app.preferences.agent_config_cache.get(agent_id).cloned().unwrap_or_default()
         }
     } else {
         app.preferences.agent_config_cache.get(agent_id).cloned().unwrap_or_default()

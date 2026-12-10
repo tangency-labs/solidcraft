@@ -78,6 +78,22 @@ pub enum PanelAction {
         id: String,
         value: String,
     },
+    /// Choose a model (and optionally thinking effort) from the composer quick selector,
+    /// switching harnesses automatically when needed.
+    SelectComposerModel {
+        agent_id: String,
+        model_id: String,
+        effort: Option<(String, String)>,
+    },
+    /// Toggle an Anthropic binary option (Fast mode, Ultracode) from the composer model popover.
+    SetComposerConfigToggle {
+        agent_id: String,
+        option_id: String,
+        value: String,
+    },
+    /// Queue background model/config probes for configured harnesses missing cached metadata.
+    #[cfg(not(target_arch = "wasm32"))]
+    ProbeMissingAgents,
     /// Open the picker for a pill in the message, which goes at this character of the message box
     /// (its end when not given).
     StartPick {
@@ -167,6 +183,15 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::SetServiceTier(tier) => super::set_service_tier(app, tier),
         PanelAction::SetConfigOption { id, value } => set_config_option(app, &id, &value),
+        PanelAction::SelectComposerModel { agent_id, model_id, effort } => {
+            let eff = effort.as_ref().map(|(id, val)| (id.as_str(), val.as_str()));
+            super::select_composer_model(app, ctx, &agent_id, &model_id, eff);
+        }
+        PanelAction::SetComposerConfigToggle { agent_id, option_id, value } => {
+            super::set_composer_config_toggle(app, &agent_id, &option_id, &value);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::ProbeMissingAgents => super::probe_missing_agents(app),
         PanelAction::StartPick { at } => start_pick(app, at),
         PanelAction::AttachDropped(paths) => attach_dropped(app, paths.into_iter()),
         PanelAction::ChooseAttachment => {
@@ -288,6 +313,8 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// Cross-harness models and thinking effort choices for the composer quick selector.
+    pub composer_models: super::ComposerModelCatalog,
 }
 
 impl PanelView {
@@ -326,6 +353,7 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            composer_models: super::composer_model_catalog(app),
         }
     }
 }
@@ -1228,8 +1256,8 @@ fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow
     #[cfg(target_arch = "wasm32")]
     let _ = (chat, view, flow, prefs);
     #[cfg(not(target_arch = "wasm32"))]
-    if !view.shared {
-        ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+    if !view.shared && has_top_status_controls(chat, view) {
+        ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1352,7 +1380,7 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
     // everything above the composer: there is no conversation to show until it is done.
     let needs_auth = state == State::NeedsAuth;
     let t = Tokens::get();
-    let composer = view.composer_height.unwrap_or(48.0 + t.control_height * 3.0 + t.space_8 * 2.0 + t.space_6 * 3.0);
+    let composer = view.composer_height.unwrap_or(48.0 + t.control_height * 4.0 + t.space_8 * 2.0 + t.space_6 * 3.0);
     let picker_max =
         if shared || needs_auth { (ui.available_height() - composer - ui.spacing().item_spacing.y).max(0.0) } else { ui.available_height() / 3.0 };
     // A card that waits for Allow or Deny is the last item of the conversation: the area above
@@ -1374,7 +1402,9 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
         solidcraft_ui_registry::publish_rect("agent_chat:providers", ui.clip_rect());
         if shared {
             new_chat_confirmation(chat, ui);
-            ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+            if has_top_status_controls(chat, view) {
+                ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+            }
         }
         picker(chat, view, ui);
         if needs_auth {
@@ -1414,12 +1444,13 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let compact_setup = no_agent && ui.available_height() < 400.0;
     // Enter sends (queues while the agent works); Ctrl/Cmd+Enter sends now; Esc stops. They are
     // read before the field sees them so no newline is typed.
+    let model_popup_open = composer_model_popup_open(ui.ctx());
     let focused = ui.memory(|m| m.has_focus(input_id()));
     let (steer, esc) = if focused {
         ui.input_mut(|i| {
             (
                 input_enabled && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
-                busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                !model_popup_open && busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             )
         })
     } else {
@@ -1466,17 +1497,14 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // A message waits for files still being read.
                 let reading = !chat.loading.is_empty();
                 let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
+                let row_gap = Tokens::get().space_4;
                 let gap = ui.spacing().item_spacing.x;
                 let avail_w = ui.available_width().max(0.0);
-                let right_w_id = egui::Id::unique("sc_agent_chat_composer_right_w");
-                let right_w = if busy || compact_setup {
-                    ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h)
-                } else {
-                    min_row_h
-                };
-                let text_w = (avail_w - min_row_h - right_w - 2.0 * gap).max(40.0);
                 let row_top = ui.cursor().min;
-                let text_rect = egui::Rect::from_min_size(egui::pos2(row_top.x + min_row_h + gap, row_top.y), vec2(text_w, edit_max));
+                // Two-row composer layout: full-width growing text editor on the top row,
+                // with `+`, the inline cross-harness model/effort selector, and Send/Stop
+                // anchored cleanly along the bottom row.
+                let text_rect = egui::Rect::from_min_size(row_top, vec2(avail_w.max(40.0), edit_max));
                 let text_child = ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::LEFT)), |ui| {
                     let r = ui
                         .add_enabled_ui(input_enabled, |ui| {
@@ -1509,10 +1537,8 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     }
                     enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 });
-                let row_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
-                // Centered on a single line (row_h == min_row_h) and anchored to the bottom row
-                // as the input grows upward so `+` and send stay fixed in place.
-                let btn_y = row_top.y + (row_h - min_row_h);
+                let text_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
+                let btn_y = row_top.y + text_h + row_gap;
                 let left_rect = egui::Rect::from_min_size(egui::pos2(row_top.x, btn_y), vec2(min_row_h, min_row_h));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                     ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
@@ -1548,10 +1574,17 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         }
                     }
                 });
-                if busy || compact_setup {
-                    ui.ctx().data_mut(|d| d.insert_temp(right_w_id, right_child.response.rect.width().max(min_row_h)));
+                let right_used = right_child.response.rect.width().max(min_row_h);
+                let model_x = row_top.x + min_row_h + gap;
+                let model_max_w = (avail_w - min_row_h - right_used - 2.0 * gap).max(0.0);
+                let show_model_picker = !view.agents.is_empty() || !view.composer_models.entries.is_empty();
+                if show_model_picker && model_max_w >= 48.0 {
+                    let model_rect = egui::Rect::from_min_size(egui::pos2(model_x, btn_y), vec2(model_max_w, min_row_h));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(model_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                        composer_model_button(chat, view, ui, model_max_w, input_enabled);
+                    });
                 }
-                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, row_h)));
+                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, text_h + row_gap + min_row_h)));
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
                         let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
@@ -1648,6 +1681,871 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
     ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ComposerSubmenuTarget {
+    ModelEffort(usize),
+    HarnessOptions(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct ComposerModelPopupState {
+    open: bool,
+    opened_frame: u64,
+    submenu: Option<ComposerSubmenuTarget>,
+    last_main_rect: Option<Rect>,
+    last_sub_rect: Option<Rect>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_popup_id(ctx: &egui::Context) -> Id {
+    Id::unique(("sc_composer_model_popup", ctx.viewport_id()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_popup_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<ComposerModelPopupState>(composer_model_popup_id(ctx)).is_some_and(|s| s.open))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderGlyph {
+    Claude,
+    Gemini,
+    OpenAi,
+    Generic,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_provider_glyph(agent_id: &str, agent_name: &str, model_id: &str, model_label: &str) -> ProviderGlyph {
+    let any_contains = |needle: &str| {
+        agent_id.to_ascii_lowercase().contains(needle)
+            || agent_name.to_ascii_lowercase().contains(needle)
+            || model_id.to_ascii_lowercase().contains(needle)
+            || model_label.to_ascii_lowercase().contains(needle)
+    };
+    if any_contains("claude") || any_contains("anthropic") {
+        ProviderGlyph::Claude
+    } else if any_contains("gemini") || any_contains("google") || any_contains("antigravity") {
+        ProviderGlyph::Gemini
+    } else if any_contains("codex")
+        || any_contains("openai")
+        || any_contains("gpt")
+        || model_id.to_ascii_lowercase().starts_with("o1")
+        || model_id.to_ascii_lowercase().starts_with("o3")
+        || model_id.to_ascii_lowercase().starts_with("o4")
+    {
+        ProviderGlyph::OpenAi
+    } else {
+        ProviderGlyph::Generic
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_provider_glyph(painter: &egui::Painter, rect: Rect, glyph: ProviderGlyph, t: &Tokens) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.46).max(3.5);
+    match glyph {
+        ProviderGlyph::Claude => {
+            // Warm terracotta 8-ray starburst (Anthropic / Claude).
+            let color = Color32::from_rgb(217, 119, 87);
+            const DIRS: [(f32, f32); 8] = [
+                (1.0, 0.0),
+                (0.707_106_77, 0.707_106_77),
+                (0.0, 1.0),
+                (-0.707_106_77, 0.707_106_77),
+                (-1.0, 0.0),
+                (-0.707_106_77, -0.707_106_77),
+                (0.0, -1.0),
+                (0.707_106_77, -0.707_106_77),
+            ];
+            let inner = r * 0.22;
+            for (dx, dy) in DIRS {
+                let a = pos2(c.x + dx * inner, c.y + dy * inner);
+                let b = pos2(c.x + dx * r, c.y + dy * r);
+                painter.line_segment([a, b], Stroke::new(1.5, color));
+            }
+            painter.circle_filled(c, inner * 0.9, color);
+        }
+        ProviderGlyph::Gemini => {
+            // Crisp 4-point diamond star (Gemini / Antigravity).
+            let color = Color32::from_rgb(78, 155, 255);
+            let k = r * 0.30;
+            let pts = vec![
+                pos2(c.x, c.y - r),
+                pos2(c.x + k, c.y - k),
+                pos2(c.x + r, c.y),
+                pos2(c.x + k, c.y + k),
+                pos2(c.x, c.y + r),
+                pos2(c.x - k, c.y + k),
+                pos2(c.x - r, c.y),
+                pos2(c.x - k, c.y - k),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        ProviderGlyph::OpenAi => {
+            // Clean hexagonal emblem (OpenAI / Codex).
+            let color = Color32::from_rgb(16, 163, 127);
+            const HEX: [(f32, f32); 6] =
+                [(1.0, 0.0), (0.5, 0.866_025_4), (-0.5, 0.866_025_4), (-1.0, 0.0), (-0.5, -0.866_025_4), (0.5, -0.866_025_4)];
+            let pts: Vec<egui::Pos2> = HEX.iter().map(|(dx, dy)| pos2(c.x + dx * r * 0.9, c.y + dy * r * 0.9)).collect();
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, color)));
+            painter.circle_filled(c, r * 0.28, color);
+        }
+        ProviderGlyph::Generic => {
+            painter.circle_stroke(c, r * 0.72, Stroke::new(1.4, t.text_dim));
+            painter.circle_filled(c, r * 0.24, t.text_dim);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let w = 3.5;
+    let h = 2.0;
+    painter.line_segment([pos2(center.x - w, center.y - h), pos2(center.x, center.y + h)], Stroke::new(1.3, color));
+    painter.line_segment([pos2(center.x, center.y + h), pos2(center.x + w, center.y - h)], Stroke::new(1.3, color));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_chevron_right(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let w = 2.2;
+    let h = 3.6;
+    painter.line_segment([pos2(center.x - w, center.y - h), pos2(center.x + w, center.y)], Stroke::new(1.3, color));
+    painter.line_segment([pos2(center.x + w, center.y), pos2(center.x - w, center.y + h)], Stroke::new(1.3, color));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_check_mark(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let p0 = pos2(center.x - 4.2, center.y + 0.2);
+    let p1 = pos2(center.x - 1.2, center.y + 3.2);
+    let p2 = pos2(center.x + 4.4, center.y - 3.0);
+    painter.line_segment([p0, p1], Stroke::new(1.5, color));
+    painter.line_segment([p1, p2], Stroke::new(1.5, color));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_fast_bolt(painter: &egui::Painter, rect: Rect, enabled: bool, t: &Tokens) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.46).max(3.5);
+    let color = if enabled { Color32::from_rgb(217, 119, 87) } else { t.text_dim };
+    let pts = vec![
+        pos2(c.x + r * 0.14, c.y - r * 0.96),
+        pos2(c.x - r * 0.62, c.y + r * 0.12),
+        pos2(c.x + r * 0.04, c.y + r * 0.12),
+        pos2(c.x - r * 0.16, c.y + r * 0.96),
+        pos2(c.x + r * 0.62, c.y - r * 0.12),
+        pos2(c.x - r * 0.04, c.y - r * 0.12),
+    ];
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.35, color)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_ultracode_glyph(painter: &egui::Painter, rect: Rect, enabled: bool, t: &Tokens) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.46).max(3.5);
+    let color = if enabled { Color32::from_rgb(217, 119, 87) } else { t.text_dim };
+    // Crisp nested diamond spark for Ultracode workflows.
+    let outer = vec![pos2(c.x, c.y - r * 0.95), pos2(c.x + r * 0.95, c.y), pos2(c.x, c.y + r * 0.95), pos2(c.x - r * 0.95, c.y)];
+    painter.add(egui::Shape::closed_line(outer, Stroke::new(1.35, color)));
+    painter.circle_filled(c, r * 0.28, color);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_sliders_glyph(painter: &egui::Painter, rect: Rect, active: bool, t: &Tokens) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.44).max(3.5);
+    let color = if active { Color32::from_rgb(217, 119, 87) } else { t.text_dim };
+    let stroke = Stroke::new(1.3, color);
+    let ys = [c.y - r * 0.62, c.y, c.y + r * 0.62];
+    let knobs = [c.x - r * 0.30, c.x + r * 0.36, c.x - r * 0.10];
+    for (y, kx) in ys.into_iter().zip(knobs) {
+        painter.line_segment([pos2(c.x - r * 0.9, y), pos2(c.x + r * 0.9, y)], stroke);
+        painter.circle_filled(pos2(kx, y), 1.9, color);
+    }
+}
+
+/// Compact inline Model + Effort button placed immediately to the right of `+` in the composer.
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_button(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, max_w: f32, enabled: bool) {
+    let t = Tokens::get();
+    let catalog = &view.composer_models;
+    let model_text = if catalog.current_model_label.is_empty() { tr!("ui.ai_model").to_string() } else { catalog.current_model_label.clone() };
+    let effort_text = catalog.current_effort_label.as_deref().unwrap_or("");
+    let font = egui::FontId::proportional(t.font_label);
+    let pad_x = 8.0;
+    let icon_w = 14.0;
+    let icon_gap = 6.0;
+    let effort_gap = if effort_text.is_empty() { 0.0 } else { 5.0 };
+    let chev_gap = 6.0;
+    let chev_w = 10.0;
+    let fixed_w = pad_x * 2.0 + icon_w + icon_gap + chev_gap + chev_w;
+
+    let effort_galley =
+        if effort_text.is_empty() { None } else { Some(ui.painter().layout_no_wrap(effort_text.to_owned(), font.clone(), t.text_dim)) };
+    let raw_model_w = ui.painter().layout_no_wrap(model_text.clone(), font.clone(), t.text).size().x;
+    let effort_w = effort_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let show_effort = !effort_text.is_empty() && fixed_w + effort_gap + effort_w + 48.0 <= max_w;
+    let reserved_effort_w = if show_effort { effort_gap + effort_w } else { 0.0 };
+    let avail_model_w = (max_w - fixed_w - reserved_effort_w).max(20.0);
+
+    let mut model_job = egui::text::LayoutJob::simple_singleline(model_text.clone(), font, t.text);
+    model_job.wrap = egui::text::TextWrapping { max_width: avail_model_w, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
+    let model_galley = ui.fonts_mut(|f| f.layout_job(model_job));
+    let desired_w = (fixed_w + raw_model_w.min(avail_model_w) + reserved_effort_w).clamp(48.0, max_w);
+    let btn_h = (t.control_height - 2.0).max(24.0);
+
+    let popup_id = composer_model_popup_id(ui.ctx());
+    let mut state = ui.ctx().data(|d| d.get_temp::<ComposerModelPopupState>(popup_id)).unwrap_or_default();
+
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            let (rect, response) = ui.allocate_exact_size(vec2(desired_w, btn_h), Sense::click());
+            let fill = if state.open || response.hovered() {
+                if t.hover == t.control_fill { t.hover.lerp_to_gamma(t.form_ink, 0.12) } else { t.hover }
+            } else {
+                Color32::TRANSPARENT
+            };
+            if fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), fill);
+            }
+            let glyph = classify_provider_glyph(
+                &catalog.current_agent_id,
+                &catalog.current_agent_name,
+                &catalog.current_model_id,
+                &catalog.current_model_label,
+            );
+            let mut x = rect.left() + pad_x;
+            let icon_rect = Rect::from_center_size(pos2(x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
+            paint_provider_glyph(ui.painter(), icon_rect, glyph, &t);
+            x += icon_w + icon_gap;
+            let text_y = rect.center().y - model_galley.size().y * 0.5;
+            ui.painter().galley(pos2(x, text_y), model_galley.clone(), t.text);
+            x += model_galley.size().x;
+            if show_effort && let Some(eg) = effort_galley {
+                x += effort_gap;
+                ui.painter().galley(pos2(x, rect.center().y - eg.size().y * 0.5), eg, t.text_dim);
+            }
+            let chev_center = pos2(rect.right() - pad_x - chev_w * 0.5, rect.center().y);
+            paint_chevron_down(ui.painter(), chev_center, t.text_dim);
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tip = if catalog.current_agent_name.is_empty() {
+                tr!("ui.agent_chat_model_tip").to_string()
+            } else if effort_text.is_empty() {
+                format!("{} · {}\n{}", catalog.current_agent_name, model_text, tr!("ui.agent_chat_model_tip"))
+            } else {
+                format!("{} · {} ({})\n{}", catalog.current_agent_name, model_text, effort_text, tr!("ui.agent_chat_model_tip"))
+            };
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr!("ui.ai_model"));
+                info.current_text_value = Some(if effort_text.is_empty() { model_text.clone() } else { format!("{model_text} {effort_text}") });
+                info
+            });
+            response.backing_on_hover_text(tip)
+        })
+        .inner;
+
+    solidcraft_ui_registry::publish_rect("agent_chat:composer_model", response.rect);
+    solidcraft_ui_registry::publish_handle("agent_chat:composer_model", response.rect.center());
+
+    if response.clicked() && enabled {
+        state.open = !state.open;
+        state.submenu = None;
+        state.opened_frame = ui.ctx().cumulative_frame_nr();
+        if state.open && catalog.has_missing_metadata && !catalog.probing {
+            chat.actions.push(PanelAction::ProbeMissingAgents);
+        }
+    }
+    if !enabled {
+        state.open = false;
+    }
+
+    if state.open {
+        composer_model_popover(chat, view, ui.ctx(), response.rect, &mut state);
+    } else {
+        state.last_main_rect = None;
+        state.last_sub_rect = None;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(popup_id, state));
+}
+
+/// Floating cross-harness Model + Thinking effort popover anchored above the composer button.
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_popover(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Context, anchor: Rect, state: &mut ComposerModelPopupState) {
+    let t = Tokens::get();
+    let catalog = &view.composer_models;
+    let screen = ctx.input(|i| i.viewport_rect());
+    let margin = 8.0;
+    let popup_w = 304.0_f32.min((screen.width() - 2.0 * margin).max(200.0));
+    let distinct_harnesses = {
+        let mut count = 0usize;
+        let mut last: Option<&str> = None;
+        for entry in &catalog.entries {
+            if last != Some(entry.agent_id.as_str()) {
+                count += 1;
+                last = Some(entry.agent_id.as_str());
+            }
+        }
+        count
+    };
+    let total_rows = catalog.entries.len() + catalog.harness_options.len();
+    let est_seps = distinct_harnesses.saturating_sub(1) as f32;
+    let natural_est_h = 26.0 + (total_rows.max(1) as f32) * 32.0 + est_seps * (t.space_10 + 3.0) + 18.0;
+    let max_popup_h = (screen.height() - 2.0 * margin).max(160.0);
+    let est_h = state.last_main_rect.map_or(natural_est_h.min(max_popup_h), |r| r.height());
+    let mut pos_x = anchor.left();
+    if pos_x + popup_w > screen.right() - margin {
+        pos_x = (screen.right() - margin - popup_w).max(screen.left() + margin);
+    }
+    let mut pos_y = anchor.top() - est_h - 6.0;
+    if pos_y < screen.top() + margin {
+        pos_y = screen.top() + margin;
+    }
+
+    let card_frame = || {
+        egui::Frame::NONE
+            .fill(t.dialog_body)
+            .stroke(Stroke::new(1.0, t.control_border))
+            .corner_radius(egui::CornerRadius::same(t.radius_lg))
+            .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(96) })
+            .inner_margin(egui::Margin::symmetric(6, 8))
+    };
+
+    // Count duplicate labels across different harnesses so identical model names remain unambiguous.
+    let mut label_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for entry in &catalog.entries {
+        *label_counts.entry(entry.model_label.as_str()).or_insert(0) += 1;
+    }
+
+    let mut hovered_target_now: Option<(ComposerSubmenuTarget, Rect)> = None;
+    let mut hovered_model_without_sub = false;
+    let mut active_sub_row_rect: Option<Rect> = None;
+    let mut close_now = false;
+    let mut picked: Option<(String, String, Option<(String, String)>)> = None;
+    let mut toggled_option: Option<(String, String, String)> = None;
+
+    let main_area = egui::Area::new(Id::unique(("sc_composer_model_area", ctx.viewport_id())))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(pos_x, pos_y))
+        .constrain_to(screen.shrink(margin))
+        .show(ctx, |ui| {
+            card_frame().show(ui, |ui| {
+                ui.set_width(popup_w - 12.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+
+                // Header: "Model" / "Modèle" (no "View Usage" footer).
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tr!("ui.ai_model")).color(t.text_dim).size(t.font_small));
+                    if catalog.probing {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("…").color(t.text_dim).size(t.font_small));
+                        });
+                    }
+                });
+                ui.add_space(2.0);
+
+                if catalog.entries.is_empty() {
+                    let note = if catalog.probing { tr!("ui.agent_chat_models_listing") } else { tr!("ui.ai_visible_models_empty") };
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(note).color(t.text_dim).size(t.font_small));
+                    });
+                } else {
+                    let mut render_rows = |ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let row_w = ui.available_width().max(160.0);
+                        let font = egui::FontId::proportional(t.font_label);
+                        let render_options_category = |ui: &mut egui::Ui,
+                                                       opts: &super::ComposerHarnessOptions,
+                                                       current_sub: &Option<ComposerSubmenuTarget>,
+                                                       hovered_target_now: &mut Option<(ComposerSubmenuTarget, Rect)>,
+                                                       active_sub_row_rect: &mut Option<Rect>| {
+                            let target = ComposerSubmenuTarget::HarnessOptions(opts.agent_id.clone());
+                            let is_sub_target = current_sub.as_ref() == Some(&target);
+                            let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::click());
+                            if resp.hovered() || is_sub_target {
+                                ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), t.hover);
+                            }
+                            let pad_x = 8.0;
+                            let icon_w = 14.0;
+                            let right_w = 18.0;
+                            let any_toggle_on = opts.toggles.iter().any(|tg| tg.enabled);
+                            let icon_rect = Rect::from_center_size(pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
+                            paint_sliders_glyph(ui.painter(), icon_rect, any_toggle_on, &t);
+
+                            let mut summary_parts: Vec<&str> = Vec::new();
+                            if let Some(mode) = opts.selects.iter().find(|s| s.is_mode)
+                                && !mode.current_label.is_empty()
+                            {
+                                summary_parts.push(mode.current_label.as_str());
+                            }
+                            for tg in &opts.toggles {
+                                if tg.enabled {
+                                    let short = match tg.kind {
+                                        super::ComposerToggleKind::FastMode => "Fast",
+                                        super::ComposerToggleKind::Ultracode => "Ultra",
+                                        super::ComposerToggleKind::Generic => tg.label.as_str(),
+                                    };
+                                    summary_parts.push(short);
+                                }
+                            }
+                            for sel in opts.selects.iter().filter(|s| !s.is_mode) {
+                                if !sel.current_label.is_empty()
+                                    && !sel.current_value.trim().eq_ignore_ascii_case("default")
+                                    && !sel.current_label.trim().eq_ignore_ascii_case("default")
+                                {
+                                    summary_parts.push(sel.current_label.as_str());
+                                }
+                            }
+                            let summary = summary_parts.join(" · ");
+
+                            let text_left = rect.left() + pad_x + icon_w + 8.0;
+                            let text_right = rect.right() - pad_x - right_w;
+                            let avail_text_w = (text_right - text_left).max(40.0);
+                            let mut job = egui::text::LayoutJob {
+                                wrap: egui::text::TextWrapping {
+                                    max_width: avail_text_w,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('\u{2026}'),
+                                },
+                                ..Default::default()
+                            };
+                            job.append(&opts.label, 0.0, egui::TextFormat::simple(font.clone(), t.text));
+                            if !summary.is_empty() {
+                                job.append(&format!("  {summary}"), 0.0, egui::TextFormat::simple(font.clone(), t.text_dim));
+                            }
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            ui.painter().galley(pos2(text_left, rect.center().y - galley.size().y * 0.5), galley, t.text);
+
+                            let indicator_center = pos2(rect.right() - pad_x - 6.0, rect.center().y);
+                            paint_chevron_right(ui.painter(), indicator_center, t.text_dim);
+
+                            if resp.hovered() || resp.clicked() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                *hovered_target_now = Some((target.clone(), rect));
+                            }
+                            if is_sub_target {
+                                *active_sub_row_rect = Some(rect);
+                            }
+                            solidcraft_ui_registry::publish_handle(&format!("agent_chat:composer_options_row:{}", opts.agent_id), rect.center());
+                        };
+
+                        let mut prev_agent_id: Option<&str> = None;
+                        for (idx, entry) in catalog.entries.iter().enumerate() {
+                            if let Some(prev) = prev_agent_id
+                                && prev != entry.agent_id
+                            {
+                                if let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == prev) {
+                                    render_options_category(ui, opts, &state.submenu, &mut hovered_target_now, &mut active_sub_row_rect);
+                                }
+                                ui_kit::Menu::separator(ui);
+                            }
+                            prev_agent_id = Some(entry.agent_id.as_str());
+
+                            let is_sub_target = state.submenu == Some(ComposerSubmenuTarget::ModelEffort(idx));
+                            let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::click());
+                            let highlight = resp.hovered() || is_sub_target;
+                            if highlight {
+                                ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), t.hover);
+                            }
+                            let glyph = classify_provider_glyph(&entry.agent_id, &entry.agent_name, &entry.model_id, &entry.model_label);
+                            let pad_x = 8.0;
+                            let icon_w = 14.0;
+                            let right_w = 18.0;
+                            let icon_rect = Rect::from_center_size(pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
+                            paint_provider_glyph(ui.painter(), icon_rect, glyph, &t);
+
+                            let text_left = rect.left() + pad_x + icon_w + 8.0;
+                            let text_right = rect.right() - pad_x - right_w;
+                            let avail_text_w = (text_right - text_left).max(40.0);
+
+                            let duplicate = label_counts.get(entry.model_label.as_str()).copied().unwrap_or(0) > 1;
+                            let suffix = match (entry.current_effort_label.as_deref(), duplicate) {
+                                (Some(eff), true) => format!("{eff} · {}", entry.agent_name),
+                                (Some(eff), false) => eff.to_string(),
+                                (None, true) => entry.agent_name.clone(),
+                                (None, false) => String::new(),
+                            };
+
+                            let mut job = egui::text::LayoutJob {
+                                wrap: egui::text::TextWrapping {
+                                    max_width: avail_text_w,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('\u{2026}'),
+                                },
+                                ..Default::default()
+                            };
+                            let model_font = if entry.active { crate::ui_kit::type_face::semibold(t.font_label) } else { font.clone() };
+                            job.append(&entry.model_label, 0.0, egui::TextFormat::simple(model_font, t.text));
+                            if !suffix.is_empty() {
+                                job.append(&format!("  {suffix}"), 0.0, egui::TextFormat::simple(font.clone(), t.text_dim));
+                            }
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            ui.painter().galley(pos2(text_left, rect.center().y - galley.size().y * 0.5), galley, t.text);
+
+                            let indicator_center = pos2(rect.right() - pad_x - 6.0, rect.center().y);
+                            if entry.active {
+                                paint_check_mark(ui.painter(), indicator_center, t.text);
+                            } else if !entry.effort_choices.is_empty() {
+                                paint_chevron_right(ui.painter(), indicator_center, t.text_dim);
+                            }
+
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                if !entry.effort_choices.is_empty() {
+                                    hovered_target_now = Some((ComposerSubmenuTarget::ModelEffort(idx), rect));
+                                } else {
+                                    hovered_model_without_sub = true;
+                                }
+                            }
+                            if is_sub_target {
+                                active_sub_row_rect = Some(rect);
+                            }
+
+                            solidcraft_ui_registry::publish_handle(&format!("agent_chat:composer_model_row:{idx}"), rect.center());
+
+                            let resp = if entry.effort_choices.is_empty() {
+                                let mut tip_parts = vec![format!("{} · {}", entry.agent_name, entry.model_id)];
+                                if !entry.description.is_empty() {
+                                    tip_parts.push(entry.description.clone());
+                                }
+                                resp.backing_on_hover_text(tip_parts.join("\n"))
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() {
+                                picked = Some((entry.agent_id.clone(), entry.model_id.clone(), None));
+                                close_now = true;
+                            }
+                        }
+                        if let Some(last) = prev_agent_id
+                            && let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == last)
+                        {
+                            render_options_category(ui, opts, &state.submenu, &mut hovered_target_now, &mut active_sub_row_rect);
+                        }
+                    };
+                    if natural_est_h > max_popup_h {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sc_composer_model_scroll")
+                            .max_height((max_popup_h - 44.0).max(120.0))
+                            .auto_shrink([false, true])
+                            .show(ui, render_rows);
+                    } else {
+                        render_rows(ui);
+                    }
+                }
+            });
+        });
+
+    let main_rect = main_area.response.rect;
+    solidcraft_ui_registry::publish_rect("agent_chat:composer_model_popover", main_rect);
+    state.last_main_rect = Some(main_rect);
+
+    // Keep the active side submenu open while moving across the card padding, inter-row spacing,
+    // or gap into the submenu; switch immediately when hovering another row with a submenu.
+    if let Some((target, row_rect)) = hovered_target_now {
+        state.submenu = Some(target);
+        active_sub_row_rect = Some(row_rect);
+    } else if hovered_model_without_sub {
+        state.submenu = None;
+        active_sub_row_rect = None;
+    } else if let Some(target) = &state.submenu {
+        let valid = match target {
+            ComposerSubmenuTarget::ModelEffort(idx) => catalog.entries.get(*idx).is_some_and(|e| !e.effort_choices.is_empty()),
+            ComposerSubmenuTarget::HarnessOptions(id) => catalog.harness_options.iter().any(|o| &o.agent_id == id),
+        };
+        if !valid {
+            state.submenu = None;
+            active_sub_row_rect = None;
+        }
+    }
+
+    // Side submenu: either Thinking effort (for a model row) or Claude Code options
+    // (Fast mode, Ultracode, Mode) for the Anthropic options category row.
+    let mut sub_rect_now: Option<Rect> = None;
+    match state.submenu.clone() {
+        Some(ComposerSubmenuTarget::ModelEffort(idx)) => {
+            if let Some(entry) = catalog.entries.get(idx)
+                && !entry.effort_choices.is_empty()
+                && let Some(effort_opt_id) = entry.effort_option_id.as_ref()
+            {
+                let sub_w = 176.0_f32;
+                let gap = 4.0;
+                let space_right = (screen.right() - margin) - (main_rect.right() + gap);
+                let space_left = (main_rect.left() - gap) - (screen.left() + margin);
+                let sub_x = if space_right >= sub_w {
+                    main_rect.right() + gap
+                } else if space_left >= sub_w {
+                    main_rect.left() - gap - sub_w
+                } else if space_right >= space_left {
+                    (screen.right() - margin - sub_w).max(screen.left() + margin)
+                } else {
+                    screen.left() + margin
+                };
+                let row_top = active_sub_row_rect.map_or(main_rect.top() + 24.0, |r| r.top());
+                let est_sub_h = state.last_sub_rect.map_or(32.0 + entry.effort_choices.len() as f32 * 28.0 + 16.0, |r| r.height());
+                let sub_y = (row_top - 8.0).clamp(screen.top() + margin, (screen.bottom() - margin - est_sub_h).max(screen.top() + margin));
+
+                let sub_area = egui::Area::new(Id::unique(("sc_composer_effort_area", ctx.viewport_id())))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos2(sub_x, sub_y))
+                    .constrain_to(screen.shrink(margin))
+                    .show(ctx, |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(sub_w - 12.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(tr!("ui.ai_reasoning_effort")).color(t.text_dim).size(t.font_small));
+                            });
+                            ui.add_space(2.0);
+
+                            let row_w = ui.available_width().max(120.0);
+                            let font = egui::FontId::proportional(t.font_label);
+                            for choice in &entry.effort_choices {
+                                let selected = entry.current_effort_value.as_deref() == Some(choice.value.as_str());
+                                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), t.hover);
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let choice_font = if selected { crate::ui_kit::type_face::semibold(t.font_label) } else { font.clone() };
+                                let galley = ui.painter().layout_no_wrap(choice.label.clone(), choice_font, t.text);
+                                ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, t.text);
+                                if selected {
+                                    paint_check_mark(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), t.text);
+                                }
+                                solidcraft_ui_registry::publish_handle(&format!("agent_chat:composer_effort:{}", choice.value), rect.center());
+                                if resp.clicked() {
+                                    picked =
+                                        Some((entry.agent_id.clone(), entry.model_id.clone(), Some((effort_opt_id.clone(), choice.value.clone()))));
+                                    close_now = true;
+                                }
+                            }
+                        });
+                    });
+                let rect = sub_area.response.rect;
+                solidcraft_ui_registry::publish_rect("agent_chat:composer_effort_popover", rect);
+                sub_rect_now = Some(rect);
+            }
+        }
+        Some(ComposerSubmenuTarget::HarnessOptions(agent_id)) => {
+            if let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == agent_id) {
+                let sub_w = 232.0_f32;
+                let gap = 4.0;
+                let space_right = (screen.right() - margin) - (main_rect.right() + gap);
+                let space_left = (main_rect.left() - gap) - (screen.left() + margin);
+                let sub_x = if space_right >= sub_w {
+                    main_rect.right() + gap
+                } else if space_left >= sub_w {
+                    main_rect.left() - gap - sub_w
+                } else if space_right >= space_left {
+                    (screen.right() - margin - sub_w).max(screen.left() + margin)
+                } else {
+                    screen.left() + margin
+                };
+                let row_top = active_sub_row_rect.map_or(main_rect.top() + 24.0, |r| r.top());
+                let select_rows: usize = opts.selects.iter().map(|s| s.choices.len() + 1).sum();
+                let sep_count = opts.selects.len().saturating_sub(usize::from(opts.toggles.is_empty()));
+                let natural_sub_h =
+                    30.0 + (opts.toggles.len() as f32) * 32.0 + (select_rows as f32) * 28.0 + (sep_count as f32) * (t.space_10 + 3.0) + 20.0;
+                let max_sub_h = (screen.height() - 2.0 * margin).max(160.0);
+                let est_sub_h = state.last_sub_rect.map_or(natural_sub_h.min(max_sub_h), |r| r.height());
+                let sub_y = (row_top - 8.0).clamp(screen.top() + margin, (screen.bottom() - margin - est_sub_h).max(screen.top() + margin));
+
+                let sub_area = egui::Area::new(Id::unique(("sc_composer_options_area", ctx.viewport_id())))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos2(sub_x, sub_y))
+                    .constrain_to(screen.shrink(margin))
+                    .show(ctx, |ui| {
+                        card_frame().show(ui, |ui| {
+                            ui.set_width(sub_w - 12.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(&opts.label).color(t.text_dim).size(t.font_small));
+                            });
+                            ui.add_space(2.0);
+
+                            let mut render_sub_rows = |ui: &mut egui::Ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let row_w = ui.available_width().max(150.0);
+                                let font = egui::FontId::proportional(t.font_label);
+
+                                for toggle in &opts.toggles {
+                                    ui.push_id((&toggle.agent_id, &toggle.option_id), |ui| {
+                                        let (rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::click());
+                                        let hovered = row_resp.hovered() || ui.rect_contains_pointer(rect);
+                                        if hovered {
+                                            ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), t.hover);
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let pad_x = 8.0;
+                                        let icon_w = 14.0;
+                                        let icon_rect =
+                                            Rect::from_center_size(pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
+                                        match toggle.kind {
+                                            super::ComposerToggleKind::FastMode => paint_fast_bolt(ui.painter(), icon_rect, toggle.enabled, &t),
+                                            super::ComposerToggleKind::Ultracode => {
+                                                paint_ultracode_glyph(ui.painter(), icon_rect, toggle.enabled, &t)
+                                            }
+                                            super::ComposerToggleKind::Generic => paint_sliders_glyph(ui.painter(), icon_rect, toggle.enabled, &t),
+                                        }
+                                        let switch_sz = ui_kit::switch_size();
+                                        let switch_rect =
+                                            Rect::from_center_size(pos2(rect.right() - pad_x - switch_sz.x * 0.5, rect.center().y), switch_sz);
+                                        let text_left = rect.left() + pad_x + icon_w + 8.0;
+                                        let avail_text_w = (switch_rect.left() - 8.0 - text_left).max(40.0);
+                                        let label_font = if toggle.enabled { crate::ui_kit::type_face::semibold(t.font_label) } else { font.clone() };
+                                        let mut job = egui::text::LayoutJob::simple_singleline(toggle.label.clone(), label_font, t.text);
+                                        job.wrap = egui::text::TextWrapping {
+                                            max_width: avail_text_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('\u{2026}'),
+                                        };
+                                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                        ui.painter().galley(pos2(text_left, rect.center().y - galley.size().y * 0.5), galley, t.text);
+
+                                        let mut checked = toggle.enabled;
+                                        let switch_resp = ui_kit::switch_at(ui, switch_rect, &toggle.label, &mut checked);
+                                        if row_resp.clicked() && !switch_resp.clicked() {
+                                            checked = !checked;
+                                        }
+                                        if !toggle.description.is_empty() {
+                                            let _ = row_resp.backing_on_hover_text(compact_text(&toggle.description, 240));
+                                        }
+                                        solidcraft_ui_registry::publish_handle(
+                                            &format!("agent_chat:composer_toggle:{}:{}", toggle.agent_id, toggle.option_id),
+                                            rect.center(),
+                                        );
+                                        if checked != toggle.enabled {
+                                            let next_val = if checked { toggle.on_value.clone() } else { toggle.off_value.clone() };
+                                            toggled_option = Some((toggle.agent_id.clone(), toggle.option_id.clone(), next_val));
+                                        }
+                                    });
+                                }
+
+                                let mut had_above = !opts.toggles.is_empty();
+                                for select in &opts.selects {
+                                    if had_above {
+                                        ui_kit::Menu::separator(ui);
+                                    }
+                                    had_above = true;
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(&select.label).color(t.text_dim).size(t.font_small));
+                                    });
+                                    ui.add_space(2.0);
+                                    let mut prev_group: Option<&str> = None;
+                                    for choice in &select.choices {
+                                        if let Some(group) = choice.group.as_deref()
+                                            && prev_group != Some(group)
+                                        {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(8.0);
+                                                ui.label(RichText::new(group).color(t.text_dim).size(t.font_small));
+                                            });
+                                            prev_group = Some(group);
+                                        }
+                                        let selected = select.current_value == choice.value;
+                                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(rect, egui::CornerRadius::same(t.radius_md), t.hover);
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let choice_font = if selected { crate::ui_kit::type_face::semibold(t.font_label) } else { font.clone() };
+                                        let avail_w = (rect.width() - 32.0).max(40.0);
+                                        let mut job = egui::text::LayoutJob::simple_singleline(choice.label.clone(), choice_font, t.text);
+                                        job.wrap = egui::text::TextWrapping {
+                                            max_width: avail_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('\u{2026}'),
+                                        };
+                                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                        ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5), galley, t.text);
+                                        if selected {
+                                            paint_check_mark(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), t.text);
+                                        }
+                                        solidcraft_ui_registry::publish_handle(
+                                            &format!("agent_chat:composer_option:{}:{}:{}", opts.agent_id, select.option_id, choice.value),
+                                            rect.center(),
+                                        );
+                                        if select.is_mode {
+                                            solidcraft_ui_registry::publish_handle(
+                                                &format!("agent_chat:composer_mode:{}:{}", opts.agent_id, choice.value),
+                                                rect.center(),
+                                            );
+                                        }
+                                        let resp = if choice.description.is_empty() {
+                                            resp
+                                        } else {
+                                            resp.backing_on_hover_text(compact_text(&choice.description, 240))
+                                        };
+                                        if resp.clicked() {
+                                            toggled_option = Some((opts.agent_id.clone(), select.option_id.clone(), choice.value.clone()));
+                                        }
+                                    }
+                                }
+                            };
+
+                            if natural_sub_h > max_sub_h {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("sc_composer_options_scroll", &opts.agent_id))
+                                    .max_height((max_sub_h - 44.0).max(120.0))
+                                    .auto_shrink([false, true])
+                                    .show(ui, render_sub_rows);
+                            } else {
+                                render_sub_rows(ui);
+                            }
+                        });
+                    });
+                let rect = sub_area.response.rect;
+                solidcraft_ui_registry::publish_rect("agent_chat:composer_options_popover", rect);
+                sub_rect_now = Some(rect);
+            }
+        }
+        None => {}
+    }
+    state.last_sub_rect = sub_rect_now;
+
+    if let Some((agent_id, model_id, effort)) = picked {
+        chat.actions.push(PanelAction::SelectComposerModel { agent_id, model_id, effort });
+    }
+    if let Some((agent_id, option_id, value)) = toggled_option {
+        chat.actions.push(PanelAction::SetComposerConfigToggle { agent_id, option_id, value });
+    }
+
+    // Close on Escape or primary click outside the trigger + popovers (ignoring the opening frame).
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        close_now = true;
+    }
+    if ctx.cumulative_frame_nr() > state.opened_frame
+        && ctx.input(|i| i.pointer.primary_clicked())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+    {
+        let inside = anchor.contains(pos) || main_rect.contains(pos) || sub_rect_now.is_some_and(|r| r.contains(pos));
+        if !inside {
+            close_now = true;
+        }
+    }
+    if close_now {
+        state.open = false;
+        state.submenu = None;
+    }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
@@ -1904,9 +2802,45 @@ fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
     }
 }
 
-/// The header's second row: the agent this conversation uses (a compact switcher), the agent's
-/// own mode when it has modes, and the state of its login.
+/// Whether any connection / warning / auth status control needs to appear above the transcript.
+/// Harness, model, effort, mode, and harness-specific options live in the composer model selector.
 #[cfg(not(target_arch = "wasm32"))]
+fn has_top_status_controls(chat: &AgentChat, view: &PanelView) -> bool {
+    let starting = chat.state() == State::Starting;
+    view.model_warning.is_some() || starting || !chat.state().running() || (chat.state().shows_auth_status() && chat.auth_status.is_some())
+}
+
+/// Compact top-of-panel status controls shown only when disconnected, connecting, warning, or authenticating.
+#[cfg(not(target_arch = "wasm32"))]
+fn top_status_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    if let Some(warning) = &view.model_warning {
+        ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+    }
+    let starting = chat.state() == State::Starting;
+    if starting || !chat.state().running() {
+        ui.horizontal(|ui| {
+            let b = if starting {
+                ui_kit::button(ui, tr!("ui.agent_chat_stop"), ui_kit::Button::Normal).backing_on_hover_text(tr!("ui.agent_chat_stop_tip"))
+            } else {
+                let label = if chat.state() == State::Failed { "ui.agent_chat_retry" } else { "ui.agent_chat_connect" };
+                ui_kit::button(ui, tr_by_id(label), ui_kit::Button::Normal)
+            };
+            solidcraft_ui_registry::publish_handle("agent_chat:connect", b.rect.center());
+            if b.clicked() {
+                chat.actions.push(if starting { PanelAction::Disconnect } else { PanelAction::Connect });
+            }
+        });
+    }
+    if chat.state().shows_auth_status()
+        && let Some(a) = &chat.auth_status
+    {
+        ui.label(RichText::new(a).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small));
+    }
+}
+
+/// Legacy top switcher strip kept for existing unit tests while all controls live in the composer selector.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let all = &view.agents;
@@ -2100,7 +3034,7 @@ pub(super) fn no_agents(ui: &mut egui::Ui) {
 
 /// The width of a provider or model picker: its label's, from the usual picker width up to 200
 /// points and never wider than the panel, so a short name is read whole and a long one truncates.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn picker_width(ui: &egui::Ui, label: &str) -> f32 {
     let t = Tokens::get();
     let label: String = label.chars().take(64).collect();
@@ -2109,7 +3043,7 @@ fn picker_width(ui: &egui::Ui, label: &str) -> f32 {
     text.clamp(t.form_label_width, most)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn service_tier_picker(chat: &mut AgentChat, ui: &mut egui::Ui, entry: &agents::Entry) {
     let tiers = entry.service_tiers();
     if tiers.is_empty() {
@@ -2163,7 +3097,7 @@ pub(super) fn config_name(option: &acp::ConfigOption) -> &str {
 }
 
 /// "Name · value", so each picker says what it sets.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigChoice>) -> String {
     let selected = config_value(option, current);
     if is_service_tier_option(option) {
@@ -2174,12 +3108,12 @@ fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigC
 }
 
 /// The most characters of a picker's label that are shown.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 const CONFIG_LABEL_CHARS: usize = 64;
 
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption]) {
     let t = Tokens::get();
     let pending = chat.config_pending;
@@ -2214,7 +3148,7 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool) {
     let t = Tokens::get();
     let current = option.options.iter().find(|choice| choice.value == option.current_value);
@@ -2522,6 +3456,392 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:mode").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:provider").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model").is_none());
+    }
+
+    #[test]
+    fn composer_model_catalog_aggregates_harnesses_and_respects_visible_models() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "codex".into(),
+            name: "Codex".into(),
+            kind: agents::Kind::Acp,
+            command: "codex --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_model_cache.insert(
+            "claude".into(),
+            vec![
+                agents::CachedAgentModel { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() },
+                agents::CachedAgentModel { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() },
+            ],
+        );
+        app.preferences.agent_config_cache.insert(
+            "claude".into(),
+            vec![
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: "Session permission mode".into(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+                option("effort", "thought_level", &[("default", "Default", None), ("low", "Low", None), ("high", "High", None)]),
+                acp::ConfigOption {
+                    id: "fast".into(),
+                    name: "Fast mode".into(),
+                    description: "Faster responses on supported models".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "ultracode".into(),
+                    name: "Ultracode".into(),
+                    description: "Dynamic workflows on every task, at any effort level".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.preferences.agent_model_cache.insert(
+            "codex".into(),
+            vec![
+                agents::CachedAgentModel { id: "gpt-5.4".into(), name: "GPT-5.4".into(), description: String::new() },
+                agents::CachedAgentModel { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), description: String::new() },
+            ],
+        );
+        app.preferences.agent_config_cache.insert(
+            "codex".into(),
+            vec![
+                option("reasoning_effort", "thought_level", &[("medium", "Medium", None), ("xhigh", "Extra High", None)]),
+                acp::ConfigOption {
+                    id: "fast-mode".into(),
+                    name: "Fast mode".into(),
+                    description: "Priority speed".into(),
+                    category: "speed".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: String::new(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "read-only".into(), name: "Read Only".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            kind: agents::Kind::Api,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.4".into(),
+            openai_responses: true,
+            ..Default::default()
+        });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            kind: agents::Kind::Acp,
+            command: "opencode acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_visible_models.insert("codex".into(), vec!["gpt-5.4".into()]);
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.models = vec![
+            acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() },
+            acp::ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() },
+        ];
+        app.agent_chat.config_options = Some(vec![
+            acp::ConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                description: "Session permission mode".into(),
+                category: "mode".into(),
+                current_value: "auto".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                description: String::new(),
+                category: "thought_level".into(),
+                current_value: "high".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "low".into(), name: "Low".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "high".into(), name: "High".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "fast".into(),
+                name: "Fast mode".into(),
+                description: "Faster responses on supported models".into(),
+                category: "model_config".into(),
+                current_value: "off".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "ultracode".into(),
+                name: "Ultracode".into(),
+                description: "Dynamic workflows on every task, at any effort level".into(),
+                category: "model_config".into(),
+                current_value: "off".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "agent".into(),
+                name: "Agent".into(),
+                description: "Sub-agent preset".into(),
+                category: "model_config".into(),
+                current_value: "default".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "reviewer".into(), name: "CAD Reviewer".into(), description: String::new(), group: None },
+                ],
+            },
+        ]);
+
+        let catalog = super::composer_model_catalog(&app);
+        assert_eq!(catalog.current_agent_id, "claude");
+        assert_eq!(catalog.current_model_label, "Claude Opus 4.6");
+        assert_eq!(catalog.current_effort_label.as_deref(), Some("High"));
+        // "Default" is hidden from ACP effort choices when explicit levels exist.
+        assert_eq!(catalog.entries[0].effort_choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["low", "high"]);
+        // Claude (2) + Codex filtered (1) + OpenAI API (1) + OpenCode fallback (1) = 5 entries.
+        assert_eq!(catalog.entries.len(), 5);
+        assert!(catalog.entries[0].active);
+        assert_eq!(catalog.entries[2].agent_id, "codex");
+        assert_eq!(catalog.entries[2].model_id, "gpt-5.4");
+        assert_eq!(catalog.entries[2].effort_choices.len(), 2);
+        assert_eq!(catalog.entries[4].agent_id, "opencode");
+        assert_eq!(catalog.entries[4].model_id, "");
+        assert_eq!(catalog.entries[4].model_label, "OpenCode");
+        // Options submenus are generated for ALL harnesses that expose non-model/non-effort options.
+        assert_eq!(catalog.harness_options.iter().map(|o| o.agent_id.as_str()).collect::<Vec<_>>(), ["claude", "codex", "openai"]);
+        let claude_opts = &catalog.harness_options[0];
+        assert_eq!(claude_opts.toggles.iter().map(|t| t.option_id.as_str()).collect::<Vec<_>>(), ["fast", "ultracode"]);
+        assert_eq!(claude_opts.selects.iter().map(|s| s.option_id.as_str()).collect::<Vec<_>>(), ["mode", "agent"]);
+        assert_eq!(claude_opts.selects[0].current_label, "Auto");
+        assert_eq!(claude_opts.selects[0].choices.len(), 4);
+        let codex_opts = &catalog.harness_options[1];
+        assert_eq!(codex_opts.toggles.iter().map(|t| t.option_id.as_str()).collect::<Vec<_>>(), ["fast-mode"]);
+        assert_eq!(codex_opts.selects.iter().map(|s| s.option_id.as_str()).collect::<Vec<_>>(), ["mode"]);
+        let openai_opts = &catalog.harness_options[2];
+        assert!(openai_opts.toggles.is_empty());
+        assert_eq!(openai_opts.selects.len(), 1);
+        assert_eq!(openai_opts.selects[0].option_id, super::API_SERVICE_TIER_OPTION_ID);
+        assert_eq!(openai_opts.selects[0].choices.len(), 3);
+    }
+
+    #[test]
+    fn composer_two_row_layout_and_model_effort_popover_dispatch() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.picking = Some(false);
+        app.agent_chat.state = Some(State::Ready);
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_model_cache.insert(
+            "claude".into(),
+            vec![agents::CachedAgentModel { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() }],
+        );
+        app.preferences.agent_config_cache.insert(
+            "claude".into(),
+            vec![
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: "Session permission mode".into(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+                option("effort", "thought_level", &[("default", "Default", None), ("low", "Low", None), ("high", "High", None)]),
+                acp::ConfigOption {
+                    id: "fast".into(),
+                    name: "Fast mode".into(),
+                    description: "Faster responses on supported models".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "ultracode".into(),
+                    name: "Ultracode".into(),
+                    description: "Dynamic workflows on every task, at any effort level".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.models = vec![acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() }];
+
+        let view = PanelView::of(&mut app, &ctx);
+        assert!(!has_top_status_controls(&app.agent_chat, &view), "connected healthy panel hides top dropdown strip");
+
+        let prefs = AgentPanelPrefs { popped: false, window: None };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 720.0));
+        let run_frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
+            solidcraft_ui_registry::clear_handles();
+            let view = PanelView::of(app, &ctx);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.set_width(420.0);
+                ui_kit::scope(ui, |ui| composer(&mut app.agent_chat, &view, ui, State::Ready, &prefs));
+            });
+            out.textures_delta.clear();
+        };
+
+        for _ in 0..2 {
+            run_frame(&mut app, vec![]);
+        }
+        let input_rect = solidcraft_ui_registry::rect_of("agent_chat:input").expect("composer input");
+        let model_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_model").expect("composer model button");
+        let send_rect = solidcraft_ui_registry::rect_of("agent_chat:send").expect("composer send button");
+        let box_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_box").expect("composer box");
+        let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
+        assert!(box_rect.height() >= min_row_h * 2.0, "two-row composer box must be at least 2x row height: {box_rect:?}");
+        assert!(model_rect.top() >= input_rect.bottom(), "model button sits on bottom row below text input");
+        assert!((model_rect.center().y - send_rect.center().y).abs() < 4.0, "model button aligns with send button on bottom row");
+        assert!(!model_rect.intersects(send_rect), "model button never overlaps send");
+
+        // Open the model popover by clicking the inline button.
+        let btn_pos = model_rect.center();
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(btn_pos),
+                    egui::Event::PointerButton { pos: btn_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        }
+        run_frame(&mut app, vec![]);
+        let row_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_model_row:0").expect("model row in popover");
+        let opts_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_options_row:claude").expect("claude options category row");
+        assert!(opts_pos.y > row_pos.y, "Claude Code options category sits below Anthropic models");
+
+        // Hover the Claude Code category row to open its side submenu (Fast mode, Ultracode, Mode).
+        run_frame(&mut app, vec![egui::Event::PointerMoved(opts_pos)]);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(opts_pos)]);
+        let fast_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_toggle:claude:fast").expect("fast mode toggle in options submenu");
+        let ultra_pos =
+            solidcraft_ui_registry::handle_at("agent_chat:composer_toggle:claude:ultracode").expect("ultracode toggle in options submenu");
+        let plan_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_mode:claude:plan").expect("Plan mode choice in options submenu");
+        assert!(ultra_pos.y > fast_pos.y, "ultracode toggle sits directly below fast mode");
+        assert!(plan_pos.y > ultra_pos.y, "mode choices sit below fast mode and ultracode");
+
+        // Toggle Fast mode, Ultracode, and pick Plan mode without closing the popover.
+        for (pos, opt_id, expected_val) in [(fast_pos, "fast", "on"), (ultra_pos, "ultracode", "on"), (plan_pos, "mode", "plan")] {
+            for pressed in [true, false] {
+                run_frame(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                    ],
+                );
+            }
+            assert_eq!(
+                app.agent_chat.actions,
+                [PanelAction::SetComposerConfigToggle { agent_id: "claude".into(), option_id: opt_id.into(), value: expected_val.into() }]
+            );
+            app.agent_chat.actions.clear();
+        }
+        assert!(composer_model_popup_open(&ctx), "toggling Claude Code options keeps the popover open");
+
+        // Hover the model row to open the Thinking effort side submenu, then traverse the
+        // main card's inner margin and the gap into the submenu — it must stay open.
+        run_frame(&mut app, vec![egui::Event::PointerMoved(row_pos)]);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(row_pos)]);
+        let main_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_model_popover").expect("model popover rect");
+        let sub_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_effort_popover").expect("effort popover rect");
+        let margin_pos =
+            if sub_rect.left() >= main_rect.right() { pos2(main_rect.right() - 3.0, row_pos.y) } else { pos2(main_rect.left() + 3.0, row_pos.y) };
+        let gap_pos = pos2((main_rect.center().x.min(sub_rect.center().x) + main_rect.center().x.max(sub_rect.center().x)) * 0.5, row_pos.y);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(margin_pos)]);
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:composer_effort_popover").is_some(), "submenu stays open over card padding");
+        run_frame(&mut app, vec![egui::Event::PointerMoved(gap_pos)]);
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:composer_effort_popover").is_some(), "submenu stays open over popover gap");
+        let effort_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_effort:high").expect("high effort choice in submenu");
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(effort_pos),
+                    egui::Event::PointerButton { pos: effort_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        }
+        assert_eq!(
+            app.agent_chat.actions,
+            [PanelAction::SelectComposerModel {
+                agent_id: "claude".into(),
+                model_id: "claude-opus-4-6".into(),
+                effort: Some(("effort".into(), "high".into())),
+            }]
+        );
     }
 }
 
@@ -4312,6 +5632,7 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            composer_models: Default::default(),
         }
     }
 
