@@ -1297,12 +1297,29 @@ pub fn view_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
 /// view is far from other geometry (a part far from the origin and a sketch at it, #2616), and
 /// the part then swings out of view. `None` when no body is in view.
 pub(crate) fn in_view_centre(app: &SolveApp, proj: &Proj) -> Option<Vec3> {
+    let b = bodies_in_view(app, proj).iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, b| a.union(b));
+    (!b.is_empty()).then(|| b.center())
+}
+
+/// The boxes of the shown bodies the view shows part of.
+fn bodies_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
-    let b = body_bounds(app, &st)
+    body_bounds(app, &st)
         .iter()
         .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0 && in_view(proj, b))
-        .fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, (_, b)| a.union(b));
-    (!b.is_empty()).then(|| b.center())
+        .map(|(_, b)| *b)
+        .collect()
+}
+
+/// The boxes of what the view shows part of: its bodies, or with none in view the box of everything
+/// shown (a design of sketches only). Empty when the view shows nothing.
+pub(crate) fn boxes_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let bodies = bodies_in_view(app, proj);
+    if !bodies.is_empty() {
+        return bodies;
+    }
+    let all = view_bounds(app);
+    if !all.is_empty() && all.min.is_finite() && all.max.is_finite() && in_view(proj, &all) { vec![all] } else { Vec::new() }
 }
 
 /// Does the view show part of box `b`? A box partly behind the eye counts.
