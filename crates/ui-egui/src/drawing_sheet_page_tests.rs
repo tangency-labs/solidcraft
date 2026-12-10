@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
@@ -1622,7 +1623,7 @@ fn dimension_tool_measures_a_view_turned_on_its_sheet() {
         assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
         h.frames(4);
         // A click at paper millimetres (x, y) from the view's centre on its own axes: the plate is 50 × 10 there.
-        let (sin, cos) = turn.to_radians().sin_cos();
+        let (sin, cos) = turn.to_radians().det_sin_cos();
         let click = |h: &mut Harness, x: f64, y: f64| click_paper(h, (140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
         let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
 
@@ -2805,7 +2806,7 @@ fn marks_draw_each_item_of_the_scene() {
 #[test]
 fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     let sliver: Vec<Vec2> =
-        (0..16).map(|i| f64::from(i) * std::f64::consts::TAU / 16.0).map(|t| Vec2::new(40.0 * t.cos(), 0.002 * t.sin())).collect();
+        (0..16).map(|i| f64::from(i) * std::f64::consts::TAU / 16.0).map(|t| Vec2::new(40.0 * t.det_cos(), 0.002 * t.det_sin())).collect();
     let ring = Loop2::polygon(&sliver);
     let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
     let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
@@ -2825,7 +2826,7 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     // 10 points a millimetre: the loop spans x ±400 and y ±0.02; the line is 5 wide, drawn in runs
     // cut at every turn past 30° with round ends, so it reaches at most a half width past a point
     // (1 / cos 15° of it at a join), a feather's pixel more.
-    let reach = 2.5 / 15f32.to_radians().cos() + 1.0;
+    let reach = 2.5 / 15f32.to_radians().det_cos() + 1.0;
     for v in &mesh.vertices {
         assert!(v.pos.x.abs() <= 400.0 + reach && v.pos.y.abs() <= 0.02 + reach, "{:?} lies off the loop", v.pos);
     }

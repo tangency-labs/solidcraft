@@ -5,6 +5,7 @@
 //! agent gets them as a block of text. One implementation, for the chat, the app's control channel
 //! and the headless session.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -634,7 +635,7 @@ fn listed_edge(session: &mut Session, listings: &mut HashMap<(&'static str, Stri
     let near = |e: &Value| -> Option<f64> {
         let mid = e["mid"].as_array()?;
         let p = |i: usize| mid.get(i).and_then(Value::as_f64);
-        let dist = ((p(0)? - point.x).powi(2) + (p(1)? - point.y).powi(2) + (p(2)? - point.z).powi(2)).sqrt();
+        let dist = ((p(0)? - point.x).det_powi(2) + (p(1)? - point.y).det_powi(2) + (p(2)? - point.z).det_powi(2)).sqrt();
         dist.is_finite().then_some(dist)
     };
     let tolerance = |e: &Value| (0.02 * e["length"].as_f64().unwrap_or(0.0)).max(0.05);
