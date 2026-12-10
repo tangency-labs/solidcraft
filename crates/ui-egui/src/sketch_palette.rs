@@ -637,8 +637,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
-    // The Dimension tool's Automatic placement checkbox (#29994): shown while the tool is on.
-    let dim_auto = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map(|_| crate::dim_view::auto_place(app));
+    // Automatic placement of new dimension values (#29994): the first row under More, with or
+    // without the Dimension tool, so it never moves and can be set before the tool starts.
+    let dim_auto = crate::dim_view::auto_place(app);
     let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
@@ -826,25 +827,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some((choice, _)) = orientation_row {
             chosen_dim_orientation = choice;
         }
-        let mut dim_controls = orientation_row.map(|(_, area)| area);
-        if let Some(on) = dim_auto {
+        let dim_controls = orientation_row.map(|(_, area)| area);
+        let mut auto_row = None;
+        construction =
+            crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
+        crate::ui_kit::section(ui, "more", more, false, |ui| {
+            // Keep the normal palette height and canvas click area unchanged.
             let top = ui.next_widget_position().y;
             dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
                 ui,
                 "dimension_auto_place",
                 tr!("ui.palette_dimension_auto_place"),
-                on,
+                dim_auto,
                 tr!("ui.palette_dimension_auto_place_tip"),
             );
             // A click on it leaves a value being typed open, as the orientation row does.
-            let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
-            dim_controls = Some(dim_controls.map_or(row, |area| area.union(row)));
-        }
-        crate::dim_view::set_palette_orientation_rect(dim_controls);
-        construction =
-            crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
-        crate::ui_kit::section(ui, "more", more, false, |ui| {
-            // Keep the normal palette height and canvas click area unchanged.
+            auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()));
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -881,6 +879,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         section_alias("sketch_palette:options_fold", more);
+        crate::dim_view::set_palette_orientation_rect(match (dim_controls, auto_row) {
+            (Some(area), Some(row)) => Some(area.union(row)),
+            (area, row) => area.or(row),
+        });
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
         // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions
@@ -1011,8 +1013,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         app.ui.spline_degree = degree_text;
     }
-    if dim_auto_clicked && let Some(on) = dim_auto {
-        crate::dim_view::set_auto_place(!on);
+    if dim_auto_clicked {
+        crate::dim_view::set_auto_place(!dim_auto);
         crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {

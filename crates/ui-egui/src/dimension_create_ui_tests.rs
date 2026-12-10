@@ -4641,3 +4641,33 @@ fn measure_the_window_held_by_a_shown_dimension_value() {
         }
     }
 }
+
+/// Automatic placement is always the first row under the Sketch palette's More, off by default,
+/// with or without the Dimension tool, so it never moves (#29994). A click there before the tool
+/// starts turns placement on for the next Dimension tool.
+#[test]
+fn automatic_placement_is_always_the_first_row_under_more() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::auto_place(&h.app), "off by default");
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:dimension_auto_place").is_none(), "folded under More");
+    let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+    h.call("ui.click", json!({"x": more.x, "y": more.y}));
+    h.frames(2);
+    let first_under_more = || {
+        let row = crate::scenario::rect_of("sketch_palette:toggle:dimension_auto_place").expect("the row under More");
+        let fold = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+        let next = crate::scenario::rect_of("sketch_palette:toggle:constraint_glyphs_selected_only").expect("More's next row");
+        assert!(row.top() > fold.y && row.bottom() <= next.top() + 1.0, "row {row:?} is first under More {fold:?}, before {next:?}");
+        row
+    };
+    let row = first_under_more();
+    h.call("ui.click", json!({"x": row.center().x, "y": row.center().y}));
+    assert!(crate::dim_view::auto_place(&h.app), "a click before the tool turns placement on");
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    first_under_more();
+}

@@ -1596,13 +1596,13 @@ pub(crate) fn tool_reaches_existing(app: &SolveApp, tool: &crate::tools::Tool) -
 }
 
 /// Whether Automatic placement is on for the dimensions placed from now on (#29994): the
-/// Dimension tool panel's checkbox once clicked, else Preferences › Sketch › Automatic dimension
+/// Sketch palette's checkbox under More once clicked, else Preferences › Sketch › Automatic dimension
 /// placement (off by default).
 pub(crate) fn auto_place(app: &SolveApp) -> bool {
     AUTO_PLACE.with(std::cell::Cell::get).unwrap_or(app.preferences.dimension_auto_place)
 }
 
-/// The Dimension tool panel's Automatic placement checkbox was clicked: `on` holds for this session.
+/// The Sketch palette's Automatic placement checkbox was clicked: `on` holds for this session.
 pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
