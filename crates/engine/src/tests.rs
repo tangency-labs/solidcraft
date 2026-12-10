@@ -800,6 +800,53 @@ fn turning_keep_removed_material_on_or_off_never_moves_a_split_pieces_name() {
     assert_eq!(bounds(&s, "Offcut"), [19.0, 21.0]);
 }
 
+/// #29393: 0.60.1 stored the kept body's name in `body_names`, ahead of the names of the pieces
+/// the cut split the body into. A design it saved keeps every name on its body when it opens: the
+/// 2 mm slab at x 19..21 stays Slab, and each half of the plate keeps its name.
+#[test]
+fn a_design_saved_with_kept_and_piece_names_in_one_list_keeps_every_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [19, -1], "p1": [21, 21]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "distance": 10, "operation": "cut", "targets": ["Plate"], "name": "Slot", "keep_removed": true, "body_name": "Slab"}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Plate (1)", "name": "Half"}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Plate", "Slab", "Half"]);
+    let bounds = |s: &Session| {
+        let world = s.world_state().unwrap();
+        ["Plate", "Slab", "Half"].map(|name| {
+            let b = world.body(name).unwrap().mesh().bounds();
+            [b.min.x, b.max.x].map(|x| (x * 1e6).round() / 1e6)
+        })
+    };
+    let before = bounds(&s);
+    assert_eq!(before[1], [19.0, 21.0]);
+    // As 0.60.1 saved it: one list, the kept body's name first, and no list of the kept names.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let slot = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Slot").unwrap();
+    assert_eq!((&slot["kept_names"], &slot["body_names"]), (&json!(["Slab"]), &json!(["Half"])));
+    let slot = slot.as_object_mut().unwrap();
+    slot.remove("kept_names");
+    slot.insert("body_names".into(), json!(["Slab", "Half"]));
+    slot.insert("requested_body_names".into(), json!(["Slab", "Half"]));
+    saved.as_object_mut().unwrap().remove("format_pending");
+    saved["format"] = json!("solidcraft/86");
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&saved.to_string()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert_eq!(names(&reopened), ["Plate", "Slab", "Half"]);
+    assert_eq!(bounds(&reopened), before);
+    let f = reopened.doc.find_feature("Slot").unwrap();
+    assert_eq!(f.kept_names, ["Slab"]);
+    assert_eq!(f.body_names, ["Half"]);
+    assert_eq!(f.requested_body_names, ["Half"]);
+}
+
 /// A join that bridges two bodies makes them one body, not an overlap of the first and the second.
 #[test]
 fn extrude_a_face_where_another_body_lies_flush_on_it() {
