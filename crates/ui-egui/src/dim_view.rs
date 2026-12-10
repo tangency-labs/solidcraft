@@ -251,6 +251,8 @@ struct DimensionDraft {
     radial_diameter: Option<bool>,
     /// Orientation forced before placing (`Auto` follows `text_at`, #26398).
     orientation: DimensionOrientation,
+    /// The picked circles or arcs measured to their far edge (`sketch.dimension`'s `far`).
+    far: Vec<String>,
 }
 
 impl DimensionDraft {
@@ -284,6 +286,7 @@ impl DimensionDraft {
         }
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
+        with_far(&self.far, &mut params);
         params
     }
     fn evaluate(&self, app: &SolveApp, expr: &str) -> Result<solidcraft_engine::Session, String> {
@@ -435,7 +438,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         }
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
+        with_far(&draft.far, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
+        PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
         app.run("sketch.dimension", params)?;
         if on_text {
@@ -833,6 +838,8 @@ fn draft_of_kind(
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
+    let far = far_picks(app, sketch, entities);
+    with_far(&far, &mut params);
     let result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
     remember_axis(sketch, entities, &params, &result);
     let (param, expr) = if driven {
@@ -866,6 +873,7 @@ fn draft_of_kind(
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
         orientation,
+        far,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -937,6 +945,9 @@ thread_local! {
     /// The half-axis of an ellipse the last placed draft for these picks in this sketch
     /// measured (see `previous_axis`).
     static AXIS: RefCell<Option<(u64, Vec<String>, String)>> = const { RefCell::new(None) };
+    /// Where the Dimension tool's curve picks were clicked, in sketch coordinates: on a circle
+    /// or arc, the side clicked chooses its near or far edge (#26202).
+    static PICKED_AT: RefCell<Vec<(String, Vec2)>> = const { RefCell::new(Vec::new()) };
     /// Value texts of finished sketches' shown dimensions (Show Dimensions), as the model view
     /// drew them last frame: sketch, constraint id, parameter (None: driven), text box.
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
@@ -2753,6 +2764,43 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     }
 }
 
+/// The Dimension tool picked curve `id` at `at` (sketch coordinates). A later click on the same
+/// curve replaces the place.
+pub(crate) fn note_pick(id: &str, at: Vec2) {
+    PICKED_AT.with(|picked| {
+        let mut picked = picked.borrow_mut();
+        picked.retain(|(was, _)| was != id);
+        picked.push((id.to_string(), at));
+    });
+}
+
+/// The circles or arcs among two picked `entities` that were clicked on their far side from the
+/// other entity (`sketch.dimension`'s `far`, #26202). A pick with no click (a preselection) is on
+/// its near side.
+fn far_picks(app: &SolveApp, sketch: u64, entities: &[String]) -> Vec<String> {
+    let [a, b] = entities else { return Vec::new() };
+    let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
+    PICKED_AT.with(|picked| {
+        let picked = picked.borrow();
+        let at = |id: &str| picked.iter().find(|(was, _)| was == id).map(|(_, at)| *at);
+        [(a, b), (b, a)]
+            .into_iter()
+            .filter(|(this, other)| {
+                let (Some(c), Some(o), Some(at)) = (sk.curve_index(this), sk.curve_index(other), at(this)) else { return false };
+                solidcraft_engine::sketch::picked_far_side(sk, c, o, at)
+            })
+            .map(|(this, _)| this.clone())
+            .collect()
+    })
+}
+
+/// `far` for a dimension's parameters, when any pick is on its far side.
+fn with_far(far: &[String], params: &mut serde_json::Value) {
+    if !far.is_empty() {
+        params["far"] = json!(far);
+    }
+}
+
 /// What the box does with the outcome of its value: refused, it opens again with the value and
 /// the error; applied, it says so (the Dimension tool asks for its next picks).
 fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
@@ -2789,6 +2837,7 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
 /// The Dimension tool starts over (its picks became a dimension, or were cancelled).
 fn clear_picks(app: &mut SolveApp) {
     AXIS.with(|axis| *axis.borrow_mut() = None);
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
     RADIAL_MODE.with(|mode| mode.set(None));
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) {
         tool.picks.clear();

@@ -553,6 +553,44 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
     assert!(crate::cmd::picked_point_refs(def).is_none());
 }
 
+/// In a moved component, an edit of a point names the edge it is given where the component
+/// shows it, not on another body's edge that would be there unmoved: the point moves to the
+/// first cylinder's centre, not the second's.
+#[test]
+fn point_edit_in_a_moved_component_names_the_edge_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    // Seen from the component, the first cylinder is at x = 10, the second at x = 110: the
+    // second's rim lies where the first's is shown.
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 0], "radius": 3, "height": 10}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [53, 50, 10]}, "name": "Hub"}));
+    assert!(near(point(&s, "Hub"), Vec3::new(50.0, 50.0, 10.0)), "made: {:?}", point(&s, "Hub"));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Hub", "command": "construct.point.center", "params": {"of": {"edge": [115, 0, 10]}}}));
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "edited: {:?}", point(&s, "Hub"));
+}
+
+/// In a moved component, an edit of a point along a path takes the new edge where it is shown.
+#[test]
+fn point_along_a_path_edit_in_a_moved_component_takes_the_edge_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0]}));
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [120, 0, 0]}, "t": 0.5, "name": "Mark"}));
+    assert!(near(point(&s, "Mark"), Vec3::new(120.0, 0.0, 0.0)), "made: {:?}", point(&s, "Mark"));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.along_path", "params": {"path": {"edge": [140, 15, 0]}, "t": 0.5}}),
+    );
+    assert!(near(point(&s, "Mark"), Vec3::new(140.0, 15.0, 0.0)), "edited: {:?}", point(&s, "Mark"));
+}
+
 #[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis

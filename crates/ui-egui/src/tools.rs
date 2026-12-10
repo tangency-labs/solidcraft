@@ -797,6 +797,16 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
+            // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
+            // a click that adds it to the dimension, not one that places the text of a dimension
+            // whose picks are already made, nor one once its value is being typed.
+            if let Some((id, true, _)) = &hit
+                && fresh(&tool, id)
+                && crate::dim_view::live() != Some(true)
+                && let Some(at) = crate::sketch_tools::hit_place(app, &hits, id)
+            {
+                crate::dim_view::note_pick(id, at);
+            }
             // Before a new dimension is under way, a click on an existing one edits its value;
             // the tool stays on for the next dimension.
             if crate::dim_view::live().is_none()
