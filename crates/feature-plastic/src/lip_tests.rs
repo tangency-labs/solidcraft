@@ -1,5 +1,6 @@
 //! The raised-band tests that came with `lip` from the kernel adapter's tests, with the helpers they use.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -138,9 +139,9 @@ fn raise_band_on_a_sloped_rim_of_ellipses_is_refused_as_not_supported_yet() {
     let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 30.0), holes: vec![Loop2::circle(Vec2::ZERO, 22.0)] };
     let ring = extrude(&Plane::XY, &[ring], 0.0, 20.0).unwrap().pop().unwrap();
     let tilt = 20f64.to_radians();
-    let cut = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::new(tilt.cos(), 0.0, -tilt.sin()), y: Vec3::Y };
+    let cut = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::new(tilt.det_cos(), 0.0, -tilt.det_sin()), y: Vec3::Y };
     let sloped = half_space(&ring, &cut, false).unwrap().0.unwrap();
-    let at = Vec3::new(-26.0, 0.0, 10.0 + 26.0 * tilt.tan());
+    let at = Vec3::new(-26.0, 0.0, 10.0 + 26.0 * tilt.det_tan());
     let text = raise_band(&sloped, at, 1.5, 3.0, false).unwrap_err().to_string();
     assert!(text.contains("not supported yet") && text.contains("ellipse"), "{text}");
     assert!(raise_band(&ring, Vec3::new(-26.0, 0.0, 20.0), 1.5, 3.0, false).is_ok());
@@ -153,7 +154,7 @@ fn raise_band_on_a_sloped_rim_of_ellipses_is_refused_as_not_supported_yet() {
 #[test]
 fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
     let (w, h, t) = (1.5, 2.0, 3.0);
-    let half = (20.0f64 / 30.0).atan();
+    let half = (20.0f64 / 30.0).det_atan();
     let big = (30.0f64 * 30.0 + 20.0 * 20.0).sqrt();
     for s in [1.0, -1.0] {
         let cx = 30.0 * s;
@@ -162,7 +163,7 @@ fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
                 Seg2::Line { a: Vec2::ZERO, b: Vec2::new(60.0, 0.0) },
                 Seg2::Line { a: Vec2::new(60.0, 0.0), b: Vec2::new(60.0, 40.0) },
                 Seg2::Line { a: Vec2::new(60.0, 40.0), b: Vec2::new(0.0, 40.0) },
-                Seg2::Arc { center: Vec2::new(cx, 20.0), radius: big, start: 20f64.atan2(-cx), sweep: 2.0 * s * half },
+                Seg2::Arc { center: Vec2::new(cx, 20.0), radius: big, start: 20f64.det_atan2(-cx), sweep: 2.0 * s * half },
             ],
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: d_shape, holes: vec![] }], 0.0, 15.0).unwrap().pop().unwrap();
@@ -174,8 +175,8 @@ fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
         let area = |d: f64| {
             let rho = big - s * d;
             let x1 = cx - s * (rho * rho - (20.0 - d) * (20.0 - d)).sqrt();
-            let theta = 2.0 * ((20.0 - d) / rho).asin();
-            (60.0 - d - x1) * (40.0 - 2.0 * d) + s * rho * rho / 2.0 * (theta - theta.sin())
+            let theta = 2.0 * ((20.0 - d) / rho).det_asin();
+            (60.0 - d - x1) * (40.0 - 2.0 * d) + s * rho * rho / 2.0 * (theta - theta.det_sin())
         };
         for outside in [false, true] {
             let lip = raise_band(&sh, Vec3::new(30.0, 1.5, 15.0), w, h, outside).unwrap();
@@ -203,7 +204,7 @@ fn raise_band_where_an_arc_meets_lines_at_sharp_corners() {
 #[test]
 fn raise_band_where_two_arcs_meet_at_sharp_corners() {
     let (big, c, t, w, h) = (25.0f64, 15.0f64, 3.0, 1.5, 2.0);
-    let half = (20.0f64 / c).atan();
+    let half = (20.0f64 / c).det_atan();
     let lens = Loop2 {
         segs: vec![
             Seg2::Arc { center: Vec2::new(-c, 0.0), radius: big, start: -half, sweep: 2.0 * half },
@@ -215,8 +216,8 @@ fn raise_band_where_two_arcs_meet_at_sharp_corners() {
     let v0 = measure(&sh).unwrap().volume;
     let area = |d: f64| {
         let rho = big - d;
-        let theta = 2.0 * ((rho * rho - c * c).sqrt() / rho).asin();
-        rho * rho * (theta - theta.sin())
+        let theta = 2.0 * ((rho * rho - c * c).sqrt() / rho).det_asin();
+        rho * rho * (theta - theta.det_sin())
     };
     let at = Vec3::new(10.0 - 1.5, 0.0, 15.0);
     for outside in [false, true] {

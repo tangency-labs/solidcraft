@@ -2701,6 +2701,14 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
     Ok(())
 }
 
+/// The number a pattern copy's stored name carries after its source's name prefix: copy
+/// `Block (2)` of source `Block` gives `2`. A name that is not numbered (`A (spare)`) gives
+/// `None` and keeps its name when its source is renamed.
+fn copy_number(stored: &str, derived: &str) -> Option<String> {
+    let number = stored.strip_prefix(derived)?.strip_suffix(')')?;
+    (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then(|| number.to_string())
+}
+
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
 /// single document pass: pins later counted/derived bodies, updates `fid`'s stored names
 /// (`FrameMember`, `Pattern`, or default/`Import` slots), remaps every other feature via
@@ -2767,6 +2775,47 @@ fn apply_feature_body_renames(
     });
     let max_k = indexed.iter().map(|(_, k, _)| *k).max().unwrap_or(0);
     let has_chain = renames.values().any(|target| renames.contains_key(target));
+    // A pattern's copies named after a source (`Block (2)`) take the source's new name while the
+    // pattern is not built yet (#22761). A template names its copies itself (#23605), and a copy
+    // another feature already names keeps its name.
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
+    let follows: Vec<(String, String, String)> = pairs
+        .iter()
+        .filter_map(|(old, target)| {
+            let derived = format!("{old} (");
+            let any = s.doc.features.iter().any(|f| {
+                unbuilt.contains(&f.id)
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+                    && f.body_names.iter().any(|n| n.starts_with(&derived))
+            });
+            any.then(|| (old.clone(), target.clone(), derived))
+        })
+        .collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut copies_named_elsewhere: Vec<bool> = Vec::new();
+    if !follows.is_empty() {
+        taken.extend(st.bodies.iter().map(|b| b.name.clone()));
+        for f in &s.doc.features {
+            taken.extend(f.body_names.iter().cloned());
+            if let FeatureKind::Remove { bodies } = &f.kind {
+                taken.extend(bodies.iter().map(|b| b.0.clone()));
+            }
+        }
+        // As the feature's JSON writes the name: a quote or a backslash in it is escaped there.
+        copies_named_elsewhere = follows
+            .iter()
+            .map(|(old, _, derived)| {
+                let quoted =
+                    serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
+                s.doc.features.iter().any(|f| {
+                    !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == *old))
+                        && (f.participants.iter().any(|b| b.starts_with(derived.as_str()))
+                            || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
+                })
+            })
+            .collect();
+    }
 
     let d = s.doc_mut();
     for ((id, made, left_out, layout), pins) in later.iter().zip(later_pins) {
@@ -2817,10 +2866,34 @@ fn apply_feature_body_renames(
         }
     }
     // Later features refer to bodies by name.
+    let mut renamed_copies: Vec<(String, String)> = Vec::new();
     for f in d.features.iter_mut().filter(|f| f.id != fid) {
+        // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
+        // unless a template names them itself (#23605) or another feature already names a copy.
+        for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
+            if !*named_elsewhere
+                && unbuilt.contains(&f.id)
+                && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+            {
+                let new_names: Vec<String> = f
+                    .body_names
+                    .iter()
+                    .map(|stored| copy_number(stored, derived).map(|number| format!("{target} ({number})")).unwrap_or_else(|| stored.clone()))
+                    .collect();
+                if new_names.iter().zip(&f.body_names).all(|(new, stored)| new == stored || !taken.contains(new)) {
+                    renamed_copies.extend(
+                        f.body_names.iter().zip(&new_names).filter(|(stored, new)| stored != new).map(|(stored, new)| (stored.clone(), new.clone())),
+                    );
+                    f.body_names = new_names;
+                }
+            }
+        }
         remap_feature_bodies(f, cmd, renames, has_chain)?;
     }
     d.rename_body_keys_batch(pairs);
+    for (stored, new) in &renamed_copies {
+        d.rename_body_keys(stored, new);
+    }
     if !d.canvases.is_empty() {
         for (old, target) in pairs {
             d.rename_canvas_body(old, target, st);
@@ -3143,6 +3216,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     if let Some(FeatureKind::Sketch { plane: slot, .. }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
     }
+    // An offset is an input of the sketch, named as when the sketch is made at one.
+    trial.doc_mut().name_feature_inputs(id);
     trial.doc_mut().marker = Some(index + 1);
     trial.refresh();
     if let Some(error) = trial.model.result(id).and_then(|result| result.error.as_ref())
@@ -4657,6 +4732,36 @@ mod tests {
         assert!((ymin + 20.0).abs() < 1e-6);
         assert!(s.execute("sketch.redefine", &json!({"sketch": sk, "plane": "nope"})).is_err());
         assert!(s.execute("sketch.redefine", &json!({"sketch": 999, "plane": "XY"})).is_err());
+    }
+
+    /// Moved onto a plane at an offset, a sketch's offset is an input as when the sketch is made
+    /// there: it has a parameter name, so it can be changed by name, and the design opens as it
+    /// was saved. Moved off it again, the name goes.
+    #[test]
+    fn a_sketch_redefined_onto_an_offset_names_the_offset() {
+        let mut s = Session::default();
+        let made = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "5 mm"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.doc.feature(made).unwrap().param_names.len(), 1, "a sketch made at an offset names it");
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        let reopens = |s: &Session| {
+            let saved = s.doc.to_json();
+            assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved, "the design opens as it was saved");
+        };
+        run(&mut s, "sketch.redefine", json!({"sketch": sk, "plane": "XY", "offset": "10 mm"}));
+        let names = s.doc.feature(sk).unwrap().param_names.clone();
+        assert_eq!(names.len(), s.doc.feature(sk).unwrap().kind.inputs().len(), "{names:?}");
+        assert_eq!(names.len(), 1, "the offset has a name");
+        reopens(&s);
+        run(&mut s, "parameters.change", json!({"name": names[0], "expression": "20 mm"}));
+        let zmin = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        assert!((zmin - 20.0).abs() < 1e-6, "{zmin}");
+        run(&mut s, "sketch.redefine", json!({"sketch": sk, "plane": "XY"}));
+        assert!(s.doc.feature(sk).unwrap().param_names.is_empty());
+        reopens(&s);
     }
 
     /// #11467: a sketch drawn from the front on XZ faces the viewer (XZ turned about its x

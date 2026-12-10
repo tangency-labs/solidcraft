@@ -1,5 +1,7 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
+use cad_geom::det::DetMath;
+
 #[cfg(test)]
 use crate::modules::command_search::command_score;
 use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
@@ -76,7 +78,7 @@ impl Reveal {
         if !animate || !(0.0..REVEAL_PULSE).contains(&t) {
             return if self.preview { 1.0 } else { 0.0 };
         }
-        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).cos()) as f32
+        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).det_cos()) as f32
     }
 }
 
@@ -130,9 +132,10 @@ impl ShortcutBox {
     }
     /// A command was run from the box: it goes to the front of the recent list.
     pub fn used(&mut self, id: &str) {
-        if solidcraft_engine::find_command(id).is_none() {
+        // Kept under the command's own id, however it was typed (`SOLID.Box`).
+        let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
-        }
+        };
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
@@ -806,6 +809,24 @@ mod tests {
         }
     }
 
+    /// Installed Slicers only answers with what it found: picked from search, it says so in the
+    /// status line instead of doing nothing visible (#29524).
+    #[test]
+    fn installed_slicers_picked_from_search_shows_what_it_found() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(ids(&search(&app, "installed slicers")).contains(&"file.slicers"));
+        activate_command(&mut app, "file.slicers");
+        let (text, _, error) = app.status.clone().expect("picking Installed Slicers shows a status line");
+        assert!(!error, "{text}");
+        let found = app.session.execute("file.slicers", &json!({})).expect("file.slicers runs");
+        assert_eq!(text, app.slicers_found_status(&found));
+        // The text for each answer, with slicers made up: the machine running the test may have none.
+        assert_eq!(app.slicers_found_status(&json!({"slicers": []})), "No slicer found");
+        let two =
+            json!({"slicers": [{"id": "prusa", "name": "PrusaSlicer", "program": "/a"}, {"id": "orca", "name": "OrcaSlicer", "program": "/b"}]});
+        assert_eq!(app.slicers_found_status(&two), "Slicers found: PrusaSlicer, OrcaSlicer");
+    }
+
     #[test]
     fn a_schema_requires_values_when_it_names_a_required_key_on_every_branch() {
         let check = |schema: Value| requires(&schema, &schema, 0);
@@ -1078,6 +1099,20 @@ mod tests {
         run_typed(&mut app, r#"not.a.command {}"#);
         assert!(app.status.as_ref().is_some_and(|(m, _, err)| *err && m.contains("no command")), "{:?}", app.status);
         assert_eq!(app.session.doc.features.len(), before + 1);
+    }
+
+    /// A command id typed in another case runs the command, and the recent list keeps it under its
+    /// own id, once: an empty search lists it first, as when it was typed as it is spelled.
+    #[test]
+    fn a_line_typed_in_another_case_is_recent_under_the_command_id() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let before = app.session.doc.features.len();
+        app.sbox.used("solid.box");
+        app.sbox.used("solid.shell");
+        run_typed(&mut app, r#"SOLID.Box {"length": 10, "width": 10, "height": 10}"#);
+        assert_eq!(app.session.doc.features.len(), before + 1, "{:?}", app.status);
+        assert_eq!(app.sbox.recent, ["solid.box", "solid.shell"]);
+        assert_eq!(search(&app, "").first().map(|row| row.0), Some("solid.box"));
     }
 
     #[test]
