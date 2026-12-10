@@ -42,6 +42,23 @@ fn body_item(rep: u64, name: &str) -> bool {
     solidcore_step::topology::is_solid_item(name) || tessellated::is_name(name) || (rep == UNLISTED && solidcore_step::topology::is_body_item(name))
 }
 
+/// Whether the file declares `item` a surface: a surface model read as its open shells (a model
+/// with closed shells beside open ones is read as one item per shell, and its open part is the
+/// model item), an open shell, or a face on its own. Such an item is open by definition, so its
+/// open body is no defect. A solid, a closed shell, and a model of closed shells only are
+/// declared closed, and an open body made of one is.
+fn declared_open(ex: &Exchange, item: u64) -> bool {
+    let open_shell = |id: u64| ex.get(id).is_some_and(|e| matches!(e.name(), "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
+    let Some(e) = ex.get(item) else { return false };
+    match e.name() {
+        "SHELL_BASED_SURFACE_MODEL" => {
+            e.params().get(1).and_then(Param::as_list).is_some_and(|shells| shells.iter().filter_map(Param::as_ref_id).any(open_shell))
+        }
+        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
+        _ => false,
+    }
+}
+
 /// Deepest assembly nesting followed.
 pub const MAX_ASSEMBLY_DEPTH: usize = 32;
 /// Most body instances in one import.
@@ -1419,7 +1436,9 @@ impl Reader {
                             };
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
-                        if !part.closed && part.refused.is_none() {
+                        // A declared surface is open by definition; the note is for a solid or a
+                        // closed shell whose faces do not close.
+                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) {
                             self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
                         }
                     }
