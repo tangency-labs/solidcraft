@@ -1114,6 +1114,19 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         read_document(&mut self.reader)
     }
 
+    /// [`Self::cache_before_document`], a stale cache's bodies left unread: `Err` with its
+    /// manifest, read and checked as that reads it ([`UnreadStale`]).
+    fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
+        if !self.has_model_cache() {
+            return None;
+        }
+        let document = self.reader.document(max_design()).ok()?;
+        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+            (manifest, CacheStanding::Stale) => Some(Err(manifest)),
+            (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
+        }
+    }
+
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
         match self.cache_before_document()? {
@@ -1132,6 +1145,34 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         let document = self.reader.document(max_design()).ok()?;
         native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
     }
+
+    /// What this container's design is read from, as a digest: `document.json` and every other
+    /// part by name and content, but the caches (`cache/`) and the blobs, which the parts name by
+    /// the SHA-256 of their bytes and which reading checks against it. An imported file is not
+    /// read again for it: its name is its digest.
+    fn content_digest(&mut self) -> Result<String> {
+        let mut parts = BTreeMap::new();
+        for (name, index) in self.reader.indexed_part_names() {
+            if name.starts_with("cache/") || name.starts_with("blobs/") {
+                continue;
+            }
+            let bytes = if name == "document.json" {
+                self.reader.document(max_design())?
+            } else {
+                self.reader.limited_part_at(index, part_limit(&name))?.into()
+            };
+            #[cfg(test)]
+            CONTENT_BYTES.with(|n| n.set(n.get() + bytes.len()));
+            parts.insert(name, digest(&bytes));
+        }
+        Ok(digest(json!(parts).to_string().as_bytes()))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // The bytes `DesignContainerReader::content_digest` read and hashed (tests count them).
+    static CONTENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What an export stamp records of a design, and what a check of a stamped export compares it with
@@ -1437,6 +1478,19 @@ pub struct DesignFile {
     /// evaluates the design from its timeline, since the signature does not cover it. Never the
     /// design's model, never compared with or kept, and `None` for an unsigned file.
     pub shown: Option<solidcraft_doc::SavedModel>,
+    /// What the design was read from, as a digest, when the file keeps no model this build takes
+    /// and is not signed: what names the model a build keeps for it
+    /// ([`ImportCache::design_key`]). `None` otherwise, and for a container whose parts cannot be
+    /// read again.
+    pub content: Option<String>,
+}
+
+/// The digest of what a design was read from (`read`: its file's bytes for a plain JSON design,
+/// else [`DesignContainerReader::content_digest`]) and of the format this build read it as, so a
+/// build that reads the file otherwise names another design, as the document written out again
+/// did. That is never written out: an imported STEP is hashed as the file holds it.
+fn content_digest(read: &str, doc: &Document) -> String {
+    digest(json!([read, doc.format, doc.format_pending]).to_string().as_bytes())
 }
 
 /// A container file's bytes, for a save to copy blobs whose content has not changed since the
@@ -1491,21 +1545,70 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
     Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
 }
 
+/// The model cache another build wrote for a design ([`DesignFile::stale`]), as
+/// [`read_design_file_to_open`] gives it: its manifest read and checked, its bodies not yet. An
+/// open that took the model it keeps for the design uses it for nothing, so it reads it only
+/// where it uses it (#29815), from the same open file.
+pub struct UnreadStale {
+    source: FileSource,
+    manifest: Value,
+}
+
+impl UnreadStale {
+    /// The model, as [`DesignFile::stale`] holds it when read at once: `None` when it cannot be read.
+    pub fn read(self) -> Option<solidcraft_doc::SavedModel> {
+        let mut reader = PackageReader::new(self.source).ok()?;
+        native_cache::decode_geometry(&mut reader, self.manifest).ok()
+    }
+}
+
+/// Another handle on the open file `source`, to read a stale cache later from ([`UnreadStale`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn spare_handle(source: &FileSource) -> Option<FileSource> {
+    source.try_clone().ok()
+}
+
+/// None in a browser, which reads a stale cache at once.
+#[cfg(target_arch = "wasm32")]
+fn spare_handle(_: &FileSource) -> Option<FileSource> {
+    None
+}
+
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, false)
+    read_design_file_for(path, notify, verify, false, None)
 }
 
 /// [`read_design_file_once`] for a window, which shows a signed file's model cache while the
 /// design is evaluated from its timeline ([`DesignFile::shown`]). Nothing else reads that cache:
 /// a script's or the CLI's open never decodes it.
 pub fn read_design_file_to_show(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, true)
+    read_design_file_for(path, notify, verify, true, None)
 }
 
-fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool, show_signed: bool) -> Result<DesignFile> {
+/// [`read_design_file_once`], or with `show` [`read_design_file_to_show`], for an open that reads
+/// another build's model cache only where it uses it: an unsigned file's is given unread
+/// ([`UnreadStale`]) rather than in [`DesignFile::stale`].
+pub fn read_design_file_to_open(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+    verify: bool,
+    show: bool,
+) -> Result<(DesignFile, Option<UnreadStale>)> {
+    let mut unread = None;
+    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread))?;
+    Ok((file, unread))
+}
+
+fn read_design_file_for(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+    verify: bool,
+    show_signed: bool,
+    unread: Option<&mut Option<UnreadStale>>,
+) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1515,8 +1618,10 @@ fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, 
     if !is_container_source(&mut source)? {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+        let doc = crate::read_design(&bytes)?;
+        let content = Some(content_digest(&digest(&bytes), &doc));
         return Ok(DesignFile {
-            doc: crate::read_design(&bytes)?,
+            doc,
             disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
             model: None,
             signed: false,
@@ -1524,14 +1629,28 @@ fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, 
             report: None,
             stale: None,
             shown: None,
+            content,
         });
     }
+    let spare = unread.as_ref().and_then(|_| spare_handle(&source));
     let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
-    let (model, stale, shown) = match if signed && !show_signed { None } else { reader.cache_before_document() } {
-        Some((model, _)) if signed => (None, None, Some(model)),
-        Some((model, CacheStanding::Current)) => (Some(model), None, None),
-        Some((model, CacheStanding::Stale)) => (None, Some(model), None),
+    let cache = match spare.filter(|_| !signed) {
+        // An unsigned file's stale cache, for an open that reads it only where it uses it.
+        Some(spare) => reader.cache_or_stale_manifest().map(|read| read.map_err(|manifest| UnreadStale { source: spare, manifest })),
+        None if signed && !show_signed => None,
+        None => reader.cache_before_document().map(Ok),
+    };
+    let (model, stale, shown) = match cache {
+        Some(Ok((model, _))) if signed => (None, None, Some(model)),
+        Some(Ok((model, CacheStanding::Current))) => (Some(model), None, None),
+        Some(Ok((model, CacheStanding::Stale))) => (None, Some(model), None),
+        Some(Err(stale)) => {
+            if let Some(unread) = unread {
+                *unread = Some(stale);
+            }
+            (None, None, None)
+        }
         None => (None, None, None),
     };
     if let Some(notify) = notify
@@ -1542,12 +1661,15 @@ fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, 
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
+    // Only when an open looks for a model kept for the design ([`DesignFile::content`]).
+    let read = if model.is_none() && !signed { reader.content_digest().ok() } else { None };
     let doc = reader.read_document()?;
+    let content = read.map(|read| content_digest(&read, &doc));
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
-    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown })
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7211,5 +7333,66 @@ mod tests {
         assert_eq!(stored(&copied), stored(&planted), "the part was copied, not deflated again");
         let (back, back_draft) = read_recovery_container(&copied).unwrap();
         assert_eq!((back.to_json(), back_draft.as_deref()), (doc.to_json(), draft));
+    }
+
+    /// The model an open keeps for a design is named by what its file holds
+    /// ([`DesignFile::content`], #29795), no longer by the document written out again: two files
+    /// share a name only where the document written out (the old name) was the same, the same
+    /// file keeps its name whatever its caches hold, and naming one reads its small parts, not
+    /// the STEP it imports.
+    #[test]
+    fn a_design_file_is_named_by_its_parts_not_by_its_document_written_out() {
+        let import = |step: String| {
+            let mut doc = Document::new("Kept");
+            let kind = FeatureKind::Import {
+                file: "kept.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
+            doc.add_feature(kind, None).unwrap();
+            doc
+        };
+        let doc = import("source data".repeat(250_000));
+        let edited = import("source data".repeat(250_000) + " ");
+        let mut renamed = doc.clone();
+        renamed.name = "Renamed".into();
+        let container = write_design_container(&doc).unwrap();
+        // The same parts, a cache added and every part stored otherwise.
+        let mut cached = parts(&container);
+        cached.insert("cache/preview.json".into(), b"{}".to_vec());
+        let files = [
+            container.clone(),
+            package(&cached),
+            write_design_container(&edited).unwrap(),
+            write_design_container(&renamed).unwrap(),
+            crate::write_design(&doc).unwrap(),
+            crate::write_design(&edited).unwrap(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.sc");
+        // (the name, the old name: the document written out, the bytes read to name it)
+        let named: Vec<(String, String, usize)> = files
+            .iter()
+            .map(|bytes| {
+                std::fs::write(&path, bytes).unwrap();
+                CONTENT_BYTES.with(|n| n.set(0));
+                let file = read_design_file_once(path.to_str().unwrap(), None::<fn(DesignPreview)>, false).unwrap();
+                (file.content.expect("no model to take"), digest(file.doc.to_json().as_bytes()), CONTENT_BYTES.with(|n| n.get()))
+            })
+            .collect();
+        for (i, a) in named.iter().enumerate() {
+            for b in &named[i + 1..] {
+                assert!(a.0 != b.0 || a.1 == b.1, "one name for two designs");
+            }
+        }
+        assert_eq!(named[0].0, named[1].0, "a cache and the parts' storage are not the design");
+        assert!(named[2..4].iter().all(|n| n.0 != named[0].0) && named[4].0 != named[5].0, "an edit is another design");
+        let written = doc.to_json().len();
+        for (_, _, read) in &named[..4] {
+            assert!(*read > 0 && *read * 20 < written, "{read} bytes read to name a design written out as {written}");
+        }
     }
 }
