@@ -36,6 +36,17 @@ pub fn tab_name(tab: &str) -> String {
 
 pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
 
+/// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
+pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
+
+/// The ribbon context Assemble mode holds while its tab is up ([`sync_context`]).
+const ASSEMBLE_CONTEXT: &str = "assemble";
+
+/// Whether Assemble mode is open in the design shown, so its tab is up.
+pub(crate) fn assemble_mode_tab(app: &crate::SolveApp) -> bool {
+    app.session.assembling() && focused_sketch(app).is_none()
+}
+
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
 pub fn drawing_tab(tab: &str) -> bool {
@@ -379,6 +390,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("SHEET METAL", AccentRamp::Sheet, None),
     tab_style("WELDMENTS", AccentRamp::Main, None),
     tab_style("ASSEMBLE", AccentRamp::Main, None),
+    tab_style(ASSEMBLE_MODE_TAB, AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
     tab_style("ANNOTATE", AccentRamp::Main, None),
@@ -828,8 +840,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
     },
-    // Assemble mode (#28099): drag parts into place, and spin free ones, until Finish.
-    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 2, ids: &["assemble.begin", "assemble.finish"] },
+    // Assemble mode (#28099): Start opens its own tab, as Create Sketch opens SKETCH.
+    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 1, ids: &["assemble.begin"] },
     Section {
         tab: "ASSEMBLE",
         panel: "COMPONENTS",
@@ -872,6 +884,18 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["contact.enable_sets", "contact.check", "contact.enable_all", "contact.disable_all", "contact.create", "contact.edit", "contact.list"],
     },
+    // The tab Assemble mode opens while it runs, as SKETCH opens for a sketch: the tools that
+    // put parts together, and Finish and Cancel pinned at the right as on SKETCH. After the
+    // ASSEMBLE sections, so every command keeps its home there.
+    Section {
+        tab: ASSEMBLE_MODE_TAB,
+        panel: "JOINTS",
+        promoted: 3,
+        ids: &["joint.create", "joint.rigid_group", "joint.as_built", "assembly.constraint.create"],
+    },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 2, ids: &["occurrence.ground", "occurrence.move"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
         tab: "INSERT",
         panel: "FILES",
@@ -1177,6 +1201,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("assemble.begin", "Start"),
+    ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
@@ -1536,6 +1561,9 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     } else if focused_sketch(app).is_some() {
         tabs.push("SKETCH");
     }
+    if assemble_mode_tab(app) {
+        tabs.push(ASSEMBLE_MODE_TAB);
+    }
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
     tabs
 }
@@ -1591,17 +1619,20 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     }
     let context = focused_sketch(app)
         .map(|id| format!("sketch:{id}"))
+        .or_else(|| assemble_mode_tab(app).then(|| ASSEMBLE_CONTEXT.to_string()))
         .or_else(|| sheet_body(app).map(|body| format!("sheet:{body}")))
         .or_else(|| frame_body(app).map(|body| format!("frame:{body}")));
     if app.ui.ribbon_context != context {
-        let was_sketch = app.ui.ribbon_context.as_deref().is_some_and(|c| c.starts_with("sketch:"));
-        let back = if focused_sketch(app).is_some() {
-            // Remember the tab the sketch was started from (#3250).
-            if !was_sketch && app.ui.tab != "SKETCH" {
+        // A sketch and Assemble mode each open their own tab, and leaving goes back to the tab
+        // the mode was started from (#3250). One mode follows another without changing it.
+        let mode = |c: Option<&str>| c.is_some_and(|c| c.starts_with("sketch:") || c == ASSEMBLE_CONTEXT);
+        let was_mode = mode(app.ui.ribbon_context.as_deref());
+        let back = if mode(context.as_deref()) {
+            if !was_mode && !matches!(app.ui.tab.as_str(), "SKETCH" | ASSEMBLE_MODE_TAB) {
                 app.ui.sketch_return_tab = Some(app.ui.tab.clone());
             }
             None
-        } else if was_sketch {
+        } else if was_mode {
             app.ui.sketch_return_tab.take()
         } else {
             None
@@ -1610,7 +1641,9 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             // The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the
             // brush moves out of sketch); its panel has Done, and Esc finishes it.
             if brush_on_annotate(app) { "ANNOTATE" } else { "SKETCH" }
-        } else if let Some(back) = back.as_deref().filter(|t| *t != "SKETCH" && visible_tabs(app).contains(t)) {
+        } else if context.as_deref() == Some(ASSEMBLE_CONTEXT) {
+            ASSEMBLE_MODE_TAB
+        } else if let Some(back) = back.as_deref().filter(|t| !matches!(*t, "SKETCH" | ASSEMBLE_MODE_TAB) && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
         } else if context.as_deref().is_some_and(|c| c.starts_with("frame:")) {
