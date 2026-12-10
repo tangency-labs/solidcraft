@@ -1655,14 +1655,15 @@ impl ProceduralBlend {
         if self.net_answers(k) {
             self.net.evaluation_domain()
         } else {
-            self.definition_evaluation_domain()
+            Some(self.definition_evaluation_domain())
         }
     }
 
-    /// The domain the definition's evaluation clamps `uv` into, the net's natural domain;
-    /// `None` where the net evaluates out of bounds.
-    fn definition_evaluation_domain(&self) -> Option<Extent2d> {
-        (!self.net.is_out_of_bounds_enabled()).then(|| self.net.natural_uv_domain())
+    /// The domain the definition's evaluation clamps `uv` into
+    /// ([`ProceduralBlend::evaluate_simple_definition`]): the net's natural domain, whether or
+    /// not the net itself evaluates out of bounds.
+    fn definition_evaluation_domain(&self) -> Extent2d {
+        self.net.natural_uv_domain()
     }
 
     /// `Evaluate`: the definition's partials at `uv` in the surface's parameters (the
@@ -1695,9 +1696,11 @@ impl ProceduralBlend {
                 "only the upper half needs equal orders",
             ));
         }
-        let s_uv = self
-            .definition_evaluation_domain()
-            .map_or(uv, |domain| domain.clamp_point(uv));
+        let mut s_uv = uv;
+        let domain = self.net.natural_uv_domain();
+        if !domain.contains_point(s_uv, 0.0) && !self.net.is_out_of_bounds_enabled() {
+            s_uv = domain.clamp_point(s_uv);
+        }
         let simple = EvaluateFlags {
             only_upper_half: false,
             ..flags
@@ -1769,11 +1772,8 @@ impl ProceduralBlend {
                 "only the upper half needs equal orders",
             ));
         }
-        let mut s_uv = uv;
         let domain = self.net.natural_uv_domain();
-        if !domain.contains_point(s_uv, 0.0) {
-            s_uv = domain.clamp_point(s_uv);
-        }
+        let s_uv = self.definition_evaluation_domain().clamp_point(uv);
         let st = self.definition_parameters(s_uv);
         let swapped = self.def.swapped;
         let (ls, lt) = if swapped {

@@ -121,8 +121,8 @@ pub fn foot_step(
 /// ([`FootEquations::held_step`]). Past the domain the evaluation gives the point and
 /// partials on its side, so upstream's step there stays the same from one iterate to the
 /// next and never comes down to rounding: a point a rounding past a side or corner of the
-/// domain, such as a section's end on a round, had no foot. Inside the domain the steps are
-/// upstream's.
+/// domain, such as a section's end on a round, had no foot. A step the domain cuts short
+/// never ends the search. Inside the domain the steps, and when they stop, are upstream's.
 pub fn foot_on_surface(
     k: &Kernel,
     surface: &Surface,
@@ -144,12 +144,10 @@ pub fn foot_on_surface(
         };
         let free = Point2::new(uv.x + du, uv.y + dv);
         let next = domain.as_ref().map_or(free, |d| d.clamp_point(free));
-        // a coordinate the domain did not stop moves by its step, as upstream measures it
-        let by =
-            |n: f64, f: f64, from: f64, d: f64| if n == f { d.abs() } else { (n - from).abs() };
-        let moved = by(next.x, free.x, uv.x, du) + by(next.y, free.y, uv.y, dv);
         uv = next;
-        if moved <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
+        // a step the domain cut short ends on a side the held step has not been taken from:
+        // the next iterate takes it (the cut is no measure of how near the foot is)
+        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
             return Ok(Some(uv));
         }
     }
@@ -219,6 +217,45 @@ mod tests {
         )
         .unwrap();
         Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// `S(u, v) = (u - v, v, 0)` over the unit square: affine, so Newton's full step lands on
+    /// the unconstrained foot.
+    fn skewed() -> Surface {
+        let rows = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(-1.0, 1.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+        ];
+        let net = NlSurface::new(
+            rows,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// A step the domain cuts short does not end the search. From just inside the corner
+    /// `(1, 1)`, the full step to the unconstrained foot `(1.1, 1.2)` of `(-0.1, 1.2, 0)` is cut
+    /// back to the corner by a rounding. The nearest point over the domain is on the side
+    /// `v = 1`, where the distance falls outward (`Sv . r = u - 0.7 > 0`) and
+    /// `|S(u, 1) - p|^2 = (u - 0.9)^2 + 0.04` is least at `u = 0.9`.
+    #[test]
+    fn a_step_cut_short_by_the_domain_does_not_end_the_search() {
+        let k = Kernel::default();
+        let guess = Point2::new(1.0 - 1e-13, 1.0 - 1e-13);
+        let foot = foot_on_surface(&k, &skewed(), Point3::new(-0.1, 1.2, 0.0), guess)
+            .unwrap()
+            .unwrap();
+        assert!((foot.x - 0.9).abs() < 1e-12 && foot.y == 1.0, "{foot:?}");
     }
 
     /// A point a rounding past the domain's corner (a section's end on a round, #29960) has
