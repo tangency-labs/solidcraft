@@ -1141,7 +1141,9 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             return Ok(None);
         }
         let pending_edit = app.edit_in_place.pending_matches(&design);
-        let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))?;
+        let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
+            crate::documents::reuse_path_read_only(app, &design, request_read_only)
+        })?;
         Ok(reused.then_some((design, pending_edit)))
     });
     match reused {
@@ -1150,11 +1152,6 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             if pending_edit && let Some(err) = app.edit_in_place.take_attach_error() {
                 request.answer(Err(err.clone()));
                 return Some(Err(err));
-            }
-            if request.options.get("read_only").and_then(Value::as_bool) == Some(true)
-                && let Some(s) = crate::documents::session_at_mut(app, &design)
-            {
-                s.read_only = true;
             }
             let on_active = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
             // The session is already open; its saved file still gets the check the preference
@@ -3848,6 +3845,38 @@ M30
         assert_eq!(app.session.path.as_deref(), Some(path.as_str()));
         assert_eq!(app.session.doc.features.len(), 1, "read as the design");
         assert!(app.session.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file no installed importer plugin claims, given at launch or handed over by another
+    /// launch, gets the "can't open" message that names importer plugins, with or without
+    /// `--read-only`; a path with nothing at it is said to be not found.
+    #[test]
+    fn a_launch_file_no_importer_claims_says_what_could_open_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-launch-unclaimed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = dir.join("part.zzcad").to_string_lossy().into_owned();
+        std::fs::write(&there, b"not a design").unwrap();
+        let missing = dir.join("gone.zzcad").to_string_lossy().into_owned();
+        let ctx = crate::fonts::test_context();
+        for (path, read_only, said) in [(&there, false, "importer plugin"), (&there, true, "importer plugin"), (&missing, false, "not found")] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.plugin_state.plugins_dir = Some(dir.join("no-plugins"));
+            if read_only {
+                app.open_chosen_file_read_only(path);
+            } else {
+                app.open_chosen_file(path);
+            }
+            for _ in 0..5000 {
+                if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                    break;
+                }
+                tick(&mut app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains(said)), "{path} read_only={read_only}: {:?}", app.status);
+            assert!(app.session.path.is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

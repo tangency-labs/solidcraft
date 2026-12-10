@@ -2630,6 +2630,7 @@ fn errors_are_reported_not_fatal() {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         },
         None,
     )
@@ -4736,6 +4737,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     join_profile_arcs,
                     join_profile_curves,
                     to: None,
+                    to_ref: None,
                 },
                 None,
             )
@@ -8901,6 +8903,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             normal: true,
             extend: false,
             whole_curves: true,
+            symmetric: false,
         },
         Some("Rib"),
     )
@@ -8955,6 +8958,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: false,
+                symmetric: false,
             },
             Some("RibLegacy"),
         )
@@ -8986,6 +8990,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("Web"),
         )
@@ -9014,6 +9019,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("ShallowRib"),
         )

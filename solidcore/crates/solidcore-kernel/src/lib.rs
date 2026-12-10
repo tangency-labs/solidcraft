@@ -54,7 +54,6 @@ pub mod eval;
 pub mod faceted_exchange;
 pub mod geom;
 pub mod heal;
-pub mod hlr;
 pub mod intersect;
 pub mod mass;
 pub mod mesh_reduce;
