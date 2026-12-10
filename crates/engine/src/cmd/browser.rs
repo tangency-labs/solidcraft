@@ -2806,10 +2806,12 @@ fn apply_feature_body_renames(
         copies_named_elsewhere = follows
             .iter()
             .map(|(old, _, derived)| {
-                let quoted = serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
+                let quoted =
+                    serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
                 s.doc.features.iter().any(|f| {
                     !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == *old))
-                        && (f.participants.iter().any(|b| b.starts_with(derived.as_str())) || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
+                        && (f.participants.iter().any(|b| b.starts_with(derived.as_str()))
+                            || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
                 })
             })
             .collect();
