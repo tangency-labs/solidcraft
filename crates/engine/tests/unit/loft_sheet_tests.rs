@@ -1,6 +1,7 @@
 //! A loft between straight sections has planar side faces, so a lofted duct converts to sheet
 //! metal (#13331).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -31,7 +32,7 @@ fn square(s: &mut Session, name: &str, half: f64, z: f64) {
 /// turns every face into a panel, Recognize reads a thin solid as a sheet metal part).
 #[test]
 fn a_loft_between_parallel_squares_converts_to_sheet_metal() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "sheet.manage_rules",
@@ -58,7 +59,7 @@ fn a_loft_between_parallel_squares_converts_to_sheet_metal() {
     let flat = run(&mut s, "sheet.flat_pattern", json!({"body": "Hopper"}));
     let bends = flat["bends"].as_array().cloned().unwrap_or_default();
     assert_eq!(bends.len(), 3, "{flat}");
-    let turn = (0.140625f64 / 1.140625).acos().to_degrees();
+    let turn = (0.140625f64 / 1.140625).det_acos().to_degrees();
     for b in &bends {
         assert!((b["radius"].as_f64().unwrap_or(f64::NAN) - 1.5).abs() < 1e-9, "{b}");
         assert!((b["angle_deg"].as_f64().unwrap_or(f64::NAN).abs() - turn).abs() < 1e-6, "{b} vs {turn}");
@@ -68,7 +69,7 @@ fn a_loft_between_parallel_squares_converts_to_sheet_metal() {
 /// Two equal squares loft to a square prism: six planes.
 #[test]
 fn a_loft_between_equal_squares_is_a_prism_of_planes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     square(&mut s, "Bottom", 55.0, 0.0);
     square(&mut s, "Top", 55.0, 120.0);
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Prism"}));
@@ -84,7 +85,7 @@ fn a_loft_between_equal_squares_is_a_prism_of_planes() {
 /// the line it builds.
 #[test]
 fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedge() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
     run(&mut s, "sketch.finish", json!({}));

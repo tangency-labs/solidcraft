@@ -105,6 +105,7 @@ pub mod line_split;
 pub mod lines;
 pub mod measure;
 pub mod mesh_edit;
+pub mod mesh_fit;
 pub mod mid_joint;
 pub mod mid_sheet;
 pub mod morph;
@@ -128,6 +129,8 @@ pub mod rational_rim;
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
+/// The controls of a cage made symmetric, on the record's points.
+pub use solidcore::form_symmetry;
 pub mod record_check;
 pub mod ruled_strip;
 pub mod section_corners;
@@ -164,8 +167,10 @@ pub use blend::blend_with_turns;
 pub use blend::carried_faces;
 pub use blend::carried_faces_ordered;
 pub use blend::carry_on;
+pub use blend::chamfer_first_faces_ordered;
 pub use blend::chamfer_sides;
 pub use blend::chamfer_sides_facing;
+pub use blend::chamfer_sides_facing_each;
 pub use blend::chamfer_sides_facing_with;
 pub use blend::chamfer_sides_ordered;
 pub use blend::chamfer_sides_ordered_with;
