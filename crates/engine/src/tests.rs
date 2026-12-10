@@ -8160,7 +8160,7 @@ fn a_revolve_redefined_with_its_stored_to_point_on_a_curved_face_keeps_the_plane
     let solidcraft_doc::FeatureKind::Revolve { to: Some(stored), .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
         panic!("a revolve to an object")
     };
-    assert!(((stored.0.x.powi(2) + stored.0.y.powi(2)).sqrt() - 1.0).abs() < 1e-9, "{stored:?}");
+    assert!(((stored.0.x.det_powi(2) + stored.0.y.det_powi(2)).sqrt() - 1.0).abs() < 1e-9, "{stored:?}");
     let params = json!({"sketch": "S", "axis": "Z", "to": [stored.0.x, stored.0.y, stored.0.z], "operation": "new"});
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": params}));
     let r = s.model.result(id.as_u64().unwrap()).and_then(|r| r.error.clone());
