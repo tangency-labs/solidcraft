@@ -720,6 +720,12 @@ impl ModelBody {
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
     }
 
+    /// Whether [`ModelBody::running_on`] has been worked out for this geometry yet (it reads the
+    /// body's exact faces, so pickers ask for it only where it changes the answer).
+    pub fn running_on_ready(&self) -> bool {
+        self.running_on.get().is_some_and(|(body, _)| placed_mesh::same_triangles(body, &self.body))
+    }
+
     /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
     /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
     /// them. Worked out once and shared by the snapshots of this geometry.
