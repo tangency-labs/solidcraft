@@ -1047,23 +1047,28 @@ fn trimming_at_a_held_midpoint_on_an_unrelated_line_adds_no_hold_to_that_line() 
 
 /// Breaking a center rectangle's diagonal at the centre left two points there, one held by
 /// nothing: dragging a corner pulled them apart. Either diagonal, both pieces meet at the one
-/// centre point, which stays where the diagonals cross.
+/// centre point, which stays where the diagonals cross. Break given `points` at the centre does
+/// the same (#30180).
 #[test]
 fn breaking_a_center_rectangle_diagonal_at_its_centre_keeps_one_centre() {
     // A click directly on the centre must reuse the same point as a break at the surrounding intersections.
-    for (diagonal, at) in [(0, [7.5, 4.25]), (1, [7.5, -0.25]), (0, [3.0, 2.0]), (1, [3.0, 2.0])] {
+    let centre = [3.0, 2.0];
+    for (diagonal, at, form) in
+        [(0, [7.5, 4.25], "at"), (1, [7.5, -0.25], "at"), (0, centre, "at"), (1, centre, "at"), (0, centre, "points"), (1, centre, "points")]
+    {
         let mut s = new_sketch();
         run(&mut s, "sketch.rectangle.center", json!({"center": [3, 2], "corner": [12, 6.5]}));
         let sk = sketch(&s);
         let diagonals: Vec<String> = sk.curves.iter().filter(|c| c.construction).map(|c| c.id.clone()).collect();
         assert_eq!(diagonals.len(), 2, "{diagonals:?}");
         let (cut, other) = (diagonals[diagonal].clone(), diagonals[1 - diagonal].clone());
-        run(&mut s, "sketch.break", json!({"curve": cut, "at": at}));
+        let params = if form == "at" { json!({"curve": cut, "at": at}) } else { json!({"curve": cut, "points": [at]}) };
+        run(&mut s, "sketch.break", params);
         let sk = sketch(&s);
         let at_centre = sk.points.iter().filter(|p| p.pos.dist(Vec2::new(3.0, 2.0)) < 1e-7).count();
-        assert_eq!(at_centre, 1, "diagonal {cut}: {} points at the centre", at_centre);
+        assert_eq!(at_centre, 1, "{form} diagonal {cut}: {} points at the centre", at_centre);
         let si = run(&mut s, "sketch.inspect", json!({}));
-        assert_eq!(si["dof"], 4, "diagonal {cut}: {si}");
+        assert_eq!(si["dof"], 4, "{form} diagonal {cut}: {si}");
         assert_ne!(si["status"], "conflict", "diagonal {cut}: {si}");
         assert!(si["status"].as_str().is_none_or(|t| !t.contains("over")), "diagonal {cut}: {si}");
         // Drag a corner: both pieces still end where the diagonals cross.

@@ -1541,11 +1541,24 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         refuse_offset_ends(sk, ci, "break", cmd)?;
         let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
         let (ts, cutters): (Vec<f64>, Vec<Option<Boundary>>) = if let Some(list) = &points {
-            let mut v: Vec<f64> = list.iter().map(|q| sh.param(sh.project(*q))).collect();
-            v.sort_by(|a, b| a.total_cmp(b));
-            v.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-            let n = v.len();
-            (v, vec![None; n])
+            // A cut on a point already there (a point on the curve, or one held at the middle of
+            // a line crossing it, as a center rectangle's centre) keeps that point, as the same
+            // cut given `at` does (#30180). A plain crossing still gets a free new point.
+            let known = trim_cuts(sk, ci, cmd)?.cuts;
+            let mut v: Vec<(f64, Option<Boundary>)> = list
+                .iter()
+                .map(|q| {
+                    let t = sh.param(sh.project(*q));
+                    let at = sh.point(t);
+                    let there = |c: &&Boundary| {
+                        c.position.dist(at) < TOL * 10.0 && (c.point.is_some() || c.cutter.is_some_and(|l| held_middle(sk, at, |m| m == l).is_some()))
+                    };
+                    (t, known.iter().find(there).copied())
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9);
+            v.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
             let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
