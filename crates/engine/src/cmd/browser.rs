@@ -2354,10 +2354,15 @@ const MAX_BODY_NAME: usize = 128;
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "body.rename";
     fn new_name<'a>(cmd: &str, p: &'a Value) -> Result<&'a str> {
-        str_(p, "name")
+        let name = str_(p, "name")
             .map(str::trim)
             .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME)
-            .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))
+            .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
+        // A drawing's references and saved selections keep the name, and refuse a line break.
+        if name.chars().any(char::is_control) {
+            return Err(bad(cmd, "`name` must not contain line breaks or other control characters"));
+        }
+        Ok(name)
     }
     let Some(list) = p.get("bodies").filter(|v| !v.is_null()) else {
         let given = str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?;
@@ -3054,9 +3059,9 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad(cmd, "`sketch` must be an id or name")),
     };
-    let id = match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => f.id,
-        _ => return Err(bad(cmd, format!("no sketch `{key}`"))),
+    let id = match super::features::find_sketch(s, &key, cmd)? {
+        Some(f) => f.id,
+        None => return Err(bad(cmd, format!("no sketch `{key}`"))),
     };
     if p.get("plane").is_none() {
         return Err(bad(cmd, "`plane` is required"));

@@ -342,8 +342,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
-    /// and `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
+    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
+    /// `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,

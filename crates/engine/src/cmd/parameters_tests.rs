@@ -1834,6 +1834,30 @@ fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
 }
 
+/// #29573: two fillets side by side whose radius is a parameter. At half the width they would
+/// make a full round, which the Fillet tool makes by removing the line between them; a value
+/// change cannot remove a curve, so it squeezes that line to a point and is refused. The
+/// refusal says so and names the full round's radius, so the user knows what to do instead.
+#[test]
+fn a_parameter_fillet_radius_at_a_full_round_is_refused_with_its_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l3.start", "l3.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Just under half the width the line between the arcs is short but still there.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2 - 0.01"}));
+    let e = err(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2"}));
+    assert!(e.contains("shrink l3 to a point") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains("full round") && e.contains("10 mm") && e.contains("Fillet"), "{e}");
+    // The refused value was not stored, and the sketch still follows other values.
+    let r = run(&mut s, "parameters.change", json!({"name": "r", "expression": "5"}));
+    assert_eq!(r["value"].as_f64(), Some(5.0), "{r}");
+}
+
 /// #10747: `value` means millimetres (and degrees) in every reply — add, change and list —
 /// with the parameter's own unit in `display_value`. Reported numbers carry no float noise;
 /// stored values keep full precision.
