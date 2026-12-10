@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -138,7 +139,7 @@ fn unit_errors_and_cycles_are_refused() {
     assert_eq!(s.doc.param("tilt").map(|p| p.unit.as_str()), Some("deg"));
     assert_eq!(s.doc.param("n").map(|p| p.unit.as_str()), Some(""));
     let r = run(&mut s, "expr.evaluate", json!({"expression": "atan2(b; a) + tilt", "kind": "angle"}));
-    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
+    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.det_atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
     let r = run(&mut s, "expr.evaluate", json!({"expression": "a + tilt"}));
     assert_eq!(r["ok"], false);
     assert!(r["error"].as_str().unwrap_or("").contains("cannot add"), "{r}");
@@ -722,6 +723,29 @@ fn text_parameter_imports_keep_unknown_units_atomic() {
             let why = err(&mut s, "parameters.import", json!({"text": text}));
             assert!(why.contains(&format!("unknown unit `{unit}`")), "{why}");
             assert_eq!(s.doc.to_json(), before, "a rejected row must roll back the entire import");
+        }
+    }
+}
+
+/// A text parameter built from a name the design does not have, or from a text that is built from
+/// it in turn, is refused by `parameters.import` as `parameters.add` refuses it, and the import
+/// changes nothing. It was imported, and the reply said `"errors": []`.
+#[test]
+fn text_parameter_imports_refuse_a_built_text_that_cannot_be_read() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    let before = s.doc.to_json();
+    let unknown = [json!({"name": "code", "unit": "text", "expression": "'STRIP-' + number(nope, 0)"})];
+    let circle = [json!({"name": "a", "unit": "text", "expression": "'A' + b"}), json!({"name": "b", "unit": "text", "expression": "'B' + a"})];
+    for (rows, said) in [(json!(unknown), "`nope`"), (json!(circle), "in a circle")] {
+        let csv = std::iter::once("name,unit,expression".to_string())
+            .chain(rows.as_array().unwrap().iter().map(|r| format!("{},text,\"{}\"", r["name"].as_str().unwrap(), r["expression"].as_str().unwrap())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [rows.to_string(), csv] {
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains(said), "{text}: {why}");
+            assert_eq!(s.doc.to_json(), before, "{text}");
         }
     }
 }
@@ -1927,14 +1951,14 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     // Editing upstream `w` updates `diag`, recomputes the extrude and updates `Sketch2`.
     let ch = run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     assert_eq!(ch["errors"], json!([]), "{ch}");
-    let expected_diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let expected_diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     let updated = run(&mut s, "parameters.list", json!({"filter": "driven"}));
     assert!((row(&updated, "diag")["value"].as_f64().unwrap_or_default() - expected_diag).abs() < 1e-3, "{updated}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
     let state = s.model.state();
     let ss2 = state.sketch(sketch2_id).unwrap();
     let (a, b) = (ss2.sketch.points[1].pos, ss2.sketch.points[2].pos);
-    assert!(((a.x - b.x).hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
+    assert!(((a.x - b.x).det_hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
 
     // Renaming the driven parameter updates downstream references without breaking geometry.
     let ren = run(&mut s, "parameters.rename", json!({"name": "diag", "new_name": "hyp"}));
@@ -1942,6 +1966,27 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     let users = run(&mut s, "parameters.users", json!({"name": "hyp"}));
     assert!(!users["users"].as_array().unwrap_or(&Vec::new()).is_empty(), "{users}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
+}
+
+/// A driven dimension named like a generated name (`d1`) keeps it to itself: a feature made
+/// after it names its inputs past it, as a new dimension and the file reader do, so each input
+/// can be changed by its name.
+#[test]
+fn a_new_features_inputs_do_not_take_a_driven_dimensions_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "d1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube"}))["feature"].as_u64().unwrap_or_default();
+    let names = s.doc.feature(made).map(|f| f.param_names.clone()).unwrap_or_default();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(!names.iter().any(|n| n == "d1"), "the box took the driven dimension's name: {names:?}");
+    run(&mut s, "parameters.change", json!({"name": names[0], "expression": "4 mm"}));
+    assert!(rel(volume(&mut s), 16.0) < 1e-9, "the box's length changes by its name");
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).map(|d| d.to_json()).unwrap_or_default();
+    assert_eq!(reopened, saved, "the design opens as it was saved");
 }
 
 /// #14426: self-references, forward-references and attempts to overwrite or delete a read-only
@@ -1979,7 +2024,7 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     // `w` follows: 60 makes the diagonal 72.11, and the line takes it in the same rebuild.
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     let list = run(&mut s, "parameters.list", json!({}));
-    let diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - diag).abs() < 1e-6, "{list}");
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 

@@ -10,6 +10,7 @@
 //! body from. No tolerance stitching is involved: two sheets of material meeting along one
 //! geometric edge keep an edge each.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -471,7 +472,7 @@ fn revolved(a: Vec3, b: Vec3, origin: Vec3, axis: Vec3) -> std::result::Result<b
     }
     // The cone widens along its z.
     let z = if slope > 0.0 { k } else { k * -1.0 };
-    Ok(b::Surface::Cone { frame: frame(z)?, radius_at_origin: ra.len(), half_angle: slope.abs().atan() })
+    Ok(b::Surface::Cone { frame: frame(z)?, radius_at_origin: ra.len(), half_angle: slope.abs().det_atan() })
 }
 
 /// Whether the surface's natural normal at the probe point faces the probe's outward
@@ -512,7 +513,7 @@ fn arc_curve(a: Vec3, b: Vec3, mid: Vec3) -> Result<(b::Curve, [f64; 2])> {
     let y = n.cross(x).normalized().ok_or_else(fail)?;
     let angle = |p: Vec3| {
         let r = p - c;
-        r.dot(y).atan2(r.dot(x)).rem_euclid(std::f64::consts::TAU)
+        r.dot(y).det_atan2(r.dot(x)).rem_euclid(std::f64::consts::TAU)
     };
     let end = angle(b);
     if !(end > 0.0) {
@@ -621,7 +622,7 @@ fn edge_sheets(faces: &[FaceSpec], group: &[(EdgeUse, Vec3, Vec3)]) -> Result<[[
         let face = faces.get(u.0).ok_or_else(|| fail("edge contact"))?;
         let (into, turn, ccw) = leaving(face, *u, *a, *b, t).ok_or_else(|| fail("unsupported edge contact"))?;
         let r: Vec3 = *reference.get_or_insert(into);
-        let angle = r.cross(into).dot(t).atan2(r.dot(into)).rem_euclid(std::f64::consts::TAU);
+        let angle = r.cross(into).dot(t).det_atan2(r.dot(into)).rem_euclid(std::f64::consts::TAU);
         rays.push((*u, key(*a), turn, ccw, if angle > std::f64::consts::TAU - SAME_WAY { 0.0 } else { angle }));
     }
     rays.sort_by(|p, q| p.4.total_cmp(&q.4));
@@ -1915,6 +1916,7 @@ fn domain_of(surface: &b::Surface, pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> FaceSpec {
         FaceSpec {
@@ -2039,8 +2041,8 @@ mod tests {
             assert!(body.validity().is_empty(), "{o:?}");
             // The circular segment added to the slab (the measure follows flat arcs by chords).
             let r = (36.0 + bow * bow) / (2.0 * bow);
-            let half = (6.0 / r).asin();
-            let segment = r * r * (half - half.sin() * half.cos());
+            let half = (6.0 / r).det_asin();
+            let segment = r * r * (half - half.det_sin() * half.det_cos());
             let want = (360.0 + segment) * 2.0;
             let got = crate::measure(&body).unwrap().volume;
             assert!((got - want).abs() < 1e-4 * want, "{o:?} {bow}: {got} vs {want}");
@@ -2254,7 +2256,7 @@ mod tests {
         // `n` control points bulging out from (4, 0) to (4, 3) at height `z`.
         let arch = |n: usize, z: f64| -> Vec<Vec3> {
             let at = |i: usize| i as f64 / (n - 1) as f64;
-            (0..n).map(|i| Vec3::new(4.0 + (std::f64::consts::PI * at(i)).sin(), 3.0 * at(i), z)).collect()
+            (0..n).map(|i| Vec3::new(4.0 + (std::f64::consts::PI * at(i)).det_sin(), 3.0 * at(i), z)).collect()
         };
         for top in [degree(0, &ctrl), degree(MAX_CHAIN_DEGREE + 1, &arch(MAX_CHAIN_DEGREE + 2, 2.0)), degree(4, &fifth)] {
             assert!(sew(&bulged_box(bulge(0.0), top)).is_err());
@@ -2273,8 +2275,8 @@ mod tests {
         // (-300, -200, 5) lies 2e-6 mm out of it; summed about the boundary's mean it lies
         // within 1e-14 mm.
         let turned = |about_z: f64, about_x: f64| {
-            let (sz, cz) = about_z.sin_cos();
-            let (sx, cx) = about_x.sin_cos();
+            let (sz, cz) = about_z.det_sin_cos();
+            let (sx, cx) = about_x.det_sin_cos();
             // The x, y and z axes turned about x, then about z.
             (Vec3::new(cz, sz, 0.0), Vec3::new(-sz * cx, cz * cx, sx), Vec3::new(sz * sx, -cz * sx, cx))
         };
@@ -2295,7 +2297,7 @@ mod tests {
                     // (The measure sums about the origin: it is good to about 1e-14 of the
                     // distance cubed, which three metres out is more than the thinnest slabs hold.)
                     let (got, want) = (crate::measure(&body).unwrap().volume, width * 60.0);
-                    assert!((got - want).abs() < 1e-5 * want + 1e-14 * o.len().powi(3) + 1e-9, "{tag}: {got} vs {want}");
+                    assert!((got - want).abs() < 1e-5 * want + 1e-14 * o.len().det_powi(3) + 1e-9, "{tag}: {got} vs {want}");
                 }
             }
         }
@@ -2326,7 +2328,7 @@ mod tests {
     fn coaxial_cones_sharing_circle_edges_sew_at_non_quarter_sweeps() {
         // Cross-section from #21829: outer cone (60, 0) -> (30, 40), inner cone (59.2, -0.6) -> (29.2, 39.4).
         let pt = |r: f64, z: f64, deg: f64| {
-            let (s, c) = deg.to_radians().sin_cos();
+            let (s, c) = deg.to_radians().det_sin_cos();
             Vec3::new(r * c, r * s, z)
         };
         let arc = |r: f64, z: f64, a0: f64, a1: f64| EdgeSpec::Arc { a: pt(r, z, a0), b: pt(r, z, a1), mid: pt(r, z, 0.5 * (a0 + a1)) };

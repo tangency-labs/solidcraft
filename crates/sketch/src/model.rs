@@ -1,3 +1,5 @@
+use cad_geom::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
@@ -102,6 +104,22 @@ impl SketchBatch<'_> {
     /// does not hold the id until the entity that takes it is added.
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
         self.sketch.next_id(prefix, Some(&self.taken))
+    }
+
+    /// [`SketchBatch::add_point`] for a point of link `link`: fixed, and held by the link.
+    pub(crate) fn add_link_point(&mut self, p: Vec2, link: &str) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        if let Some(sp) = self.sketch.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(link.to_string());
+        }
+        Ok(i)
+    }
+
+    /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
+    pub(crate) fn push_curve(&mut self, curve: Curve) {
+        self.taken.insert(curve.id.clone());
+        self.sketch.curves.push(curve);
     }
 
     /// The sketch as the batch has left it so far.
@@ -417,7 +435,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }

@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -2065,7 +2066,7 @@ fn driving_a_joint_moves_parts_without_evaluating_them() {
         assert!(std::sync::Arc::ptr_eq(&model, &s.model.state()), "the parts' bodies are the ones they were");
     }
     // The head went round with the arm: 75° about Z through the origin.
-    let (sin, cos) = 75f64.to_radians().sin_cos();
+    let (sin, cos) = 75f64.to_radians().det_sin_cos();
     let want = Vec3::new(before.x * cos - before.y * sin, before.x * sin + before.y * cos, before.z);
     assert!(tip(&s).dist(want) < 1e-6, "{:?} vs {want:?}", tip(&s));
     same_bodies(&s.model.state(), &rebuilt(&s));
@@ -2193,7 +2194,7 @@ fn blob(rng: &mut Rng, centre: Vec3, r: f64, n: usize) -> solidcraft_geom::Mesh 
         for j in 0..n {
             let th = std::f64::consts::TAU * j as f64 / n as f64;
             let rr = r * rng.range(0.8, 1.2);
-            positions.push(centre + Vec3::new(rr * phi.sin() * th.cos(), rr * phi.sin() * th.sin(), rr * phi.cos()));
+            positions.push(centre + Vec3::new(rr * phi.det_sin() * th.det_cos(), rr * phi.det_sin() * th.det_sin(), rr * phi.det_cos()));
         }
     }
     let at = |i: usize, j: usize| (2 + (i - 1) * n + j % n) as u32;
@@ -2320,7 +2321,7 @@ fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
     let mut rng = Rng(0x5eed_1445_0001);
     let mut deep = 0;
     for case in 0..120 {
-        let scale = 10f64.powf(rng.range(-3.0, 3.0));
+        let scale = 10f64.det_powf(rng.range(-3.0, 3.0));
         let centre = rng.point(Vec3::ZERO, 100.0 * scale);
         let make = |rng: &mut Rng, c: Vec3| match rng.next() % 4 {
             0 | 1 => {
@@ -2370,7 +2371,7 @@ fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
     assert!(posts.len() == 2 && arms.len() == 2, "two bodies a part");
     let mut overlapping = 0;
     for deg in [0.0f64, 5.0, 10.92, 11.5, 20.0, 45.0, 180.0, 300.0, 332.6] {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         for (ma, sa) in &arms {
             let mut turned = ma.clone();
             for p in &mut turned.positions {
@@ -3467,7 +3468,7 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     // the route runs straight through, no turn. Where the arm points along y, the route turns
     // by the angle between its legs there: acos(15 / sqrt(325)) ≈ 33.69°. The route's length
     // runs from 20 mm (the anchors in line) to 40 mm (folded).
-    let across = (15.0f64 / (325.0f64).sqrt()).acos();
+    let across = (15.0f64 / (325.0f64).sqrt()).det_acos();
     assert_eq!(checked["turns"].as_array().map(Vec::len), Some(1));
     let turn = &checked["turns"][0];
     assert_eq!(turn["anchor"].as_u64(), Some(1));
@@ -3475,7 +3476,7 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 0 || k == 2 || k == 4));
     assert!((turn["radius_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
     assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * across).abs() < 1e-9, "{checked}");
-    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).cos())).abs() < 1e-9, "{checked}");
+    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).det_cos())).abs() < 1e-9, "{checked}");
     assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
     assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
 }
@@ -3744,7 +3745,7 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
         }),
     );
     let clearance = &checked["clearance"];
-    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).det_cos());
     assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
     assert!(clearance["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3), "{checked}");
     assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
@@ -3797,7 +3798,7 @@ fn route_check_clearance_is_not_refused_for_the_designs_other_placements() {
         }),
     );
     let clearance = &checked["clearance"];
-    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).det_cos());
     assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
     assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
     assert!(clearance["stopped_at"].is_null(), "{checked}");
@@ -4872,6 +4873,184 @@ fn solved_interference_runs_on_anchors_given_in_the_call() {
     let samples = si["samples"].as_array().unwrap();
     assert!(samples.iter().all(|s| s["parts"][0]["result"] == "overlap" && s["unbuilt"].is_null()), "{checked}");
     assert!(samples[0]["parts"][0]["volume_mm3"].as_f64().is_some_and(|v| v > 0.99), "{checked}");
+}
+
+/// The hairpin's two-block fixture with the fold accepted where it lies plain: the arm at
+/// −15°, where the fold crosses the mirror side. Returns the reopened session and the check
+/// run at the symmetric pose, 0°.
+fn hairpin_accepted() -> (Session, Value) {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    // The control: at the symmetric pose, cold, the fold lands where neither block is.
+    let cold = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert!(
+        cold["solved_interference"]["samples"].as_array().unwrap().iter().all(|sample| sample["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["result"] == "no_overlap")),
+        "{cold}"
+    );
+    // Accept the fold where the arm holds it plain.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let accepted = run(&mut s, "route.accept", json!({"route": "Hairpin"}));
+    assert_eq!(accepted["spans"].as_u64(), Some(1), "{accepted}");
+    assert!((accepted["length_mm"].as_f64().unwrap_or(f64::NAN) - 60.0).abs() < 1e-9, "{accepted}");
+    // The acceptance is what a design file saves: it survives the save and reopen.
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "joint.drive", json!({"joint": "Turn", "value": 0}));
+    let listed = run(&mut reopened, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["accepted"]["spans"].as_u64(), Some(1), "{listed}");
+    let checked = run(
+        &mut reopened,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    (reopened, checked)
+}
+
+/// An accepted installation follows through the save and reopen, and the check reads the cable
+/// the user installed: the fold accepted at −15° still lies on the mirror side at the symmetric
+/// pose, where the cold solve of the same route stands on neither side.
+#[test]
+fn an_accepted_installation_follows_through_save_and_reopen() {
+    let (mut s, checked) = hairpin_accepted();
+    assert_eq!(checked["shape"]["followed_accepted"], json!(true), "{checked}");
+    let samples = checked["solved_interference"]["samples"].as_array().unwrap();
+    let verdict = |sample: &Value, part: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).unwrap().clone();
+    for sample in samples {
+        assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{checked}");
+        assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{checked}");
+    }
+    // The Cable body follows the accepted installation too: at the symmetric pose it lies on
+    // the mirror side, where its cold rebuild of the same route stands on neither.
+    run(&mut s, "route.body", json!({"route": "Hairpin", "body_name": "Cable"}));
+    run(&mut s, "motion.study", json!({"name": "Hold", "steps": 1, "keys": [{"joint": "Turn", "points": [[0, 0], [1, 0]]}]}));
+    let found = run(&mut s, "motion.interference", json!({"study": "Hold", "occurrences": ["root"], "against": ["Side block:1", "Mirror block:1"]}));
+    let collisions = found["collisions"].as_array().unwrap();
+    assert!(collisions.iter().any(|c| c["a"] == "Mirror block:1"), "{found}");
+    assert!(!collisions.iter().any(|c| c["a"] == "Side block:1"), "{found}");
+}
+
+/// The acceptance anchors the branch where the pose is near it, and yields to the geometry
+/// where it is not: at −30°, 45° past the acceptance, the seeded check and the cold solve of
+/// the same route agree exactly (the arm has swung the fold plainly onto the side block, and
+/// the geometry leaves one shape to find).
+#[test]
+fn an_acceptance_anchors_nearby_and_yields_to_the_geometry_far_away() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let at = |s: &mut Session, from: f64, against: &str| {
+        run(
+            s,
+            "route.check",
+            json!({"route": "Hairpin", "od": 4, "solved_against": [against], "joint": "Turn", "from": from, "to": from, "samples": 2}),
+        )
+    };
+    // Far past the acceptance the seeded chain and the cold solve agree: both find the fold
+    // the arm has swung onto the side block.
+    let cold = at(&mut s, -30.0, "Side block:1");
+    assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert_eq!(cold["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{cold}");
+    let cold_volume = cold["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    run(&mut s, "route.accept", json!({"route": "Hairpin"}));
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
+    let seeded = at(&mut s, -30.0, "Side block:1");
+    assert_eq!(seeded["shape"]["followed_accepted"], json!(true), "{seeded}");
+    assert_eq!(seeded["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{seeded}");
+    let seeded_volume = seeded["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((seeded_volume - cold_volume).abs() < 1e-9, "{seeded} against {cold}");
+}
+
+/// An acceptance answers the route's anchors and lengths as they were: replacing either clears
+/// it, and a diameter or name edit keeps it.
+#[test]
+fn editing_a_route_clears_its_accepted_installation() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Dress pack",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60]
+        }),
+    );
+    run(&mut s, "route.accept", json!({"route": "Dress pack"}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_object(), "{listed}");
+    // A diameter edit keeps the acceptance: the centreline it records is unchanged.
+    run(&mut s, "route.edit", json!({"route": "Dress pack", "od": 5}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_object(), "{listed}");
+    // Replacing the lengths clears it: the acceptance answered a different cable.
+    run(&mut s, "route.edit", json!({"route": "Dress pack", "lengths": [65]}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_null(), "{listed}");
+    let checked = run(&mut s, "route.check", json!({"route": "Dress pack", "joint": "Turn", "from": 0, "to": 0, "samples": 2}));
+    assert!(checked["shape"]["followed_accepted"].is_null(), "{checked}");
+}
+
+/// `route.accept` refuses what it cannot accept: a route without lengths (no shape to accept),
+/// and a cable too short for where the parts are placed.
+#[test]
+fn route_accept_refuses_what_it_cannot_solve() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Path", "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]}),
+    );
+    let e = s.execute("route.accept", &json!({"route": "Path"})).unwrap_err().to_string();
+    assert!(e.contains("lengths"), "{e}");
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let e = s.execute("route.accept", &json!({"route": "Hinge cable"})).unwrap_err().to_string();
+    assert!(e.contains("too short"), "{e}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped

@@ -14,6 +14,7 @@
 //! its place (`line_through_mm`, or a radius's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
@@ -270,7 +271,7 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
     let from_b = if from_a.dot(from_b) < 0.0 { -from_b } else { from_b };
     let cross = from_a.perp().dot(from_b);
     let d0 = if cross >= 0.0 { from_a } else { from_b };
-    Some((vertex, d0, cross.abs().atan2(from_a.dot(from_b))))
+    Some((vertex, d0, cross.abs().det_atan2(from_a.dot(from_b))))
 }
 
 impl Picked {
@@ -719,6 +720,8 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
 
     use super::*;
@@ -770,7 +773,7 @@ mod tests {
         let (mut app, view, block) = block_in_a_component();
         let bottom = edge_of(&app, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
         let top = edge_of(&app, |p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
-        let rim = edge_of(&app, |p| (p.z - 10.0).abs() < 1e-9 && ((p.x - 10.0).hypot(p.y - 15.0) - 3.0).abs() < 1e-6);
+        let rim = edge_of(&app, |p| (p.z - 10.0).abs() < 1e-9 && ((p.x - 10.0).det_hypot(p.y - 15.0) - 3.0).abs() < 1e-6);
         let pick = |index, shape| Picked {
             body: "Block".into(),
             of: Of::Edge(index),
@@ -827,7 +830,7 @@ mod tests {
         let upper_top = edge_on(&app, "Upper", &|p| p.y.abs() < 1e-9 && (p.z - 25.0).abs() < 1e-9);
         let lower_seam = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
         let lower_bot = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
-        let hole_rim = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && ((p.x - 10.0).hypot(p.z - 5.0) - 2.0).abs() < 1e-6);
+        let hole_rim = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && ((p.x - 10.0).det_hypot(p.z - 5.0) - 2.0).abs() < 1e-6);
 
         for (picks, want_value) in [
             ([pick("Upper", upper_seam, line(10.0)), pick("Upper", upper_top, line(25.0))], 15.0),
@@ -924,9 +927,9 @@ mod tests {
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
         let plate_left = edge_on(&app, &|p| p.x.abs() < 1e-6 && p.y.abs() < 1e-6);
-        let boss_top = edge_on(&app, &|p| (p.z - 18.0).abs() < 1e-6 && ((p.x - 40.0).hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
-        let boss_base = edge_on(&app, &|p| (p.z - 6.0).abs() < 1e-6 && ((p.x - 40.0).hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
-        let front_hole = edge_on(&app, &|p| p.y.abs() < 1e-6 && ((p.x - 15.0).hypot(p.z - 3.0) - 1.5).abs() < 1e-4);
+        let boss_top = edge_on(&app, &|p| (p.z - 18.0).abs() < 1e-6 && ((p.x - 40.0).det_hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
+        let boss_base = edge_on(&app, &|p| (p.z - 6.0).abs() < 1e-6 && ((p.x - 40.0).det_hypot(p.y - 25.0) - 12.0).abs() < 1e-4);
+        let front_hole = edge_on(&app, &|p| p.y.abs() < 1e-6 && ((p.x - 15.0).det_hypot(p.z - 3.0) - 1.5).abs() < 1e-4);
 
         let horiz = |x0: f64, x1: f64, z: f64| Shape::Straight([Vec2::new(x0, z), Vec2::new(x1, z)]);
         let vert = |x: f64, z0: f64, z1: f64| Shape::Straight([Vec2::new(x, z0), Vec2::new(x, z1)]);
@@ -978,8 +981,8 @@ mod tests {
 
         let (bottom, top, left, slant) = ((35.0, 0.0), (35.0, 40.0), (0.0, 20.0), (72.0, 33.0));
         let (low_hole, high_hole) = ((17.0, 10.0), (47.0, 30.0));
-        let across_holes = f64::hypot(30.0, 20.0);
-        let across_corner = f64::hypot(15.0, 15.0);
+        let across_holes = det::hypot(30.0, 20.0);
+        let across_corner = det::hypot(15.0, 15.0);
         // The picks, whether the overall size is asked for, the pointer, the direction sent and the value.
         type Case<'a> = (&'a [(f64, f64)], bool, (f64, f64), Option<&'a str>, f64);
         let cases: [Case; 14] = [
@@ -1113,7 +1116,7 @@ mod tests {
         let lines = |ry: f64, from: f64, to: f64, n: usize| -> Vec<Seg2> {
             let at = |i: usize| {
                 let t = from + (to - from) * i as f64 / n as f64;
-                centre + Vec2::new(2.0 * t.cos(), ry * t.sin())
+                centre + Vec2::new(2.0 * t.det_cos(), ry * t.det_sin())
             };
             (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect()
         };
@@ -1138,7 +1141,7 @@ mod tests {
     fn a_strokes_centre_is_the_circles_through_its_start_middle_and_end() {
         use std::f64::consts::{FRAC_PI_2, PI};
         let centre = Vec2::new(123.0, 192.0);
-        let at = |angle: f64| centre + Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin());
+        let at = |angle: f64| centre + Vec2::new(3.0 * angle.det_cos(), 3.0 * angle.det_sin());
         let lines = |n: usize| -> Vec<Seg2> {
             let angle = |i: usize| FRAC_PI_2 + FRAC_PI_2 * i as f64 / n as f64;
             (0..n).map(|i| Seg2::Line { a: at(angle(i)), b: at(angle(i + 1)) }).collect()
