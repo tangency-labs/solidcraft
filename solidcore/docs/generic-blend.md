@@ -676,8 +676,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   into each other there, and the ridge's two faces and its line make five edges. The round
   on each side has no wall at the vertex to roll on at any radius, so it ends there as it
   ends alone: on the ridge's face on its side, carried on behind the wall. The plan is the
-  kernel's (`blend/pinched_wall.rs`); ops rounds the two sides in turns, in either order,
-  and where neither order builds the corner is refused, naming the vertex. Rails that cross only
+  kernel's (`blend/pinched_wall.rs`); ops rounds the two sides in turns, in either order.
+  Where neither order builds, a side refused alone as too large gives that refusal (of the
+  two sides', the one naming the smaller size), else a side refused alone for want of room
+  gives that one, which names no place; only where neither side is refused so is the corner
+  refused as unsupported, naming the vertex. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
