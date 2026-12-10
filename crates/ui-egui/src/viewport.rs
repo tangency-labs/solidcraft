@@ -7148,11 +7148,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd < 7.0
-                            && visible(v, body_slack)
-                            && bestv.wants(dd)
-                            && !running_on.get_or_init(|| b.running_on()).at(ei, end)
-                        {
+                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
                             bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
                         }
                     }
@@ -17332,8 +17328,11 @@ mod tests {
     fn a_hover_works_out_a_bodys_vertices_only_at_an_end_under_the_cursor() {
         let mut s = solidcraft_engine_app::session();
         for (name, x) in [("Box0", 0.0), ("Box1", 30.0)] {
-            s.execute("solid.box", &json!({"length": 10.0, "width": 10.0, "height": 10.0, "center": [x, 0.0, 0.0], "operation": "new", "name": name}))
-                .unwrap();
+            s.execute(
+                "solid.box",
+                &json!({"length": 10.0, "width": 10.0, "height": 10.0, "center": [x, 0.0, 0.0], "operation": "new", "name": name, "body_name": name}),
+            )
+            .unwrap();
         }
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
