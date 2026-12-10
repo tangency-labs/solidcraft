@@ -12,8 +12,8 @@
 //! - **The text** ([`text`]) is written with the hole callout's style ([`super::hole_callout::TextStyle`]):
 //!   its count form, its length formatter and its capitals, so a tapped hole and a hardware hole read alike.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use super::hole_callout::{CountPlace, TextStyle};
 use crate::hardware_catalog::HardwareKind;

@@ -2,8 +2,8 @@
 //! the cable may round past. The engine resolves them against the assembly's placements and
 //! checks them along a motion; this crate holds only what a design saves.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::Document;
 
@@ -31,6 +31,17 @@ pub struct RouteAnchor {
     /// through it. Only a corner between two anchors can be true; the ends never are.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub round: bool,
+    /// The direction the cable must have at this anchor, travelling from the route's first
+    /// anchor towards its last (a clip's or gland's axis), in the component's own frame: it
+    /// turns with the part. Unit length. `None`: the cable takes whatever direction bends it
+    /// least. Read only where the route holds lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Vec3>,
+    /// Whether the cable slides through this anchor (a ring or guide), so length can move
+    /// between the spans on either side, instead of being tied there. Only a corner between two
+    /// spans can slide. Read only where the route holds lengths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slides: bool,
     /// The linked sources the anchor was made against: for every link that keeps a
     /// component the occurrence path places, the link's component and the source
     /// fingerprint as the document last read it. A link gone, a fingerprint changed, or a
@@ -86,6 +97,57 @@ pub struct CableRoute {
     /// The cable's outside diameter, in mm. `None`: not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub od: Option<f64>,
+    /// The cable's length on each span, in mm, one a span in order: what a cable cut to length
+    /// and tied at the anchors holds as the parts move (across a sliding anchor, only the sum
+    /// of its two spans is held). `None`: the route is a path, not a cable of a set length, and
+    /// no shape is solved for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lengths: Option<Vec<f64>>,
+    /// The installation the user accepted (`route.accept`): the cable's solved shape where the
+    /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
+    /// so a later solve follows the cable the user installed instead of starting cold — a fold
+    /// with two mirror shapes comes up on whichever side the solver lands. `None`: none was
+    /// accepted, or the route was edited past it (its anchors or lengths changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<AcceptedInstallation>,
+}
+
+/// The installation a route's user accepted, as it stood where it was accepted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedInstallation {
+    /// Each span's centreline, in world mm at the accepted pose: its length and its points,
+    /// one a segment end.
+    pub spans: Vec<AcceptedSpan>,
+    /// Each anchor's world point at the accepted pose, in route order: the record of where the
+    /// parts were placed when the user accepted the installation.
+    pub anchors: Vec<Vec3>,
+    /// Each anchor's world direction there, where it had one: the record of how the cable left
+    /// and arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<Option<Vec3>>,
+}
+
+/// One span of an accepted installation's centreline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedSpan {
+    /// The span's length, in mm.
+    pub length_mm: f64,
+    /// The span's points, one a segment end, in world mm at the accepted pose.
+    pub points: Vec<Vec3>,
+}
+
+impl AcceptedInstallation {
+    /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
+    /// `None` where a saved span's points do not make a centreline (two points a segment apart
+    /// coincide): the caller solves cold and says so.
+    pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
+        let spans = self
+            .spans
+            .iter()
+            .map(|span| solidcraft_feature_route::shape::SpanShape::from_points(span.length_mm, span.points.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        Some(solidcraft_feature_route::shape::Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    }
 }
 
 impl Document {
@@ -137,9 +199,23 @@ impl Document {
     /// leaves the routes as they were and only the counter moved). Motion playback keeps
     /// its pre-study baseline across such an edit (with the edit carried in); any other
     /// difference still discards it.
+    /// Whether a Cable feature ([`crate::FeatureKind::CableBody`]) of this design follows a route
+    /// that differs in `other` (changed, added or gone): its body is built from the route, so
+    /// such a route edit changes the model.
+    pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
+        let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
+        self.features.iter().chain(&other.features).any(|f| match f.kind {
+            crate::FeatureKind::CableBody { route: id } => route(self, id) != route(other, id),
+            _ => false,
+        })
+    }
+
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
         if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
             return false; // Nothing differs: the pointer check in the caller covers this.
+        }
+        if self.cable_body_reads_changed_route(other) {
+            return false; // A cable's body is built from the route: the model changes with it.
         }
         let mut normalized = other.clone();
         normalized.cable_routes.clone_from(&self.cable_routes);

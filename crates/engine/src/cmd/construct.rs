@@ -6,8 +6,8 @@
 //! `GeoRef` (`{"type": "edge", "at": …}`). Picked faces and edges are stored with their
 //! persistent names.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("point_along_path")
         .contract(&POINT_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); name?"),
     CommandSpec::new("construct.point.average", "Point at Average of Points", crate::checked!("construct.point.average", point_average)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("c_midpoint")
@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
@@ -341,8 +341,9 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             if ["x", "y", "z"].contains(&a.to_ascii_lowercase().as_str()) {
                 GeoRef::World { axis: a.to_ascii_uppercase() }
             } else {
-                match s.doc.find_feature(a).map(|f| &f.kind) {
-                    Some(FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { name: a.into() },
+                // Kept by its id (#28953): an id or a name finds the axis here, once.
+                match construction_feature(s, a, "construction axis", cmd)? {
+                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
                         Some(datum) => GeoRef::Datum { datum },
@@ -352,8 +353,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             }
         }
         Ok(GeoForm::ConstructPoint(n)) => {
-            match s.doc.find_feature(n).map(|f| &f.kind) {
-                Some(FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { name: n.into() },
+            match construction_feature(s, n, "construction point", cmd)? {
+                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => GeoRef::Datum { datum },
@@ -366,6 +367,19 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
     };
     g.name_picks(st);
     Ok(g)
+}
+
+/// The construction axis, point or plane (`what`) a command names by its id or its name (#28953):
+/// a name that several construction features share is refused with their ids, for the caller to
+/// give one. `None`: no construction feature has that id or name.
+pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let construction = |f: &solidcraft_doc::Feature| {
+        matches!(f.kind, FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. } | FeatureKind::ConstructionPlane { .. })
+    };
+    s.doc.find_one_feature_in(key, Some(s.active_component), construction).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
+    })
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {
@@ -529,6 +543,33 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
         PlaneRef::SquareToLine { line, point } => ("construct.plane.square_to_line", vec![("line", &**line), ("point", &**point)]),
         _ => return None,
     })
+}
+
+/// The construction axes, read from `cmd`'s parameters as that command reads them (`None`:
+/// `cmd` makes no axis). Shared by the constructors and the world-to-authoring-frame boundary,
+/// which maps an edit's saved references once (`frames`).
+pub(crate) fn picked_axis(s: &Session, cmd: &str, p: &Value) -> Result<Option<AxisDef>> {
+    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+    Ok(Some(match cmd {
+        "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
+        "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
+        "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
+        "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
+        "construct.axis.edge" => AxisDef::Edge { edge: pick("edge")? },
+        _ => return Ok(None),
+    }))
+}
+
+/// An axis as its command and saved references, each under the parameter of the command that
+/// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
+pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
+    match def {
+        AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
+        AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
+        AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
+        AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
+        AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
+    }
 }
 
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {

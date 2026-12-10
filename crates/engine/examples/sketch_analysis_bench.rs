@@ -55,6 +55,7 @@ fn percentile(samples: &[u64], percent: usize) -> u64 {
 }
 
 fn main() -> Result<()> {
+    solidcraft_engine_app::install();
     let mut size = 10usize;
     let mut repeats = 10usize;
     let mut warmup = 2usize;

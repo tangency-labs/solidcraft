@@ -11,8 +11,10 @@
 //! draw) is an error naming it: the caller then imports the file's solids as before. The caller
 //! also compares the rebuilt bodies with the file's own solids ([`check_against`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
@@ -20,7 +22,6 @@ use solidcraft_doc::{
     SketchId,
 };
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 /// Features read at most (a design with more is imported as solids).
 const MAX_FEATURES: usize = 2000;
@@ -258,8 +259,12 @@ impl Builder {
 
     fn add(&mut self, kind: FeatureKind, name: &str) -> Result<u64, String> {
         // Two sketches (or planes) may not share a name; FreeCAD labels can repeat, so number it.
-        let free =
-            if self.doc.name_clash(&kind, name) { solidcraft_doc::copy_name(name, |n| self.doc.name_clash(&kind, n)) } else { name.to_string() };
+        // The copies of a file are numbered in the whole design, each in its own component.
+        let free = if self.doc.name_clash_anywhere(&kind, name) {
+            solidcraft_doc::copy_name(name, |n| self.doc.name_clash_anywhere(&kind, n))
+        } else {
+            name.to_string()
+        };
         self.doc.add_feature(kind, Some(&free)).map_err(|e| format!("{name}: {e}"))
     }
 
@@ -396,8 +401,10 @@ impl Builder {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation,
             targets,
@@ -638,6 +645,7 @@ impl Builder {
             symmetric,
             convention: RevolveConvention::SketchNormal,
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         };
         let id = self.add(kind, name)?;
@@ -794,6 +802,49 @@ impl Merge {
     }
 }
 
+/// Joins the curve ends closer than [`SAME_POINT`]. A grid of twice that cell size only picks the
+/// pairs to test (`dist` decides); a non-finite or huge coordinate tests every pair. A component's
+/// root is its lowest key whatever the order of the unions, so the pairs may come in any order.
+fn merge_ends(keys: &[(Locus, Vec2)], merge: &mut Merge) {
+    let ends: Vec<(usize, Vec2)> =
+        keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, (_, p))| (i, *p)).collect();
+    let gridded = ends.iter().all(|(_, p)| p.x.abs() < 1e9 && p.y.abs() < 1e9);
+    let cell = |p: Vec2| ((p.x / (2.0 * SAME_POINT)).floor() as i64, (p.y / (2.0 * SAME_POINT)).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut near: Vec<usize> = Vec::new();
+    for (n, &(j, b)) in ends.iter().enumerate() {
+        near.clear();
+        if gridded {
+            let (cx, cy) = cell(b);
+            for c in (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))) {
+                near.extend(grid.get(&c).into_iter().flatten());
+            }
+            grid.entry((cx, cy)).or_default().push(n);
+        } else {
+            near.extend(0..n);
+        }
+        for &m in &near {
+            #[cfg(test)]
+            PAIRS_TESTED.with(|c| c.set(c.get() + 1));
+            if let Some(&(i, a)) = ends.get(m)
+                && a.dist(b) < SAME_POINT
+            {
+                merge.union(i, j);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pairs of curve ends tested by [`merge_ends`] on this thread.
+    static PAIRS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "design_merge_ends_tests.rs"]
+mod merge_ends_tests;
+
 /// A FreeCAD sketch as ours: its geometry, with the constraints that keep it. Returns the sketch
 /// and how many of its constraints were kept out of how many.
 fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketch, usize, usize), String> {
@@ -829,8 +880,8 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
                 let r = f(g, "radius").ok_or("an arc without a radius")?;
                 let (a0, a1) = (f(g, "start_angle").ok_or("an arc without angles")?, f(g, "end_angle").ok_or("an arc without angles")?);
                 keys.push(((id.to_string(), Role::Center), c));
-                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.cos(), a0.sin()) * r));
-                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.cos(), a1.sin()) * r));
+                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.det_cos(), a0.det_sin()) * r));
+                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.det_cos(), a1.det_sin()) * r));
                 curves.push((id, g, construction));
             }
             // The sketch's own axes: constraints may name them.
@@ -843,16 +894,7 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
     let index: HashMap<Locus, usize> = keys.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
     let mut merge = Merge { parent: (0..keys.len()).collect() };
     // Curve ends at one place are one point (FreeCAD joins tangent ends without a coincidence).
-    let ends: Vec<usize> = keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, _)| i).collect();
-    for (n, &i) in ends.iter().enumerate() {
-        for &j in ends.iter().skip(n + 1) {
-            if let (Some((_, a)), Some((_, b))) = (keys.get(i), keys.get(j))
-                && a.dist(*b) < SAME_POINT
-            {
-                merge.union(i, j);
-            }
-        }
-    }
+    merge_ends(&keys, &mut merge);
     // Coincidences FreeCAD states.
     for c in &constraints {
         let def = c.get("definition").unwrap_or(&Value::Null);

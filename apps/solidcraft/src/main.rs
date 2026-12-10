@@ -49,6 +49,7 @@ mod nav_bridge;
 #[cfg(target_os = "macos")]
 mod open_documents;
 mod open_with;
+mod openaxis;
 mod own_runner;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -144,6 +145,8 @@ struct App {
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
     nav_bridge: nav_bridge::NavBridge,
+    /// Rotatrix's ball over OpenAxis, with the same setting as the navigation bridge.
+    openaxis: openaxis::OpenAxis,
     /// The main window's pointer events with their source, for the app's raw input stream.
     pointers: winit_pointers::WinitPointers,
     /// Where the next file dialog opens: it follows the open design (#7756).
@@ -390,7 +393,8 @@ impl eframe::App for App {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if let Some(space_mouse) = &mut self.space_mouse {
             // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
-            if self.solve.file_picker_busy() {
+            // So does a device app sending a 3D mouse's input: its device is the one read until it goes.
+            if self.solve.file_picker_busy() || self.nav_bridge.reads_3d_mouse() || self.openaxis.reads_3d_mouse() {
                 space_mouse.show_display(&self.solve, ctx);
             } else {
                 space_mouse.tick(&mut self.solve, ctx);
@@ -398,6 +402,8 @@ impl eframe::App for App {
         }
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
+        // After the bridge: it names its own app for Preferences first.
+        self.openaxis.tick(&mut self.solve, ctx);
         if self.solve.ready_to_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.solve.quit_requested {
@@ -453,10 +459,17 @@ impl eframe::App for App {
         macos_fullscreen_title_bar();
         // Before the app's own hook, which adds the control channel's events.
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if let Some(space_mouse) = &mut self.space_mouse {
+        let read = self.space_mouse.as_mut().map(|space_mouse| {
             space_mouse.raw_input_hook(self.solve.preferences.space_mouse_enabled, raw);
-            // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
-            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
+            space_mouse.buttons()
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let read: Option<solidcraft_ui_egui::space_mouse::Buttons> = None;
+        // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
+        // A device app's keys instead while it is the 3D mouse read; the reader's are taken all the same,
+        // so a press made meanwhile isn't run once the app goes.
+        if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
+            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
         self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }
@@ -530,8 +543,11 @@ impl eframe::App for App {
             if self.frames == 2 {
                 mark("start page up (first app frame presented)");
                 // A DMG install has no installer step: put solidcraft-cli on PATH, quietly.
+                // A system out of threads skips it: the next launch tries again (#26214).
                 #[cfg(target_os = "macos")]
-                std::thread::spawn(solidcraft_ui_egui::cli_link::install_on_launch);
+                if let Err(e) = solidcraft_ui_egui::worker::spawn("cli link", solidcraft_ui_egui::cli_link::install_on_launch) {
+                    log::warn!("solidcraft-cli was not linked onto PATH: {e}");
+                }
                 // Automation runs (a control port was asked for) leave the user's AI apps alone.
                 if !self.take_focus_unwanted {
                     solidcraft_ui_egui::ai_connect::begin(&mut self.solve);
@@ -611,15 +627,16 @@ impl eframe::App for App {
             log::warn!("graphics: safe graphics record not saved: {reason}");
         }
         // Start shader-compile wait, picture-capture gate close, and parallel agent-process
-        // shutdown concurrently before flushing saves and recovery snapshots (#25422).
-        let gpu_wait = self.gpu_job.take().map(|job| {
-            std::thread::spawn(move || {
+        // shutdown concurrently before flushing saves and recovery snapshots (#25422). A wait the
+        // system gives no thread is done here, first: the saves below still happen (#26214).
+        let gpu_wait = self.gpu_job.take().and_then(|job| {
+            solidcraft_ui_egui::worker::spawn_or_run("shader compile wait", move || {
                 if !job.wait(std::time::Duration::from_secs(10)) {
                     log::warn!("the viewport's shader compile was still running as the app closed");
                 }
             })
         });
-        let capture_wait = std::thread::spawn(|| {
+        let capture_wait = solidcraft_ui_egui::worker::spawn_or_run("picture capture wait", || {
             // Pictures still being drawn off the window thread (Home cards, file previews) end
             // before the GPU is torn down: one drawn while the process exits can crash the driver.
             if !solidcraft_engine::capture::close(std::time::Duration::from_secs(5)) {
@@ -643,7 +660,9 @@ impl eframe::App for App {
         if let Some(handle) = gpu_wait {
             let _ = handle.join();
         }
-        let _ = capture_wait.join();
+        if let Some(handle) = capture_wait {
+            let _ = handle.join();
+        }
         for handle in agent_waits {
             let _ = handle.join();
         }
@@ -1107,6 +1126,36 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
     all
 }
 
+/// The open dialog's filters: the command's groups first, then everything the app opens.
+fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_egui::OpenFilter]) -> rfd::AsyncFileDialog {
+    for filter in filters {
+        let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+        let label = if filter.label.is_empty() {
+            filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
+        } else {
+            filter.label.clone()
+        };
+        dialog = dialog.add_filter(label, &case_variants(&extensions));
+    }
+    // The groups come from the format registry, so a new format joins this dialog by itself.
+    // Installed importer plugins read more kinds of file: they join "everything" and add
+    // a group of their own, named after the plugin.
+    let plugins = io::formats::plugin_open_filters();
+    let mut everything: Vec<&str> = io::formats::open_extensions(true);
+    for (_, exts) in &plugins {
+        everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
+    }
+    dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
+    for (label, exts) in io::formats::import_filters(true) {
+        dialog = dialog.add_filter(label, &case_variants(&exts));
+    }
+    for (label, exts) in &plugins {
+        let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
+        dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
+    }
+    dialog.add_filter("All files", &["*"])
+}
+
 /// egui's root Ui spans the whole viewport, including native safe areas. Lay out the app
 /// inside the unobscured rectangle so its application bar can receive native pointer input.
 fn content_ui(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -1149,13 +1198,27 @@ fn hidden_title_bar_ignores_clicks(alpha: f64) -> bool {
     alpha.is_nan() || alpha <= 0.0
 }
 
-fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services {
+fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::window::Window>, folder: &DialogFolder) -> Services {
     let parent = rfd::AsyncFileDialog::new().set_parent(cc);
+    // On Windows a file chooser with no owner window opens on any monitor and falls behind the
+    // main window (#28888). Our own runner's `CreationContext` has no window, so the chooser takes
+    // the window the runner made. Windows only: on Linux an X11 parent under XWayland opens the
+    // portal's X11 chooser, which loses the cursor (#10159).
+    #[cfg(windows)]
+    let parent = match native_window {
+        Some(window) => parent.set_parent(window),
+        None => parent,
+    };
+    #[cfg(not(windows))]
+    let _ = native_window;
     // The file chooser that opens may not be the desktop's own: the user is told when it does
     // not (#10159).
     #[cfg(target_os = "linux")]
     let chooser_ctx = cc.egui_ctx.clone();
+    #[cfg(target_os = "linux")]
+    let chooser_many = chooser_ctx.clone();
     let open_parent = parent.clone();
+    let many_parent = parent.clone();
     let program_parent = parent.clone();
     let file_parent = parent.clone();
     let files_parent = parent.clone();
@@ -1163,7 +1226,8 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
     let folder_parent = parent.clone();
     #[cfg(target_os = "macos")]
     let any_parent = parent.clone();
-    let (open_folder, file_folder, save_folder, browse_folder) = (folder.clone(), folder.clone(), folder.clone(), folder.clone());
+    let (open_folder, many_folder, file_folder, save_folder, browse_folder) =
+        (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder.clone());
     let (files_folder, folders_folder) = (folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
@@ -1172,38 +1236,20 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
             // The chooser that opens may not be the desktop's own (#10159).
             #[cfg(target_os = "linux")]
             desktop_chooser::note_opening(&chooser_ctx);
-            // The groups the command names come first, so the picker opens on the first of them:
-            // the file type it reads, named after its extensions, or the kinds of file a person
-            // picks one of (Insert PCB's boards) (#1801, #26309).
-            let mut dialog = open_folder.start(DialogKind::Open, open_parent.clone());
-            for filter in filters {
-                let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
-                let label = if filter.label.is_empty() {
-                    filter.extensions.iter().map(|e| e.to_uppercase()).collect::<Vec<_>>().join(", ")
-                } else {
-                    filter.label.clone()
-                };
-                dialog = dialog.add_filter(label, &case_variants(&extensions));
-            }
-            // The groups come from the format registry, so a new format joins this dialog by itself.
-            // Installed importer plugins read more kinds of file: they join "everything" and add
-            // a group of their own, named after the plugin.
-            let plugins = io::formats::plugin_open_filters();
-            let mut everything: Vec<&str> = io::formats::open_extensions(true);
-            for (_, exts) in &plugins {
-                everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
-            }
-            dialog = dialog.add_filter(solidcraft_ui_egui::tr!("file.open.drawing_filter"), &case_variants(&everything));
-            for (label, exts) in io::formats::import_filters(true) {
-                dialog = dialog.add_filter(label, &case_variants(&exts));
-            }
-            for (label, exts) in &plugins {
-                let exts: Vec<&str> = exts.iter().map(String::as_str).collect();
-                dialog = dialog.add_filter(label.as_str(), &case_variants(&exts));
-            }
-            let future = dialog.add_filter("All files", &["*"]).pick_file();
+            // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
+            let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
+            let future = dialog.pick_file();
             let folder = open_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
+        })),
+        // Insert Mesh: the same dialog, with several files allowed.
+        pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+            #[cfg(target_os = "linux")]
+            desktop_chooser::note_opening(&chooser_many);
+            let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
+            let future = dialog.pick_files();
+            let folder = many_folder.clone();
+            Box::pin(async move { folder.answer_all(future.await) })
         })),
         // One kind of file (the agent chat's attachments): only the types it names, as given and in
         // lower and upper case (Linux dialogs match case; macOS allows just the listed types).
@@ -1245,8 +1291,8 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
         })),
         #[cfg(not(target_os = "macos"))]
         pick_files_or_folders: None,
-        pick_program: Some(Box::new(move || {
-            let dialog = program_parent.clone().set_title("Choose your slicer");
+        pick_program: Some(Box::new(move |title: &str| {
+            let dialog = program_parent.clone().set_title(title);
             let dialog = if cfg!(target_os = "windows") { dialog.add_filter("Programs", &["exe"]) } else { dialog };
             let future = dialog.pick_file();
             Box::pin(async move { future.await.map(|p| p.path().to_string_lossy().into_owned()) })
@@ -1818,6 +1864,12 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
 }
 
 fn main() -> eframe::Result {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
+    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
+    // crates, so a new commit rebuilds only the programs.
+    solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
@@ -1833,6 +1885,8 @@ fn main() -> eframe::Result {
         cli_console::attach_to_the_launchers_console();
         cli_exit(solidcraft_cli::run());
     }
+    // The agent chat starts this executable with `--cli` as its agent's MCP server.
+    solidcraft_ui_egui::agent_chat::set_runs_cli();
     // macOS: the helper that starts the app again after a crash; it never shows anything.
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_some_and(|a| a == watchdog::WATCH_ARG) {
@@ -2023,7 +2077,7 @@ fn main() -> eframe::Result {
             log::warn!("policy: LogFolder {} can't be written; the log stays in the data folder", folder.display());
         }
     }
-    log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+    log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
     // `--max-file-size 2GB`: the largest files this run reads, over Preferences, never saved (#4086).
     if let Some(value) = max_file_size {
         let applied = startup::max_file_size(value.as_deref()).and_then(|bytes| solidcraft_engine::io::limits::set_override(Some(bytes)));
@@ -2091,7 +2145,7 @@ fn main() -> eframe::Result {
     // graphics driver again (#24655).
     let tracked = control_port.is_none();
     let previous_failed = failed_starts > 0 || after_driver_loss;
-    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit(), gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
         Some(path) => match startup::update_safe_graphics(path, |record| {
             if let Some((failures, sticky)) = record.for_build(&safe_build) {
@@ -2149,7 +2203,7 @@ fn main() -> eframe::Result {
     let probe = if cpu_renderer {
         gpu_probe::Choice::default()
     } else {
-        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         let choice = gpu_probe::run_for_launch(settings.as_deref(), backend_launch.backend.as_deref(), adapter.as_deref(), &build, previous_failed);
         mark("graphics start-up test");
@@ -2243,8 +2297,8 @@ fn main() -> eframe::Result {
         .map(|dir| {
             let build = solidcraft_engine::crash::Build {
                 version: solidcraft_ui_egui::help::VERSION,
-                commit: solidcraft_ui_egui::help::COMMIT,
-                built: solidcraft_ui_egui::help::BUILD_DATE,
+                commit: solidcraft_ui_egui::help::commit(),
+                built: solidcraft_ui_egui::help::build_date(),
             };
             solidcraft_engine::crash::install(dir, build)
         })
@@ -2361,7 +2415,7 @@ fn main() -> eframe::Result {
     let make = move |cc: &eframe::CreationContext<'_>,
                      native_window: Option<std::sync::Arc<winit::window::Window>>|
           -> Result<App, Box<dyn std::error::Error + Send + Sync>> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let creation_window: &dyn raw_window_handle::HasWindowHandle = match &native_window {
             Some(window) => window.as_ref(),
             None => cc,
@@ -2379,7 +2433,7 @@ fn main() -> eframe::Result {
         // now, so the answer is there when a file is opened (#10159).
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
-        let mut app = SolveApp::new(Session::default(), services(cc, &dialog_folder));
+        let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL picked among every backend (the standard GPU startup): the
         // system title bar after all, as an OpenGL-only start gets it (#22530, #2063).
@@ -2409,9 +2463,10 @@ fn main() -> eframe::Result {
                 solidcraft_engine::note!("SolidCraft window: no native resize border; egui edge zones instead");
             }
         }
-        // macOS: AppKit must not move the window from a press on a tab or a bar button.
+        // macOS: AppKit must not move the window from a press on a tab or a bar button. On our
+        // own runner the `CreationContext` has no window, so this takes the runner's (#13005).
         #[cfg(target_os = "macos")]
-        if !native_titlebar_macos::install(cc) {
+        if !native_titlebar_macos::install(creation_window) {
             solidcraft_engine::note!("SolidCraft window: could not stop native title bar drags; tabs may move the window");
         }
         app.integrated_titlebar = cfg!(target_os = "macos");
@@ -2540,6 +2595,7 @@ fn main() -> eframe::Result {
             }
         }
         let nav_bridge = nav_bridge::NavBridge::start(&cc.egui_ctx);
+        let openaxis = openaxis::OpenAxis::start(&cc.egui_ctx);
         // The rest is slow on some computers: it runs after the window shows, a step a frame,
         // behind the starting page (#1210).
         // The 3D view's shader compile starts with the first step and runs beside the app: the
@@ -2675,6 +2731,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,
+            openaxis,
             pointers: winit_pointers::WinitPointers::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),

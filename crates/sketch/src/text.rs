@@ -10,12 +10,13 @@
 //! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
+use cad_geom::det::DetMath;
 use std::ops::Range;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
@@ -276,6 +277,9 @@ pub struct TextMetrics<'a> {
     /// The font's bytes and face index, for shaping a right-to-left line.
     bytes: &'a [u8],
     index: u32,
+    /// The weight a variable face is set to (its `wght` axis), which shaping sets too, so a shaped line advances as
+    /// its outlines are drawn.
+    weight: Option<f32>,
     /// What shaping needs from the font, read the first time a right-to-left line asks (None: the font cannot be shaped).
     shaper: std::cell::OnceCell<Option<harfrust::ShaperData>>,
 }
@@ -338,6 +342,7 @@ impl<'a> TextMetrics<'a> {
             line_spacing: style.line_spacing,
             bytes: font.bytes(),
             index: font.index,
+            weight: font.weight,
             shaper: std::cell::OnceCell::new(),
             face,
         })
@@ -479,10 +484,12 @@ impl<'a> TextMetrics<'a> {
         face: usize,
         laying: &mut Laying,
     ) -> Option<()> {
-        use harfrust::{Direction, Feature, ShapeOptions, Tag, UnicodeBuffer};
+        use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer};
         let font = harfrust::FontRef::from_index(self.bytes, self.index).ok()?;
         let data = self.shaper.get_or_init(|| Some(harfrust::ShaperData::new(&font))).as_ref()?;
-        let shaper = data.shaper(&font).build();
+        // A variable face set Bold is shaped at that weight: its advances are the bold outlines' own.
+        let instance = self.weight.map(|weight| ShaperInstance::from_variations(&font, [(Tag::new(b"wght"), weight)]));
+        let shaper = data.shaper(&font).instance(instance.as_ref()).build();
         let kerning_off = [Feature::new(Tag::new(b"kern"), 0, ..)];
         let first = laying.glyphs.len();
         let mut buffer = UnicodeBuffer::new();
@@ -601,10 +608,10 @@ fn lay_text(
 ) -> Result<Vec<LinkGeom>> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
-    let shear = if slant { SLANT_DEG.to_radians().tan() } else { 0.0 };
+    let shear = if slant { SLANT_DEG.to_radians().det_tan() } else { 0.0 };
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
     let mut out = Vec::new();
     for (row, line) in text.split('\n').enumerate() {

@@ -63,20 +63,16 @@ pub fn checked_path(name: &str) -> Result<String, &'static str> {
         match part {
             ".." => return Err("a `..` in the path"),
             "" | "." => return Err("an empty or `.` part in the path"),
-            _ if windows_device(part) => return Err("a reserved device name"),
+            // A device keeps its name whatever follows it (`CON .x`, `COM¹`, `CONIN$`), and this
+            // crate already judges paths by that rule: one list, so a package accepted here is one
+            // Windows Install accepts.
+            _ if crate::vfs::is_windows_device_name(part) => return Err("a reserved device name"),
             _ if part.contains(':') => return Err("a drive letter or stream in the path"),
             _ if part.ends_with(['.', ' ']) => return Err("a trailing dot or space in the path"),
             _ => parts.push(part),
         }
     }
     Ok(parts.join("/"))
-}
-
-// Device aliases apply even with an extension, and must stay ordinary files on Windows.
-fn windows_device(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes().get(3).is_some_and(|b| matches!(b, b'1'..=b'9'))
 }
 
 // Keep directory components once, rather than storing a full path for every prefix.
@@ -114,6 +110,14 @@ impl Names {
         }
         Ok(())
     }
+}
+
+/// The entry names of the `.zip` that `reader` reads, from its central directory only: no entry
+/// is inflated and the file is not read whole, so it suits a file too large to [`read`]. The names
+/// are as stored, unchecked: for telling what the archive is, never for unpacking it.
+pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>, Error> {
+    let archive = zip::ZipArchive::new(reader).map_err(|e| Error::NotAZip(e.to_string()))?;
+    archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
 }
 
 /// Every file of `zip`, after the checks above. Directory entries are checked and left out.
@@ -232,6 +236,22 @@ mod tests {
         {
             let error = read(&with(name, None, b"x"), LIMITS).unwrap_err();
             assert!(matches!(error, Error::UnsafeEntry { .. }), "{name}: {error}");
+        }
+    }
+
+    /// Windows keeps a device's name for the device whatever else the name holds (`CON .x`, `COM¹`,
+    /// `CONIN$`), and a package that checks here is installed there too: every one is refused, by the
+    /// same rule the rest of this crate judges paths by, so a package accepted here installs on
+    /// Windows. Names that only look like a device stay ordinary files.
+    #[test]
+    fn refuses_every_name_windows_keeps_for_a_device() {
+        for name in ["CONIN$", "CONOUT$", "COM¹", "COM²", "LPT³", "CON .x", "Com1 .x"] {
+            let error = read(&with(name, None, b"x"), LIMITS).unwrap_err();
+            assert!(matches!(error, Error::UnsafeEntry { .. }), "{name}: {error}");
+        }
+        for name in ["CONSOLE", "COM10", "COM", "LPT", "Bracket-CON", "_CON", "v2.NUL"] {
+            let files = read(&with(name, None, b"x"), LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(files[0].path, name);
         }
     }
 

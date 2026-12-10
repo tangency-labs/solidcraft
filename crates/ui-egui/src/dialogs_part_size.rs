@@ -262,7 +262,7 @@ pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, Stri
 mod tests {
     use super::*;
     use crate::context_menu::{self, Target};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
 
@@ -486,7 +486,7 @@ mod tests {
         menu(&mut app, Target::Occurrence { path: vec![occurrence] });
         assert_eq!(editor(&app).component, id);
         assert!(component_for_bodies(&app, &["missing".into()]).is_none());
-        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into() }];
+        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into(), feature: None }];
         assert!(selected_component(&app).is_none());
         assert!(!context_menu::items(&app, &Target::Component { id: 0 }).iter().any(|i| i.id == "parts.resize"));
     }

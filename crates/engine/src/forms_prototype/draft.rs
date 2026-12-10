@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Form, Part, Snapshot, checked_finish_options, error};
 use crate::doc::{Feature, FeatureKind, Operation, forms::Definition};
-use crate::geom::subdivision::{MAX_LEVELS, pipe_network::SegmentGeometry};
 use crate::{Result, Session};
+use solidcraft_feature_forms::{MAX_LEVELS, pipe_network::SegmentGeometry};
 
 const VERSION: u32 = 1;
 const MAX_HISTORY: usize = 8;

@@ -1,11 +1,21 @@
 //! Exact points on the fitted CAD representation, with source chart provenance.
 use super::*;
-use solidcraft_geom::{
-    bspline::NurbsSurface,
-    subdivision::fitting::{EdgeChart, PatchChart},
-};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_feature_forms::fitting::{EdgeChart, PatchChart};
+use solidcraft_geom::bspline::CurveN;
+use solidcraft_geom::bspline::NurbsSurface;
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::api::curves::{RationalCurveRef, RimPiece};
 use std::sync::Arc;
+
+/// A fitted restriction as the kernel's rim gap proofs borrow it.
+pub(super) fn rim_curve(source: &CurveN<4>) -> RationalCurveRef<'_> {
+    RationalCurveRef { degree: source.degree, knots: &source.knots, controls: &source.ctrl }
+}
+
+/// A fitted rim's pieces, each with the interval of the rim it covers, as the kernel reads them.
+pub(super) fn rim_pieces(source: &[([f64; 2], CurveN<4>)]) -> impl ExactSizeIterator<Item = RimPiece<'_>> {
+    source.iter().map(|(range, source)| (*range, rim_curve(source)))
+}
 
 #[derive(Clone, Debug)]
 struct Piece {
@@ -168,7 +178,8 @@ impl EdgeCurve {
         let traversal = [reversed(self, directed)?, !reversed(other, other_directed)?];
         let first = self.rational_pieces_bounded(remaining)?;
         let second = other.rational_pieces_bounded(remaining)?;
-        solidcraft_geom::bspline::rational_rim_gap(&first, &second, traversal, tolerance, remaining).map_err(|error| invalid(error.to_string()))
+        solidcraft_kernel::curves::rational_rim_gap(&mut rim_pieces(&first), &mut rim_pieces(&second), traversal, tolerance, remaining)
+            .map_err(|error| invalid(error.to_string()))
     }
     pub fn with_placement(&self, placement: &Placement) -> Result<Self> {
         placement.validate()?;
@@ -361,4 +372,146 @@ fn curves_in_patches(
             assemble(edge, charts, &patches, &definition.placement)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod rim_tests {
+    use super::*;
+    use solidcraft_geom::bspline::{HPoint, bezier_segment};
+    use solidcraft_kernel::api::Vec3;
+    use solidcraft_kernel::curves::RimError;
+
+    fn rim_gap(
+        first: &[([f64; 2], CurveN<4>)],
+        second: &[([f64; 2], CurveN<4>)],
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> std::result::Result<Option<f64>, RimError> {
+        solidcraft_kernel::curves::rational_rim_gap(&mut rim_pieces(first), &mut rim_pieces(second), reversed, tolerance, work)
+    }
+
+    fn native_rim_gap(
+        fitted: &[([f64; 2], CurveN<4>)],
+        native: &CurveN<4>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> std::result::Result<Option<f64>, RimError> {
+        solidcraft_kernel::curves::rational_rim_to_native_gap(&mut rim_pieces(fitted), rim_curve(native), reversed, tolerance, work)
+    }
+
+    fn packed_rim_piece(controls: &[HPoint], range: [f64; 2], cuts: &[f64], reverse: bool, elevate: bool) -> ([f64; 2], CurveN<4>) {
+        let degree = controls.len() - 1 + usize::from(elevate);
+        let mut knots = vec![0.0; degree + 1];
+        let mut ctrl = Vec::new();
+        for pair in cuts.windows(2) {
+            let span = [pair[0], pair[1]].map(|t| range[0] * (1.0 - t) + range[1] * t);
+            let [a, b] = if reverse { [1.0 - span[1], 1.0 - span[0]] } else { span };
+            let mut piece = bezier_segment(controls, a, b).unwrap();
+            if reverse {
+                piece.reverse();
+            }
+            if elevate {
+                piece = (0..=degree)
+                    .map(|i| {
+                        if i == 0 {
+                            piece[0]
+                        } else if i == degree {
+                            piece[degree - 1]
+                        } else {
+                            let t = i as f64 / degree as f64;
+                            piece[i - 1] * t + piece[i] * (1.0 - t)
+                        }
+                    })
+                    .collect();
+            }
+            let skip = usize::from(!ctrl.is_empty());
+            ctrl.extend(piece.into_iter().skip(skip).map(|point| [point.x, point.y, point.z, point.w]));
+            knots.extend(std::iter::repeat_n(pair[1], degree + usize::from(pair[1] == 1.0)));
+        }
+        (range, CurveN { degree, knots, ctrl })
+    }
+
+    #[test]
+    fn rational_native_rim_encloses_non_bezier_knot_insertion() {
+        // One cubic interior knot has multiplicity one. Inserting it twice
+        // yields these seven independently derived dyadic homogeneous controls.
+        let [a, b, c, d, e] = [[0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 0.0, 0.5], [3.0, 4.0, 0.0, 1.0], [5.0, 2.0, 0.0, 0.5], [6.0, 0.0, 0.0, 1.0]];
+        let midpoint = |x: [f64; 4], y: [f64; 4]| std::array::from_fn(|axis| 0.5 * (x[axis] + y[axis]));
+        let l = midpoint(b, c);
+        let r = midpoint(c, d);
+        let fitted = [(
+            [0.0, 1.0],
+            CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, l, midpoint(l, r), r, d, e] },
+        )];
+        let mut native = CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, c, d, e] };
+        let mut work = 100_000;
+        let upper = native_rim_gap(&fitted, &native, [true, true], 1e-8, &mut work).unwrap().unwrap();
+        assert!(upper < 1e-10, "{upper}");
+        native.ctrl[2][1] += 0.01;
+        assert_eq!(native_rim_gap(&fitted, &native, [false, false], 1e-4, &mut work).unwrap(), None);
+        assert!(matches!(native_rim_gap(&fitted, &native, [false, false], 1e-4, &mut 0), Err(RimError::TooLarge(_))));
+    }
+
+    #[test]
+    fn opposite_rational_rims_qualify_across_mixed_piece_and_knot_partitions() {
+        let radius = 10.0;
+        let controls = [
+            HPoint::weighted(Vec3::new(radius, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(radius, radius, 0.0), 0.5_f64.sqrt()),
+            HPoint::weighted(Vec3::new(0.0, radius, 0.0), 1.0),
+        ];
+        let first = [
+            packed_rim_piece(&controls, [0.625, 1.0], &[0.0, 1.0], false, false),
+            packed_rim_piece(&controls, [0.0, 0.625], &[0.0, 0.4, 1.0], false, false),
+        ];
+        let shifted = |offset: [f64; 3]| {
+            let moved = controls.map(|point| HPoint {
+                x: point.x + offset[0] * point.w,
+                y: point.y + offset[1] * point.w,
+                z: point.z + offset[2] * point.w,
+                ..point
+            });
+            [
+                packed_rim_piece(&moved, [0.0, 0.3], &[0.0, 0.45, 1.0], true, true),
+                packed_rim_piece(&moved, [0.3, 0.75], &[0.0, 1.0], true, true),
+                packed_rim_piece(&moved, [0.75, 1.0], &[0.0, 1.0], true, true),
+            ]
+        };
+        let same = shifted([0.0; 3]);
+        let mut work = 2_000_000;
+        let exact = rim_gap(&first, &same, [false, true], 1e-7, &mut work).unwrap().unwrap();
+        assert!(exact < 1e-8);
+        solidcraft_geom::note!("mixed partitions and degrees: upper bound {exact:e} mm, work {}", 2_000_000 - work);
+        assert!(rim_gap(&first, &same, [true, false], 1e-7, &mut 2_000_000).unwrap().unwrap() < 1e-8);
+        assert_eq!(rim_gap(&first, &same, [false, false], 1e-7, &mut 2_000_000).unwrap(), None);
+
+        let offset = [0.0002, 0.0003, 0.0004];
+        let moved = shifted(offset);
+        let expected = offset.into_iter().map(|x| x * x).sum::<f64>().sqrt();
+        let gap = rim_gap(&first, &moved, [false, true], 0.0006, &mut 2_000_000).unwrap().unwrap();
+        assert!(gap >= expected - 1e-12 && gap < expected + 1e-8, "gap={gap}");
+        solidcraft_geom::note!("known translated rim: exact {expected:e} mm, certified upper {gap:e} mm");
+        assert_eq!(rim_gap(&first, &moved, [false, true], 0.0005, &mut 2_000_000).unwrap(), None);
+    }
+
+    #[test]
+    fn rim_coincidence_refuses_interior_deviations_and_incomplete_or_unbounded_input() {
+        let line = (0..4).map(|i| HPoint::weighted(Vec3::new(f64::from(i) / 3.0, 0.0, 0.0), 1.0)).collect::<Vec<_>>();
+        let mut bowed = line.clone();
+        bowed[1].z = 0.01;
+        bowed[2].z = -0.01;
+        let first = [packed_rim_piece(&line, [0.0, 1.0], &[0.0, 1.0], false, false)];
+        let second = [packed_rim_piece(&bowed, [0.0, 1.0], &[0.0, 1.0], true, false)];
+        // The ends and midpoint agree. Their restriction interiors do not.
+        assert_eq!(rim_gap(&first, &second, [false, true], 0.001, &mut 2_000_000).unwrap(), None);
+        assert!(rim_gap(&first, &second, [false, true], 0.01, &mut 2_000_000).unwrap().is_some());
+        assert!(matches!(rim_gap(&first, &second, [false, true], 0.01, &mut 0), Err(RimError::TooLarge(_))));
+        let missing = [([0.125, 1.0], second[0].1.clone())];
+        assert!(matches!(rim_gap(&first, &missing, [false, true], 0.01, &mut 2_000_000), Err(RimError::Invalid(_))));
+        let mut invalid = second;
+        invalid[0].1.ctrl[0][3] = 0.0;
+        assert!(matches!(rim_gap(&first, &invalid, [false, true], 0.01, &mut 2_000_000), Err(RimError::Invalid(_))));
+    }
 }

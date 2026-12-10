@@ -24,10 +24,10 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use solidcraft_engine::Sel;
 
@@ -192,8 +192,8 @@ fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
             crate::dialogs::coil_axis_preview(app, &Sel::Edge { body, index, point })
         }
         AxisRef::Model { geo } => construct::model_axis_in(Some(&s.doc), &crate::open_meshing::session_world(s), geo, 0).ok(),
-        AxisRef::Construction { name } => {
-            let geo = construct::GeoRef::Axis { name: name.clone() };
+        AxisRef::Construction { feature } => {
+            let geo = construct::GeoRef::Axis { feature: *feature };
             construct::model_axis_in(Some(&s.doc), &crate::open_meshing::session_world(s), &geo, 0).ok()
         }
         _ => crate::dialogs::axis_of(app, &crate::dialogs::axis_reference_pick(s, &reference, None)?),
