@@ -2,6 +2,7 @@
 //! distances with the closest and farthest listed too, diameters and radii, slot sizes. Every
 //! expected value is worked out by hand from the part's dimensions.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
@@ -110,9 +111,12 @@ fn curves_drawn_in_a_3d_sketch_measure_like_sketch_curves() {
 #[test]
 fn connected_lines_measure_the_corner_regardless_of_endpoint_or_selection_order() {
     // cos(angle) = -3/5: the corner is 126.869898°, not its 53.130102° supplement.
-    for (end, want) in
-        [([-24.0, 32.0], (-0.6f64).acos().to_degrees()), ([24.0, 32.0], 0.6f64.acos().to_degrees()), ([0.0, 40.0], 90.0), ([-40.0, 0.0], 180.0)]
-    {
+    for (end, want) in [
+        ([-24.0, 32.0], (-0.6f64).det_acos().to_degrees()),
+        ([24.0, 32.0], 0.6f64.det_acos().to_degrees()),
+        ([0.0, 40.0], 90.0),
+        ([-40.0, 0.0], 180.0),
+    ] {
         for reverse_a in [false, true] {
             for reverse_b in [false, true] {
                 let mut s = Session::default();
@@ -148,7 +152,7 @@ fn solid_edges_measure_the_obtuse_corner() {
     let b = edge(&s, |p| p.z.abs() < 1e-8 && (4.0 * p.x + 3.0 * p.y).abs() < 1e-8);
     for items in [vec![a.clone(), b.clone()], vec![b, a]] {
         let r = measure(&mut s, items);
-        assert!(close(&r["angle_deg"], (-0.6f64).acos().to_degrees(), 1e-8), "{r}");
+        assert!(close(&r["angle_deg"], (-0.6f64).det_acos().to_degrees(), 1e-8), "{r}");
     }
 }
 
@@ -192,7 +196,7 @@ fn separate_and_duplicate_lines_keep_the_undirected_angle() {
     run(&mut s, "sketch.line", json!({"points": [[0, 10], [-24, 42]]}));
     let (a, b) = (json!({"type": "sketch_curve", "id": "l1"}), json!({"type": "sketch_curve", "id": "l2"}));
     let r = measure(&mut s, vec![a.clone(), b]);
-    assert!(close(&r["angle_deg"], 0.6f64.acos().to_degrees(), 1e-8), "{r}");
+    assert!(close(&r["angle_deg"], 0.6f64.det_acos().to_degrees(), 1e-8), "{r}");
     let r = measure(&mut s, vec![a.clone(), a]);
     assert!(close(&r["angle_deg"], 0.0, 1e-8), "{r}");
 }
@@ -205,7 +209,7 @@ fn two_holes_measure_centre_to_centre_with_min_and_max() {
     let r = measure(&mut s, vec![a.clone(), b.clone()]);
     assert!(close(&r["center_distance"], 30.0, 1e-9), "{r}");
     assert!(close(&r["min"], 30.0 - 3.0 - 4.0, 1e-9), "{r}");
-    assert!(close(&r["max"], (37.0f64).hypot(10.0), 1e-9), "{r}");
+    assert!(close(&r["max"], (37.0f64).det_hypot(10.0), 1e-9), "{r}");
     assert_eq!(r["measure"], "center");
     // Backward compatible: the closest distance is still `distance_mm`, with its points.
     assert!(close(&r["distance_mm"], 23.0, 1e-9) && r["from"].is_array() && r["to"].is_array(), "{r}");
@@ -257,8 +261,8 @@ fn elevated_cylinder_rims_measure_between_the_picked_circles_centres() {
             }
         }
         assert!((r["center_delta"][2].as_f64().unwrap().abs() - 22.0).abs() < 1e-9, "{r}");
-        assert!(close(&r["min"], (1517_f64.sqrt() - 8.0).hypot(22.0), 1e-9), "{r}");
-        assert!(close(&r["max"], (1517_f64.sqrt() + 8.0).hypot(22.0), 1e-9), "{r}");
+        assert!(close(&r["min"], (1517_f64.sqrt() - 8.0).det_hypot(22.0), 1e-9), "{r}");
+        assert!(close(&r["max"], (1517_f64.sqrt() + 8.0).det_hypot(22.0), 1e-9), "{r}");
     }
 }
 
@@ -278,7 +282,7 @@ fn an_elevated_circle_to_a_straight_edge_keeps_its_height_difference() {
     };
     for items in [vec![straight.clone(), round.clone()], vec![round, straight]] {
         let r = measure(&mut s, items);
-        assert!(close(&r["center_distance"], 25_f64.hypot(14.0), 1e-9), "{r}");
+        assert!(close(&r["center_distance"], 25_f64.det_hypot(14.0), 1e-9), "{r}");
         let (line, circle) = if r["items"][0]["round"] == "circle" { ("center_to", "center_from") } else { ("center_from", "center_to") };
         for (key, expected) in [(line, [34.0, 0.0, 6.0]), (circle, [34.0, 25.0, 20.0])] {
             for (axis, value) in expected.into_iter().enumerate() {
@@ -286,8 +290,8 @@ fn an_elevated_circle_to_a_straight_edge_keeps_its_height_difference() {
             }
         }
         assert!((r["center_delta"][2].as_f64().unwrap().abs() - 14.0).abs() < 1e-9, "{r}");
-        assert!(close(&r["min"], 13_f64.hypot(14.0), 1e-9), "{r}");
-        assert!(close(&r["max"], (34_f64.hypot(25.0) + 12.0).hypot(14.0), 0.05), "{r}");
+        assert!(close(&r["min"], 13_f64.det_hypot(14.0), 1e-9), "{r}");
+        assert!(close(&r["max"], (34_f64.det_hypot(25.0) + 12.0).det_hypot(14.0), 0.05), "{r}");
     }
 }
 
@@ -425,7 +429,7 @@ fn edges_measure_between_their_exact_arcs_within_the_arcs() {
         let r = measure(&mut s, items);
         assert!(close(&r["distance_mm"], want, 1e-9), "{r}");
         let (p, q) = (point(&r["from"]), point(&r["to"]));
-        assert!((p.x.hypot(p.y) - 20.0).abs() < 1e-9 && ((q.x - cx).hypot(q.y - cy) - 35.0).abs() < 1e-9, "{r}");
+        assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-9 && ((q.x - cx).det_hypot(q.y - cy) - 35.0).abs() < 1e-9, "{r}");
         assert!(p.x >= -1e-9 && q.x >= cx - 1e-9 && (p.z - 5.0).abs() < 1e-9 && (q.z - 5.0).abs() < 1e-9, "{r}");
         if let Some(([px, py], [qx, qy])) = witnesses {
             assert!(p.dist(Vec3::new(px, py, 5.0)) < 1e-9 && q.dist(Vec3::new(qx, qy, 5.0)) < 1e-9, "{r}");
@@ -433,7 +437,7 @@ fn edges_measure_between_their_exact_arcs_within_the_arcs() {
     }
 
     let mut s = Session::default();
-    let at = |c: f64, deg: f64| [c + 10.0 * deg.to_radians().cos(), 10.0 * deg.to_radians().sin()];
+    let at = |c: f64, deg: f64| [c + 10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin()];
     for (c, from, through, to) in [(0.0, -90.0, 0.0, 90.0), (40.0, -10.0, 80.0, 170.0)] {
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.arc.three_point", json!({"start": at(c, from), "end": at(c, to), "through": at(c, through)}));
@@ -446,7 +450,7 @@ fn edges_measure_between_their_exact_arcs_within_the_arcs() {
     let a = json!({"type": "edge", "body": names[0], "point": [10, 0, 5]});
     let b = json!({"type": "edge", "body": names[1], "point": [40, 10, 5]});
     let end = at(40.0, 170.0);
-    let reach = (1700.0 + 800.0 * 170f64.to_radians().cos()).sqrt();
+    let reach = (1700.0 + 800.0 * 170f64.to_radians().det_cos()).sqrt();
     let r = measure(&mut s, vec![a, b]);
     assert!(close(&r["distance_mm"], reach - 10.0, 1e-9), "{r}");
     let (p, q) = (point(&r["from"]), point(&r["to"]));
@@ -478,7 +482,7 @@ fn faces_measure_between_their_exact_half_cylinders() {
             assert!((from.dist(to) - 15.0).abs() < 1e-9, "{r}");
             for (key, radius) in [("from", r["items"][0]["radius"].as_f64().unwrap()), ("to", r["items"][1]["radius"].as_f64().unwrap())] {
                 let p: Vec3 = serde_json::from_value(r[key].clone()).unwrap();
-                assert!((p.x.hypot(p.y) - radius).abs() < 1e-9 && p.x >= -1e-9 && p.z >= -1e-9 && p.z <= 5.0 + 1e-9, "{r}");
+                assert!((p.x.det_hypot(p.y) - radius).abs() < 1e-9 && p.x >= -1e-9 && p.z >= -1e-9 && p.z <= 5.0 + 1e-9, "{r}");
             }
         }
     }
@@ -543,7 +547,7 @@ fn sketch_lines_measure_to_the_exact_cylinder_face() {
         };
         let line = json!({"type": "sketch_curve", "id": id});
         let on_line = Vec3::new(0.0, 10.0, z.max(300f64.sqrt()));
-        let radius = 10f64.hypot(on_line.z);
+        let radius = 10f64.det_hypot(on_line.z);
         let on_face = on_line * (20.0 / radius);
         for (items, from, to) in [(vec![line.clone(), face.clone()], on_line, on_face), (vec![face.clone(), line.clone()], on_face, on_line)] {
             let r = measure(&mut s, items);
@@ -582,6 +586,19 @@ fn edges_the_exact_solve_cant_answer_still_measure_marked_approximate() {
     assert!(close(&r["distance_mm"], 15.0, 1e-9) && r.get("closest_exact").is_none(), "{r}");
 }
 
+/// Two whole bodies measure the distance between the bodies, not between their display meshes
+/// (#28236): two spheres of radius 20 whose centres are 41 apart have a gap of exactly 1 mm,
+/// which the chords of their display meshes put at 1.075 mm.
+#[test]
+fn two_bodies_measure_the_distance_between_the_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [24, 23, 24], "operation": "new", "body_name": "B"}));
+    let r = measure(&mut s, vec![json!({"type": "body", "name": "A"}), json!({"type": "body", "name": "B"})]);
+    assert!(close(&r["distance_mm"], 1.0, 1e-9), "{r}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
@@ -593,6 +610,46 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     let r = measure(&mut s, vec![e]);
     assert!(close(&r["circumference"], TAU * 5.0, 1e-9), "{r}");
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
+}
+
+/// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
+/// perimeter of the face it bounds: a curve that is neither a line nor a circle was measured
+/// along the polyline drawn for it, which runs inside it. The prism's top is the ellipse with
+/// semi-axes 15 and 8, whose perimeter is ∫ √(15² sin² t + 8² cos² t) dt over a whole turn.
+#[test]
+fn an_elliptic_edge_is_as_long_as_its_exact_curve() {
+    let (a, b) = (15.0_f64, 8.0_f64);
+    let steps = 100_000;
+    let perimeter: f64 = (0..steps)
+        .map(|i| {
+            let t = TAU * (f64::from(i) + 0.5) / f64::from(steps);
+            (a * a * t.det_sin() * t.det_sin() + b * b * t.det_cos() * t.det_cos()).sqrt() * TAU / f64::from(steps)
+        })
+        .sum();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [30, 20], "major": [45, 20], "minor_radius": 8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new"}));
+    let name = body(&s);
+    let listed = run(&mut s, "model.edges", json!({"body": name}));
+    let st = s.model.state();
+    let m = st.bodies.first().unwrap().mesh();
+    let top: Vec<usize> = (0..m.edges.len()).filter(|&i| m.edges[i].iter().all(|p| (p.z - 10.0).abs() < 1e-9)).collect();
+    assert!(!top.is_empty(), "the top ellipse has edges");
+    let mut sum = 0.0;
+    for i in top {
+        let e = &m.edges[i];
+        let r = measure(&mut s, vec![json!({"type": "edge", "body": name, "index": i, "point": e[e.len() / 2]})]);
+        let got = r["items"][0]["length_mm"].as_f64().unwrap();
+        let exact = listed["edges"].as_array().unwrap().iter().find(|x| x["index"] == i).and_then(|x| x["length"].as_f64()).unwrap();
+        assert!((got - exact).abs() < 1e-9, "edge {i} measures {got}, its exact curve is {exact} long: {r}");
+        sum += got;
+    }
+    assert!((sum - perimeter).abs() < 1e-3, "the top ellipse measures {sum}, its perimeter is {perimeter}");
+    let face = flat(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    let r = measure(&mut s, vec![face]);
+    assert!(close(&r["items"][0]["perimeter_mm"], sum, 1e-9), "the top face's perimeter is its ellipse's {sum}: {r}");
 }
 
 /// The first face whose analytic surface satisfies `want`, as a pick.
@@ -674,7 +731,7 @@ fn prism(s: &mut Session, offset: f64, points: Value, distance: f64, name: &str)
 
 /// A part ring (210° of a chamfered section) less two oblique prisms and a notch.
 fn cut_ring(s: &mut Session) {
-    let (c, si) = (15f64.to_radians().cos(), 15f64.to_radians().sin());
+    let (c, si) = (15f64.to_radians().det_cos(), 15f64.to_radians().det_sin());
     run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [si, c, 0], "y_dir": [0, 0, -1]}}));
     let section = json!([[16.6, 0], [17.5, 0], [18.5, -1.0], [18.5, -7.0], [17.5, -8.0], [16.6, -8.0], [16.4, -7.8], [16.4, -0.2]]);
     run(s, "sketch.line", json!({"points": section, "closed": true}));

@@ -74,6 +74,25 @@ fn scene(n: usize, mesh: bool, modified: bool, reverse: bool, overlap: bool, hig
     Ok(ProductScene { meshes, bounds })
 }
 
+/// Controlled similarity transform: positions and pinhole/ortho camera
+/// distance scale together, while Beer coefficients scale inversely.
+fn dispersed(scale: f64, modified: bool, reverse: bool) -> R<ProductScene> {
+    let mut scene = scene(50, true, modified, reverse, false, false)?;
+    let mut bounds = Aabb3::EMPTY;
+    for mesh in &mut scene.meshes {
+        for p in &mut Arc::make_mut(&mut mesh.mesh).positions {
+            *p = *p * scale;
+        }
+        if let Some(t) = mesh.transmission {
+            mesh.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.52)?);
+            mesh.transmission = Some(Transmission::new(t.extinction() * scale.recip(), None)?);
+        }
+        bounds = bounds.union(&mesh.mesh.bounds());
+    }
+    scene.bounds = bounds;
+    Ok(scene)
+}
+
 fn render(h: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene, r: &ImageRequest, o: JobOptions) -> R<()> {
     let p = h.prepare_submission(scene, r.clone(), o, None, CancelToken::default())?;
     let j = h.submit_prepared(JobId { session: 2609, serial: id, generation: 1 }, 1, p)?;
@@ -144,6 +163,26 @@ fn main() -> R<()> {
         }
         render(&host, out, name, id, scene, &angled, longer)?;
     }
+    let area_options = |center: [f64; 3]| -> R<JobOptions> {
+        let mut v = serde_json::to_value(o)?;
+        v["lighting"] = json!({"environment":[0.10,0.10,0.10],"area_lights":[{
+            "center":center,"u":[12.,12.,0.],"v":[0.,0.,10.],"radiance":[3.,3.,3.]
+        }]});
+        Ok(serde_json::from_value(v)?)
+    };
+    render(&host, out, "rectangle-plane-clear", 13, scene(1, true, false, false, false, false)?, &r, area_options([-53., -38., 0.])?)?;
+    refuse(&host, scene(1, true, false, false, false, false)?, &r, area_options([-63., -28., 0.])?, "finite emitter bounds disjoint")?;
+    let mut far = angled.clone();
+    far.camera.distance *= 16.;
+    for (id, name, scale, changed, reverse, request) in [
+        (9, "distributed-control", 1., false, false, &angled),
+        (10, "distributed-50", 16., false, false, &far),
+        (11, "distributed-50-reversed", 16., false, true, &far),
+        (12, "distributed-50-last-tint", 16., true, false, &far),
+    ] {
+        render(&host, out, name, id, dispersed(scale, changed, reverse)?, request, longer)?;
+    }
+    refuse(&host, dispersed(64., false, false)?, &far, longer, "bounded camera-relative shell")?;
     println!("50 disjoint optical bodies, analytic event range, high-only mask, and guarded negatives completed");
     Ok(())
 }

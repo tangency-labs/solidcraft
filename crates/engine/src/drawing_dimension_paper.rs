@@ -8,6 +8,7 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -15,7 +16,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
-use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
+use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -486,12 +487,12 @@ impl Drag {
 pub(crate) enum NotDragged {
     /// What it measures has no place on its view.
     NoPlace,
-    /// A chain's texts each sit over their own member.
-    ChainText,
-    /// A baseline or ordinate set: dragging one isn't supported yet.
-    Set,
+    /// A chain's or a set's texts each sit on their own member.
+    MemberTexts,
     /// Between the ends of two silhouettes or faces: a line across them runs beyond one of them.
     BetweenEnds,
+    /// Between a set's outermost points on its two sides: its lines stand outside what it measures.
+    WithinSet,
     /// Its text's size waits for a font to fall back to, and the drag needs it.
     TextWaits,
 }
@@ -500,8 +501,12 @@ pub(crate) enum NotDragged {
 /// read as `resolved` on the view through `frame` (drawn turned by `rotation` degrees, as for
 /// [`paper_group`]), its text in the drawing's `lettering`: its text's centre at a [`Drag::Text`]
 /// point, its line through a [`Drag::Line`] one. A line drag keeps the text's place, but a radial
-/// one's text turns with its leader; an angle's offset keeps its sign. Worked out on the view's own
-/// axes, as its offset and text place are saved.
+/// one's text turns with its leader; an angle's offset keeps its sign. A chain's or a set's texts sit
+/// on their members, so only its line is dragged: a baseline set's nearest line, or the end of an
+/// ordinate set's leaders, past the outermost point on the point's side (an ordinate's past what its
+/// view draws there too, `shape`, as its layout stands off it). Worked out on the view's own axes,
+/// as its offset and text place are saved.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dragged(
     dimension: &Dimension,
     resolved: &Resolved,
@@ -510,6 +515,7 @@ pub(crate) fn dragged(
     breaks: Option<&BreakMap>,
     text_direction: TextDirection,
     lettering: &PaperFonts,
+    shape: ViewShape<'_>,
     drag: Drag,
 ) -> Result<(f64, TextPlace), NotDragged> {
     let sizes = text_direction.sizes();
@@ -536,7 +542,9 @@ pub(crate) fn dragged(
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
             across_dragged([a0, a1], [b0, b1], *direction, place, &sizes, drag, &half)
         }
-        (DimensionKind::Chain { .. }, _, Drag::Text(_)) => Err(NotDragged::ChainText),
+        (DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. }, _, Drag::Text(_)) => {
+            Err(NotDragged::MemberTexts)
+        }
         // Its members share the line `offset` from the middle of its two ends.
         (DimensionKind::Chain { direction, .. }, points, Drag::Line(p)) => {
             let (Some(first), Some(last)) = (points.first(), points.last()) else { return Err(NotDragged::NoPlace) };
@@ -556,7 +564,23 @@ pub(crate) fn dragged(
             Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
             Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
         }),
-        (DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. }, _, _) => Err(NotDragged::Set),
+        // Its nearest line is the offset past the outermost point on the offset's side: on the side
+        // whose outermost point gives that sign.
+        (DimensionKind::Baseline { direction, .. }, points, Drag::Line(p)) => {
+            let coords = set_coords(points, *direction).ok_or(NotDragged::NoPlace)?;
+            on_its_side(|side| Ok((coords.across(p) - coords.reach(points, side), place)), NotDragged::WithinSet)
+        }
+        // Its leaders end the offset past the outermost point or what its view draws on that side, and
+        // never nearer than the shortest set its layout draws.
+        (DimensionKind::Ordinate { direction, .. }, points, Drag::Line(p)) => {
+            let coords = set_coords(points, *direction).ok_or(NotDragged::NoPlace)?;
+            let reach = [points, &Outline::of(shape, turn).corners].concat();
+            let past = |side: f64| {
+                let offset = coords.across(p) - coords.reach(&reach, side);
+                Ok((if side_of(offset) == side && offset.abs() < SHORTEST_SET_MM { side * SHORTEST_SET_MM } else { offset }, place))
+            };
+            on_its_side(past, NotDragged::WithinSet)
+        }
         _ => Err(NotDragged::NoPlace),
     }
 }
@@ -594,14 +618,30 @@ fn across_dragged(
     drag: Drag,
     half: &dyn Fn() -> Result<Vec2, NotDragged>,
 ) -> Result<(f64, TextPlace), NotDragged> {
-    for positive in [true, false] {
-        let (p, q, coords) = across_ends(a, b, direction, positive).ok_or(NotDragged::NoPlace)?;
-        let (offset, place) = linear_dragged(p, q, coords, place, sizes, drag, half)?;
-        if (offset >= 0.0) == positive {
-            return Ok((offset, place));
+    let between = |side| {
+        let (p, q, coords) = across_ends(a, b, direction, side).ok_or(NotDragged::NoPlace)?;
+        linear_dragged(p, q, coords, place, sizes, drag, half)
+    };
+    on_its_side(between, NotDragged::BetweenEnds)
+}
+
+/// A layout turned round ([`dragged`]) on the first side, 1 then -1, whose offset (from `offset_on`
+/// that side) is on it by [`side_of`]; `refused` when neither is.
+fn on_its_side(offset_on: impl Fn(f64) -> Result<(f64, TextPlace), NotDragged>, refused: NotDragged) -> Result<(f64, TextPlace), NotDragged> {
+    for side in [1.0, -1.0] {
+        let found = offset_on(side)?;
+        if side_of(found.0) == side {
+            return Ok(found);
         }
     }
-    Err(NotDragged::BetweenEnds)
+    Err(refused)
+}
+
+/// The coordinates of a set's line ([`LineCoords::forward`]), from its origin (the first of `points`)
+/// to its last target. None for a set with no target: a single point has no line to run.
+fn set_coords(points: &[Vec2], direction: LinearDirection) -> Option<LineCoords> {
+    let (origin, targets) = points.split_first()?;
+    LineCoords::forward(direction, *targets.last()? - *origin)
 }
 
 /// `piece` rotated by `turn` (`rotation` degrees) onto paper axes, so unidirectional text stays
@@ -718,8 +758,8 @@ fn baseline(
     set: &impl Fn(Option<&str>) -> Text,
 ) -> Option<Vec<Piece>> {
     let (origin, targets) = points.split_first()?;
-    let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
-    let side = if offset < 0.0 { -1.0 } else { 1.0 };
+    let coords = set_coords(points, direction)?;
+    let side = side_of(offset);
     let outer = coords.reach(points, side);
     let value = |i: usize| resolved.members.get(i).map_or(0.0, |m| m.measured.value);
     let mut nearest_first: Vec<usize> = (0..targets.len()).collect();
@@ -758,14 +798,15 @@ fn ordinate(
     out: &mut Drawn,
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
-    let coords = LineCoords::forward(direction, *targets.last()? - *origin)?;
+    let coords = set_coords(points, direction)?;
     let mut places = vec![(*origin, set(Some("0")))];
-    // The origin's 0 also covers targets at the same distance along the measured axis.
+    // The origin's 0 also covers targets at the same distance along the measured axis; a target on
+    // either side of it keeps its own number (#15539).
     places.extend(
         targets
             .iter()
             .zip(&resolved.members)
-            .filter(|(_, member)| member.measured.value > EPS)
+            .filter(|(_, member)| member.measured.value.abs() > EPS)
             .map(|(&target, member)| (target, set(Some(&member.text)))),
     );
     places.sort_by(|(p, _), (q, _)| coords.along(*p).total_cmp(&coords.along(*q)));
@@ -816,7 +857,7 @@ fn ordinate(
             })
         })
     };
-    let side = if offset < 0.0 { -1.0 } else { 1.0 };
+    let side = side_of(offset);
     let wanted = (side, offset.abs());
     let chosen = if outline.neighbours.is_empty() || keeps_off(wanted) {
         wanted
@@ -920,19 +961,19 @@ fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2]) -> Vec2 {
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
 /// is on, so a positive one clears what it measures. `Aligned` runs straight across them.
 fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
-    let (p, q, coords) = across_ends(a, b, direction, offset >= 0.0)?;
+    let (p, q, coords) = across_ends(a, b, direction, side_of(offset))?;
     Some(vec![linear(p, q, coords, offset, place, text)])
 }
 
 /// The ends a line across two silhouettes or faces (each from one end to the other) runs between: on
-/// the side a `positive` offset is on, or a negative one. With the line's coordinates. A cylinder's
+/// `side` (1 or -1, [`side_of`]). With the line's coordinates. A cylinder's
 /// tangent the view sees end-on is one point on paper, the tangent of its arc: the line is then
 /// square to the other's, or runs between the two when both are points.
-fn across_ends(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, positive: bool) -> Option<(Vec2, Vec2, LineCoords)> {
+fn across_ends(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, side: f64) -> Option<(Vec2, Vec2, LineCoords)> {
     let ([a0, a1], [b0, b1]) = (a, b);
     let square = (a1 - a0).normalized().or_else(|| (b1 - b0).normalized()).map_or(b0 - a0, Vec2::perp);
     let coords = LineCoords::forward(direction, square)?;
-    let end = |[p, q]: [Vec2; 2]| if (coords.across(p) >= coords.across(q)) == positive { p } else { q };
+    let end = |[p, q]: [Vec2; 2]| if (coords.across(p) >= coords.across(q)) == (side > 0.0) { p } else { q };
     Some((end(a), end(b), coords))
 }
 
@@ -963,7 +1004,7 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     let from_b = if (from_a.dot(from_b) < 0.0) != other_side { -from_b } else { from_b };
     let cross = from_a.perp().dot(from_b);
     let d0 = if cross >= 0.0 { from_a } else { from_b };
-    let sweep = cross.abs().atan2(from_a.dot(from_b));
+    let sweep = cross.abs().det_atan2(from_a.dot(from_b));
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));

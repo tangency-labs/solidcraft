@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
+use cad_geom::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,
@@ -102,6 +103,22 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
+/// A text's angle in degrees. TEXT holds it in group 50. MTEXT holds the direction its lines run
+/// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
+/// later of the two in the record is the one that counts (DXF reference, MTEXT).
+fn text_angle_deg(entity: &Ent) -> f64 {
+    let rotation = entity.get(50);
+    let vector = match (entity.get(11), entity.get(21)) {
+        (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
+        _ => return rotation.unwrap_or(0.0),
+    };
+    let position = |code| entity.f.iter().position(|(field, _)| *field == code);
+    match rotation {
+        Some(rotation) if position(50) > position(11) => rotation,
+        _ => vector,
+    }
+}
+
 fn owned_source(text: &str) -> Result<String> {
     let mut owned = String::new();
     owned.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF source string allocation failed".into()))?;
@@ -110,6 +127,16 @@ fn owned_source(text: &str) -> Result<String> {
 }
 fn omitted(kind: &str) -> Result<DxfShape> {
     Ok(DxfShape::SourceOmitted { kind: owned_source(kind)? })
+}
+
+/// Whether the entity's own X axis runs along -X. A circle's and an arc's centre and a
+/// lightweight polyline's vertices are in the entity's OCS. For a -Z normal, the DXF
+/// arbitrary axis algorithm gives -X and +Y as its in-plane axes.
+fn reversed_x(entity: &Ent) -> bool {
+    matches!(
+        (layered_number(entity, 210), layered_number(entity, 220), layered_number(entity, 230)),
+        (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0)))
+    )
 }
 
 fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mut SourceBudget) -> Result<Vec<DxfFileEntity<DxfShape>>> {
@@ -129,14 +156,18 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                 "INSERT" => {
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
+                    // The insertion point, the turn and the columns are in the entity's OCS. With
+                    // its X axis reversed, the block placed there is mirrored in X: its X scale and
+                    // its columns run the other way, and it turns the other way.
+                    let side = if reversed_x(&entity) { -1.0 } else { 1.0 };
                     DxfShape::Insert {
                         block: owned_source(name)?,
-                        at: pt(entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
-                        scale: Vec2::new(entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
-                        angle_deg: entity.get(50).unwrap_or(0.0),
+                        at: pt(side * entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
+                        scale: Vec2::new(side * entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
+                        angle_deg: side * entity.get(50).unwrap_or(0.0),
                         columns: entity.get(70).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
                         rows: entity.get(71).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
-                        column_spacing: entity.get(44).unwrap_or(0.0) * k,
+                        column_spacing: side * entity.get(44).unwrap_or(0.0) * k,
                         row_spacing: entity.get(45).unwrap_or(0.0) * k,
                     }
                 }
@@ -149,22 +180,27 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     _ => omitted("POINT")?,
                 },
                 "CIRCLE" => match (entity.get(10), entity.get(20), entity.get(40)) {
-                    (Some(x), Some(y), Some(r)) => {
-                        // The center is in the circle's OCS. For a -Z normal, the DXF
-                        // arbitrary axis algorithm gives -X and +Y as its in-plane axes.
-                        let x = match (layered_number(&entity, 210), layered_number(&entity, 220), layered_number(&entity, 230)) {
-                            (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0))) => -x,
-                            _ => x,
-                        };
-                        DxfShape::Circle { c: pt(x, y), r: r * k }
-                    }
+                    (Some(x), Some(y), Some(r)) => DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k },
                     _ => omitted("CIRCLE")?,
                 },
                 "ARC" => match (entity.get(10), entity.get(20), entity.get(40), entity.get(50), entity.get(51)) {
+                    // A whole turn (0 to 360 degrees, as some writers store a circle) has ends that
+                    // meet, so as an arc it would have none of its length: it is recorded as the
+                    // circle it draws, judged on the file's own angles.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if whole_turns(a0, a1) => {
+                        DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k }
+                    }
+                    // Mirrored in X, the arc runs clockwise from 180 - a0 to 180 - a1 degrees:
+                    // counter-clockwise, as an arc is stored, from 180 - a1 to 180 - a0.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if reversed_x(&entity) => {
+                        DxfShape::Arc { c: pt(-x, y), r: r * k, a0: (180.0 - a1).rem_euclid(360.0), a1: (180.0 - a0).rem_euclid(360.0) }
+                    }
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) => DxfShape::Arc { c: pt(x, y), r: r * k, a0, a1 },
                     _ => omitted("ARC")?,
                 },
                 "LWPOLYLINE" => {
+                    // Mirrored in X, a bulge turns the other way.
+                    let side = if reversed_x(&entity) { -1.0 } else { 1.0 };
                     let ys = budget.numbers(&entity, 20)?;
                     let count = entity.f.iter().filter(|(c, _)| *c == 10).count().min(ys.len());
                     budget.charge(count, std::mem::size_of::<DxfVertex>())?;
@@ -176,13 +212,13 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         match *code {
                             10 => {
                                 if let Some(y) = ys.get(index) {
-                                    vertices.push(DxfVertex { at: pt(*value, *y), bulge: 0.0 });
+                                    vertices.push(DxfVertex { at: pt(side * *value, *y), bulge: 0.0 });
                                 }
                                 index += 1;
                             }
                             42 => {
                                 if let Some(last) = vertices.last_mut() {
-                                    last.bulge = *value;
+                                    last.bulge = side * *value;
                                 }
                             }
                             _ => {}
@@ -191,30 +227,49 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
                 }
                 "POLYLINE" => {
+                    // Group 70 says what the VERTEX records are (DXF reference, POLYLINE and
+                    // VERTEX): a polygon mesh (16) or a polyface mesh (64) is a surface, whose
+                    // records are not the corners of one line; a spline-fit polyline keeps the
+                    // control points of its frame (VERTEX flag 16) beside the points of its curve.
+                    let flag = |record: &Ent, bits: i64| record.get(70).is_some_and(|v| (v as i64) & bits != 0);
+                    let mesh = flag(&entity, 16 | 64);
+                    // A 2D polyline's vertices are in its OCS, mirrored in X (and its bulges
+                    // turned the other way) when the Z axis is reversed; a 3D polyline's (8) are not.
+                    let side = if reversed_x(&entity) && !flag(&entity, 8) { -1.0 } else { 1.0 };
                     let mut vertices = Vec::new();
                     while iter.peek().is_some_and(|v| v.kind == "VERTEX") {
                         let Some(vertex) = iter.next() else { break };
+                        if mesh || flag(&vertex, 16) {
+                            continue;
+                        }
                         if let (Some(x), Some(y)) = (vertex.get(10), vertex.get(20)) {
                             budget.charge(1, std::mem::size_of::<DxfVertex>())?;
                             budget.copied(1)?;
                             vertices.try_reserve(1).map_err(|_| IoError::Invalid("DXF source vertex allocation failed".into()))?;
-                            vertices.push(DxfVertex { at: pt(x, y), bulge: vertex.get(42).unwrap_or(0.0) });
+                            vertices.push(DxfVertex { at: pt(side * x, y), bulge: side * vertex.get(42).unwrap_or(0.0) });
                         }
                     }
                     if iter.peek().is_some_and(|v| v.kind == "SEQEND") {
                         iter.next();
                     }
-                    DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
+                    if mesh { omitted("POLYLINE")? } else { DxfShape::SourcePolyline { vertices, closed: flag(&entity, 1) } }
                 }
                 "ELLIPSE" => match (entity.get(10), entity.get(20), entity.get(11), entity.get(21), entity.get(40)) {
-                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => DxfShape::SourceEllipse {
-                        c: pt(x, y),
-                        major: Vec2::new(mx, my) * k,
-                        major_radius: Vec2::new(mx, my).len() * k,
-                        ratio,
-                        t0: entity.get(41).unwrap_or(0.0),
-                        t1: entity.get(42).unwrap_or(std::f64::consts::TAU),
-                    },
+                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => {
+                        // Centre and major axis are in world coordinates, but the parameters run
+                        // counter-clockwise about the Z axis: with it reversed, the arc from t0 to t1
+                        // is the one from -t1 to -t0, mirrored about the major axis.
+                        let (t0, t1) = (entity.get(41).unwrap_or(0.0), entity.get(42).unwrap_or(std::f64::consts::TAU));
+                        let (t0, t1) = if reversed_x(&entity) { (-t1, -t0) } else { (t0, t1) };
+                        DxfShape::SourceEllipse {
+                            c: pt(x, y),
+                            major: Vec2::new(mx, my) * k,
+                            major_radius: Vec2::new(mx, my).len() * k,
+                            ratio,
+                            t0,
+                            t1,
+                        }
+                    }
                     _ => omitted("ELLIPSE")?,
                 },
                 "SPLINE" => DxfShape::SourceSpline {
@@ -230,7 +285,7 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: entity.get(50).unwrap_or(0.0), text: paragraph_text(text)? }
+                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: text_angle_deg(&entity), text: paragraph_text(text)? }
                     }
                     _ => omitted(&entity.kind)?,
                 },
@@ -264,6 +319,15 @@ pub(super) fn push(out: &mut Vec<Geom2>, geometry: Geom2) -> Result<()> {
     out.try_reserve(1).map_err(|_| IoError::Invalid("DXF sketch geometry allocation failed".into()))?;
     out.push(geometry);
     Ok(())
+}
+
+/// Whether an ARC from `a0` to `a1` degrees sweeps a whole number of turns, one or more either
+/// way: 0 to 360, 90 to 450, 360 to 0. Only rounding is allowed for (a writer that converts a
+/// full turn from radians writes 359.99999999999994), so a very short arc across a whole angle
+/// stays an arc. Equal angles are not a turn.
+fn whole_turns(a0: f64, a1: f64) -> bool {
+    let sweep = (a1 - a0).abs();
+    sweep >= 180.0 && (sweep - 360.0 * (sweep / 360.0).round()).abs() <= 1e-13 * sweep
 }
 
 impl DxfFile<DxfShape> {
@@ -366,14 +430,14 @@ fn project_records(
                 } else {
                     let u = (major - *c) / a.max(1e-12);
                     let v = u.perp() * (*a * *ratio);
-                    let at = |t: f64| *c + u * (*a * t.cos()) + v * t.sin();
+                    let at = |t: f64| *c + u * (*a * t.det_cos()) + v * t.det_sin();
                     let pieces = (sweep / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().clamp(1.0, 4.0) as usize;
                     let step = sweep / pieces as f64;
-                    let w = (step / 2.0).cos();
+                    let w = (step / 2.0).det_cos();
                     for j in 0..pieces {
                         let (from, to) = (*t0 + step * j as f64, *t0 + step * (j + 1) as f64);
                         let mid = (from + to) / 2.0;
-                        let apex = *c + (u * (*a * mid.cos()) + v * mid.sin()) / w;
+                        let apex = *c + (u * (*a * mid.det_cos()) + v * mid.det_sin()) / w;
                         push(out, Geom2::Conic { a: at(from), apex, b: at(to), rho: w / (1.0 + w) })?;
                     }
                 }

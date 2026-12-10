@@ -11,9 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-spade = { workspace = true }
-solidcore = { workspace = true, optional = true }
-solidcore-convert = { workspace = true, optional = true }
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 solidcore-ops = { workspace = true, optional = true }
 solidcore-record = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -32,8 +31,8 @@ default = ["parallel", "mesh-convert", "solidcore"]
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore"]
 parallel = ["dep:rayon"]
-# Convert Mesh's Standard method and its Repair option (`mesh_reconstruction`, `ops::mesh`): the
-# certified rebuild still written on solidcore's own types, so it needs solidcore. Off in the
-# kernel stub build (docs/design/kernel-layer.md §3, the acceptance test), where Convert Mesh
-# refuses it; the Reconstruct method (`untessellator`) and scan alignment stay.
-mesh-convert = ["dep:solidcore", "dep:solidcore-convert", "dep:solidcore-ops", "dep:solidcore-record"]
+# Convert Mesh's Standard method and its Repair option (`ops::mesh`): the kernel's mesh fitting
+# and repair, called through solidcore-ops, so it needs solidcore. Off in the kernel stub build
+# (docs/design/kernel-layer.md §3, the acceptance test), where Convert Mesh refuses it; the
+# Reconstruct method (`untessellator`) and scan alignment stay.
+mesh-convert = ["dep:solidcore-ops", "dep:solidcore-record"]
