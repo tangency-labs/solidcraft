@@ -6,6 +6,7 @@
 //! Linked points are fixed and linked circles keep their radius, so the solver treats them as
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -450,7 +451,7 @@ impl LinkGeom {
             LinkGeom::Arc { c, a, b } => {
                 let (a0, sweep) = ((*a - *c).angle(), ((*b - *c).angle() - (*a - *c).angle()).rem_euclid(std::f64::consts::TAU));
                 let t = a0 + sweep * 0.5;
-                *c + Vec2::new(t.cos(), t.sin()) * c.dist(*a)
+                *c + Vec2::new(t.det_cos(), t.det_sin()) * c.dist(*a)
             }
             LinkGeom::Conic { a, apex, b, .. } => (*a + *b) * 0.25 + *apex * 0.5,
             LinkGeom::Ellipse { major, .. } => *major,
@@ -504,7 +505,7 @@ impl LinkGeom {
             Seg2::Line { a, b } => LinkGeom::Line(a, b),
             Seg2::Arc { center, radius, sweep, .. } if sweep.abs() >= TAU - 1e-9 => LinkGeom::Circle(center, radius),
             Seg2::Arc { center, radius, start, sweep } => {
-                let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * radius;
+                let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * radius;
                 let (a, b) = if sweep > 0. { (at(start), at(start + sweep)) } else { (at(start + sweep), at(start)) };
                 LinkGeom::Arc { c: center, a, b }
             }

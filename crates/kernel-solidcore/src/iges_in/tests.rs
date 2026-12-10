@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Body, BoolOp, ExportBody, StepHeader, boolean, box_solid, cylinder, fillet, iges_export_bodies, measure, sphere, torus};
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -161,7 +162,7 @@ fn iges_file_placed(ents: &[(i64, i64, String, i64)]) -> String {
 #[test]
 fn an_arc_revolved_about_its_centre_is_a_cap_not_a_ball() {
     let (r, polar) = (50.0f64, 30f64.to_radians());
-    let (rim_r, rim_z) = (r * polar.sin(), r * polar.cos());
+    let (rim_r, rim_z) = (r * polar.det_sin(), r * polar.det_cos());
     let ents: Vec<(i64, i64, String, i64)> = vec![
         // 1: the meridian plane: local x stays x, local y becomes z.
         (124, 0, "1.,0.,0.,0.,0.,0.,-1.,0.,0.,1.,0.,0.".into(), 0),
@@ -285,7 +286,7 @@ fn groups_and_subfigure_instances_keep_names_structure_and_placements() {
         assert_eq!(imp.bodies[0].source_item, imp.bodies[1].source_item);
         let a = measure(&imp.bodies[0].body).unwrap();
         let b = measure(&imp.bodies[1].body).unwrap();
-        assert!(rel(a.volume, 24.0) < 1e-6 && rel(b.volume, 24.0 * scale.powi(3)) < 1e-6);
+        assert!(rel(a.volume, 24.0) < 1e-6 && rel(b.volume, 24.0 * scale.det_powi(3)) < 1e-6);
         assert!(a.bbox.min.dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-6 && a.bbox.max.dist(Vec3::new(12.0, 3.0, 4.0)) < 1e-6);
         assert!(b.bbox.min.dist(Vec3::new(80.0 - 3.0 * scale, 0.0, 0.0)) < 1e-6);
         assert!(b.bbox.max.dist(Vec3::new(80.0, 2.0 * scale, 4.0 * scale)) < 1e-6);
@@ -771,7 +772,7 @@ fn iges_max_bytes_follows_set_max_bytes() {
 pub(crate) fn patch_grid_sheet(n: usize) -> Body {
     let corner = |i: usize, j: usize| -> [f64; 3] {
         let (x, y) = (i as f64 * 10.0, j as f64 * 10.0);
-        [x, y, 0.002 * (x - 5.0 * n as f64).powi(2) + 0.001 * (y - 3.0 * n as f64).powi(2) + 0.0001 * x * y]
+        [x, y, 0.002 * (x - 5.0 * n as f64).det_powi(2) + 0.001 * (y - 3.0 * n as f64).det_powi(2) + 0.0001 * x * y]
     };
     let mut ents: Vec<(i64, i64, String)> = Vec::new();
     let mut faces = Vec::new();

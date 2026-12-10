@@ -2,6 +2,7 @@
 //! inputs (geometry picked in the viewport, never typed), then runs its command; it never
 //! changes the design itself. Things selected before the command starts become its input.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 
@@ -8395,7 +8396,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
     if b.dot(cam.up_dir()).abs() > 0.999 {
         // Looking straight up or down: yaw alone turns the image about the view.
         let framed = cam.to_frame(x);
-        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).atan2(framed.x) } else { framed.y.atan2(framed.x) };
+        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).det_atan2(framed.x) } else { framed.y.det_atan2(framed.x) };
         if yaw.is_finite() {
             cam.yaw = yaw;
             cam.roll = 0.0;
@@ -8403,7 +8404,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
         return cam;
     }
     let (right, up, _) = cam.basis();
-    let roll = x.dot(up).atan2(x.dot(right));
+    let roll = x.dot(up).det_atan2(x.dot(right));
     if roll.is_finite() {
         cam.roll = roll;
     }
@@ -14163,6 +14164,7 @@ mod param_refusal_tests {
 #[cfg(test)]
 mod refused_ok_tests {
     //! A refused OK's error lasts only as long as the inputs it was about (#641).
+    use cad_geom::det::DetMath;
 
     use super::*;
     use crate::scenario::Harness;
@@ -15476,7 +15478,7 @@ mod refused_ok_tests {
         assert_eq!(shown(&mut h), None);
         steps(&mut h, &[json!({"key": "Enter"})]);
         assert!(h.app.dialog.is_none());
-        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.powi(2);
+        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.det_powi(2);
         let vol = h.app.session.execute("inspect.measure", &json!({})).unwrap();
         let volume = vol["total"]["volume_mm3"].as_f64().expect("volume");
         assert!((volume - (12_000.0 - cut)).abs() < 1e-3, "bore cuts 3 mm into the plate: {volume}");
@@ -16228,11 +16230,12 @@ mod section_plane_tests {
 mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
-        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
-        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.det_tan() - std::f64::consts::FRAC_PI_8.det_sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.det_cos() - 1.0);
         let want_arc_mid = Vec3::new(15.0, y_mid, z_mid);
 
         for (command, expect_chamfer) in [("solid.fillet", false), ("solid.chamfer", true)] {

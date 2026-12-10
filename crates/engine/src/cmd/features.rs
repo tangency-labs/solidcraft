@@ -8737,6 +8737,7 @@ mod extrude_convention_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod corner_tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -8862,8 +8863,8 @@ mod corner_tests {
                 for j in 0..=4 {
                     let p = eval.point([u0 + (u1 - u0) * f64::from(i) / 4.0, v0 + (v1 - v0) * f64::from(j) / 4.0]).unwrap();
                     let (cx, cy) = (if p.x < 20.0 { 15.0 } else { 25.0 }, if p.y < 15.0 { 10.0 } else { 20.0 });
-                    let rho = (p.x - cx).hypot(p.y - cy);
-                    let off = ((rho - r).powi(2) + (p.z - 10.0 - r).powi(2)).sqrt() - r;
+                    let rho = (p.x - cx).det_hypot(p.y - cy);
+                    let off = ((rho - r).det_powi(2) + (p.z - 10.0 - r).det_powi(2)).sqrt() - r;
                     assert!(off.abs() < 1e-9, "{p:?} is {off} off the horn torus");
                 }
             }
@@ -9076,7 +9077,7 @@ mod corner_tests {
         let (_, swept) = tube(Some("swept"));
         assert!((swept - saved_volume).abs() < 1e-9 * saved_volume, "{swept} against the saved design's {saved_volume}");
         let (mut fresh, mitred) = tube(None);
-        let want = 50.0 * (100.0f64.powi(2) - 80.0f64.powi(2)) - 2.0 * (1.0 - PI / 4.0) * 25.0 * 720.0;
+        let want = 50.0 * (100.0f64.det_powi(2) - 80.0f64.det_powi(2)) - 2.0 * (1.0 - PI / 4.0) * 25.0 * 720.0;
         assert!((mitred - want).abs() < 1e-9 * want, "{mitred} against {want}");
         assert_eq!(face_types(&mut fresh, "Body2").get("torus"), None);
         assert_eq!(mitres(&mut fresh, "Body2", 100.0, 100.0, 50.0), 8);
@@ -9227,8 +9228,8 @@ mod corner_tests {
         run(&mut s, "solid.chamfer", &json!({"body": "B", "edges": [[7.5, 20, 0]], "distance": 5, "tangent_chain": false}));
         run(&mut s, "solid.fillet", &json!({"body": "B", "edges": [[7.5, 25, 0]], "radius": 2, "tangent_chain": false}));
 
-        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
-        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.det_tan() - std::f64::consts::FRAC_PI_8.det_sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.det_cos() - 1.0);
         let want_mid = Vec3::new(15.0, y_mid, z_mid);
 
         let st = s.world_state().unwrap();
@@ -9257,10 +9258,10 @@ mod corner_tests {
 
     #[test]
     fn shallow_tangent_arc_midpoint_on_a_large_body_is_not_confused_with_its_tangent_edge() {
-        let end_x = 380.0 + 10.0 * 12f64.to_radians().sin();
-        let end_y = 10.0 - 10.0 * 12f64.to_radians().cos();
-        let mid_x = 380.0 + 10.0 * 6f64.to_radians().sin();
-        let mid_y = 10.0 - 10.0 * 6f64.to_radians().cos();
+        let end_x = 380.0 + 10.0 * 12f64.to_radians().det_sin();
+        let end_y = 10.0 - 10.0 * 12f64.to_radians().det_cos();
+        let mid_x = 380.0 + 10.0 * 6f64.to_radians().det_sin();
+        let mid_y = 10.0 - 10.0 * 6f64.to_radians().det_cos();
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", &json!({"plane": "XY"}));

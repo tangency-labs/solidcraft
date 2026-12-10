@@ -2042,12 +2042,12 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     // Tie 4 user points onto the two big projected arcs via PointOnCurve.
     let mut held_pts = Vec::new();
     for (arc_idx, r, ang) in [
-        (outer_arc, 80.0_f64.hypot(10.0), 0.5_f64),
-        (outer_arc, 80.0_f64.hypot(10.0), 1.0_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 0.5_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 1.0_f64),
         (inner_arc, 60.0_f64, 0.5_f64),
         (inner_arc, 60.0_f64, 1.0_f64),
     ] {
-        let p = sk.add_point(Vec2::new(r * ang.cos(), r * ang.sin()), None).unwrap();
+        let p = sk.add_point(Vec2::new(r * ang.det_cos(), r * ang.det_sin()), None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p, c: arc_idx }, None).unwrap();
         held_pts.push((sk.points[p].id.clone(), arc_idx == outer_arc));
     }
@@ -2068,7 +2068,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert_eq!(sk_resize.link(&link).unwrap().curve_edges, initial_names);
     assert_eq!(sk_resize.constraints.len(), 4);
     assert!(solve(&mut sk_resize).ok());
-    let new_r_out = 45.0_f64.hypot(10.0);
+    let new_r_out = 45.0_f64.det_hypot(10.0);
     for (pid, is_outer) in &held_pts {
         let pos = sk_resize.points[sk_resize.point_index(pid).unwrap()].pos;
         let want = if *is_outer { new_r_out } else { 25.0 };

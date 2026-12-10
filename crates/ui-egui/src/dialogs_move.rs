@@ -13,6 +13,7 @@
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -1811,12 +1812,12 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
     let m = gizmo::rotation(axis, angle);
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
-    let ry = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {
         // Half a turn about X or Y: only rx + rz shows; keep rz at zero.
-        ((-m[1][2]).atan2(m[1][1]), ry, 0.0)
+        ((-m[1][2]).det_atan2(m[1][1]), ry, 0.0)
     } else {
-        (m[2][1].atan2(m[2][2]), ry, m[1][0].atan2(m[0][0]))
+        (m[2][1].det_atan2(m[2][2]), ry, m[1][0].det_atan2(m[0][0]))
     }
 }
 

@@ -535,6 +535,7 @@ mod min_radius_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 
@@ -613,7 +614,7 @@ mod tests {
             .iter()
             .map(|t| {
                 let [a, b] = [0, 1].map(|i| [0, 1, 2].map(|k| t[i][k].as_f64().unwrap()));
-                (a, (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / scale)
+                (a, (0..3).map(|k| (b[k] - a[k]).det_powi(2)).sum::<f64>().sqrt() / scale)
             })
             .collect()
     }
@@ -634,10 +635,10 @@ mod tests {
             assert_eq!(teeth.len(), 7, "{r}");
             for (foot, k) in &teeth {
                 assert!((k - 1.0 / 0.75).abs() < 1e-9, "{k} at {foot:?}");
-                assert!(((foot[0] - 50.0).hypot(foot[1]) - 0.75).abs() < 1e-9 && (foot[2] - 40.0).abs() < 1e-9, "{foot:?}");
+                assert!(((foot[0] - 50.0).det_hypot(foot[1]) - 0.75).abs() < 1e-9 && (foot[2] - 40.0).abs() < 1e-9, "{foot:?}");
             }
             let tip = &r["combs"][0]["envelope"][2];
-            assert!((tip[0].as_f64().unwrap() - 50.0).hypot(tip[1].as_f64().unwrap()) > 0.75, "outside the circle");
+            assert!((tip[0].as_f64().unwrap() - 50.0).det_hypot(tip[1].as_f64().unwrap()) > 0.75, "outside the circle");
             assert!((r["combs"][0]["max_curvature"].as_f64().unwrap() - 1.0 / 0.75).abs() < 1e-9);
             feet.push(r["combs"][0]["teeth"].clone());
         }
@@ -664,16 +665,16 @@ mod tests {
         let r = s.execute("inspect.curvature_comb", &json!({"edges": [[0, b, 5]], "density": 40})).unwrap();
         let exact = |p: [f64; 3]| {
             let (c, sn) = (p[0] / a, p[1] / b);
-            a * b / (b * b * c * c + a * a * sn * sn).powf(1.5)
+            a * b / (b * b * c * c + a * a * sn * sn).det_powf(1.5)
         };
         let teeth = tooth_curvatures(&r, 0);
         assert!(teeth.len() >= 20, "{r}");
         for (foot, k) in &teeth {
-            assert!(((foot[0] / a).hypot(foot[1] / b) - 1.0).abs() < 1e-9, "on the ellipse: {foot:?}");
+            assert!(((foot[0] / a).det_hypot(foot[1] / b) - 1.0).abs() < 1e-9, "on the ellipse: {foot:?}");
             assert!((k - exact(*foot)).abs() < 1e-9 * exact(*foot), "{k} vs {} at {foot:?}", exact(*foot));
         }
         // The vertices: the teeth at the ends of the axes, wherever the edge's parameter puts them.
-        let at = |q: [f64; 2]| teeth.iter().find(|(f, _)| (f[0] - q[0]).hypot(f[1] - q[1]) < 1e-9).map(|t| t.1);
+        let at = |q: [f64; 2]| teeth.iter().find(|(f, _)| (f[0] - q[0]).det_hypot(f[1] - q[1]) < 1e-9).map(|t| t.1);
         let major = [[a, 0.0], [-a, 0.0]].into_iter().filter_map(at).collect::<Vec<_>>();
         let minor = [[0.0, b], [0.0, -b]].into_iter().filter_map(at).collect::<Vec<_>>();
         assert!(!major.is_empty() && !minor.is_empty(), "teeth at the vertices: {teeth:?}");
@@ -704,7 +705,7 @@ mod tests {
                 // Out of the surface, along its normal (radially, at the tooth's height).
                 for t in comb["teeth"].as_array().unwrap() {
                     let q = |i: usize, k: usize| t[i][k].as_f64().unwrap();
-                    assert!((q(1, 2) - q(0, 2)).abs() < 1e-9 && q(1, 0).hypot(q(1, 1)) > 6.0 + 1e-6, "{t}");
+                    assert!((q(1, 2) - q(0, 2)).abs() < 1e-9 && q(1, 0).det_hypot(q(1, 1)) > 6.0 + 1e-6, "{t}");
                 }
             }
         }
@@ -771,7 +772,7 @@ mod tests {
         let r = s.execute("inspect.isocurve", &json!({"faces": [[58, 0, 5]], "count": 4})).unwrap();
         let curves = r["curves"].as_array().unwrap();
         let ring =
-            |c: &Value| c.as_array().unwrap().iter().all(|q| ((q[0].as_f64().unwrap() - 50.0).hypot(q[1].as_f64().unwrap()) - 8.0).abs() < 1e-6);
+            |c: &Value| c.as_array().unwrap().iter().all(|q| ((q[0].as_f64().unwrap() - 50.0).det_hypot(q[1].as_f64().unwrap()) - 8.0).abs() < 1e-6);
         assert!(curves.len() >= 8, "{}", curves.len());
         assert!(curves.iter().all(ring), "every curve lies on the cylinder");
         let flat = |c: &Value| {
@@ -810,10 +811,10 @@ mod tests {
         let r = s.execute("inspect.isocurve", &json!({"faces": [[0, 10, 20]], "count": 9})).unwrap();
         let curves = curve_points(&r);
         assert!(!curves.is_empty(), "{r}");
-        let from_hole = |q: &[f64; 3]| q[1].hypot(q[2] - 20.0) - 3.0;
+        let from_hole = |q: &[f64; 3]| q[1].det_hypot(q[2] - 20.0) - 3.0;
         for c in &curves {
             for q in c {
-                assert!((q[0].hypot(q[1]) - 10.0).abs() < 1e-6, "on the cylinder: {q:?}");
+                assert!((q[0].det_hypot(q[1]) - 10.0).abs() < 1e-6, "on the cylinder: {q:?}");
                 assert!(from_hole(q) > -1e-3, "not in the hole: {q:?}");
                 assert!((-1e-6..=40.0 + 1e-6).contains(&q[2]), "within its ends: {q:?}");
             }
@@ -860,9 +861,9 @@ mod tests {
         let face = &r["faces"][0];
         assert_eq!((face["u_curves"].as_u64(), face["v_curves"].as_u64()), (Some(5), Some(5)), "{face}");
         let curves = curve_points(&r);
-        let len = |q: &[f64; 3]| q[0].hypot(q[1]).hypot(q[2]);
+        let len = |q: &[f64; 3]| q[0].det_hypot(q[1]).det_hypot(q[2]);
         assert!(curves.iter().flatten().all(|q| (len(q) - 10.0).abs() < 1e-6), "on the sphere");
-        let pole = |q: &[f64; 3]| q[0].hypot(q[1]) < 1e-6 && (q[2].abs() - 10.0).abs() < 1e-6;
+        let pole = |q: &[f64; 3]| q[0].det_hypot(q[1]) < 1e-6 && (q[2].abs() - 10.0).abs() < 1e-6;
         let meridians = curves.iter().filter(|c| pole(c.first().unwrap()) && pole(c.last().unwrap())).count();
         assert_eq!(meridians, 5, "the meridians run from pole to pole");
     }
@@ -901,7 +902,7 @@ mod tests {
                     .fold(f64::INFINITY, f64::min);
                 assert!(d < 2.0 * tol, "on the spline face: {q:?} is {d} from it");
                 assert!((-1e-6..=30.0 + 1e-6).contains(&q[2]) && q[1] > -1e-6, "{q:?}");
-                assert!((q[0] - 28.0).hypot(q[2] - 15.0) > 3.0 - 1e-3, "not in the hole: {q:?}");
+                assert!((q[0] - 28.0).det_hypot(q[2] - 15.0) > 3.0 - 1e-3, "not in the hole: {q:?}");
             }
         }
     }

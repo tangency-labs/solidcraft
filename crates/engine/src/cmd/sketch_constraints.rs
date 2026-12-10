@@ -1,6 +1,7 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
@@ -269,8 +270,8 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             && let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b))
         {
             let ang = (pb - pa).angle();
-            let off_h = ang.sin().abs().asin();
-            let off_v = ang.cos().abs().asin();
+            let off_h = ang.det_sin().abs().det_asin();
+            let off_v = ang.det_cos().abs().det_asin();
             if off_h <= atol {
                 attempt(sk, doc, Horizontal { l: i }, false, &mut dof)?;
             } else if off_v <= atol {
@@ -297,7 +298,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
                 }
             };
             if let (Some(u), Some(v)) = (dir(i), dir(j))
-                && u.cross(v).abs() <= atol.sin()
+                && u.cross(v).abs() <= atol.det_sin()
             {
                 attempt(sk, doc, Tangent { a: i, b: j }, false, &mut dof)?;
             }
