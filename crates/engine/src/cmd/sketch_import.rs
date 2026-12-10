@@ -2795,7 +2795,7 @@ EOF
         assert!(s.execute("sketch.export_dxf", &json!({"layer": 456})).is_err());
         // A line break in a layer name ends its group value early (the rest is read as the next
         // group code), and a character DXF keeps for itself makes a layer DXF readers refuse.
-        for layer in ["CUT\nOUTER", "CUT/OUTER", "A:B", "Laser*"] {
+        for layer in ["CUT\nOUTER", "CUT/OUTER", "A:B", "Laser*", "CUT,OUTER"] {
             let e = s.execute("sketch.export_dxf", &json!({"layer": layer})).unwrap_err().to_string();
             assert!(e.contains("cannot be a DXF layer name"), "{layer:?}: {e}");
         }
