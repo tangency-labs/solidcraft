@@ -6,6 +6,7 @@ use solidcraft_render::job::{CpuHost, JobId};
 use std::{error::Error, fs, time::Duration};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("Usage: penumbra_cad_roughness NEW_OUTPUT_DIR")?;
     fs::create_dir(&output)?;
     let output = fs::canonicalize(output)?;

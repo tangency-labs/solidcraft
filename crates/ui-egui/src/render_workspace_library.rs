@@ -1,5 +1,7 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
+use cad_geom::det::DetMath;
+
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;
 #[path = "render_workspace_surface_import.rs"]
@@ -414,7 +416,7 @@ fn preview_parameters(entry: &Value) -> Value {
             .take(3)
             .map(|(a, b)| {
                 let linear = ((a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)) * 0.5).clamp(0.0, 1.0);
-                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.det_powf(1.0 / 2.4) - 0.055 };
                 (encoded * 255.0).round() as u8
             })
             .collect();
@@ -447,6 +449,49 @@ fn user_count(entry: &Value) -> usize {
 /// `in_design` entry gives it; empty for a library entry the design does not use.
 fn usage_sources(usage: &Value) -> Vec<String> {
     usage["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+/// A library tile's tooltip: the look's name, category, finish, its users in the design and its
+/// availability, and for a look the design uses, where it comes from (#14856).
+fn library_tip(app: &SolveApp, id: &str, entry: &Value, used: &[Value]) -> String {
+    let p = preview_parameters(entry);
+    let usage = usage_for(entry, used).unwrap_or(entry);
+    let users = user_count(usage);
+    let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
+        .iter()
+        .filter_map(|key| usage[*key].as_array())
+        .flatten()
+        .take(128)
+        .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
+        .collect();
+    let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
+    // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
+    let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
+    let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
+    let tip = format!(
+        "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
+        entry["name"].as_str().unwrap_or(id),
+        entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
+        tr!(app, "render.library_metallic"),
+        scalar(&p["pbr"]["metallic"]),
+        tr!(app, "render.library_roughness"),
+        scalar(&p["pbr"]["roughness"]),
+        tr!(app, "render.library_ior"),
+        scalar(&p["pbr"]["dielectric_ior"]),
+        tr!(app, "render.library_opacity"),
+        scalar(&p["opacity"]),
+        tr!(app, "render.library_users"),
+        users,
+        names.join(", "),
+        availability_label(
+            app,
+            entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
+                "blocked"
+            } else {
+                "native_appearance"
+            }))
+        )
+    );
+    format!("{tip}{sources}")
 }
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
@@ -1134,50 +1179,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
     let selected_looks = selected_looks(app);
     entries.sort_by_key(|(_, _, entry)| !applicable(entry, &selected_looks, &used));
     let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, &selected_looks, &used)).count();
-    let tips: Vec<_> = entries
-        .iter()
-        .map(|(_, id, entry)| {
-            let p = preview_parameters(entry);
-            let usage = usage_for(entry, &used).unwrap_or(entry);
-            let users = user_count(usage);
-            let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
-                .iter()
-                .filter_map(|key| usage[*key].as_array())
-                .flatten()
-                .take(128)
-                .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
-                .collect();
-            let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
-            // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
-            let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
-            let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
-            let tip = format!(
-                "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
-                entry["name"].as_str().unwrap_or(id),
-                entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
-                tr!(app, "render.library_metallic"),
-                scalar(&p["pbr"]["metallic"]),
-                tr!(app, "render.library_roughness"),
-                scalar(&p["pbr"]["roughness"]),
-                tr!(app, "render.library_ior"),
-                scalar(&p["pbr"]["dielectric_ior"]),
-                tr!(app, "render.library_opacity"),
-                scalar(&p["opacity"]),
-                tr!(app, "render.library_users"),
-                users,
-                names.join(", "),
-                availability_label(
-                    app,
-                    entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
-                        "blocked"
-                    } else {
-                        "native_appearance"
-                    }))
-                )
-            );
-            format!("{tip}{sources}")
-        })
-        .collect();
+    let tips: Vec<_> = entries.iter().map(|(_, id, entry)| library_tip(app, id, entry, &used)).collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
     let layout = ui_kit::CatalogLayout::new(ui, "render:library:catalog", 0);
     let mut selected = None;
@@ -2751,6 +2753,19 @@ mod studio_browser_tests {
         // A library entry the design does not use has no source, so its tooltip gets no source line.
         assert!(usage_sources(&json!({"name":"ABS - Blue"})).is_empty());
         assert_eq!(crate::dialogs_appearance::sources_text(&h.app, &[]), "");
+        // The tooltip itself: the used look's ends with the assigned source line, after the six
+        // lines every tile has; an unused library entry's stops at those six.
+        let assigned = tr!(h.app, "appearance.source_assigned").to_string();
+        let tip = library_tip(&h.app, "ABS - Red", &view.entries[0], &used);
+        assert_eq!(tip.lines().count(), 7, "{tip}");
+        assert_eq!(tip.lines().last(), Some(assigned.as_str()), "{tip}");
+        view.collection = 0;
+        refresh(&mut h.app, &mut view).unwrap();
+        let unused = view.entries.iter().find(|entry| usage_for(entry, &used).is_none()).expect("a library entry the design does not use");
+        let tip = library_tip(&h.app, "unused", unused, &used);
+        assert_eq!(tip.lines().count(), 6, "{tip}");
+        let words = ["assigned", "material", "imported"].map(|s| crate::dialogs_appearance::sources_text(&h.app, &[s.to_string()]));
+        assert!(words.iter().all(|w| tip.lines().last() != Some(w.as_str())), "{tip}");
     }
     #[test]
     fn preferences_round_trip_favorites_and_recent_without_saving_them_in_design() {

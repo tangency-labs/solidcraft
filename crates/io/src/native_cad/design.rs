@@ -11,6 +11,7 @@
 //! draw) is an error naming it: the caller then imports the file's solids as before. The caller
 //! also compares the rebuilt bodies with the file's own solids ([`check_against`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -258,8 +259,12 @@ impl Builder {
 
     fn add(&mut self, kind: FeatureKind, name: &str) -> Result<u64, String> {
         // Two sketches (or planes) may not share a name; FreeCAD labels can repeat, so number it.
-        let free =
-            if self.doc.name_clash(&kind, name) { solidcraft_doc::copy_name(name, |n| self.doc.name_clash(&kind, n)) } else { name.to_string() };
+        // The copies of a file are numbered in the whole design, each in its own component.
+        let free = if self.doc.name_clash_anywhere(&kind, name) {
+            solidcraft_doc::copy_name(name, |n| self.doc.name_clash_anywhere(&kind, n))
+        } else {
+            name.to_string()
+        };
         self.doc.add_feature(kind, Some(&free)).map_err(|e| format!("{name}: {e}"))
     }
 
@@ -398,6 +403,7 @@ impl Builder {
                 from_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation,
             targets,
@@ -873,8 +879,8 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
                 let r = f(g, "radius").ok_or("an arc without a radius")?;
                 let (a0, a1) = (f(g, "start_angle").ok_or("an arc without angles")?, f(g, "end_angle").ok_or("an arc without angles")?);
                 keys.push(((id.to_string(), Role::Center), c));
-                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.cos(), a0.sin()) * r));
-                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.cos(), a1.sin()) * r));
+                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.det_cos(), a0.det_sin()) * r));
+                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.det_cos(), a1.det_sin()) * r));
                 curves.push((id, g, construction));
             }
             // The sketch's own axes: constraints may name them.

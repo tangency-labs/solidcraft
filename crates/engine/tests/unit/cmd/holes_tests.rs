@@ -2,6 +2,7 @@
 //! hand from each fixture's geometry: a 60 x 40 x 10 plate from the origin, holes entered on its
 //! top face (z = 10) and drilled down (axis [0, 0, -1]).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -32,7 +33,7 @@ fn at(r: &Value, x: f64, y: f64) -> Value {
 
 #[test]
 fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "M6", "depth": 8, "name": "Tapped"}));
@@ -72,7 +73,7 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
 /// NURBS directions. Its bore and a cut plate bore have the same physical depth.
 #[test]
 fn an_extruded_washer_bore_measures_thickness_not_circumference() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.25}));
@@ -98,7 +99,7 @@ fn an_extruded_washer_bore_measures_thickness_not_circumference() {
 
 #[test]
 fn a_mirrored_hole_is_reported_where_it_ends_up() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
@@ -112,7 +113,7 @@ fn a_mirrored_hole_is_reported_where_it_ends_up() {
 
 #[test]
 fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Through"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 8}));
@@ -135,7 +136,7 @@ fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
 
 #[test]
 fn a_hole_leaning_off_its_faces_normal_is_flagged_with_the_deviation() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     // 15° off the face's normal, in the XZ plane.
     run(
@@ -162,7 +163,7 @@ fn a_hole_leaning_off_its_faces_normal_is_flagged_with_the_deviation() {
 
 #[test]
 fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,
@@ -195,7 +196,7 @@ fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
 
 #[test]
 fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     let none = run(&mut s, "inspect.holes", json!({}));
     assert_eq!((none["holes"].clone(), none["groups"].clone(), none["unchecked"].clone()), (json!([]), json!([]), json!([])), "{none}");
@@ -214,7 +215,7 @@ fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() 
 /// cos = -1/2, leaving 240 degrees). A half hole on the far edge is a notch, not a hole.
 #[test]
 fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     for x in [30.0, 1.5, 60.0] {
         run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
@@ -230,7 +231,7 @@ fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
 
 #[test]
 fn a_blind_hole_with_a_drill_point_is_not_through() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,
@@ -247,7 +248,7 @@ fn a_blind_hole_with_a_drill_point_is_not_through() {
 /// both is two through holes, neither blind nor missing.
 #[test]
 fn a_hole_through_two_close_fins_is_two_through_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 24, "width": 20, "height": 5, "corner": [0, 0, 0], "operation": "new", "body_name": "Fins"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 5], "operation": "join", "name": "Fin1"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [12, 0, 5], "operation": "join", "name": "Fin2"}));
@@ -261,10 +262,10 @@ fn a_hole_through_two_close_fins_is_two_through_holes() {
 /// and out-of-range tip angles are refused on both `solid.hole` and hole edits.
 #[test]
 fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     let plate_vol = 60.0 * 40.0 * 10.0;
-    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.powi(2) * 5.0;
+    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.det_powi(2) * 5.0;
 
     // 180° is accepted on `solid.hole` and cuts a flat-bottomed cylinder (no extra drill cone).
     run(
@@ -332,7 +333,7 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
 /// exit face are refused on `solid.hole` and hole edits.
 #[test]
 fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
 
     for bad_cb in [10, 20] {
@@ -407,7 +408,7 @@ fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused(
 /// still evaluate cleanly without error via `Model::evaluate`.
 #[test]
 fn saved_055_holes_still_evaluate_without_error() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,

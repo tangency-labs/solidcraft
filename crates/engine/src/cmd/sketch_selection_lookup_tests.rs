@@ -57,7 +57,7 @@ fn old_kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     }
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
 }
@@ -183,7 +183,7 @@ fn selection(rng: &mut Rng, curves: usize, len: usize) -> Vec<Sel> {
                 0 => curve(&format!("gone{k}")),
                 1 => Sel::SketchPoint { id: format!("p{k}") },
                 2 => Sel::SketchMidpoint { id: format!("k{k}") },
-                3 => Sel::Axis { name: ["X", "Y", "Z", "W"][rng.below(4)].into() },
+                3 => Sel::Axis { name: ["X", "Y", "Z", "W"][rng.below(4)].into(), feature: None },
                 4 => Sel::SketchCurve { id: format!("k{k}"), sketch: Some(OTHER) },
                 5 => Sel::ExternalSketchCurve { sketch: OTHER, id: format!("k{k}") },
                 6 => Sel::ExternalSketchPoint { sketch: OTHER, id: format!("p{k}") },
@@ -316,7 +316,7 @@ fn edge_cases_get_the_same_answers() {
     // Of the other sketch only: none is the active sketch's, so nothing is indexed for it.
     let elsewhere: Vec<Sel> = (0..30).map(|i| Sel::SketchCurve { id: format!("k{i}"), sketch: Some(OTHER) }).collect();
     let mut mixed = all.clone();
-    mixed.extend([Sel::SketchPoint { id: "p1".into() }, Sel::Axis { name: "X".into() }, Sel::Body { name: "B".into() }]);
+    mixed.extend([Sel::SketchPoint { id: "p1".into() }, Sel::Axis { name: "X".into(), feature: None }, Sel::Body { name: "B".into() }]);
     let at_the_limit: Vec<Sel> = (0..SEARCHED_MOST).map(|i| curve(&format!("k{i}"))).collect();
     let past_the_limit: Vec<Sel> = (0..=SEARCHED_MOST).map(|i| curve(&format!("k{i}"))).collect();
     for (what, selection) in [

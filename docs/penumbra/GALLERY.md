@@ -1,5 +1,42 @@
 # Penumbra render archive
 
+<!-- opus-v-native-4k:start -->
+## Opus V — Native 4K
+
+Rendered with headless Penumbra on Radeon RX 9070 XT. Select an image to open its full 3840 × 2160 JPEG.
+
+### Overview
+
+[![Opus V — Overview](gallery/opus-v-4k/01-overview.jpg)](gallery/opus-v-4k/01-overview.jpg)
+
+[Render statistics](gallery/opus-v-4k/01-overview.md)
+
+### Guitar detail
+
+[![Opus V — Guitar detail](gallery/opus-v-4k/03-guitar-detail.jpg)](gallery/opus-v-4k/03-guitar-detail.jpg)
+
+[Render statistics](gallery/opus-v-4k/03-guitar-detail.md)
+
+### Oblique overview
+
+[![Opus V — Oblique overview](gallery/opus-v-4k/04-oblique-overview.jpg)](gallery/opus-v-4k/04-oblique-overview.jpg)
+
+[Render statistics](gallery/opus-v-4k/04-oblique-overview.md)
+
+### Circuit
+
+[![Opus V — Circuit](gallery/opus-v-4k/05-circuit.jpg)](gallery/opus-v-4k/05-circuit.jpg)
+
+[Render statistics](gallery/opus-v-4k/05-circuit.md)
+
+### Optical assembly, reframed
+
+[![Opus V — Optical assembly, reframed](gallery/opus-v-4k/06-optics-reframed.jpg)](gallery/opus-v-4k/06-optics-reframed.jpg)
+
+[Render statistics](gallery/opus-v-4k/06-optics-reframed.md)
+
+<!-- opus-v-native-4k:end -->
+
 The cards are made from archived actual renderer outputs or explicitly labeled external reference/denoise derivatives. No generative illustrations. Contact sheets preserve source color within JPEG display and may resize or crop for layout; keep linear EXRs for measurement. See the [milestone history](HISTORY.md) for what each experiment qualified.
 
 ## First images and reference checks

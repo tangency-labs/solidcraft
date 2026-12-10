@@ -92,6 +92,15 @@ pub(super) fn clearance_if_close((alo, ahi): ([f64; 3], [f64; 3]), (blo, bhi): (
     (!(0..3).any(|axis| blo[axis] - ahi[axis] > clearance || alo[axis] - bhi[axis] > clearance)).then_some(clearance)
 }
 
+fn pair_context(mut error: JobError, optical: usize, other: usize) -> JobError {
+    // The pair is meaningful for scene rejection; keep resource and
+    // cancellation dispositions unchanged for the job supervisor.
+    if error.code == ErrorCode::InvalidScene {
+        error.message = format!("{} (render.scene indices: optical body {optical}, other body {other})", error.message);
+    }
+    error
+}
+
 pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count: usize, cancel: &CancelToken) -> Result<()> {
     let mut bodies = vec![Vec::<Triangle>::new(); count];
     let mut bounds = vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]); count];
@@ -121,10 +130,12 @@ pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count
             let Some(clearance) = clearance_if_close(bounds[shell.body], bounds[i]) else {
                 continue;
             };
-            if other.is_some_and(|g| !g.mesh) {
-                return Err(scene_error("Penumbra retains the bounds guard for analytic optical volumes"));
-            }
-            certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)?;
+            let checked = if other.is_some_and(|g| !g.mesh) {
+                Err(scene_error("Penumbra retains the bounds guard for analytic optical volumes"))
+            } else {
+                certify_pair(&bodies[shell.body], body, other.is_some(), clearance, &mut budget, cancel)
+            };
+            checked.map_err(|error| pair_context(error, shell.body, i))?;
         }
     }
     Ok(())
@@ -133,6 +144,18 @@ pub(super) fn validate(packed: &[PackedTriangle], glass: &[OpticalVolume], count
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_context_preserves_resource_and_cancellation_errors() {
+        let rejected = pair_context(JobError::new(ErrorCode::InvalidScene, "contact"), 1, 7);
+        assert_eq!(rejected.code, ErrorCode::InvalidScene);
+        assert_eq!(rejected.message, "contact (render.scene indices: optical body 1, other body 7)");
+        for code in [ErrorCode::LimitExceeded, ErrorCode::Cancelled] {
+            let error = pair_context(JobError::new(code, "stopped"), 1, 7);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, "stopped");
+        }
+    }
+
     fn tetra(offset: f64, scale: f64) -> [Triangle; 4] {
         let vertices = [[0., 0., 0.], [8., 0., 0.], [0., 8., 0.], [0., 0., 8.]].map(|p| p.map(|x| x * scale + offset));
         [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|f| f.map(|i| vertices[i]))

@@ -2,6 +2,7 @@
 //! conservation, slider-crank kinematics, joint reactions, Jacobians against finite
 //! differences, and hostile input.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcraft_kernel_api::Vec3;
@@ -25,7 +26,7 @@ fn ok<T>(r: Result<T>) -> T {
 /// A body hanging `len` mm under a hinge at the origin turning about Y, at angle `theta` from
 /// straight down (towards +X) and turning at `omega`.
 fn pendulum(len: f64, theta: f64, omega: f64, inertia: f64) -> Model {
-    let dir = Vec3::new(theta.sin(), 0.0, -theta.cos());
+    let dir = Vec3::new(theta.det_sin(), 0.0, -theta.det_cos());
     // Turning about +Y takes −Z towards −X; the hinge's own Y axis is the world's.
     let rot = Quat::from_axis_angle(Vec3::Y, -theta);
     let mut body = Body::at_rest(1.0, Vec3::new(inertia, inertia, inertia), dir * len);
@@ -130,6 +131,39 @@ fn hanging_body_pin_carries_its_weight() {
 }
 
 #[test]
+fn a_heavy_body_beside_a_light_one_keeps_its_joint() {
+    // A 50 kg wheel on a horizontal hinge, its centre of mass 100 mm out along the axis (it hangs
+    // off its bearing), beside a 1 g lever on a pin of its own. The hinge holds the wheel still:
+    // its centre stays at (100, 0, 0) and the reactions carry its weight and the moment of it.
+    let wheel = Body::at_rest(50.0, Vec3::new(5e6, 5e6, 5e6), Vec3::new(100.0, 0.0, 0.0));
+    let lever = Body::at_rest(1e-3, Vec3::new(0.3, 0.3, 0.3), Vec3::new(0.0, 500.0, -30.0));
+    let hinge = Joint {
+        kind: JointKind::Revolute,
+        a: Marker::ground(Vec3::ZERO, Vec3::X, Vec3::Y),
+        b: Marker::new(Some(0), Vec3::new(-100.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+    };
+    let pin = Joint {
+        kind: JointKind::Revolute,
+        a: Marker::ground(Vec3::new(0.0, 500.0, 0.0), Vec3::X, Vec3::Y),
+        b: Marker::new(Some(1), Vec3::new(0.0, 0.0, 30.0), Vec3::X, Vec3::Y),
+    };
+    let model =
+        Model { bodies: vec![wheel, lever], joints: vec![hinge, pin], forces: vec![], drives: vec![], links: vec![], stops: vec![], gravity: down() };
+    let traj = ok(simulate(&model, &Settings::rk4(0.5, 1e-3, 0.25)));
+    for s in &traj.samples {
+        let centre = s.bodies.first().map(|b| b.position).unwrap_or(Vec3::ZERO);
+        assert!(centre.dist(Vec3::new(100.0, 0.0, 0.0)) < 1e-9, "t={}: the wheel left its hinge: centre {centre:?}", s.time);
+        let (force, torque) = s.joints.first().map(|j| (j.force, j.torque)).unwrap_or_default();
+        // The hinge holds up the weight, 50·g, and takes the moment of it 100 mm out:
+        // (100, 0, 0) × (0, 0, −50·g) = (0, 100·50·g, 0), so the hinge puts −100·50·g about y.
+        assert!(force.dist(Vec3::new(0.0, 0.0, 50.0 * G)) < 1e-6 * G, "force {force:?}");
+        assert!(torque.dist(Vec3::new(0.0, -100.0 * 50.0 * G, 0.0)) < 1e-6 * 100.0 * G, "torque {torque:?}");
+    }
+    assert!(traj.stats.max_constraint_error < 1e-9, "{:?}", traj.stats);
+    assert_eq!(traj.stats.redundant_equations, 0, "{:?}", traj.stats);
+}
+
+#[test]
 fn large_swing_conserves_energy() {
     // Released from horizontal: a compound pendulum swinging through ±90°.
     let model = pendulum(100.0, PI / 2.0, 0.0, 400.0);
@@ -189,8 +223,8 @@ fn constraint_drift_stays_bounded_over_long_runs() {
 fn slider_crank_follows_its_closed_form() {
     let (r, l) = (50.0, 150.0);
     let theta0 = PI / 3.0;
-    let pin = Vec3::new(r * theta0.cos(), 0.0, -r * theta0.sin());
-    let s0 = r * theta0.cos() + (l * l - (r * theta0.sin()).powi(2)).sqrt();
+    let pin = Vec3::new(r * theta0.det_cos(), 0.0, -r * theta0.det_sin());
+    let s0 = r * theta0.det_cos() + (l * l - (r * theta0.det_sin()).det_powi(2)).sqrt();
     let slide = Vec3::new(s0, 0.0, 0.0);
     let u = (slide - pin) * (1.0 / l);
     let mut crank = Body::at_rest(1.0, Vec3::new(100.0, 2000.0, 2000.0), pin * 0.5);
@@ -198,7 +232,7 @@ fn slider_crank_follows_its_closed_form() {
     crank.angular_velocity = Vec3::Y * TAU;
     crank.velocity = (Vec3::Y * TAU).cross(pin * 0.5);
     let mut rod = Body::at_rest(0.5, Vec3::new(50.0, 1000.0, 1000.0), (pin + slide) * 0.5);
-    rod.orientation = Quat::from_axis_angle(Vec3::Y, (-u.z).atan2(u.x));
+    rod.orientation = Quat::from_axis_angle(Vec3::Y, (-u.z).det_atan2(u.x));
     let slider = Body::at_rest(0.3, Vec3::new(50.0, 50.0, 50.0), slide);
     let hinge = |a: Option<usize>, pa: Vec3, b: usize, pb: Vec3| Joint {
         kind: JointKind::Revolute,
@@ -225,7 +259,7 @@ fn slider_crank_follows_its_closed_form() {
     for s in &traj.samples {
         let theta = angle_of(s);
         let x = s.joints.get(3).and_then(|j| j.values.first()).copied().unwrap_or(f64::NAN);
-        let expect = r * theta.cos() + (l * l - (r * theta.sin()).powi(2)).sqrt();
+        let expect = r * theta.det_cos() + (l * l - (r * theta.det_sin()).det_powi(2)).sqrt();
         assert!((x - expect).abs() < 1e-6, "t={}: slider {x} vs {expect}", s.time);
         let step = (theta - last + PI).rem_euclid(TAU) - PI;
         turned += step;
@@ -267,7 +301,7 @@ fn spring_mass_oscillates_at_its_natural_frequency() {
     let traj = ok(simulate(&spring_mass(0.0), &Settings::rk4(1.0, 1e-4, 1e-3)));
     for s in &traj.samples {
         let x = s.bodies.first().map(|b| b.position.x).unwrap_or(f64::NAN);
-        let expect = 40.0 + 10.0 * (20.0 * s.time).cos();
+        let expect = 40.0 + 10.0 * (20.0 * s.time).det_cos();
         assert!((x - expect).abs() < 1e-6, "t={}: {x} vs {expect}", s.time);
         // The slide holds the body up against gravity.
         let f = s.joints.first().map(|j| j.force).unwrap_or_default();
@@ -286,7 +320,7 @@ fn spring_damper_decays_as_the_closed_form() {
     for s in &traj.samples {
         let t = s.time;
         let x = s.bodies.first().map(|b| b.position.x).unwrap_or(f64::NAN);
-        let expect = 40.0 + (-zeta * wn * t).exp() * 10.0 * ((wd * t).cos() + zeta * wn / wd * (wd * t).sin());
+        let expect = 40.0 + (-zeta * wn * t).det_exp() * 10.0 * ((wd * t).det_cos() + zeta * wn / wd * (wd * t).det_sin());
         assert!((x - expect).abs() < 1e-6, "t={t}: {x} vs {expect}");
     }
 }
@@ -447,7 +481,7 @@ fn scalar_joint_reports_count_turns_between_coarse_output_samples() {
                 assert!((joint.values[angle] - expected).abs() < 1e-6, "{kind:?} at {}: {:?} vs {expected}", sample.time, joint.values);
                 assert!((joint.rates[angle] - rate).abs() < 1e-9, "{kind:?}: {:?}", joint.rates);
                 let x = sample.bodies[0].orientation.rotate(Vec3::X);
-                assert!(x.dist(Vec3::new(expected.cos(), expected.sin(), 0.0)) < 1e-6, "{kind:?}: {x:?}");
+                assert!(x.dist(Vec3::new(expected.det_cos(), expected.det_sin(), 0.0)) < 1e-6, "{kind:?}: {x:?}");
             }
         }
     }
@@ -524,7 +558,7 @@ fn a_drive_follows_a_stop_and_reports_the_holding_effort() {
     for s in &traj.samples {
         let v = angle_of(s);
         assert!((-PI / 2.0 - 1e-6..=PI / 2.0 + 1e-6).contains(&v), "t={}: {v}", s.time);
-        let f = PI * (TAU * frequency * s.time).sin();
+        let f = PI * (TAU * frequency * s.time).det_sin();
         let clamped = f.clamp(-PI / 2.0, PI / 2.0);
         assert!((v - clamped).abs() < 1e-6, "t={}: {v} vs {clamped}", s.time);
         if f.abs() > PI / 2.0 {
@@ -764,6 +798,21 @@ fn hostile_input_is_an_error_not_a_panic() {
 }
 
 #[test]
+fn an_adaptive_run_that_cannot_fit_the_step_cap_is_refused_up_front() {
+    // 10 s in steps of at most 1e-8 s is at least 1e9 steps, over MAX_STEPS: the fixed-step run
+    // is refused before any work, and so is the adaptive one, not after 2 million steps.
+    let adaptive = |max_step: f64| Settings {
+        integrator: Integrator::Adaptive { rel_tol: 1e-6, abs_tol: 1e-6, min_step: 1e-9, max_step },
+        ..Settings::rk4(10.0, 1.0, 1.0)
+    };
+    assert!(matches!(Settings::rk4(10.0, 1e-8, 1.0).validate(), Err(DynamicsError::TooLarge(_))));
+    let refused = adaptive(1e-8).validate();
+    assert!(matches!(&refused, Err(DynamicsError::TooLarge(m)) if m.contains("1000000000 steps")), "{refused:?}");
+    // 10 s at most 1e-5 s a step is 1e6 steps: it fits.
+    assert_eq!(adaptive(1e-5).validate(), Ok(()));
+}
+
+#[test]
 fn models_round_trip_through_json() {
     let mut model = spring_mass(1.5);
     model.forces.push(Force::Load { body: 0, point: Vec3::new(1.0, 0.0, 0.0), force: Vec3::new(0.0, 5.0, 0.0), torque: Vec3::ZERO });
@@ -899,7 +948,7 @@ fn torsion_spring_period() {
     model.forces.push(Force::JointSpring { at: Coord::new(0, 0), stiffness: k, damping: 0.0, rest: 0.0 });
     let traj = ok(simulate(&model, &Settings::rk4(1.0, 1e-4, 1e-3)));
     for s in &traj.samples {
-        let expect = 0.3 * (w * s.time).cos();
+        let expect = 0.3 * (w * s.time).det_cos();
         assert!((value(s, 0, 0) - expect).abs() < 1e-7, "t={}: {} vs {expect}", s.time, value(s, 0, 0));
     }
     let measured = mean_period(&upward_crossings(&traj, |s| value(s, 0, 0)));
@@ -957,7 +1006,7 @@ fn rack_and_pinion_follow_the_pinion_radius() {
     let i_eff = 800.0 + 0.5 * 400.0;
     for s in &traj.samples {
         let t = s.time;
-        let theta = 2000.0 / i_eff * (t / TAU - (TAU * t).sin() / (TAU * TAU));
+        let theta = 2000.0 / i_eff * (t / TAU - (TAU * t).det_sin() / (TAU * TAU));
         assert!((value(s, 0, 0) - theta).abs() < 1e-8, "t={t}: pinion {} vs {theta}", value(s, 0, 0));
         assert!((value(s, 1, 0) - 20.0 * theta).abs() < 1e-7, "t={t}: rack {}", value(s, 1, 0));
         assert!((s.energy.kinetic - s.energy.input).abs() < 1e-8 * 2000.0, "t={t}: {:?}", s.energy);

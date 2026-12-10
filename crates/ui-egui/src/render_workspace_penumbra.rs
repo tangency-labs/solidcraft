@@ -4,8 +4,21 @@ use crate::SolveApp;
 use serde_json::{Value, json};
 use solidcraft_engine::render_preparation::Kind;
 
+fn opt_in(flag: &str) -> bool {
+    std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(super) fn enabled() -> bool {
-    std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA").as_deref() == Some(std::ffi::OsStr::new("1"))
+    opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA")
+}
+
+fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+    let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
+        solidcraft_gpu::wavefront::tiled_final_host()
+    } else {
+        solidcraft_gpu::wavefront::automatic_host()
+    };
+    host.map_err(|e| e.to_string())
 }
 
 fn ready(app: &SolveApp) -> bool {
@@ -64,7 +77,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         match &app.render_workspace.penumbra_host {
             PathHost::NotStarted => {
                 if ui_kit::button(ui, tr!(app, "render.penumbra.start_device"), ui_kit::Button::Normal).clicked() {
-                    app.render_workspace.penumbra_host.start(|| solidcraft_gpu::wavefront::host().map_err(|e| e.to_string()));
+                    app.render_workspace.penumbra_host.start(make_host);
                     ui.ctx().request_repaint();
                 }
                 return;

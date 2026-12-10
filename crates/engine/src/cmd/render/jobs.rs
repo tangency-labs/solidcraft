@@ -572,6 +572,10 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
     )
 }
 
+fn has_explicit_settings_camera(params: &Value) -> bool {
+    params.get("settings").and_then(Value::as_object).is_some_and(|o| o.contains_key("camera"))
+}
+
 fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Option<Normalized>> {
     let Some(object) = params.as_object() else {
         return Ok(None);
@@ -585,7 +589,13 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         if value.get("job").is_none_or(Value::is_null) {
             return Ok(None);
         }
-        serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?
+        let mut parsed = serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?;
+        if value.as_object().is_some_and(|o| !o.contains_key("camera"))
+            && let Some(camera) = s.effective_render_camera()
+        {
+            parsed.camera = camera;
+        }
+        parsed
     } else if let Some(settings) = named.and_then(Value::as_str).and_then(|name| s.doc.render.setups.get(name)) {
         if settings.job.is_none() {
             return Ok(None);
@@ -681,6 +691,7 @@ pub(crate) fn prepare_with_metadata(
         return Err(bad(command, message));
     }
     let mut input: Start = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     // A checked file HDR uses the runtime request lane, but its optical targets
     // remain stable authored identities. Extract them before validating job:null
@@ -794,8 +805,9 @@ pub(crate) fn prepare_with_metadata(
                 .as_ref()
                 .and_then(|name| s.doc.render.setups.get(name))
                 .map(|setup| setup.camera)
+                .or_else(|| input.settings.as_ref().filter(|_| explicit_settings_camera).map(|setup| setup.camera))
+                .or_else(|| s.effective_render_camera())
                 .or_else(|| input.settings.as_ref().map(|setup| setup.camera))
-                .or(s.camera)
                 .unwrap_or_default();
             lens.validate_camera(&camera).map_err(job_error)?;
         }
@@ -915,10 +927,14 @@ pub(crate) fn prepare_with_metadata(
     let settings = if let Some(name) = &input.setup {
         s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?
     } else if let Some(settings) = &input.settings {
-        settings.clone()
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        settings
     } else {
         let mut settings = RenderSetup::default();
-        if let Some(camera) = s.camera {
+        if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
         } else {
             settings.camera.fit(&solidcraft_render::view_bounds(&scene.bounds));
@@ -1119,6 +1135,25 @@ pub(crate) fn prepare_with_metadata(
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
 }
 
+// The progressive request form selects the native path-tracing machinery.
+// Explicit Penumbra Final may use a final-only tiled executor, which does not
+// publish uniformly sampled provisional frames. Legacy and Preview selections
+// still require their previously advertised progressive feature.
+fn requests_progressive_frames(
+    explicit_penumbra: bool,
+    mode: solidcraft_render::RenderMode,
+    executors: &[solidcraft_render::ExecutorDescriptor],
+) -> bool {
+    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, RenderMode, RenderOperation};
+    !(explicit_penumbra
+        && mode == RenderMode::Final
+        && executors.iter().any(|e| {
+            e.id.as_str() == EXPERIMENTAL_WAVEFRONT_V2_ID
+                && e.profiles.iter().any(|p| p.mode == RenderMode::Final && p.operation == RenderOperation::Image)
+                && !e.profiles.iter().any(|p| p.mode == RenderMode::Preview && p.operation == RenderOperation::Image)
+        }))
+}
+
 fn prepare_progressive(
     s: &Session,
     params: &Value,
@@ -1134,6 +1169,7 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
     let require_gpu_path = require_gpu_path && !explicit_v2;
     let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
@@ -1200,10 +1236,14 @@ fn prepare_progressive(
     let (mut settings, needs_camera_fit) = if let Some(name) = &input.setup {
         (s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?, false)
     } else if let Some(settings) = &input.settings {
-        (settings.clone(), false)
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        (settings, false)
     } else {
         let mut settings = RenderSetup::default();
-        let needs_fit = if let Some(camera) = s.camera {
+        let needs_fit = if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
             false
         } else {
@@ -1337,7 +1377,9 @@ fn prepare_progressive(
         features.push(solidcraft_render::RenderFeature::Hdri);
     }
     if input.progressive {
-        features.push(solidcraft_render::RenderFeature::Progressive);
+        if requests_progressive_frames(explicit_v2, settings.mode, &backend.executors) {
+            features.push(solidcraft_render::RenderFeature::Progressive);
+        }
         if scene.has_transmission() {
             features.push(solidcraft_render::RenderFeature::Refraction);
         }
@@ -2075,5 +2117,30 @@ mod capture_cache_tests {
         }
         assert_eq!(prog_cache.entries.len(), MAX_PROGRESSIVE_CACHE_ENTRIES);
         assert_eq!(prog_cache.total_texture_bytes, MAX_PROGRESSIVE_CACHE_ENTRIES as u64 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod tiled_final_profile_tests {
+    use super::requests_progressive_frames;
+    use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, RenderMode};
+
+    #[test]
+    fn only_explicit_penumbra_final_can_use_a_final_only_profile() {
+        let mut executor = solidcraft_render::builtin_backend().executors.remove(0);
+        executor.id = ExecutorId::new(EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+        let mut profile = executor.profiles[0].clone();
+        profile.mode = RenderMode::Final;
+        executor.profiles = vec![profile.clone()];
+        assert!(!requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Preview, &[executor.clone()]));
+        assert!(requests_progressive_frames(false, RenderMode::Final, &[executor.clone()]));
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[]));
+        profile.mode = RenderMode::Preview;
+        executor.profiles.push(profile);
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor.clone()]));
+        executor.profiles.remove(1);
+        executor.id = ExecutorId::new("other-engine").unwrap();
+        assert!(requests_progressive_frames(true, RenderMode::Final, &[executor]));
     }
 }
