@@ -4865,8 +4865,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
             if keep_removed {
                 // A cut that keeps what it removes names the kept bodies (#29393), in their own
-                // list: the pieces it splits a body into keep their names.
-                slot.kept_names = if new.keep_removed { new.kept_names.clone() } else { new.body_names.clone() };
+                // list: the pieces it splits a body into keep their names. An edit that leaves
+                // `keep_removed` out made its trial without it, whose `body_names` also hold the
+                // names it gave the pieces: only the names the edit asked for are the kept ones.
+                slot.kept_names = if new.keep_removed { new.kept_names.clone() } else { new.requested_body_names.clone() };
             } else {
                 slot.body_names = new.body_names.clone();
                 slot.requested_body_names = new.requested_body_names.clone();

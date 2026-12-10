@@ -4,7 +4,9 @@
 //! The kept bodies' `kept_removed` mark in a saved model says which list names them. 0.60.1
 //! stored both kinds of name in `body_names`, in the order the cut makes its bodies: such a design
 //! is rewritten as it opens, each name to the list of the body it names, so every body keeps its
-//! name. Older designs never keep removed material and are unchanged. The last release warns
+//! name; the cut is built for that even when it is suppressed or rolled back, and one that cannot
+//! be built is read as a cut through one body, the first name the kept body's. Older designs never
+//! keep removed material and are unchanged. The last release warns
 //! about the newer format number, names the kept bodies from `body_names` as it did, so a kept body
 //! and a piece can swap names there, and keeps the field it cannot read.
 use serde_json::Value;
@@ -34,19 +36,27 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         };
         let id = feature.id;
         // Which of the feature's bodies are kept material, in the order the cut makes them: the
-        // order 0.60.1 read the names in. Names play no part in that, so the cut is built without.
+        // order 0.60.1 read the names in. Names play no part in that, so the cut is built without
+        // them, and built even when it is suppressed or past the timeline marker, so its names
+        // are right when it comes back.
         let mut trial = doc.clone();
+        trial.marker = None;
         if let Some(f) = trial.features.get_mut(index) {
+            f.suppressed = false;
             f.body_names.clear();
             f.requested_body_names.clear();
         }
         model.evaluate(&trial);
-        let Some(result) = model.result(id).filter(|r| r.error.is_none() && !r.skipped) else {
-            continue;
-        };
-        let kept: Vec<bool> = result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.kept_removed).collect();
+        let mut kept: Vec<bool> = model
+            .result(id)
+            .filter(|r| r.error.is_none() && !r.skipped)
+            .map(|r| r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.kept_removed).collect())
+            .unwrap_or_default();
+        // A cut that builds no kept body here (it fails, or its targets are gone) still made one
+        // when 0.60.1 saved its names, so it is read as a cut through one body: the first name is
+        // the kept body's, the rest are the pieces'.
         if !kept.contains(&true) {
-            continue;
+            kept = vec![true];
         }
         // Each name to the list of the body it named, in order; names past the bodies stay with
         // the pieces.

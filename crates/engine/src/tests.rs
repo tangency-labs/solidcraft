@@ -847,6 +847,89 @@ fn a_design_saved_with_kept_and_piece_names_in_one_list_keeps_every_name() {
     assert_eq!(f.requested_body_names, ["Half"]);
 }
 
+/// #29393: a cut 0.60.1 saved suppressed keeps its names as well: switched on again, the 2 mm slab
+/// at x 19..21 is Slab and the half is Half, as before the save.
+#[test]
+fn a_suppressed_cut_saved_with_kept_and_piece_names_in_one_list_keeps_every_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [19, -1], "p1": [21, 21]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "distance": 10, "operation": "cut", "targets": ["Plate"], "name": "Slot", "keep_removed": true, "body_name": "Slab"}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Plate (1)", "name": "Half"}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let bounds = |s: &Session| {
+        let world = s.world_state().unwrap();
+        ["Plate", "Slab", "Half"].map(|name| {
+            let b = world.body(name).unwrap_or_else(|| panic!("no {name}: {:?}", names(s))).mesh().bounds();
+            [b.min.x, b.max.x].map(|x| (x * 1e6).round() / 1e6)
+        })
+    };
+    let before = bounds(&s);
+    // As 0.60.1 saved it, with the cut suppressed.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let slot = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Slot").unwrap();
+    let slot = slot.as_object_mut().unwrap();
+    slot.remove("kept_names");
+    slot.insert("body_names".into(), json!(["Slab", "Half"]));
+    slot.insert("suppressed".into(), json!(true));
+    saved.as_object_mut().unwrap().remove("format_pending");
+    saved["format"] = json!("solidcraft/86");
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&saved.to_string()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert_eq!(names(&reopened), ["Plate"]);
+    run(&mut reopened, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+    assert_eq!(names(&reopened), ["Plate", "Slab", "Half"]);
+    assert_eq!(bounds(&reopened), before);
+}
+
+/// #29393: an edit of a cut that keeps what it removes, which gives a Body Name and leaves Keep
+/// Removed Material out, names only the kept body. A slot at x 19..21 across plates A (y 0..20)
+/// and B (y 30..50) splits each in two and keeps a 400 mm³ slab of each; every half keeps its
+/// name and A's slab is Offcut.
+#[test]
+fn a_body_name_edit_without_keep_removed_names_only_the_kept_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 30, 0], "length": 40, "width": 20, "height": 10, "body_name": "B", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [19, -1], "p1": [21, 51]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "S", "distance": 10, "operation": "cut", "targets": ["A", "B"], "name": "Slot"});
+    let mut keep = cut.clone();
+    keep["keep_removed"] = json!(true);
+    run(&mut s, "solid.extrude", keep);
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let at = |s: &Session, x: f64, y: f64| {
+        let world = s.world_state().unwrap();
+        world
+            .bodies
+            .iter()
+            .find(|b| {
+                let bb = b.mesh().bounds();
+                ((bb.min.x + bb.max.x) / 2.0 - x).abs() < 1.0 && ((bb.min.y + bb.max.y) / 2.0 - y).abs() < 1.0
+            })
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| panic!("nothing at {x}, {y}: {:?}", names(s)))
+    };
+    // The halves of A and B, left and right of the slot.
+    let halves = |s: &Session| [(9.5, 10.0), (30.5, 10.0), (9.5, 40.0), (30.5, 40.0)].map(|(x, y)| at(s, x, y));
+    let before = halves(&s);
+    assert_eq!(names(&s).len(), 6, "{:?}", names(&s));
+    let mut named = cut.clone();
+    named["body_name"] = json!("Offcut");
+    run(&mut s, "timeline.redefine", json!({"feature": "Slot", "command": "solid.extrude", "params": named}));
+    assert!(s.doc.find_feature("Slot").unwrap().keep_removed);
+    assert_eq!(at(&s, 20.0, 10.0), "Offcut");
+    assert_eq!(halves(&s), before, "{:?}", names(&s));
+    assert_eq!(s.doc.find_feature("Slot").unwrap().kept_names.first().map(String::as_str), Some("Offcut"));
+}
+
 /// A join that bridges two bodies makes them one body, not an overlap of the first and the second.
 #[test]
 fn extrude_a_face_where_another_body_lies_flush_on_it() {
