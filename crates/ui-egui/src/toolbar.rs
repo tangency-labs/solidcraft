@@ -1468,10 +1468,8 @@ pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
     let ids = builtin_ribbon_tabs(app);
-    let labels: Vec<String> = ids
-        .iter()
-        .map(|tab| if *tab == "ANIMATION" { tr!(app, "Animate").to_owned() } else { ribbon_label(app, tab) })
-        .collect();
+    let labels: Vec<String> =
+        ids.iter().map(|tab| if *tab == "ANIMATION" { tr!(app, "Animate").to_owned() } else { ribbon_label(app, tab) }).collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
