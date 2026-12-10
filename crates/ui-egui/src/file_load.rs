@@ -3375,6 +3375,9 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| show_zip(&mut app, ctx));
         assert!(crate::scenario::handle_at("open_zip:0").is_some());
         assert!(crate::scenario::handle_at("open_zip:1").is_some());
+        assert_eq!(super::zip_entry_size(4), "4 B");
+        assert_eq!(super::zip_entry_size(1536), "1.5 KB");
+        assert_eq!(super::zip_entry_size(3 * 1024 * 1024), "3.0 MB");
     }
     use super::*;
 
@@ -5604,6 +5607,18 @@ M30
     }
 }
 
+/// A zip entry's size for the picker: bytes, KB or MB, one decimal past bytes.
+fn zip_entry_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < KB * KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB) as f64)
+    }
+}
+
 fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(rx) = app.file_load.zip_read.take() {
         match rx.try_recv() {
@@ -5624,7 +5639,7 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
                 app.file_load.zip_read = Some(rx);
                 ctx.request_repaint();
             }
-            Err(TryRecvError::Disconnected) => app.set_status("Zip reader stopped".into(), true),
+            Err(TryRecvError::Disconnected) => app.set_status(app.tr("ui.open_zip.stopped"), true),
         }
     }
     let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
@@ -5634,7 +5649,7 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(app.tr("ui.open"), app.tr("ui.cancel"), None)
         .show(ctx, entries.get(selected).is_some(), |ui| {
             for (index, entry) in entries.iter().enumerate() {
-                let label = format!("{} · {} B · {}", entry.name, entry.size, entry.format);
+                let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
                 let response = ui_kit::list_picker(ui, &format!("open_zip:{index}"), &label, selected == index);
                 crate::scenario::publish_handle(&format!("open_zip:{index}"), response.rect.center());
                 if response.clicked() {

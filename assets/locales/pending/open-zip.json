@@ -1,5 +1,6 @@
 {
   "en": {
+    "ui.open_zip.stopped": "Reading the zip stopped before it finished",
     "ui.open_zip.title": "Open a file from the zip"
   }
 }
