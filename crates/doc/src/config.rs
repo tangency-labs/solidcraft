@@ -307,7 +307,7 @@ impl Document {
     /// Freeze design-unit-sensitive configuration literals when changing display units.
     /// Explicit units and nonliteral expressions retain their source text.
     pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
-        let feature_lengths: Vec<String> = self
+        let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
             .flat_map(|feature| {
@@ -319,17 +319,18 @@ impl Document {
                     .map(|(name, _)| name.clone())
             })
             .collect();
-        let lengths: std::collections::BTreeSet<String> = feature_lengths.into_iter().chain(kept_parameters.iter().cloned()).collect();
+        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
+        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && cell.trim().parse::<f64>().is_ok() {
+                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
                 }
             }
         }
         for rule in &mut self.configs.rules {
-            rule.preserve_length_units(&lengths, previous_unit);
+            rule.preserve_length_units(&feature_lengths, &kept, previous_unit);
         }
     }
 
@@ -340,7 +341,7 @@ impl Document {
             Column::Param(n) => self.all_param_exprs().into_iter().find(|(m, _, _)| m == n).map(|(_, e, kind)| {
                 // Feature literals are stored in base units, unlike newly typed bare
                 // row cells. Capture their unit explicitly before editing in an inch design.
-                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && e.trim().parse::<f64>().is_ok() {
+                if self.param(n).is_none() && kind == crate::expr::Kind::Length && self.units != "mm" && crate::expr::is_bare_number(&e) {
                     format!("{} mm", e.trim())
                 } else {
                     e
@@ -881,6 +882,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         }

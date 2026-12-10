@@ -19,6 +19,7 @@
 //! window thread through `SolveApp::run`), pointer work through queued input as the control
 //! channel sends it, one event a frame.
 
+use cad_geom::det::DetMath;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -122,10 +123,10 @@ pub(crate) fn robot(scale: f64) -> Vec<(String, Value)> {
     let segs = n(500.0);
     for k in 0..segs {
         let a = std::f64::consts::TAU * k as f64 / segs as f64;
-        let base = [r3(520.0 * a.cos()), r3(240.0 * a.sin()), r3(250.0 + 15.0 * (3.0 * a).sin())];
+        let base = [r3(520.0 * a.det_cos()), r3(240.0 * a.det_sin()), r3(250.0 + 15.0 * (3.0 * a).det_sin())];
         s.cmd(
             "solid.cylinder",
-            json!({"radius": 3, "height": 8, "base": base, "axis": [r6(-a.sin()), r6(a.cos()), 0], "body_name": format!("Cable {k}")}),
+            json!({"radius": 3, "height": 8, "base": base, "axis": [r6(-a.det_sin()), r6(a.det_cos()), 0], "body_name": format!("Cable {k}")}),
         );
         if k % 5 == 0 {
             s.cmd(
@@ -174,7 +175,7 @@ impl Robot {
         self.cmd("solid.cylinder", json!({"radius": 6, "height": 20, "base": [at[0], at[1], at[2] + 30.0], "body_name": format!("{name} shaft")}));
         for k in 0..bolts {
             let a = std::f64::consts::TAU * k as f64 / bolts as f64;
-            self.bolt([r3(at[0] + 32.0 * a.cos()), r3(at[1] + 32.0 * a.sin()), at[2] + 30.0], 1.5, &format!("{name} bolt {k}"));
+            self.bolt([r3(at[0] + 32.0 * a.det_cos()), r3(at[1] + 32.0 * a.det_sin()), at[2] + 30.0], 1.5, &format!("{name} bolt {k}"));
         }
     }
 }
@@ -452,7 +453,7 @@ fn designs(scale: f64) -> (std::path::PathBuf, std::path::PathBuf, f64, usize) {
     let dir = std::env::temp_dir().join(format!("solidcraft-perf-big-{}", (scale * 1000.0).round() as u64));
     let _ = std::fs::create_dir_all(&dir);
     let (cached, plain) = (dir.join("robot.sc"), dir.join("robot-nocache.sc"));
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     let began = Instant::now();
     for (i, (id, p)) in robot(scale).iter().enumerate() {
         if let Err(e) = s.execute(id, p) {
@@ -565,7 +566,7 @@ fn report(count: usize, out: &[Timing]) {
 
 #[test]
 fn a_small_robot_builds() {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (id, p) in robot(0.05) {
         s.execute(&id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     }

@@ -170,9 +170,11 @@ fn standalone_points_of_other_components_fade_while_a_component_is_active() {
     assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
 }
 
-/// Drawing on another component's body keeps that body lit: while a sketch of the active
-/// component is edited on a face of B's box, the box is not faded, though it lies outside the
-/// active component; once the sketch is finished, it fades again (#12896).
+/// Drawing on another component's body keeps that body lit (#12896, #27654). While a sketch of
+/// the active component is edited on a face of B's box, the box is not faded, though it lies
+/// outside the active component. After the sketch is finished it stays lit while that sketch is
+/// still drawn: the sketch fill is see-through, so a faded face under it would make the sketch
+/// look faded. Hiding the sketch lets the box fade with the rest of B.
 #[test]
 fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -195,10 +197,22 @@ fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     assert!(!base(&app), "the body being drawn on stays lit");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
 
-    app.run("sketch.line", json!({"points": [[2, 2], [8, 2]]})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    assert!(base(&app), "finished, the box fades with the rest of B");
+    assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    let body = app.session.world_state().unwrap().bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+    assert!(
+        super::body_out_of_scope(&app, &body, &super::active_body_names(&app)),
+        "a click or a drag still leaves the other part's box out of the selection"
+    );
+    let index = app.session.doc.feature_index(sketch).expect("the sketch is in the history");
+    app.run("timeline.roll_to", json!({"position": index})).unwrap();
+    assert!(base(&app), "rolled back before the sketch, the box fades because the sketch is not drawn");
+    app.run("timeline.roll_to", json!({})).unwrap();
+    assert!(!base(&app), "moving the history forward shows the sketch and lights the box again");
+    app.session.visibility.hidden_sketches.push(sketch);
+    assert!(base(&app), "hiding the sketch lets B's box fade again");
 }
 
 /// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
@@ -229,6 +243,9 @@ fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
 
     app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
     assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "the finished sketch keeps only its own copy lit");
 }
 
 #[test]
@@ -256,7 +273,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
         )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -800,7 +817,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
@@ -1776,4 +1793,46 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+}
+
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
+#[test]
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
+    }
+    solidcraft_theme::set_dark(original_dark);
 }

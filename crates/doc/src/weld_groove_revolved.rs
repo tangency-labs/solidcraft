@@ -148,8 +148,8 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
     // all the way round: every edge of each face (seams aside, which are no rim) is closed; the
     // groove faces' edges are proved circles about the axis below
     for &(part, body, face) in &faces {
-        let record = body.record();
-        if body.rim_edges(&[face])?.iter().any(|&e| record.edges.get(e).is_none_or(|edge| edge.vertices[0] != edge.vertices[1])) {
+        let topology = body.topology();
+        if body.rim_edges(&[face])?.iter().any(|&e| topology.edge_vertices(e).is_none_or(|[start, end]| start != end)) {
             return Err(RevolvedRefusal::NotAllRound { part, face });
         }
     }

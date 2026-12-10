@@ -94,6 +94,11 @@ pub struct RibParams {
     /// the wall reaches the face beyond them. Default: false.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// Default true: across the plane, the wall's side along its curves follows them exactly,
+    /// one face per spline or ellipse (and the far side too with a depth the part does not cut
+    /// short). False: both sides follow samples of the curves, as ribs saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -367,6 +372,10 @@ pub struct CoilParams {
     /// How the coil combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -448,7 +457,3 @@ pub struct DomeParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "features_more_tests.rs"]
-mod tests;
