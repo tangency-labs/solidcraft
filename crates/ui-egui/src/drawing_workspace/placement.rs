@@ -2,10 +2,15 @@ use cad_values::Vec2;
 use egui::{Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Document;
-use solidcraft_engine::doc::drawing::{Drawing, fold::Axonometry, view::Beside};
+use solidcraft_engine::doc::drawing::{
+    Drawing,
+    fold::Axonometry,
+    view::{Beside, kept_turn},
+};
+use solidcraft_engine::doc::drawing_view::ViewDirection;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::Vec3Geom;
-use solidcraft_engine::geom::drawing_view::ProjectedSide;
+use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::geom::paper::Scene;
 use solidcraft_engine::render::VisualStyle;
@@ -14,17 +19,83 @@ use solidcraft_ui_text::tr_by_id;
 
 use crate::{SolveApp, drawing_sheet_page::Marks, ui_kit};
 
-const ORIENTATIONS: [(&str, &str); 7] = [
-    ("front", "ui.front"),
-    ("top", "ui.top"),
-    ("right", "ui.right"),
-    ("left", "ui.drawing_panel.left"),
-    ("bottom", "ui.bottom"),
-    ("back", "ui.back"),
-    ("iso", "ui.drawing_panel.iso"),
+pub(super) const PRINCIPAL_ORIENTATIONS: [(NamedView, &str, &str); 6] = [
+    (NamedView::Front, "front", "ui.front"),
+    (NamedView::Top, "top", "ui.top"),
+    (NamedView::Right, "right", "ui.right"),
+    (NamedView::Left, "left", "ui.drawing_panel.left"),
+    (NamedView::Bottom, "bottom", "ui.bottom"),
+    (NamedView::Back, "back", "ui.back"),
 ];
+
+pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
+    (NamedView::IsoFrontRight, "iso_front_right", "ui.drawing_panel.iso_front_right"),
+    (NamedView::IsoFrontLeft, "iso_front_left", "ui.drawing_panel.iso_front_left"),
+    (NamedView::IsoBackRight, "iso_back_right", "ui.drawing_panel.iso_back_right"),
+    (NamedView::IsoBackLeft, "iso_back_left", "ui.drawing_panel.iso_back_left"),
+];
+
+const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
 const SCALES: [&str; 5] = ["1:4", "1:2", "1:1", "2:1", "4:1"];
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
+
+/// Parse an angle typed in degrees (with an optional `°` or `deg` suffix), normalized to
+/// `0..360°` in steps of `0.01°` via [`kept_turn`].
+pub(super) fn parse_angle_deg(typed: &str) -> Option<f64> {
+    let stripped = typed.trim().trim_end_matches('°').trim().trim_end_matches("deg").trim();
+    let value = stripped.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(kept_turn(value))
+}
+
+/// Format a normalized angle (`0..360°`, `0.01°` precision) without trailing decimal zeros.
+pub(super) fn format_angle_deg(degrees: f64) -> String {
+    let kept = kept_turn(degrees);
+    let formatted = format!("{kept:.2}");
+    formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Orientation chips (all six principal views and all four isometric corners) and in-plane
+/// rotation controls (`0°`, `90°`, `180°`, `270°` quick buttons plus a custom angle in degrees),
+/// shared between the Base View placement panel and the Edit View panel. Returns whether the
+/// angle field is valid whenever a named orientation is chosen.
+pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut Option<NamedView>, angle: &mut String) -> bool {
+    let mut chip_group = |ui: &mut egui::Ui, items: &[(NamedView, &str, &str)]| {
+        ui.horizontal_wrapped(|ui| {
+            for &(view, slug, label) in items {
+                let style = if *selected == Some(view) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                let response = ui_kit::button(ui, tr_by_id(label), style);
+                crate::scenario::publish_target(&format!("{prefix}:orientation:{slug}"), response.rect);
+                if response.clicked() {
+                    *selected = Some(view);
+                }
+            }
+        });
+    };
+    chip_group(ui, &PRINCIPAL_ORIENTATIONS);
+    chip_group(ui, &ISOMETRIC_ORIENTATIONS);
+    if selected.is_none() {
+        ui_kit::text(ui, tr!("ui.drawing_panel.custom_orientation"), ui_kit::Text::Note("base_view_custom_orientation"));
+        return true;
+    }
+    let parsed = parse_angle_deg(angle);
+    ui.horizontal_wrapped(|ui| {
+        for &(deg, label) in &QUARTER_TURNS {
+            let style = if parsed == Some(deg) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+            let response = ui_kit::button(ui, label, style);
+            crate::scenario::publish_target(&format!("{prefix}:angle:{}", deg as i32), response.rect);
+            if response.clicked() {
+                *angle = format_angle_deg(deg);
+            }
+        }
+    });
+    let angle_row = ui.scope(|ui| ui_kit::text_row(ui, tr!("ui.drawing_panel.angle"), angle, "0°"));
+    crate::scenario::publish_handle(&format!("{prefix}:angle"), angle_row.response.rect.right_center() - vec2(12.0, 0.0));
+    let valid = parse_angle_deg(angle).is_some();
+    if !valid {
+        ui_kit::text(ui, tr!("ui.drawing_panel.angle_invalid"), ui_kit::Text::Error("base_view_angle_invalid"));
+    }
+    valid
+}
 
 /// What a base view can draw: the whole design, then every component occurrence nested ones
 /// included, parents before their children, each with the occurrence path `drawing.view.base`
@@ -40,7 +111,8 @@ pub(super) fn sources(doc: &Document) -> Vec<(String, Option<Vec<u64>>)> {
 
 pub(super) struct Placement {
     owner: (u64, u64, u64),
-    orientation: usize,
+    orientation: NamedView,
+    angle: String,
     scale: usize,
     style: usize,
     parent: Option<u64>,
@@ -56,7 +128,8 @@ impl Placement {
     pub(super) fn new(app: &SolveApp) -> Option<Self> {
         Some(Self {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
-            orientation: 0,
+            orientation: NamedView::Front,
+            angle: "0".into(),
             scale: 2,
             style: 0,
             parent: None,
@@ -96,8 +169,9 @@ impl Placement {
         self.target(drawing, cursor).map(|(_, _, request)| request)
     }
 
-    fn orientation(&self) -> &str {
-        ORIENTATIONS.get(self.orientation).unwrap_or(&ORIENTATIONS[0]).0
+    fn direction(&self) -> Option<ViewDirection> {
+        let degrees = parse_angle_deg(&self.angle)?;
+        Some(ViewDirection::rotated(self.orientation, degrees))
     }
 
     fn scale(&self) -> &str {
@@ -110,7 +184,8 @@ impl Placement {
 
     fn target(&self, drawing: &Drawing, cursor: Vec2) -> Option<(Vec2, Option<Beside>, Value)> {
         let Some(parent) = self.parent else {
-            let mut request = json!({"view":self.orientation(),"scale":self.scale(),"visual_style":self.style()});
+            let direction = self.direction()?;
+            let mut request = json!({"view":direction,"scale":self.scale(),"visual_style":self.style()});
             if let Some(path) = &self.source {
                 request["source"] = json!({"occurrences":[path]});
             }
@@ -147,16 +222,11 @@ impl Placement {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
         ui.add_enabled_ui(self.parent.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (index, (orientation, label)) in ORIENTATIONS.iter().enumerate() {
-                    let style = if index == self.orientation { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-                    let response = ui_kit::button(ui, tr_by_id(label), style);
-                    crate::scenario::publish_target(&format!("drawing:placement:orientation:{orientation}"), response.rect);
-                    if response.clicked() {
-                        self.orientation = index;
-                    }
-                }
-            });
+            let mut selected = Some(self.orientation);
+            orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle);
+            if let Some(chosen) = selected {
+                self.orientation = chosen;
+            }
             ui.add_enabled_ui(false, |ui| {
                 ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut 0, &[tr!("ui.drawing_panel.none")]);
             });
