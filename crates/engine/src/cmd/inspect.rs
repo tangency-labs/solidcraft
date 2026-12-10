@@ -286,7 +286,7 @@ pub(super) fn measure_body(
     Ok(measured)
 }
 
-fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
+pub(crate) fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
     let name = b.name.clone();
     match measure_body(b, definitions) {
         Ok(m) => {
