@@ -6,6 +6,7 @@
 //! vertex the names of the edges that meet there, so they follow the model when earlier features
 //! change; the picked point is the fallback.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -1506,7 +1507,7 @@ fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usiz
         .iter()
         .map(|c| cad_geom::chain::CurveEnds { start: (c.start.0.into(), c.start.1.into()), end: (c.end.0.into(), c.end.1.into()) })
         .collect();
-    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.cos(), |p| point_tolerance(p.into())).map_err(|_| {
+    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into())).map_err(|_| {
         bad(
             "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
         )

@@ -126,7 +126,8 @@ pub struct ExtrudeParams {
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
     /// Which of the sketch's profiles to extrude. Default: all of them.
-    /// Must be omitted when `face` is given. Not allowed with `thin`.
+    /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
+    /// with `curves`).
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -270,12 +271,14 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
-    /// A thin wall along sketch curves instead of solid profiles.
+    /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
+    /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
+    /// with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.

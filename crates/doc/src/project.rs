@@ -10,6 +10,7 @@
 //! and selected interval. Straight edges stay lines, and tilted circles become ellipses or
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -4344,7 +4345,7 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     let p0 = *pts.first()?;
     let e1 = (p0 - c).normalized()?;
     let e2 = n.cross(e1);
-    let ang = |p: Vec3| (p - c).dot(e2).atan2((p - c).dot(e1));
+    let ang = |p: Vec3| (p - c).dot(e2).det_atan2((p - c).dot(e1));
     let mut sweep = 0.0;
     for w in pts.windows(2) {
         let mut d = ang(w[1]) - ang(w[0]);
@@ -4358,13 +4359,13 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     }
     let k = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(1, 8);
     let h = sweep / k as f64;
-    let at = |t: f64| c + (e1 * t.cos() + e2 * t.sin()) * r;
-    let w = (h.abs() / 2.0).cos();
+    let at = |t: f64| c + (e1 * t.det_cos() + e2 * t.det_sin()) * r;
+    let w = (h.abs() / 2.0).det_cos();
     let rho = w / (1.0 + w);
     let mut out = Vec::new();
     for i in 0..k {
         let (t0, t1) = (h * i as f64, h * (i + 1) as f64);
-        let apex = c + (e1 * ((t0 + t1) / 2.0).cos() + e2 * ((t0 + t1) / 2.0).sin()) * (r / w);
+        let apex = c + (e1 * ((t0 + t1) / 2.0).det_cos() + e2 * ((t0 + t1) / 2.0).det_sin()) * (r / w);
         out.push(LinkGeom::Conic { a: plane.to_local(at(t0)), apex: plane.to_local(apex), b: plane.to_local(at(t1)), rho });
     }
     Some(out)
@@ -4381,7 +4382,7 @@ fn as_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
     // No sharp corners.
     for w in pts.windows(3) {
         let (Some(u), Some(v)) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized()) else { continue };
-        if u.dot(v) < 30f64.to_radians().cos() {
+        if u.dot(v) < 30f64.to_radians().det_cos() {
             return None;
         }
     }
@@ -5522,8 +5523,8 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
         let (na, nb) = edge_ends.get(&(key(a), key(b))).copied().unwrap_or_else(|| (normal(a), normal(b)));
         let l = match (na, nb) {
             (Some(x), Some(y)) => {
-                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).acos();
-                if half > 1e-9 { d.len() * half / half.sin() } else { d.len() }
+                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).det_acos();
+                if half > 1e-9 { d.len() * half / half.det_sin() } else { d.len() }
             }
             _ => d.len(),
         };
@@ -6078,7 +6079,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let next = if i + 1 >= n { if closed { 1 } else { return 0.0 } } else { i + 1 };
             match (p.get(prev), p.get(i), p.get(next)) {
                 (Some(a), Some(b), Some(c)) => match ((*b - *a).normalized(), (*c - *b).normalized()) {
-                    (Some(u), Some(v)) => u.cross(v).atan2(u.dot(v)).abs(),
+                    (Some(u), Some(v)) => u.cross(v).det_atan2(u.dot(v)).abs(),
                     _ => 0.0,
                 },
                 _ => 0.0,

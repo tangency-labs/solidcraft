@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::drawing::note::{Anchor, CAP_MM, MAX_NOTES, Note};
 use solidcraft_doc::drawing::{self, Owner, SheetSketch, template};
@@ -259,7 +260,7 @@ fn convert(geometry: &[Geom2], fields: &[(usize, String)], low: Vec2) -> Result<
                     skipped.push("empty text");
                 } else if !CAP_MM.contains(height) {
                     skipped.push("text too small or large to print");
-                } else if angle.sin().abs() > 1e-6 || angle.cos() < 0.0 {
+                } else if angle.det_sin().abs() > 1e-6 || angle.det_cos() < 0.0 {
                     // A note has no angle: level is the only way it can stand.
                     skipped.push("turned text");
                 } else if notes.len() >= MAX_NOTES {

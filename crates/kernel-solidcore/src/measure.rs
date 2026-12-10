@@ -358,6 +358,7 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
 mod tests {
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
+    use cad_geom::det::DetMath;
 
     /// A line meets a box when it passes through it or along a side, never when it passes by, and
     /// never an empty box or a zero direction.
@@ -408,7 +409,7 @@ mod tests {
         assert!(!af.is_empty() && !bf.is_empty());
         let c = crate::faces_closest(&a, &af, &b, &bf).unwrap().unwrap();
         assert!(c.exact && (c.distance - 15.0).abs() < 1e-9, "{c:?}");
-        assert!((c.from.x.hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
+        assert!((c.from.x.det_hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.det_hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
     }
 
     /// The mass properties alone are [`measure`]'s, to the bit; and on a curved intersection
@@ -425,7 +426,7 @@ mod tests {
             assert_eq!(full.centroid, mass.centroid);
             assert_eq!((full.bbox.min, full.bbox.max), (mass.bbox.min, mass.bbox.max));
         }
-        let want = 2.0 * std::f64::consts::PI.powi(2) * 10.0 * 4.0;
+        let want = 2.0 * std::f64::consts::PI.det_powi(2) * 10.0 * 4.0;
         let got = measure_mass(&ring).unwrap().volume;
         assert!((got - want).abs() < 1e-3 * want, "{got} against {want}");
         assert!(measure(&ring).unwrap().merged.faces > 0);

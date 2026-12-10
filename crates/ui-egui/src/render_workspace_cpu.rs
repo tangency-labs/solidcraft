@@ -1,6 +1,7 @@
 //! Transient CPU image controls; engine commands own file capture and admission.
 use serde_json::{Value, json};
-use solidcraft_engine::render::job::{CpuBudget, RaytraceEnvironmentOptions, ReflectionBody, ReflectionMode};
+use solidcraft_engine::doc::render_settings::CpuJob;
+use solidcraft_engine::render::job::{CpuBudget, RaytraceEnvironmentOptions, RaytraceOptions, ReflectionBody, ReflectionMode};
 
 use super::hdr;
 use crate::{SolveApp, ui_kit};
@@ -44,6 +45,25 @@ pub(super) fn validate_image_size(app: &SolveApp, width: u32, height: u32) -> Re
         }
     }
     Ok(())
+}
+
+/// Whether a saved shot's CPU job takes a `width` × `height` image once the shot is the
+/// workspace's: the profile's envelope on the job's camera samples (#23754) over its traced
+/// size, as `validate_image_size` checks it then. Saving a shot checks only the image size.
+pub(super) fn saved_job_takes_size(job: &CpuJob, width: u32, height: u32) -> bool {
+    let trace = if job.supersampling == 1 {
+        Ok((width, height))
+    } else {
+        solidcraft_engine::render::job::supersampled_dimensions(width, height, job.supersampling)
+    };
+    let sampling = RaytraceOptions {
+        budget: job.budget,
+        progressive: job.progressive,
+        adaptive: job.adaptive.map(Box::new),
+        primary_samples: job.primary_samples,
+        ..Default::default()
+    };
+    trace.is_ok_and(|(width, height)| job.budget.validate_camera_samples(width, height, &sampling).is_ok())
 }
 
 /// Match captured CPU output admission. A saved identity output object still uses
