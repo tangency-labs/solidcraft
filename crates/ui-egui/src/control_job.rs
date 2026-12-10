@@ -322,7 +322,8 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
 
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
-    if matches!(id, "model.edges" | "model.faces") {
+    // Where the parts show now: these read the bodies in place.
+    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability") {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -2605,6 +2606,28 @@ mod tests {
         let next = rows[0]["next"].as_array().unwrap();
         assert_eq!(next.len(), 2, "the import and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.
+    #[test]
+    fn a_part_moved_on_screen_only_is_read_where_it_shows() {
+        let mut s = solidcraft_engine_app::session();
+        for (id, p) in [
+            ("component.create", json!({"name": "Part"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": 10})),
+            ("component.activate", json!({"component": "root"})),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        let placed = |s: &solidcraft_engine::Session| format!("{:?}", s.world_state().unwrap().bodies[0].mesh_bounds());
+        let at = placed(&s);
+        let (id, mut pose) = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+        pose[3][0] += 50.0;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert_ne!(placed(&s), at);
+        for read in ["model.edges", "model.faces", "inspect.machinability"] {
+            assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        }
     }
 
     #[test]
