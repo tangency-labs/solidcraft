@@ -1643,15 +1643,19 @@ impl<'s> SurfaceIntersector<'s> {
                 // the period even when its clamped samples pass the distance test.
                 // This is the same Bezier construction that flush_curve publishes.
                 let controls = [uv[0], uv[0] + uv[1] / 3.0, uv[2] - uv[3] / 3.0, uv[2]];
-                let domain = self.uv_domains[side];
+                let (Some(domain), Some(&closed_u), Some(&closed_v)) = (
+                    self.uv_domains.get(side),
+                    self.closed_u.get(side),
+                    self.closed_v.get(side),
+                ) else {
+                    return false;
+                };
                 let (lo, hi) = (domain.min(), domain.max());
                 let inside = |value: f64, low: f64, high: f64| value >= low && value <= high;
                 let endpoints_u = inside(uv[0].x, lo.x, hi.x) && inside(uv[2].x, lo.x, hi.x);
                 let endpoints_v = inside(uv[0].y, lo.y, hi.y) && inside(uv[2].y, lo.y, hi.y);
-                if (self.closed_u[side]
-                    && endpoints_u
-                    && controls.iter().any(|p| !inside(p.x, lo.x, hi.x)))
-                    || (self.closed_v[side]
+                if (closed_u && endpoints_u && controls.iter().any(|p| !inside(p.x, lo.x, hi.x)))
+                    || (closed_v
                         && endpoints_v
                         && controls.iter().any(|p| !inside(p.y, lo.y, hi.y)))
                 {

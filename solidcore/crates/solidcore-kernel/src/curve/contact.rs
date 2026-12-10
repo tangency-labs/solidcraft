@@ -226,10 +226,11 @@ impl<'a> NativeSupport<'a> {
                     // Each radial coordinate is enclosed independently too. This
                     // retains a constant coordinate normal to the ellipse's plane,
                     // which the harmonic bound can lose through cancellation.
-                    let bounds = std::array::from_fn(|i| {
-                        let extent = (Ivl::from(a[i].mag()) + Ivl::from(b[i].mag())).hi;
-                        center[i] + Ivl::new(-extent, extent)
-                    });
+                    let mut bounds = center;
+                    for ((bound, ai), bi) in bounds.iter_mut().zip(a.iter()).zip(b.iter()) {
+                        let extent = (Ivl::from(ai.mag()) + Ivl::from(bi.mag())).hi;
+                        *bound = *bound + Ivl::new(-extent, extent);
+                    }
                     let boxed = norm(bounds);
                     Ivl::new(harmonic.lo.max(boxed.lo), harmonic.hi.min(boxed.hi))
                 }
