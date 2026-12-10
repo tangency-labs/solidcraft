@@ -667,7 +667,7 @@ impl crate::Feature {
                     }
                 }
             }
-            K::CapturePosition { moves, joints } => {
+            K::CapturePosition { moves, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
                     // A move's inputs are named in the order of the moves: the names of a move
                     // left out (a placement outside the copy) go with it.
@@ -697,9 +697,6 @@ impl crate::Feature {
                         }
                     }
                 }
-                for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
-                    *e = clone_expression(e, parameters);
-                }
             }
             _ => {}
         }
@@ -709,7 +706,7 @@ impl crate::Feature {
 
 impl crate::FeatureKind {
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
-    /// inputs, placements, and a sketch's texts and equations.
+    /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
     pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
         if parameters.is_empty() {
             return;
@@ -729,6 +726,11 @@ impl crate::FeatureKind {
                 let others: BTreeMap<String, String> =
                     parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
                 *e = clone_expression(e, &others);
+            }
+        }
+        if let Self::CapturePosition { joints, .. } = self {
+            for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
+                *e = clone_expression(e, parameters);
             }
         }
     }

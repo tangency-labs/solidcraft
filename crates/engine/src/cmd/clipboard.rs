@@ -377,6 +377,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         for pasted in &made {
             if let Some(f) = doc.feature_mut(pasted.id) {
                 f.kind.clone_expressions(&parameters);
+                if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                    super::clipboard_foreign::clone_sketch_word_and_pattern_expressions(sketch, &parameters);
+                }
             }
         }
     }
@@ -826,6 +829,8 @@ mod tests {
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
         run(&mut s, "sketch.circle.center", json!({"center": [50, 50], "radius": 1}));
         run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": format!("{depth} / 5")}));
+        // A pattern's count is an expression outside the feature's inputs.
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [50, 60], "count": format!("{depth} / (5 mm)")}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "timeline.copy", json!({"features": ["S", "E", "T"]}));
         let r = run(&mut s, "timeline.paste", json!({"translate": [30, 0, 0]}));
