@@ -302,7 +302,8 @@ fn continue_cylinder(
     )?;
     let grown =
         support.extended_sides_keeping_parameters(k, &[side], Continuity::Natural, reach)?;
-    if !(grown.source + grown.extension <= tol) {
+    let deviation = grown.source + grown.extension;
+    if !deviation.is_finite() || deviation > tol {
         return Err(stopped(RemovalStop::ExtensionDeviates));
     }
     let SurfaceKind::BSpline(form) = grown.surface.kind() else {
