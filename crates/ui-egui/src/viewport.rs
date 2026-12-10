@@ -7117,8 +7117,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         // A ghosted frame member's vertices are picked, its edges are not.
         let ghosted = frame_ghosted(app, b);
-        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked for edges near the cursor.
-        let running_on = || b.running_on();
+        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked only for an edge
+        // end under the cursor: working it out reads the body's exact faces, so asking for every
+        // edge of every body whose outline covers the cursor froze a first hover over a large
+        // assembly (until a body's edge index is made, every one of its edges is "near").
+        let running_on = std::cell::OnceCell::new();
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
@@ -7146,10 +7149,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in vertex_ends(e, ei, &running_on()).map(|v| at(*v)) {
+                for (end, p) in [e.first(), e.last()].into_iter().enumerate() {
+                    let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) {
+                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
                             bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
                         }
                     }
@@ -12134,6 +12138,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
+                        // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
+                        if add
+                            && app.applying.is_none()
+                            && let Some(d) = app.dialog.as_mut()
+                        {
+                            d.add_thread_face(&app.session, &sel);
+                        }
                         dialog_pick(app, &hit, sel);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
@@ -17483,6 +17494,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hover reads whether an edge end is a vertex (from the body's exact faces) only for an
+    /// end under the cursor: over an edge's middle, or a face, the body's ends are not worked out.
+    #[test]
+    fn a_hover_works_out_a_bodys_vertices_only_at_an_end_under_the_cursor() {
+        let mut s = solidcraft_engine_app::session();
+        for (name, x) in [("Box0", 0.0), ("Box1", 30.0)] {
+            s.execute(
+                "solid.box",
+                &json!({"length": 10.0, "width": 10.0, "height": 10.0, "center": [x, 0.0, 0.0], "operation": "new", "name": name, "body_name": name}),
+            )
+            .unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.fit_view();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let proj = projection(&app, rect);
+        let ready = |app: &SolveApp, name: &str| interaction_state(app).body(name).unwrap().running_on_ready();
+        let at = |p: Vec3| proj.to_screen(p).unwrap();
+
+        // An edge's middle and a face's centre: the edge or face is picked, no end worked out.
+        let hits = pick(&app, &proj, at(Vec3::new(5.0, 0.0, 5.0)));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Edge { body, .. } if body == "Box0")), "{hits:?}");
+        let hits = pick(&app, &proj, at(Vec3::new(30.0, 0.0, 5.0)));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Face { body, .. } if body == "Box1")), "{hits:?}");
+        assert!(!ready(&app, "Box0") && !ready(&app, "Box1"));
+
+        // A corner: its vertex is picked, and only that body's ends are worked out.
+        let corner = Vec3::new(5.0, 5.0, 5.0);
+        let hits = pick(&app, &proj, at(corner));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Vertex { body, point } if body == "Box0" && point.dist(corner) < 1e-6)), "{hits:?}");
+        assert!(ready(&app, "Box0") && !ready(&app, "Box1"));
     }
 
     /// `pick_hits` accelerated by `BodyTree` returns 100% identical face, edge, and vertex hits
