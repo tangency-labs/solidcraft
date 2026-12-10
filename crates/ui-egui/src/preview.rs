@@ -1795,10 +1795,11 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         {
             *op = Value::from("new");
             changed = Some(o);
-            // Whether the body a Join runs to joins too means nothing to a new body, and is
-            // refused there.
+            // Whether the body a Join runs to joins too, and whether a cut keeps the material it
+            // removes (#29393), mean nothing to a new body, and are refused there.
             if let Some(map) = p.as_object_mut() {
                 map.remove("to_body_apart");
+                map.remove("keep_removed");
             }
         }
     }

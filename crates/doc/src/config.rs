@@ -316,7 +316,7 @@ impl Document {
     /// Freeze design-unit-sensitive configuration literals when changing display units.
     /// Explicit units and nonliteral expressions retain their source text.
     pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
-        let feature_lengths: Vec<String> = self
+        let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
             .flat_map(|feature| {
@@ -328,7 +328,8 @@ impl Document {
                     .map(|(name, _)| name.clone())
             })
             .collect();
-        let lengths: std::collections::BTreeSet<String> = feature_lengths.into_iter().chain(kept_parameters.iter().cloned()).collect();
+        let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
+        let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
@@ -338,7 +339,7 @@ impl Document {
             }
         }
         for rule in &mut self.configs.rules {
-            rule.preserve_length_units(&lengths, previous_unit);
+            rule.preserve_length_units(&feature_lengths, &kept, previous_unit);
         }
     }
 
