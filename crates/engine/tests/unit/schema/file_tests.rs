@@ -91,6 +91,7 @@ fn schemas_and_the_key_check_agree() {
             "split_folder",
             "split_to_files",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
