@@ -1,0 +1,1 @@
+boolean: drop a run that only touches a face along part of an edge and ends where no other curve meets it (#29754)
