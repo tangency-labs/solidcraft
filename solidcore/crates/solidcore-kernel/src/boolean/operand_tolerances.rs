@@ -143,6 +143,66 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
+/// A plane parallel to a cylinder axis cuts a circular segment of depth r - d.
+/// Its chord can be long while that depth is unresolved by the operands' tolerance.
+/// Count the depth as a feature, just as a short native edge is a feature.
+fn cylinder_plane_depth(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    for f in body.faces().ids() {
+        k.check_cancelled("boolean::operand_tolerances::cylinder_plane_depth")?;
+        let Some(SurfaceKind::Cone(c)) = body.face(f)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        if c.semi_angle_deg() != 0.0 {
+            continue;
+        }
+        let frame = c.rev().position();
+        for g in other.faces().ids() {
+            let Some(SurfaceKind::Plane(p)) = other.face(g)?.surface.as_ref().map(Surface::kind)
+            else {
+                continue;
+            };
+            let normal = p.position().z_axis();
+            // Only exact parallel supports: a tilted plane has no constant radial depth.
+            if normal.dot(frame.z_axis()) != 0.0 {
+                continue;
+            }
+            let length = normal.length();
+            if !(length > 0.0 && length.is_finite()) {
+                continue;
+            }
+            let offset = frame.origin() - p.position().origin();
+            let distance = offset.dot(normal).abs() / length;
+            // Enclose subtraction, dot, normal length, division and radius subtraction.
+            let error = gamma(32)
+                * (frame.origin().length()
+                    + p.position().origin().length()
+                    + c.base_radius().abs()
+                    + distance)
+                + UNDERFLOW_ROOT;
+            let depth = c.base_radius() - distance - error;
+            if depth > 0.0 {
+                smallest = smallest.min(depth);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+fn resolve_cylinder_plane_depth(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let depth = cylinder_plane_depth(k, a, b)?.min(cylinder_plane_depth(k, b, a)?);
+    // Two entity bands consume at most half the depth at FEATURE_MARGIN = 1/4.
+    let need = zone_tolerance(FEATURE_MARGIN * depth);
+    if need < a.tolerance().min(b.tolerance())
+        && valid_at_zone(k, a, need)?
+        && valid_at_zone(k, b, need)?
+    {
+        tightened(k, a, need)?;
+        tightened(k, b, need)?;
+    }
+    Ok(())
+}
+
 /// Both operands must represent their own geometry at the finer resolution. Each
 /// keeps any larger tolerance its actual edge and vertex gaps require.
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
@@ -200,6 +260,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
+    resolve_cylinder_plane_depth(k, a, b)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }

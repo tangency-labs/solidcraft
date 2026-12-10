@@ -4993,3 +4993,30 @@ fn joining_almost_overlapping_cylindrical_bosses_builds() {
     let got = volume(&s, "Base");
     assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }
+
+/// The block and boss share only their z = 25 boundary, so their volumes add.
+#[test]
+fn a_boss_overhanging_a_block_edge_by_two_tolerances_joins() {
+    for base_x in [4.99998, 5.00002, 5.0, 4.99999, 4.99997, 4.99995, 4.9999] {
+        let mut s = crate::session();
+        s.execute(
+            "solid.box",
+            &json!({"length": 60.0, "width": 40.0, "height": 25.0, "corner": [0.0, 0.0, 0.0], "operation": "new", "body_name": "A"}),
+        )
+        .unwrap();
+        s.execute(
+            "solid.cylinder",
+            &json!({"radius": 5.0, "height": 10.0, "base": [base_x, 20.0, 25.0], "axis": [0, 0, 1], "operation": "join", "targets": ["A"]}),
+        )
+        .unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        assert_eq!(body.shell_count(), 1);
+        let measured = solidcraft_kernel::measure(body).unwrap().volume;
+        let expected = 60000.0 + 250.0 * std::f64::consts::PI;
+        println!("base_x={base_x}, volume={measured:.15}, expected={expected:.15}");
+        assert!((measured - expected).abs() <= expected * 1e-9);
+    }
+}
