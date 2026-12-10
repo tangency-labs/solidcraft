@@ -204,6 +204,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::RoundTooSmall { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
+        | Ops::ChamferChainFlipDisagreement { .. }
         | Ops::RoundsCross { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),
     }
@@ -532,12 +533,38 @@ fn blend_call(
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`solidcore_ops::chamfer_sides_facing`], on a copy of the body).
 pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, &[first])
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, &[first], None)
 }
 
 /// [`chamfer_sides`] taking SMLib edge indices directly instead of picking by 3D points.
 pub(crate) fn chamfer_sides_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Native(edges), distance, second, &[first])
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, &[first], None)
+}
+
+/// [`chamfer_sides`] with a per-edge flip flag (relative to `first`): `true` swaps that edge's
+/// first distance to its other adjacent face.
+pub(crate) fn chamfer_sides_flips(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+    second: ChamferSecond,
+    first: [f64; 3],
+    flips: &[bool],
+) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, &[first], Some(flips))
+}
+
+/// [`chamfer_sides_flips`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn chamfer_sides_flips_edges(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    first: [f64; 3],
+    flips: &[bool],
+) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, &[first], Some(flips))
 }
 
 /// [`chamfer_sides`] with each edge's own `firsts` direction, one per point
@@ -553,7 +580,7 @@ pub(crate) fn chamfer_sides_firsts(
     if firsts.len() != points.len() {
         return Err(Error::Argument);
     }
-    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, firsts)
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, firsts, None)
 }
 
 /// [`chamfer_sides_firsts`] taking SMLib edge indices directly, one direction per edge.
@@ -561,18 +588,26 @@ pub(crate) fn chamfer_sides_firsts_edges(body: &Body, edges: &[usize], distance:
     if firsts.len() != edges.len() {
         return Err(Error::Argument);
     }
-    chamfer_sides_with(body, Edges::Native(edges), distance, second, firsts)
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, firsts, None)
 }
 
 /// The chamfer with the first distance along the face facing `firsts` most: one direction for
-/// every edge, or one per edge.
-fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Body> {
+/// every edge (optionally flipped per edge via `flips`), or one direction per edge.
+fn chamfer_sides_with(
+    body: &Body,
+    edges: Edges<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    firsts: &[[f64; 3]],
+    flips: Option<&[bool]>,
+) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
+    let flips_ok = flips.is_none_or(|f| f.len() == edges.len() && firsts.len() == 1);
     let first_ok = |first: &[f64; 3]| first.iter().all(|x| x.is_finite()) && first.iter().any(|&x| x != 0.0);
-    if !edges.is_ok() || !size_ok(distance) || !second_ok || firsts.is_empty() || !firsts.iter().all(first_ok) {
+    if !edges.is_ok() || !flips_ok || !size_ok(distance) || !second_ok || firsts.is_empty() || !firsts.iter().all(first_ok) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_chamfer_sides";
@@ -582,12 +617,23 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
-    match firsts {
-        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
+    match (firsts, flips) {
+        ([first], Some(flips)) => {
+            for (i, &place) in picked.place.iter().enumerate() {
+                if let (Some(&first_i), Some(&f_cur), Some(&edge)) = (picked.first.get(place), flips.get(i), picked.entities.get(place))
+                    && flips.get(first_i).copied().is_some_and(|f_first| f_first != f_cur)
+                {
+                    return Err(Error::Refused(solidcore_ops::Error::ChamferChainFlipDisagreement { edge, other: edge }));
+                }
+            }
+            let edge_flips: Vec<bool> = picked.first.iter().filter_map(|&i| flips.get(i).copied()).collect();
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_flips(&w, &picked.entities, distance, second, *first, &edge_flips))?;
+        }
+        ([first], None) => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
         _ => {
             // an edge picked twice keeps its first pick's direction
             let each: Vec<[f64; 3]> = picked.first.iter().filter_map(|&i| firsts.get(i).copied()).collect();
-            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?;
         }
     }
     Ok(w)

@@ -302,7 +302,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
-            let bevel = |body: &kernel::Body, seams: &[Vec3]| super::chamfer_with(vals, body, seams, d, distance2, angle, *flip);
+            let bevel = |body: &kernel::Body, seams: &[Vec3]| super::chamfer_with(vals, body, seams, d, distance2, angle, *flip, None);
             round_seam(st, f, [a, b], *trim, *extend, &bevel)
         }
         FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {

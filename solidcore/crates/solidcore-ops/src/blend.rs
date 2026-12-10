@@ -61,7 +61,8 @@ use solidcore::blend::chain_seams::{
     turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
-    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
+    faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, tangent_chains_in,
+    wedge_at_middle,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -3994,21 +3995,24 @@ fn sides_turned_over_in_turns(
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
-        let Some(first) = first_faces(k, b, order, &picked, along)? else {
-            return Ok(None);
+        let first = match first_faces(k, b, order, &picked, along)? {
+            Ok(first) => first,
+            Err(e @ Error::ChamferChainFlipDisagreement { .. }) => return Ok(Err(e)),
+            Err(_) => return Ok(Ok(None)),
         };
         let list = b.face_list();
-        Ok(first
+        Ok(Ok(first
             .iter()
             .map(|f| list.iter().position(|g| g == f))
-            .collect::<Option<Vec<usize>>>())
+            .collect::<Option<Vec<usize>>>()))
     });
     let faces = match faces {
-        Ok(Some(faces)) => faces,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Ok(None) | Err(_) => return Ok(false),
+        Ok(Ok(Some(faces))) => faces,
+        Ok(Err(e @ Error::ChamferChainFlipDisagreement { .. }))
+        | Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(Ok(None) | Err(_)) | Err(_) => return Ok(false),
     };
     let turn_of: Vec<Option<usize>> = turn.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
@@ -5723,6 +5727,104 @@ pub fn chamfer_first_faces_ordered(
     })?
 }
 
+/// Like [`chamfer_first_faces_ordered`], with a per-edge flip flag (`flips.len() == edges.len()`):
+/// each tangent chain in `edges` takes its flip from the chain's first edge, refusing mixed flags
+/// inside one chain with [`Error::ChamferChainFlipDisagreement`].
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, mismatched `flips`, an index past its list, an edge repeated
+/// or a direction that is not finite or has no length; [`Error::ChamferChainFlipDisagreement`]
+/// when two edges in one tangent chain have differing flip flags; as [`edge_faces_along_ordered`].
+pub fn chamfer_first_faces_flips_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    facing: [f64; 3],
+    flips: &[bool],
+) -> Result<Vec<(usize, bool)>> {
+    if edges.is_empty()
+        || flips.len() != edges.len()
+        || !facing.iter().all(|x| x.is_finite())
+        || facing.iter().all(|&x| x == 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chamfer_first_faces_flips", &copy, |k, b| {
+        let picked = match each_once(&mapped.edges, edges) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        if picked.len() != edges.len() || picked.iter().any(|e| !b.edge_list().contains(e)) {
+            return Ok(Err(Error::Argument));
+        }
+        let mut leans = Vec::new();
+        for &e in &picked {
+            leans.push(faces_along(
+                k,
+                b,
+                e,
+                Vec3::new(facing[0], facing[1], facing[2]),
+            )?);
+        }
+        let (mut first, tied) = sides_kept_along_chains_tied(k, b, &picked, &leans)?;
+        if let Err(e) = apply_chain_flips(k, b, Some(&mapped), &picked, &leans, flips, &mut first)?
+        {
+            return Ok(Err(e));
+        }
+        let index = |f: FaceId| mapped.faces.iter().position(|&g| g == f);
+        Ok(first
+            .into_iter()
+            .zip(tied)
+            .map(|(f, t)| index(f).map(|i| (i, t)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
+}
+
+/// The connected tangent-chain components of `edges` (indices into `order`'s edges), using the
+/// kernel's exact chain-splitting rule ([`tangent_chains_in`]). Unpicked gaps split a chain into
+/// separate components; each component holds the caller edge indices from `edges` in ascending
+/// selection order.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an index past its list, or an edge repeated; as
+/// [`edge_faces_along_ordered`].
+pub fn chamfer_tangent_chains_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Vec<Vec<usize>>> {
+    if edges.is_empty() {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chamfer_tangent_chains", &copy, |k, b| {
+        let picked = match each_once(&mapped.edges, edges) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        if picked.len() != edges.len() || picked.iter().any(|e| !b.edge_list().contains(e)) {
+            return Ok(Err(Error::Argument));
+        }
+        let mut leans = Vec::new();
+        for &e in &picked {
+            leans.push(faces_along(k, b, e, Vec3::new(0.0, 0.0, 1.0))?);
+        }
+        let chains = tangent_chains_in(k, b, &picked, &leans)?;
+        Ok(chains
+            .into_iter()
+            .map(|chain| {
+                chain
+                    .into_iter()
+                    .map(|i| edges.get(i).copied())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
+}
+
 fn faces_along_indices(
     k: &mut Kernel,
     b: &mut Brep,
@@ -6805,6 +6907,61 @@ pub fn chamfer_sides_facing_with(
     )
 }
 
+/// [`chamfer_sides_facing`] with a per-edge `flips` slice (one flag per edge in `edges`): each
+/// edge first resolves its canonical first face along `facing` (kept on one side along each
+/// tangent chain), and every edge whose flag in `flips` is `true` swaps to its other adjacent
+/// face.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`]; [`Error::Argument`] when `flips.len() != edges.len()`.
+pub fn chamfer_sides_facing_flips(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    flips: &[bool],
+) -> Result<()> {
+    chamfer_sides_facing_flips_with(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        flips,
+        Contract::Closed,
+    )
+}
+
+/// [`chamfer_sides_facing_flips`] under `contract`: [`Contract::Proved`] proves the body before
+/// and the result after, and refuses a result it cannot prove ([`Error::NotSolidBecause`]).
+///
+/// # Errors
+/// As [`chamfer_sides_facing_flips`].
+pub fn chamfer_sides_facing_flips_with(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    flips: &[bool],
+    contract: Contract,
+) -> Result<()> {
+    if !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0) {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_impl(
+        body,
+        None,
+        edges,
+        Along::FacingFlips { facing, flips },
+        distance,
+        second,
+        contract,
+        InTurn::No,
+    )
+}
+
 /// [`chamfer_sides_facing`] with each edge's own direction: the first distance of edge i along
 /// the one of its two faces whose outward normal at the middle of the edge faces `facing[i]`
 /// most, kept on one side along each tangent chain as there. A caller that has decided each
@@ -6862,7 +7019,7 @@ pub fn fillet_two_distances(
             Ok(picked) => picked,
             Err(e) => return Ok(Err(e)),
         };
-        let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
+        let Ok(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
             return Ok(Err(Error::Argument));
         };
         let expect = blend_expect(k, b, contract)?;
@@ -6882,18 +7039,22 @@ pub fn fillet_two_distances(
 /// The face each of `picked` has its first distance along, as `along` names it: by index
 /// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
 /// the direction most (the first where both face it alike), kept on one side along each
-/// tangent chain the edges make (the kernel's [`sides_kept_along_chains`]). `None` where an
-/// index is past its list or names a face `b` does not have.
+/// tangent chain the edges make (the kernel's [`sides_kept_along_chains`]). With
+/// [`Along::FacingFlips`], each tangent chain takes its flip flag from its first edge and
+/// refuses with [`Error::ChamferChainFlipDisagreement`] when two edges of one chain disagree.
+/// Returns `Ok(Err(Error::Argument))` where an index is past its list or names a face `b` does
+/// not have.
 ///
 /// # Errors
-/// The kernel's, from measuring an edge's faces ([`faces_along`]).
+/// The kernel's, from measuring an edge's faces ([`faces_along`]) or tangent chains
+/// ([`tangent_chains_in`]).
 fn first_faces(
     k: &Kernel,
     b: &mut Brep,
     order: Option<&crate::Order>,
     picked: &[EdgeId],
     along: Along<'_>,
-) -> solidcore::Result<Option<Vec<FaceId>>> {
+) -> solidcore::Result<Result<Vec<FaceId>>> {
     let mut faces = Vec::new();
     match along {
         Along::Faces(along) => {
@@ -6901,7 +7062,7 @@ fn first_faces(
             for &f in along {
                 match face_order.get(f) {
                     Some(&f) if b.face_list().contains(&f) => faces.push(f),
-                    _ => return Ok(None),
+                    _ => return Ok(Err(Error::Argument)),
                 }
             }
         }
@@ -6911,18 +7072,82 @@ fn first_faces(
                 let [x, y, z] = match along {
                     Along::FacingEach(each) => match each.get(i) {
                         Some(&d) => d,
-                        None => return Ok(None),
+                        None => return Ok(Err(Error::Argument)),
                     },
                     Along::Facing(d) => d,
-                    Along::Faces(_) => return Ok(None),
+                    Along::Faces(_) | Along::FacingFlips { .. } => return Ok(Err(Error::Argument)),
                 };
                 leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
             }
             // one side along each tangent chain (#24995)
             faces = sides_kept_along_chains(k, b, picked, &leans)?;
         }
+        Along::FacingFlips {
+            facing: [x, y, z],
+            flips,
+        } => {
+            if flips.len() != picked.len() {
+                return Ok(Err(Error::Argument));
+            }
+            let mut leans = Vec::new();
+            for &e in picked {
+                leans.push(faces_along(k, b, e, Vec3::new(x, y, z))?);
+            }
+            faces = sides_kept_along_chains(k, b, picked, &leans)?;
+            if let Err(e) = apply_chain_flips(k, b, order, picked, &leans, flips, &mut faces)? {
+                return Ok(Err(e));
+            }
+        }
     }
-    Ok(Some(faces))
+    Ok(Ok(faces))
+}
+
+/// Apply per-edge `flips` along each connected tangent chain of `picked`: each chain takes its
+/// flip from its first edge, and disagreeing flags inside one chain fail with
+/// [`Error::ChamferChainFlipDisagreement`].
+fn apply_chain_flips(
+    k: &Kernel,
+    b: &Brep,
+    order: Option<&crate::Order>,
+    picked: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+    flips: &[bool],
+    faces: &mut [FaceId],
+) -> solidcore::Result<Result<()>> {
+    let chains = tangent_chains_in(k, b, picked, leans)?;
+    let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+    let edge_index = |i: usize| {
+        picked
+            .get(i)
+            .and_then(|&id| edge_order.iter().position(|&e| e == id))
+            .unwrap_or(i)
+    };
+    for chain in chains {
+        let Some(&first_idx) = chain.first() else {
+            continue;
+        };
+        let Some(&chain_flip) = flips.get(first_idx) else {
+            return Ok(Err(Error::Argument));
+        };
+        for &idx in chain.iter().skip(1) {
+            if flips.get(idx).copied() != Some(chain_flip) {
+                return Ok(Err(Error::ChamferChainFlipDisagreement {
+                    edge: edge_index(first_idx),
+                    other: edge_index(idx),
+                }));
+            }
+        }
+        if chain_flip {
+            for idx in chain {
+                if let (Some(face), Some(&[(f0, _), (f1, _)])) =
+                    (faces.get_mut(idx), leans.get(idx))
+                {
+                    *face = if *face == f0 { f1 } else { f0 };
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// The face each edge's first distance is along.
@@ -6932,6 +7157,8 @@ enum Along<'a> {
     Faces(&'a [usize]),
     /// The one of each edge's faces that faces the direction most.
     Facing([f64; 3]),
+    /// As [`Along::Facing`], with a per-edge flag that swaps to the edge's other face.
+    FacingFlips { facing: [f64; 3], flips: &'a [bool] },
     /// As [`Along::Facing`], each edge by its own direction, one per edge.
     FacingEach(&'a [[f64; 3]]),
 }
@@ -6957,6 +7184,7 @@ fn chamfer_sides_impl(
         Along::Faces(faces) => faces.len() == edges.len(),
         Along::FacingEach(facing) => facing.len() == edges.len(),
         Along::Facing(_) => true,
+        Along::FacingFlips { flips, .. } => flips.len() == edges.len(),
     };
     if edges.is_empty() || !along_ok || !size_ok(distance) || !second_ok {
         return Err(Error::Argument);
@@ -6981,8 +7209,9 @@ fn chamfer_sides_impl(
         if picked.iter().any(|e| !b.edge_list().contains(e)) {
             return Ok(Err(Error::Argument));
         }
-        let Some(faces) = first_faces(k, b, order, &picked, along)? else {
-            return Ok(Err(Error::Argument));
+        let faces = match first_faces(k, b, order, &picked, along)? {
+            Ok(faces) => faces,
+            Err(e) => return Ok(Err(e)),
         };
         let expect = blend_expect(k, b, contract)?;
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:

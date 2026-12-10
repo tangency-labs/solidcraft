@@ -1197,6 +1197,8 @@ solid.chamfer .distance LengthExpr
 solid.chamfer .distance2 LengthExpr
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef> Point3
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef>.point Point3
+solid.chamfer .flip_edges[]<EdgeRef> Point3
+solid.chamfer .flip_edges[]<EdgeRef>.point Point3
 solid.coil .axis<CoilAxis>.at Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.edge Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.face Point3

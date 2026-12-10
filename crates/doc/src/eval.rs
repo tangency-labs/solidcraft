@@ -695,6 +695,14 @@ impl ModelBody {
         out
     }
 
+    /// Edges in `picked` that belong to `edge`'s tangent chain and are connected to `edge`
+    /// through other edges in `picked`, always including `edge`. Computed by the kernel's
+    /// single tangent-chain grouping rule (`kernel::connected_tangent_chain_edges`) so unpicked
+    /// gaps stay independent and app code matches `solidcore`'s `tangent_chains_in`.
+    pub fn connected_blend_chain(&self, edge: usize, at: Vec3, picked: &[usize]) -> Vec<usize> {
+        kernel::connected_tangent_chain_edges(&self.body, edge, at, picked).unwrap_or_else(|_| vec![edge])
+    }
+
     /// The display edges' ends where one piece of an edge runs on into the next
     /// ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's seam ends on
     /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
@@ -1721,6 +1729,9 @@ pub struct ModelState {
     /// The radius per edge a fillet used when it reduced a radius too large for some of its edges
     /// (by feature id, see `FilletFit::Reduce`).
     fitted: BTreeMap<u64, Vec<f64>>,
+    /// Per-edge flip flags of each blended edge for a chamfer with `edge_flips` (by feature id,
+    /// in the order of `blend_edges`).
+    blend_flips: BTreeMap<u64, Vec<bool>>,
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
@@ -1910,6 +1921,7 @@ impl ModelState {
             blend_edges,
             named_faces,
             fitted,
+            blend_flips,
             tapered,
             kept_separate,
             grown_pick,
@@ -1941,6 +1953,7 @@ impl ModelState {
             blend_edges: blend_edges.clone(),
             named_faces: named_faces.clone(),
             fitted: fitted.clone(),
+            blend_flips: blend_flips.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
             grown_pick: grown_pick.clone(),
@@ -2018,6 +2031,10 @@ impl ModelState {
             for r in radii {
                 r.to_bits().hash(&mut h);
             }
+        }
+        for (feature, flips) in &self.blend_flips {
+            feature.hash(&mut h);
+            flips.hash(&mut h);
         }
         for (feature, tapers) in &self.tapered {
             feature.hash(&mut h);
@@ -6554,6 +6571,7 @@ struct ModelChange {
     /// A fillet's or chamfer's records of the edges it blended and the radii it used.
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
+    blend_flips: Option<Vec<bool>>,
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
@@ -6934,6 +6952,7 @@ impl ModelState {
             && self.body_counter == before.body_counter
             && self.blend_edges == before.blend_edges
             && self.fitted == before.fitted
+            && self.blend_flips == before.blend_flips
             && self.tapered.keys().eq(before.tapered.keys())
             && self.kept_separate == before.kept_separate
             && self.grown_pick == before.grown_pick
@@ -6987,6 +7006,7 @@ impl ModelState {
             && self.construct == before.construct
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
+            && others_same(&self.blend_flips, &before.blend_flips, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
@@ -7056,6 +7076,7 @@ impl ModelState {
             body_counter: self.body_counter,
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
+            blend_flips: self.blend_flips.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             grown: self.grown_pick.get(&feature).cloned(),
@@ -7184,12 +7205,16 @@ impl ModelState {
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
+        next.blend_flips.remove(&feature);
         next.tapered.remove(&feature);
         if let Some(b) = &change.blend {
             next.blend_edges.insert(feature, b.clone());
         }
         if let Some(r) = &change.fitted {
             next.fitted.insert(feature, r.clone());
+        }
+        if let Some(flips) = &change.blend_flips {
+            next.blend_flips.insert(feature, flips.clone());
         }
         if let Some(t) = &change.tapered {
             next.tapered.insert(feature, t.clone());
@@ -11817,7 +11842,7 @@ mod largest_fit_tests {
         let failed = kernel::chamfer_sides_carrying_face(&body, &[edge], 5.0, kernel::ChamferSide::Distance(16.0), false).unwrap_err();
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
         let sixteen = Some(crate::Expr::new("16 mm"));
-        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
+        let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false, None).unwrap_err().to_string();
         let words = "the operation failed: not supported yet: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
@@ -15852,6 +15877,7 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
 
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
 /// used (when it reduced any) and the edges it tapered.
+#[allow(clippy::too_many_arguments)]
 fn blend_body(
     vals: &BTreeMap<String, Value>,
     f: &Feature,
@@ -15859,6 +15885,7 @@ fn blend_body(
     edges: &[Vec3],
     r: f64,
     each: Option<&[f64]>,
+    each_flips: Option<&[bool]>,
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
@@ -15867,7 +15894,7 @@ fn blend_body(
         let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
-    let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
+    let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, each_flips, warning)?;
     // Keeping the input's planar certificates may join faces; their history stays over the same
     // operand.
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
@@ -15883,6 +15910,7 @@ fn blend_raw(
     mb: &ModelBody,
     edges: &[Vec3],
     r: f64,
+    each_flips: Option<&[bool]>,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
     let input = mb.traced();
@@ -15953,7 +15981,7 @@ fn blend_raw(
             used = u;
             (b, input)
         }
-        FeatureKind::Chamfer { distance2, angle, flip, .. } => (chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?, input),
+        FeatureKind::Chamfer { distance2, angle, flip, .. } => (chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip, each_flips)?, input),
         _ => return Err(DocError::Invalid("blend".into())),
     };
     Ok((nb, from, used, tapered))
@@ -25998,11 +26026,34 @@ fn replay_planned(
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
                             mb.traced().then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel())?)
                         }
+                        // A copy of a chamfer with per-edge flips pairs each copied edge with its flip.
+                        (FeatureKind::Chamfer { distance2, angle, flip, edge_flips, .. }, _)
+                            if st.blend_flips.contains_key(&src.id) || !edge_flips.is_empty() =>
+                        {
+                            let all = match st.blend_flips.get(&src.id) {
+                                Some(evaluated) => evaluated.as_slice(),
+                                None => {
+                                    // Before its chamfer has run (or when the source chamfer failed):
+                                    // the authored flags pair with the picks, so validate their count.
+                                    if edge_flips.len() != edges.len() {
+                                        return Err(DocError::Invalid(format!(
+                                            "`edge_flips` gives {} flips for {} picked edges: one per edge, in the order of `edges`",
+                                            edge_flips.len(),
+                                            edges.len()
+                                        )));
+                                    }
+                                    edge_flips.as_slice()
+                                }
+                            };
+                            let used_flips: Vec<bool> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(*flip)).collect();
+                            let nb = chamfer_with(vals, &mb.body, &moved, r, distance2, angle, *flip, Some(&used_flips))?;
+                            mb.traced().then(nb)
+                        }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None)?;
+                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, None, &mut None)?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -28139,6 +28190,7 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
 }
 
 /// A chamfer, equal or by its second distance or angle.
+#[allow(clippy::too_many_arguments)]
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
     b: &kernel::Body,
@@ -28147,6 +28199,7 @@ fn chamfer_with(
     distance2: &Option<crate::Expr>,
     angle: &Option<crate::Expr>,
     flip: bool,
+    flips: Option<&[bool]>,
 ) -> Result<kernel::Body> {
     let side = match (distance2, angle) {
         (Some(e), _) => Some(kernel::ChamferSide::Distance(val(vals, e, Kind::Length)?)),
@@ -28154,13 +28207,21 @@ fn chamfer_with(
         (None, None) => None,
     };
     Ok(match side {
-        Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, flip) {
-            // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
-            // where a smaller scale of its sizes builds, it is refused naming that scale. The
-            // status is read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
+        Some(s) => {
+            let built = match flips {
+                Some(flips) => kernel::chamfer_sides_flips_carrying_face(b, edges, d, s, flips),
+                None => kernel::chamfer_sides_carrying_face(b, edges, d, s, flip),
+            };
+            let max_why = || match flips {
+                Some(flips) => kernel::chamfer_sides_flips_max_why(b, edges, d, s, flips),
+                None => kernel::chamfer_sides_max_why(b, edges, d, s, flip),
+            };
+            match built {
+                // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
+                // the blend (status 1001, `SM_ERR`) instead of refusing it as too large (#18545):
+                // where a smaller scale of its sizes builds, it is refused naming that scale. The
+                // status is read from the wrapper's error, never from the words (#25053).
+                Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => match max_why() {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
@@ -28172,36 +28233,36 @@ fn chamfer_with(
                         );
                     }
                     _ => return Err(e.into()),
+                },
+                // A refusal as too large that names no fit: as for an equal chamfer, it names the
+                // largest scale of its sizes that builds, or says that none tried builds (#19691).
+                Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                    let why = match max_why() {
+                        Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
+                            kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
+                            kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
+                        },
+                        Ok(kernel::FitSearch {
+                            found: None,
+                            smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
+                            tried,
+                            ..
+                        }) => {
+                            let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
+                            return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
+                        }
+                        Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
+                            "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
+                            show_mm(at),
+                            kernel::without_fit_note(&e.to_string())
+                        ),
+                        _ => why,
+                    };
+                    return Err(kernel::KernelError::TooLarge(why).into());
                 }
+                other => other?,
             }
-            // A refusal as too large that names no fit: as for an equal chamfer, it names the
-            // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
-                    Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
-                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
-                        kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
-                    },
-                    Ok(kernel::FitSearch {
-                        found: None,
-                        smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
-                        tried,
-                        ..
-                    }) => {
-                        let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
-                        return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
-                    }
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
-                        "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
-                        show_mm(at),
-                        kernel::without_fit_note(&e.to_string())
-                    ),
-                    _ => why,
-                };
-                return Err(kernel::KernelError::TooLarge(why).into());
-            }
-            other => other?,
-        },
+        }
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) => {
                 let hint = kernel::named_fit(&why);
@@ -30006,6 +30067,21 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
+            // Per-picked-edge flip flags for chamfers: one flag per pick, or empty to use `flip`.
+            let (each_flip, default_flip): (Option<&[bool]>, bool) = match &f.kind {
+                FeatureKind::Chamfer { flip, edge_flips, .. } if !edge_flips.is_empty() => {
+                    if edge_flips.len() != edges.len() {
+                        return Err(DocError::Invalid(format!(
+                            "`edge_flips` gives {} flips for {} picked edges: one per edge, in the order of `edges`",
+                            edge_flips.len(),
+                            edges.len()
+                        )));
+                    }
+                    (Some(edge_flips.as_slice()), *flip)
+                }
+                FeatureKind::Chamfer { flip, .. } => (None, *flip),
+                _ => (None, false),
+            };
             let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
             {
                 (Vec::new(), Vec::new(), 0)
@@ -30049,6 +30125,7 @@ fn eval_feature_kind(
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
             let mut radius_of: BTreeMap<(usize, [u64; 3]), (usize, f64)> = BTreeMap::new();
+            let mut flip_of: BTreeMap<(usize, [u64; 3]), bool> = BTreeMap::new();
             // (pick, the blended edge's middle, its radius), for pattern and mirror copies.
             let mut by_pick: Vec<(usize, Vec3, f64)> = Vec::new();
             let single_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
@@ -30079,6 +30156,18 @@ fn eval_feature_kind(
                     }
                     for &(i, p) in &res.points {
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
+                    }
+                }
+                if let Some(all) = each_flip {
+                    for &(i, p) in &res.points {
+                        let flip = all.get(i).copied().unwrap_or(default_flip);
+                        let k = key(*ti, &p);
+                        if let Some(&prev) = flip_of.get(&k)
+                            && prev != flip
+                        {
+                            return Err(DocError::Invalid("two picked edges resolve to the same edge with different flips (`edge_flips`)".into()));
+                        }
+                        flip_of.insert(k, flip);
                     }
                 }
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
@@ -30165,6 +30254,7 @@ fn eval_feature_kind(
                 nb: Traced,
                 edges: Vec<Vec3>,
                 used: Option<Vec<f64>>,
+                flips: Option<Vec<bool>>,
                 tapered: Tapered,
                 middles: Vec<Vec3>,
                 group_notes: Vec<String>,
@@ -30184,15 +30274,64 @@ fn eval_feature_kind(
                     .iter()
                     .all(|closed| *closed);
                 let beyond = if chain { Ok(Vec::new()) } else { chain_beyond_picks(&mb.body, picked_edges) };
-                let edges = if chain { kernel::tangent_chain(&mb.body, picked_edges)? } else { picked_edges.to_vec() };
+                let (edges, flips): (Vec<Vec3>, Option<Vec<bool>>) = if each_flip.is_some() {
+                    if chain {
+                        // Expand each tangent loop once so propagated edges inherit the flip of
+                        // the seed that first reaches them, while explicit picks keep their own.
+                        // Reject picks that resolve to the same edge with conflicting flips.
+                        let mut out_edges = Vec::with_capacity(picked_edges.len());
+                        let mut out_flips = Vec::with_capacity(picked_edges.len());
+                        let mut seen: BTreeMap<usize, bool> = BTreeMap::new();
+                        let mut expanded_seen = std::collections::BTreeSet::new();
+                        let pick_ids = kernel::blend_edges(&mb.body, picked_edges)?;
+                        for (p, &edge_id) in picked_edges.iter().copied().zip(&pick_ids) {
+                            let flip = flip_of.get(&key(ti, &p)).copied().unwrap_or(default_flip);
+                            if let Some(&prev) = seen.get(&edge_id) {
+                                if prev != flip {
+                                    return Err(DocError::Invalid(
+                                        "two picked edges resolve to the same edge with different flips (`edge_flips`)".into(),
+                                    ));
+                                }
+                                continue;
+                            }
+                            seen.insert(edge_id, flip);
+                            out_edges.push(p);
+                            out_flips.push(flip);
+                        }
+                        for (p, &edge_id) in picked_edges.iter().zip(&pick_ids) {
+                            if !expanded_seen.insert(edge_id) {
+                                continue;
+                            }
+                            let seed_flip = flip_of.get(&key(ti, p)).copied().unwrap_or(default_flip);
+                            let expanded = kernel::tangent_chain(&mb.body, &[*p])?;
+                            let expanded_ids = kernel::blend_edges(&mb.body, &expanded)?;
+                            for (q, id) in expanded.into_iter().zip(expanded_ids) {
+                                expanded_seen.insert(id);
+                                if let std::collections::btree_map::Entry::Vacant(slot) = seen.entry(id) {
+                                    slot.insert(seed_flip);
+                                    out_edges.push(q);
+                                    out_flips.push(seed_flip);
+                                }
+                            }
+                        }
+                        (out_edges, Some(out_flips))
+                    } else {
+                        let out_flips = picked_edges.iter().map(|e| flip_of.get(&key(ti, e)).copied().unwrap_or(default_flip)).collect();
+                        (picked_edges.to_vec(), Some(out_flips))
+                    }
+                } else {
+                    let edges = if chain { kernel::tangent_chain(&mb.body, picked_edges)? } else { picked_edges.to_vec() };
+                    (edges, None)
+                };
                 let mut note = None;
                 let propagated = edges.len() > picked;
                 // This body's edges' own radii, found by their resolved points.
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
-                    let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
+                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), flips.as_deref(), &mut note).map_err(|e| {
+                    let e =
+                        with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some() || flips.is_some(), started.elapsed());
                     if propagated { with_propagation_hint(e) } else { e }
                 })?;
                 let mut group_notes = Vec::new();
@@ -30205,7 +30344,7 @@ fn eval_feature_kind(
                 // A pattern repeats each edge at a moved copy of a point on it: the edge's middle,
                 // never the pick, which at a vertex two edges share finds either on a copy (#16934).
                 let middles = kernel::blend_edge_middles(&mb.body, &edges)?;
-                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes })
+                Ok(BlendGroupOut { ti, nb, edges, used, flips, tapered, middles, group_notes })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
                 kernel::map_on_threads(&active_groups, 16, run_group)
@@ -30216,11 +30355,15 @@ fn eval_feature_kind(
                 active_groups.iter().map(run_group).collect()
             };
             let mut blended = Vec::with_capacity(group_results.len());
+            let mut blended_flips = Vec::new();
             for res in group_results {
-                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes } = res?;
+                let BlendGroupOut { ti, nb, edges, used, flips, tapered, middles, group_notes } = res?;
                 notes.extend(group_notes);
                 reduced |= used.is_some();
                 fitted.extend(used.unwrap_or_else(|| vec![r; edges.len()]));
+                if let Some(flips) = flips {
+                    blended_flips.extend(flips);
+                }
                 tapered_all.extend(tapered);
                 if each_r.is_some() {
                     // Per-edge radii: each blended edge's middle with its pick and radius.
@@ -30243,6 +30386,9 @@ fn eval_feature_kind(
             st.blend_edges.insert(f.id, found);
             if reduced {
                 st.fitted.insert(f.id, fitted);
+            }
+            if !blended_flips.is_empty() {
+                st.blend_flips.insert(f.id, blended_flips);
             }
             if !tapered_all.is_empty() {
                 st.tapered.insert(f.id, tapered_all);
@@ -33262,6 +33408,7 @@ mod chain_tests {
             distance2: None,
             angle: None,
             flip: false,
+            edge_flips: Vec::new(),
             body: None,
             tangent_chain: false,
         };

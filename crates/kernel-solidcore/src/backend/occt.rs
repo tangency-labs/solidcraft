@@ -344,6 +344,21 @@ impl Modelling for Occt {
         unsupported("a chamfer")
     }
 
+    fn chamfer_sides_flips_carrying_face(
+        &self,
+        _body: &Shape,
+        _edges: &[Vec3],
+        _d1: f64,
+        _side: ChamferSide,
+        _flips: &[bool],
+    ) -> Result<Shape, BackendError> {
+        unsupported("a chamfer")
+    }
+
+    fn chamfer_sides_flips(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flips: &[bool]) -> Result<Shape, BackendError> {
+        unsupported("a chamfer")
+    }
+
     fn chamfer_end(&self, _body: &Shape, _end: &solidcraft_kernel_api::EndChamfer) -> Result<Shape, BackendError> {
         unsupported("a chamfer")
     }

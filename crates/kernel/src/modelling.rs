@@ -438,6 +438,21 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
     }
 }
 
+/// [`chamfer_sides_flips`], carrying a flat face on as [`chamfer_carrying_face`].
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_sides_flips_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_flips_carrying_face(h, edges, d1, side, flips)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_flips_carrying_face(body, edges, d1, side, flips))
+        }
+    }
+}
+
 /// An equal chamfer of the edges nearest to the given points.
 ///
 /// # Errors
@@ -466,6 +481,20 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     }
     match which(OpKind::Chamfer) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides(body, edges, d1, side, flip)),
+    }
+}
+
+/// [`chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`): `true` swaps that
+/// edge's first distance to its other adjacent face.
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_sides_flips(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_flips(h, edges, d1, side, flips)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_flips(body, edges, d1, side, flips)),
     }
 }
 

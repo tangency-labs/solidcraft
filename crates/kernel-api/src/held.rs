@@ -655,6 +655,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldKernel::chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`).
+    /// `None`: the router runs solidcore's.
+    fn chamfer_sides_flips(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _d1: f64,
+        _side: crate::ChamferSide,
+        _flips: &[bool],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A thread's end chamfered on `body` ([`crate::EndChamfer`]), held by this kernel. `None`:
     /// the router runs solidcore's.
     fn chamfer_end(&self, _body: &dyn HeldBody, _end: &crate::EndChamfer) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
@@ -901,6 +914,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _d1: f64,
         _side: crate::ChamferSide,
         _flip: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::chamfer_sides_flips`], carrying a flat face on as
+    /// [`HeldKernel::chamfer_carrying_face`]. `None`: the router runs solidcore's.
+    fn chamfer_sides_flips_carrying_face(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _d1: f64,
+        _side: crate::ChamferSide,
+        _flips: &[bool],
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

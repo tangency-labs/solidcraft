@@ -1454,6 +1454,10 @@ pub enum FeatureKind {
         /// Swap which face is the first (by default the one facing up most).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        /// Per-picked-edge flip flags, in the order of `edges`. Empty, the default: every edge
+        /// uses `flip`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edge_flips: Vec<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         /// Cut each picked edge's tangent chain with it (the default), or only the picked edges.

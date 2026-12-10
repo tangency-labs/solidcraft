@@ -8307,6 +8307,218 @@ fn pruning_model_params_keeps_those_the_words_of_a_sketch_text_use() {
     assert!(doc.param("unused").is_none(), "a parameter nothing uses goes");
 }
 
+#[test]
+fn chamfer_edge_flips_evaluates_propagates_patterns_and_round_trips() {
+    let top_y_bounds = |st: &ModelState, body_name: &str| {
+        let b = st.body(body_name).expect("body");
+        let mesh = b.mesh();
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for tri in &mesh.triangles {
+            let Some(pts) = mesh.tri(tri) else { continue };
+            if pts.iter().all(|p| (p.z - 10.0).abs() < 1e-5) {
+                for p in pts {
+                    ymin = ymin.min(p.y);
+                    ymax = ymax.max(p.y);
+                }
+            }
+        }
+        (ymin, ymax)
+    };
+
+    // 1. Two-distance chamfer with mixed per-edge flips [false, true] on opposite top edges.
+    let mut doc = Document::new("chamfer edge flips");
+    add_in(
+        &mut doc,
+        0,
+        "Box",
+        serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "30", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    let body_name = {
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        m.state().bodies[0].name.clone()
+    };
+    let chamfer_id = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "chamfer",
+                "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+                "distance": "1",
+                "distance2": "3",
+                "flip": false,
+                "edge_flips": [false, true],
+                "body": body_name,
+                "tangent_chain": false
+            }))
+            .unwrap(),
+            Some("Chamfer"),
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let (ymin, ymax) = top_y_bounds(&model.state(), &body_name);
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "mixed flips top y: ({ymin}, {ymax})");
+
+    // 2. Serialization round-trip keeps edge_flips, and older JSON without edge_flips defaults empty.
+    let saved = serde_json::to_string(&doc).unwrap();
+    assert!(saved.contains("\"edge_flips\""), "non-empty edge_flips is saved");
+    let loaded = crate::format::read(&saved).unwrap();
+    let Some(FeatureKind::Chamfer { edge_flips, .. }) = loaded.feature(chamfer_id).map(|f| &f.kind) else { panic!("loaded chamfer") };
+    assert_eq!(edge_flips, &[false, true]);
+    let legacy: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "chamfer",
+        "edges": [[15, 0, 10]],
+        "distance": "1",
+        "distance2": "3",
+        "flip": true
+    }))
+    .unwrap();
+    let FeatureKind::Chamfer { edge_flips: legacy_flips, flip: legacy_flip, .. } = legacy else { panic!("legacy chamfer") };
+    assert!(legacy_flips.is_empty() && legacy_flip);
+    let legacy_json = serde_json::to_string(&FeatureKind::Chamfer {
+        edges: vec![Position(Vec3::new(15.0, 0.0, 10.0))],
+        distance: Expr::new("1"),
+        distance2: Some(Expr::new("3")),
+        angle: None,
+        flip: false,
+        edge_flips: Vec::new(),
+        body: None,
+        tangent_chain: true,
+    })
+    .unwrap();
+    assert!(!legacy_json.contains("edge_flips"), "empty edge_flips is omitted from JSON: {legacy_json}");
+
+    // 3. Mismatched edge_flips length is refused cleanly without panicking.
+    let mut bad = doc.clone();
+    if let Some(FeatureKind::Chamfer { edge_flips, .. }) = bad.feature_mut(chamfer_id).map(|f| &mut f.kind) {
+        *edge_flips = vec![true];
+    }
+    let mut bad_model = Model::new();
+    bad_model.evaluate(&bad);
+    assert!(bad_model.result(chamfer_id).and_then(|r| r.error.as_ref()).is_some(), "mismatched edge_flips length must fail evaluation");
+
+    // 4. Rectangular pattern of a chamfered feature preserves each copied edge's flip.
+    let mut pat_doc = Document::new("chamfer edge flips pattern");
+    add_in(
+        &mut pat_doc,
+        0,
+        "Plate",
+        serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "80", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    let boss = pat_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "box",
+                "corner": ["5", "5", "10"],
+                "length": "20",
+                "width": "10",
+                "height": "10",
+                "operation": "join"
+            }))
+            .unwrap(),
+            Some("Boss"),
+        )
+        .unwrap();
+    let boss_chamfer = pat_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "chamfer",
+                "edges": [[15.0, 5.0, 20.0], [15.0, 15.0, 20.0]],
+                "distance": "1",
+                "distance2": "3",
+                "flip": false,
+                "edge_flips": [false, true],
+                "tangent_chain": false
+            }))
+            .unwrap(),
+            Some("BossChamfer"),
+        )
+        .unwrap();
+    pat_doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [boss, boss_chamfer],
+                "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "35"}
+            }))
+            .unwrap(),
+            Some("Pattern"),
+        )
+        .unwrap();
+    let mut pat_model = Model::new();
+    pat_model.evaluate(&pat_doc);
+    assert!(pat_model.results.iter().all(|r| r.error.is_none()), "pattern replay: {:?}", pat_model.results);
+    let mesh = pat_model.state().bodies[0].mesh();
+    let copy_top_y = |xmin: f64, xmax: f64| {
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for tri in &mesh.triangles {
+            let Some(pts) = mesh.tri(tri) else { continue };
+            if pts.iter().all(|p| (p.z - 20.0).abs() < 1e-4 && p.x >= xmin - 1e-4 && p.x <= xmax + 1e-4) {
+                for p in pts {
+                    ymin = ymin.min(p.y);
+                    ymax = ymax.max(p.y);
+                }
+            }
+        }
+        (ymin, ymax)
+    };
+    let (y0_min, y0_max) = copy_top_y(5.0, 25.0);
+    let (y1_min, y1_max) = copy_top_y(40.0, 60.0);
+    assert!((y0_min - 6.0).abs() < 1e-3 && (y0_max - 12.0).abs() < 1e-3, "source boss top y: ({y0_min}, {y0_max})");
+    assert!((y1_min - 6.0).abs() < 1e-3 && (y1_max - 12.0).abs() < 1e-3, "copied boss top y: ({y1_min}, {y1_max})");
+
+    // 5. Tangent chain propagation: two separate rounded top edges with opposite flips propagate
+    // each chain with its seed pick's flip.
+    let mut chain_doc = Document::new("chamfer edge flips chain");
+    add_in(
+        &mut chain_doc,
+        0,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "40", "width": "20", "height": "10", "operation": "new_body"}),
+    );
+    add_in(
+        &mut chain_doc,
+        0,
+        "Corners",
+        serde_json::json!({"type": "fillet", "edges": [[0.0, 0.0, 5.0], [40.0, 20.0, 5.0]], "radius": "3", "tangent_chain": false}),
+    );
+    add_in(
+        &mut chain_doc,
+        0,
+        "ChainChamfer",
+        serde_json::json!({
+            "type": "chamfer",
+            "edges": [[20.0, 0.0, 10.0], [20.0, 20.0, 10.0]],
+            "distance": "1",
+            "distance2": "3",
+            "flip": false,
+            "edge_flips": [false, true],
+            "tangent_chain": true
+        }),
+    );
+    let mut chain_model = Model::new();
+    chain_model.evaluate(&chain_doc);
+    assert!(chain_model.results.iter().all(|r| r.error.is_none()), "tangent chain: {:?}", chain_model.results);
+    let chain_body = chain_model.state().bodies[0].name.clone();
+    let (cy_min, cy_max) = top_y_bounds(&chain_model.state(), &chain_body);
+    assert!((cy_min - 1.0).abs() < 1e-3 && (cy_max - 17.0).abs() < 1e-3, "tangent chain top y: ({cy_min}, {cy_max})");
+
+    // 6. Pattern replay of a chamfer whose authored edge_flips count does not match edges fails
+    // instead of silently falling back to `flip`.
+    let mut bad_pat_doc = pat_doc.clone();
+    if let Some(FeatureKind::Chamfer { edge_flips, .. }) = bad_pat_doc.feature_mut(boss_chamfer).map(|f| &mut f.kind) {
+        *edge_flips = vec![true];
+    }
+    let pattern_id = bad_pat_doc.features.last().unwrap().id;
+    let mut bad_pat_model = Model::new();
+    bad_pat_model.evaluate(&bad_pat_doc);
+    assert!(bad_pat_model.result(boss_chamfer).and_then(|r| r.error.as_ref()).is_some());
+    assert!(bad_pat_model.result(pattern_id).and_then(|r| r.error.as_ref()).is_some(), "pattern replay must reject mismatched authored edge_flips");
+}
+
 /// `BodyCreators` (#28135): resolving the material of many bodies (painting a model for export,
 /// listing the looks bodies show, a component's appearance chain) indexes the timeline once,
 /// rather than searching it again for each body and each seed the body was copied from. The old

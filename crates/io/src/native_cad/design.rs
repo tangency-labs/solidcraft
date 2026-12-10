@@ -705,6 +705,7 @@ impl Builder {
                     distance2,
                     angle,
                     flip: d.get("flip_direction").and_then(Value::as_bool).unwrap_or(false),
+                    edge_flips: Vec::new(),
                     body: Some(body.into()),
                     tangent_chain: true,
                 }

@@ -412,6 +412,17 @@ pub trait Modelling: Backend {
         side: ChamferSide,
         flip: bool,
     ) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`).
+    fn chamfer_sides_flips(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::chamfer_sides_flips`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
+    fn chamfer_sides_flips_carrying_face(
+        &self,
+        body: &Self::Form,
+        edges: &[Vec3],
+        d1: f64,
+        side: ChamferSide,
+        flips: &[bool],
+    ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.

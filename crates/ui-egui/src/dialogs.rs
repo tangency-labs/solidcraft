@@ -975,6 +975,9 @@ pub struct Dialog {
     pub then_start: Option<&'static str>,
     /// Edges picked by hand in a Fillet or Chamfer dialog, before tangent-chain expansion.
     pub(crate) picked_edges: Vec<Sel>,
+    /// Picked edges whose first face is flipped individually in an unequal Chamfer dialog
+    /// (XORed with the feature-wide `flip` toggle).
+    pub(crate) flipped_edges: Vec<Sel>,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
@@ -1403,6 +1406,7 @@ impl Dialog {
             refused: None,
             then_start: None,
             picked_edges: Vec::new(),
+            flipped_edges: Vec::new(),
             missing_edges: Vec::new(),
             chain_applied,
             other_objects: Default::default(),
@@ -3144,11 +3148,21 @@ impl Dialog {
             self.chain_applied = chain;
             if picked.iter().all(|p| inp.items.iter().any(|x| selection::same_item(x, p))) {
                 self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
+                self.flipped_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
             } else {
+                let mut pool = inp.items.clone();
+                for p in &picked {
+                    if !pool.iter().any(|x| selection::same_item(x, p)) {
+                        pool.push(p.clone());
+                    }
+                }
                 for p in single {
                     if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
                         self.picked_edges.push(p);
                     }
+                }
+                if matches!(self.kind, Kind::Fillet { chamfer: true, .. }) {
+                    propagate_connected_chamfer_flips(s, &picked, &pool, &mut self.flipped_edges);
                 }
             }
         }
@@ -3223,6 +3237,7 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         if is_fillet && !add {
             self.picked_edges.clear();
+            self.flipped_edges.clear();
             self.missing_edges.clear();
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
@@ -3240,6 +3255,7 @@ impl Dialog {
             inp.chain_written.clear();
         }
         let mut accepted = false;
+        let mut chamfer_added: Vec<Sel> = Vec::new();
         for x in sels {
             if inp.rejects(&x) {
                 continue;
@@ -3273,9 +3289,13 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_edges(s, &x, chain) {
+                let added = fillet_edges(s, &x, chain);
+                for y in added {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
-                        inp.items.push(y);
+                        inp.items.push(y.clone());
+                    }
+                    if matches!(self.kind, Kind::Fillet { chamfer: true, .. }) {
+                        chamfer_added.push(y);
                     }
                 }
             } else if !inp.items.iter().any(|y| selection::same_item(y, &x)) {
@@ -3288,6 +3308,9 @@ impl Dialog {
                 // same: unticking Tangent Chain keeps it.
                 inp.chain_seeds.push((x, None));
             }
+        }
+        if !chamfer_added.is_empty() {
+            propagate_connected_chamfer_flips(s, &chamfer_added, &inp.items, &mut self.flipped_edges);
         }
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
@@ -3326,11 +3349,34 @@ impl Dialog {
         // Ticked or unticked here, the box decides over an edited feature's saved choice.
         self.extra.remove("tangent_chain");
         let Some(inp) = self.inputs.first_mut() else { return };
+        let was_flipped = std::mem::take(&mut self.flipped_edges);
         let mut items = Vec::new();
         for pick in &self.picked_edges {
             for x in fillet_edges(s, pick, *chain) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
                     items.push(x);
+                }
+            }
+        }
+        // Each connected tangent-chain component among `items` takes its flip from its first edge
+        // in `picked_edges` (matching solidcore), keeping independent flips across unpicked gaps
+        // and discarding any stale derived entries when Tangent Chain toggles off/on.
+        let mut handled: Vec<Sel> = Vec::new();
+        for pick in &self.picked_edges {
+            if handled.iter().any(|h| selection::same_item(h, pick)) {
+                continue;
+            }
+            let component = connected_chamfer_chain(s, pick, &items);
+            for c in &component {
+                if !handled.iter().any(|h| selection::same_item(h, c)) {
+                    handled.push(c.clone());
+                }
+            }
+            if was_flipped.iter().any(|y| selection::same_item(y, pick)) {
+                for c in component {
+                    if !self.flipped_edges.iter().any(|y| selection::same_item(y, &c)) {
+                        self.flipped_edges.push(c);
+                    }
                 }
             }
         }
@@ -3489,6 +3535,7 @@ impl Dialog {
                 inp.items.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
                 if i == 0 {
                     self.picked_edges.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
+                    self.flipped_edges.retain(|x| !gone.iter().any(|g| selection::same_item(x, g)));
                 }
             }
         }
@@ -5269,6 +5316,92 @@ struct PickEvents {
     chain_set: Option<(PickAt, bool)>,
     /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
+    /// An unequal Chamfer edge row's own flip toggle clicked.
+    flip: Option<(PickAt, Sel)>,
+}
+
+/// Whether `item` is currently flipped in an unequal Chamfer dialog (combining the feature-wide
+/// `flip` toggle and any per-edge toggle in `d.flipped_edges`).
+pub(crate) fn chamfer_edge_flipped(d: &Dialog, item: &Sel) -> bool {
+    let Kind::Fillet { chamfer: true, ctype, flip, .. } = &d.kind else { return false };
+    if *ctype == 0 {
+        return false;
+    }
+    *flip ^ d.flipped_edges.iter().any(|x| selection::same_item(x, item))
+}
+
+/// Picked edges in `pool` belonging to `item`'s connected tangent-chain component (without
+/// crossing unpicked gaps), plus `item`'s grouped seam pieces.
+fn connected_chamfer_chain(s: &Session, item: &Sel, pool: &[Sel]) -> Vec<Sel> {
+    let mut group = crate::viewport::grouped_selection(s, item);
+    group.push(item.clone());
+    if let Sel::Edge { body, index, point } = item
+        && let Some(b) = crate::open_meshing::session_world(s).body(body)
+    {
+        let m = b.mesh();
+        let at = m.edges.get(*index).map_or(*point, |e| polyline_mid(e));
+        let body_picks: Vec<usize> = pool
+            .iter()
+            .filter_map(|x| match x {
+                Sel::Edge { body: xb, index: xi, .. } if xb == body => Some(*xi),
+                _ => None,
+            })
+            .collect();
+        for idx in b.connected_blend_chain(*index, at, &body_picks) {
+            if let Some(sel) = pool.iter().find(|x| matches!(x, Sel::Edge { body: xb, index: xi, .. } if xb == body && *xi == idx))
+                && !group.iter().any(|g| selection::same_item(g, sel))
+            {
+                group.push(sel.clone());
+            }
+        }
+    }
+    group
+}
+
+/// When adding edges (`added`) to an unequal Chamfer dialog, propagate any existing flip across
+/// every connected tangent-chain component they join (including previously unflipped edges
+/// bridged into a flipped component by a newly added edge), while leaving unpicked gaps
+/// independent.
+fn propagate_connected_chamfer_flips(s: &Session, added: &[Sel], pool: &[Sel], flipped: &mut Vec<Sel>) {
+    if flipped.is_empty() {
+        return;
+    }
+    let mut to_flip: Vec<Sel> = Vec::new();
+    for item in added {
+        let comp = connected_chamfer_chain(s, item, pool);
+        if comp.iter().any(|c| flipped.iter().any(|f| selection::same_item(f, c))) {
+            for c in comp {
+                if !to_flip.iter().any(|x| selection::same_item(x, &c)) {
+                    to_flip.push(c);
+                }
+            }
+        }
+    }
+    for c in to_flip {
+        if !flipped.iter().any(|x| selection::same_item(x, &c)) {
+            flipped.push(c);
+        }
+    }
+}
+
+/// Toggle the per-edge flip of `item` (and every connected picked edge in its grouped rim or
+/// tangent chain, whether Tangent Chain is ticked or not: a two-sided chamfer cannot change sides
+/// along connected tangent edges, while picked edges separated by an unpicked gap stay
+/// independent) in an unequal Chamfer dialog.
+fn toggle_chamfer_edge_flip(d: &mut Dialog, s: &Session, item: &Sel) {
+    let listed = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or(&[]);
+    let group = connected_chamfer_chain(s, item, listed);
+    let was = d.flipped_edges.iter().any(|x| selection::same_item(x, item));
+    if was {
+        d.flipped_edges.retain(|x| !group.iter().any(|g| selection::same_item(x, g)));
+    } else {
+        for g in group {
+            if !d.flipped_edges.iter().any(|x| selection::same_item(x, &g)) {
+                d.flipped_edges.push(g);
+            }
+        }
+    }
+    d.error = None;
 }
 
 impl PickEvents {
@@ -5307,6 +5440,11 @@ impl PickEvents {
             && let Some(item) = row.checked_sub(gone).and_then(|_| item_at(row))
         {
             self.turn = Some((at, item, degrees));
+        }
+        if let Some(row) = outcome.flipped
+            && let Some(item) = row.checked_sub(gone).and_then(|_| item_at(row))
+        {
+            self.flip = Some((at, item));
         }
         match outcome.removed {
             Some(row) if row < gone => self.remove_missing = Some(row),
@@ -5357,6 +5495,12 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
         && let Some(input) = pick_index(d, input)
     {
         crate::dialogs_frame::set_row_turn(&mut d.kind, input, &item, degrees);
+        repaint = true;
+    }
+    if let Some((input, item)) = events.flip
+        && pick_index(d, input) == Some(0)
+    {
+        toggle_chamfer_edge_flip(d, s, &item);
         repaint = true;
     }
     if let Some((input, on)) = events.chain_set
@@ -5453,6 +5597,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
         let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
+        let flip_at = |index: usize| {
+            if i == 0 && matches!(d.kind, Kind::Fillet { chamfer: true, ctype: 1 | 2, .. }) {
+                item_at(index).filter(|item| matches!(item, Sel::Edge { .. })).map(|item| chamfer_edge_flipped(d, item))
+            } else {
+                None
+            }
+        };
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
             label: inp.label,
@@ -5464,7 +5615,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
+            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList {
+                count,
+                label: &label_at,
+                missing: gone,
+                turn: Some(&turn_at),
+                flip: Some(&flip_at),
+            }),
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5515,6 +5672,7 @@ impl PickSlot {
                 label: &*self.list_label,
                 missing: 0,
                 turn: Some(&*self.list_turn),
+                flip: None,
             }),
         }
     }
@@ -5717,6 +5875,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if i == 0 {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
+        d.flipped_edges.clear();
         d.missing_edges.clear();
     }
     d.active = i;
@@ -7291,6 +7450,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
         d.picked_edges.clear();
+        d.flipped_edges.clear();
         d.missing_edges.clear();
         // The name typed went to the feature just applied (#18668).
         d.extra.remove("feature_edit_name");
@@ -8576,6 +8736,48 @@ fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     groups
 }
 
+/// Populate `flip` or `flip_edges` on `p` for an unequal Chamfer dialog, scoped to `only_body`
+/// when splitting a multi-body chamfer into per-body commands.
+fn chamfer_flip_params(s: &Session, d: &Dialog, only_body: Option<&str>, p: &mut Value) {
+    if let Some(map) = p.as_object_mut() {
+        map.remove("flip");
+        map.remove("flip_edges");
+    }
+    let Kind::Fillet { chamfer: true, ctype, flip, .. } = &d.kind else { return };
+    if *ctype == 0 {
+        return;
+    }
+    let picks = sels(d, 0);
+    let groups = edges_by_body(s, picks);
+    let mut total = 0usize;
+    let mut flipped_pts: Vec<Vec3> = Vec::new();
+    for (body, pts) in groups {
+        if only_body.is_some_and(|want| want != body) {
+            continue;
+        }
+        for edge_pt in pts {
+            total += 1;
+            // Match the pick that produced `edge_pt` to check its effective flip; face picks use
+            // the feature-wide `flip` toggle.
+            let edge_flipped = picks
+                .iter()
+                .find(|sel| matches!(sel, Sel::Edge { body: b, point, .. } if b == &body && *point == edge_pt))
+                .map_or(*flip, |sel| chamfer_edge_flipped(d, sel));
+            if edge_flipped {
+                flipped_pts.push(edge_pt);
+            }
+        }
+    }
+    if flipped_pts.is_empty() {
+        return;
+    }
+    if flipped_pts.len() == total && d.flipped_edges.is_empty() {
+        p["flip"] = json!(true);
+    } else {
+        p["flip_edges"] = Value::Array(flipped_pts.into_iter().map(pt).collect());
+    }
+}
+
 /// Run the dialog's commands on the window thread, taking the Join its operation check already
 /// evaluated for them (#6901).
 fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
@@ -9734,9 +9936,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     2 => p["angle"] = json!(angle),
                     _ => {}
                 }
-                if *ctype > 0 && *flip {
-                    p["flip"] = json!(true);
-                }
+                chamfer_flip_params(s, d, None, &mut p);
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -11133,6 +11333,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     p["body"] = json!(body);
                     if fillet {
                         fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                    } else {
+                        chamfer_flip_params(s, d, Some(&body), &mut p);
                     }
                     Ok((cmd.to_string(), p))
                 })
@@ -12730,8 +12932,30 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 d.listed = Some(0);
             }
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
+                let mut items = Vec::new();
+                let saved_flips = match &f.kind {
+                    FeatureKind::Chamfer { flip, edge_flips, .. } if !edge_flips.is_empty() => Some((*flip, edge_flips.as_slice())),
+                    _ => None,
+                };
+                for (i, p) in edges.iter().enumerate() {
+                    if lost.contains(&i) {
+                        continue;
+                    }
+                    if let Some(sel) = edge_pick(i, p.0) {
+                        if let Some((base_flip, edge_flips)) = saved_flips
+                            && edge_flips.get(i).copied().unwrap_or(base_flip) != base_flip
+                            && !d.flipped_edges.iter().any(|x| selection::same_item(x, &sel))
+                        {
+                            d.flipped_edges.push(sel.clone());
+                        }
+                        items.push(sel);
+                    }
+                }
+                inp.items = items;
                 d.picked_edges = inp.items.clone();
+                if !d.flipped_edges.is_empty() {
+                    d.listed = Some(0);
+                }
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.

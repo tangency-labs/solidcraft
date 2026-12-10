@@ -297,6 +297,9 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// A row's own first-face flip state (an unequal Chamfer's picked edge): shown as a flip
+    /// toggle button before Remove.
+    pub flip: Option<&'a dyn Fn(usize) -> Option<bool>>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
@@ -311,6 +314,8 @@ pub struct PickOutcome {
     pub removed: Option<usize>,
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
+    /// A row's own flip toggle clicked.
+    pub flipped: Option<usize>,
 }
 pub enum Accessory<'a> {
     TextAction {

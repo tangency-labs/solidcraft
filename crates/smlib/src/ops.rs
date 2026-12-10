@@ -600,6 +600,48 @@ impl Brep {
         r
     }
 
+    /// [`Brep::chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`): `true`
+    /// swaps that edge's first distance to its other adjacent face.
+    pub fn chamfer_sides_flips(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        distance: f64,
+        second: ChamferSecond,
+        first: [f64; 3],
+        flips: &[bool],
+    ) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS || flips.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_flips(self.core(), edges, tolerance, distance, second, first, flips).map(Brep::made_core);
+        trace::made("chamfer_sides", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distance": distance, "second": second, "first": first, "flips": flips})
+        });
+        r
+    }
+
+    /// [`Brep::chamfer_sides_flips`] taking edge indices directly in SMLib's edge order instead of
+    /// picking by 3D proximity.
+    pub fn chamfer_sides_flips_edges(&self, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3], flips: &[bool]) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS || flips.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::chamfer_sides_flips_edges(self.core(), edges, distance, second, first, flips).map(Brep::made_core);
+        trace::made("chamfer_sides", &[self], &r, || {
+            let second = match second {
+                ChamferSecond::Distance(d) => json!({"distance": d}),
+                ChamferSecond::Angle(a) => json!({"angle": a}),
+            };
+            json!({"edges": traced_edge_indices(edges), "distance": distance, "second": second, "first": first, "flips": flips})
+        });
+        r
+    }
+
     /// [`Brep::chamfer_sides`] with each edge's own direction, `firsts[i]` for the edge nearest
     /// `edges[i]`: its first distance is along the one of its two faces whose outward normal
     /// leans most along that direction.
@@ -658,7 +700,6 @@ impl Brep {
         );
         r
     }
-
     /// Round the nearest edges with a tangent conic between two face setbacks.
     pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
         if edges.is_empty() || edges.len() > MAX_POINTS {

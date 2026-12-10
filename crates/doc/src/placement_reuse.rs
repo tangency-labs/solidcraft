@@ -596,7 +596,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             tangent_chain: _,
             edge_radii: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, edge_flips: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),

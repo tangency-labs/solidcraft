@@ -40,10 +40,10 @@ use solidcore_record::brep::Brep as Record;
 use solidcore_ops::blend::fillet_two_distances;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
-    edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
-    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, Error, FitKind,
-    Order, SetBack, Turn, Unblendable,
+    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing,
+    chamfer_sides_facing_flips, edge_faces_along, edges_share_wedge, fillet_variable,
+    fillet_variable_from, make_box, make_cone, make_cylinder, tangent_chain, Blend, BlendOptions,
+    Body, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
 #[test]
@@ -3088,6 +3088,159 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
         );
     }
     assert!(rel(volume(&b), ABC) < 1e-12);
+}
+
+/// [`chamfer_sides_facing_flips`] swaps each edge's first face individually from the canonical
+/// `facing` side: on the block's opposite top edges (y = 0 and y = 20), `[false, true]` with
+/// distances 1 and 3 takes 1 from the top on the front edge (`y_min` = 1) and 3 from the top on
+/// the back edge (`y_max` = 17), leaving the top 16 wide instead of 18 (`[false, false]`) or 14
+/// (`[true, true]`). Distance-and-angle behaves the same way, and mismatched `flips` length is
+/// refused leaving the body untouched.
+#[test]
+fn chamfers_by_sides_flip_each_edge_individually() {
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let top_y_bounds = |b: &Body| {
+        let (k, made) = kernel_copy(b);
+        made.face_list()
+            .iter()
+            .find_map(|&f| {
+                let bx = face_bounding_box(&k, &made, f, true).ok()?;
+                ((bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9)
+                    .then(|| (bx.min().y, bx.max().y))
+            })
+            .unwrap()
+    };
+    let opposite_top = |b: &Body| {
+        [
+            edge_at(b, [15.0, 0.0, 10.0]),
+            edge_at(b, [15.0, 20.0, 10.0]),
+        ]
+    };
+
+    // Two distances: mixed flips [false, true], all-false, and all-true.
+    for (flips, want_y) in [
+        ([false, false], (1.0, 19.0)),
+        ([false, true], (1.0, 17.0)),
+        ([true, false], (3.0, 19.0)),
+        ([true, true], (3.0, 17.0)),
+    ] {
+        let b = block();
+        let edges = opposite_top(&b);
+        chamfer_sides_facing_flips(&b, &edges, 1.0, ChamferSecond::Distance(3.0), up, &flips)
+            .unwrap();
+        // Each edge removes a 1 x 3 / 2 = 1.5 triangle along x in [0, 30].
+        assert!(rel(volume(&b), ABC - 2.0 * 1.5 * 30.0) < 1e-9, "{flips:?}");
+        let (ymin, ymax) = top_y_bounds(&b);
+        assert!(
+            (ymin - want_y.0).abs() < 1e-9 && (ymax - want_y.1).abs() < 1e-9,
+            "{flips:?}: got ({ymin}, {ymax}), want {want_y:?}"
+        );
+    }
+
+    // All-false matches chamfer_sides_facing(..., up); all-true matches chamfer_sides_facing(..., -up).
+    for (flips, dir) in [([false, false], up), ([true, true], [0.0, 0.0, -1.0])] {
+        let (a, b) = (block(), block());
+        let (ea, eb) = (opposite_top(&a), opposite_top(&b));
+        chamfer_sides_facing_flips(&a, &ea, 1.0, ChamferSecond::Distance(3.0), up, &flips).unwrap();
+        chamfer_sides_facing(&b, &eb, 1.0, ChamferSecond::Distance(3.0), dir).unwrap();
+        assert_eq!(
+            a.to_record().unwrap().0,
+            b.to_record().unwrap().0,
+            "{flips:?}"
+        );
+    }
+
+    // Distance and angle: 2.0 at 30 deg has legs 2.0 on first face and 2*tan(30 deg) on second.
+    let angle = std::f64::consts::FRAC_PI_6;
+    let d1 = 2.0;
+    let d2 = d1 * angle.tan();
+    let b = block();
+    let edges = opposite_top(&b);
+    chamfer_sides_facing_flips(
+        &b,
+        &edges,
+        d1,
+        ChamferSecond::Angle(angle),
+        up,
+        &[false, true],
+    )
+    .unwrap();
+    let (ymin, ymax) = top_y_bounds(&b);
+    assert!(
+        (ymin - d1).abs() < 1e-6 && (ymax - (20.0 - d2)).abs() < 1e-6,
+        "angle [false, true]: got ({ymin}, {ymax}), want ({d1}, {})",
+        20.0 - d2
+    );
+
+    // Mismatched flips length is refused and leaves the body untouched.
+    let b = block();
+    let edges = opposite_top(&b);
+    assert_eq!(
+        chamfer_sides_facing_flips(&b, &edges, 1.0, ChamferSecond::Distance(3.0), up, &[false]),
+        Err(Error::Argument)
+    );
+    assert!(rel(volume(&b), ABC) < 1e-12);
+
+    // Mixed flags on a rounded-corner tangent chain are refused with a typed error naming the two
+    // disagreeing edges, while uniform flags on that chain (alongside an opposite flag on a
+    // separate edge) succeed.
+    let rounded_block = || {
+        let b = block();
+        let corner = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Round, &[corner], &[3.0], &[], Corners::Filled).unwrap();
+        let chain = [
+            edge_at(&b, [15.0, 0.0, 10.0]),
+            edge_at(
+                &b,
+                [
+                    3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2,
+                    3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2,
+                    10.0,
+                ],
+            ),
+            edge_at(&b, [0.0, 10.0, 10.0]),
+        ];
+        let back = edge_at(&b, [15.0, 20.0, 10.0]);
+        (b, chain, back)
+    };
+    let (b, chain, _) = rounded_block();
+    let before = volume(&b);
+    assert_eq!(
+        chamfer_sides_facing_flips(
+            &b,
+            &chain,
+            1.0,
+            ChamferSecond::Distance(3.0),
+            up,
+            &[false, true, false]
+        ),
+        Err(Error::ChamferChainFlipDisagreement {
+            edge: chain[0],
+            other: chain[1],
+        })
+    );
+    assert!(
+        rel(volume(&b), before) < 1e-12,
+        "refusal leaves body unchanged"
+    );
+
+    let (b, chain, back) = rounded_block();
+    let edges = [chain[0], chain[1], chain[2], back];
+    chamfer_sides_facing_flips(
+        &b,
+        &edges,
+        1.0,
+        ChamferSecond::Distance(3.0),
+        up,
+        &[true, true, true, false],
+    )
+    .unwrap();
+    let (ymin, ymax) = top_y_bounds(&b);
+    assert!(
+        (ymin - 3.0).abs() < 1e-6 && (ymax - 19.0).abs() < 1e-6,
+        "flipped rounded-corner chain + unflipped back edge: ({ymin}, {ymax})"
+    );
 }
 
 /// The slot bar with a post on its rounded end of the kernel case

@@ -74,8 +74,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use solidcore_ops::blend::{
-    blend_ordered, chamfer_sides_ordered, edge_faces_along_ordered, fillet_variable_ordered, Blend,
-    BlendOptions, ChamferSecond, Corners, SetBack, Turn,
+    blend_ordered, chamfer_first_faces_ordered, chamfer_sides_ordered, edge_faces_along_ordered,
+    fillet_variable_ordered, Blend, BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet, Continuation};
@@ -985,12 +985,40 @@ fn call_with_copy(
             };
             let mut s = copy_for_edit(&first()?)?;
             let (edges, order) = faces(&mut s, &p["edges"])?;
+            let flips: Option<Vec<bool>> = if p["flips"].is_null() {
+                None
+            } else {
+                let arr = p["flips"].as_array().ok_or_else(|| bad("flips"))?;
+                let mut v = Vec::with_capacity(arr.len());
+                for item in arr {
+                    v.push(item.as_bool().ok_or_else(|| bad("flips"))?);
+                }
+                if v.len() != edges.len() {
+                    return Err(bad("flips"));
+                }
+                Some(v)
+            };
             let mut along = Vec::new();
-            for &edge in &edges {
-                let pair = edge_faces_along_ordered(&s.body, &order, edge, direction)
+            if let Some(flips) = flips {
+                let canonical = chamfer_first_faces_ordered(&s.body, &order, &edges, direction)
                     .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
-                let [(a, da), (b, db)] = pair;
-                along.push(if da >= db { a } else { b });
+                for ((&edge, (first_face, _)), flipped) in edges.iter().zip(canonical).zip(flips) {
+                    if flipped {
+                        let pair = edge_faces_along_ordered(&s.body, &order, edge, direction)
+                            .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
+                        let [(a, _), (b, _)] = pair;
+                        along.push(if first_face == a { b } else { a });
+                    } else {
+                        along.push(first_face);
+                    }
+                }
+            } else {
+                for &edge in &edges {
+                    let pair = edge_faces_along_ordered(&s.body, &order, edge, direction)
+                        .map_err(|e| Stop::Fail(format!("chamfer face query: {e}")))?;
+                    let [(a, da), (b, db)] = pair;
+                    along.push(if da >= db { a } else { b });
+                }
             }
             let r = chamfer_sides_ordered(&s.body, &order, &edges, &along, distance, second);
             in_place(Slot { order: None, ..s }, r)
@@ -5488,4 +5516,136 @@ fn a_round_ended_plate_record_shells_with_an_edge_tube() {
     let entry = corpus().join("shell/24852-shell-round-ended-plate-open-past-its-arc.json");
     let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
     run_case(&entry, &e).unwrap();
+}
+
+#[test]
+fn chamfer_sides_replay_applies_flips_along_tangent_chain() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    // 1. Opposite top edges with flips [false, true]: front takes 1 mm on top, back takes 3 mm on top.
+    let block = Arc::new(solidcore_ops::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap());
+    let (rec, order) = block.to_record().unwrap();
+    let edge_at = |record: &Record, pred: &dyn Fn([f64; 3]) -> bool| -> usize {
+        record
+            .edges
+            .iter()
+            .position(|e| {
+                e.vertices
+                    .iter()
+                    .all(|&i| pred(record.vertices[i as usize].point))
+            })
+            .unwrap()
+    };
+    let front = edge_at(&rec, &|p| {
+        (p[1] - 0.0).abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6
+    });
+    let back = edge_at(&rec, &|p| {
+        (p[1] - 20.0).abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6
+    });
+    let out = call(
+        &serde_json::json!({"op": "chamfer_sides", "params": {
+            "edges": {"picked": [{"index": front}, {"index": back}]},
+            "first": [0.0, 0.0, 1.0],
+            "distance": 1.0,
+            "second": {"distance": 3.0},
+            "flips": [false, true]
+        }}),
+        &mut [Slot {
+            body: block.clone(),
+            order: Some(order),
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    let (made, _) = out.body.to_record().unwrap();
+    let top_y: Vec<f64> = made
+        .vertices
+        .iter()
+        .filter(|v| (v.point[2] - 10.0).abs() < 1e-6)
+        .map(|v| v.point[1])
+        .collect();
+    let ymin = top_y.iter().copied().fold(f64::INFINITY, f64::min);
+    let ymax = top_y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (ymin - 1.0).abs() < 1e-6 && (ymax - 17.0).abs() < 1e-6,
+        "top y bounds: ({ymin}, {ymax})"
+    );
+
+    // 2. Tangent chain across a rounded vertical corner with an equal-lean direction [1, 0, 0]:
+    // on the front edge both top (+Z) and front (-Y) have 0 lean, while on the left edge top (+Z)
+    // beats left (-X). Canonical chain selection puts all three edges on the top face first, so
+    // flips [true, true, true] moves the 1 mm leg consistently onto the side walls (3 mm on top).
+    let rounded = Arc::new(block.copy().unwrap());
+    let (rblock_rec, rblock_order) = rounded.to_record().unwrap();
+    let corner_edge = edge_at(&rblock_rec, &|p| p[0].abs() < 1e-6 && p[1].abs() < 1e-6);
+    blend_ordered(
+        &rounded,
+        &rblock_order,
+        Blend::Round,
+        &[corner_edge],
+        &[3.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    let (rrec, rorder) = rounded.to_record().unwrap();
+    let top_chain: Vec<usize> = rrec
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let pts: Vec<[f64; 3]> = e
+                .vertices
+                .iter()
+                .map(|&i| rrec.vertices[i as usize].point)
+                .collect();
+            let on_top = pts.iter().all(|p| (p[2] - 10.0).abs() < 1e-5);
+            let on_front = pts.iter().all(|p| p[1].abs() < 1e-5);
+            let on_left = pts.iter().all(|p| p[0].abs() < 1e-5);
+            let on_arc = pts.iter().all(|p| p[0] <= 3.0 + 1e-5 && p[1] <= 3.0 + 1e-5);
+            on_top && (on_front || on_left || on_arc)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        top_chain.len(),
+        3,
+        "expected 3-edge top tangent chain: {top_chain:?}"
+    );
+    let picked: Vec<Value> = top_chain
+        .iter()
+        .map(|&i| serde_json::json!({"index": i}))
+        .collect();
+    let out_chain = call(
+        &serde_json::json!({"op": "chamfer_sides", "params": {
+            "edges": {"picked": picked},
+            "first": [1.0, 0.0, 0.0],
+            "distance": 1.0,
+            "second": {"distance": 3.0},
+            "flips": [true, true, true]
+        }}),
+        &mut [Slot {
+            body: rounded,
+            order: Some(rorder),
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    let (cmade, _) = out_chain.body.to_record().unwrap();
+    let front_top_y = cmade
+        .vertices
+        .iter()
+        .filter(|v| (v.point[2] - 10.0).abs() < 1e-5 && (v.point[0] - 30.0).abs() < 1e-5)
+        .map(|v| v.point[1])
+        .fold(f64::INFINITY, f64::min);
+    let left_top_x = cmade
+        .vertices
+        .iter()
+        .filter(|v| (v.point[2] - 10.0).abs() < 1e-5 && (v.point[1] - 20.0).abs() < 1e-5)
+        .map(|v| v.point[0])
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        (front_top_y - 3.0).abs() < 1e-5 && (left_top_x - 3.0).abs() < 1e-5,
+        "tangent chain flipped consistently onto side walls (3 mm on top): front_top_y={front_top_y}, left_top_x={left_top_x}"
+    );
 }

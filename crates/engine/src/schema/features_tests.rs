@@ -301,7 +301,20 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "flip_edges",
+            "name",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
@@ -1224,6 +1237,45 @@ fn chamfer_replies_with_feature_result() {
     run(json!({"edges": [[40, 15, 10]], "distance": "1 mm", "angle": "30 deg"}));
     run(json!({"edges": [{"body": "B", "index": 0}], "distance": 0.5, "tangent_chain": false}));
     run(json!({"edges": [[20, 30, 10]], "distance": 1, "distance2": null, "angle": null, "flip": null, "body": null, "tangent_chain": null}));
+}
+
+#[test]
+fn chamfer_flip_edges_matches_schema_and_replies_with_feature_result() {
+    let in_schema = input_schema_for::<ChamferParams>();
+    let in_schema = in_schema.as_value();
+    for (p, takes) in [
+        (json!({"edges": [[0, 0, 0], [0, 10, 0]], "distance": 1, "distance2": 3, "flip_edges": [[0, 10, 0]]}), true),
+        (json!({"edges": [{"body": "B", "index": 0}], "distance": 1, "angle": "30 deg", "flip_edges": [{"body": "B", "index": 0}]}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "flip_edges": []}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "flip_edges": null}), true),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "flip_edges": "yes"}), false),
+        (json!({"edges": [[0, 0, 0]], "distance": 1, "flip_edges": [1]}), false),
+    ] {
+        let issues = crate::schema::issues("solid.chamfer", &p);
+        assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
+        assert_eq!(conforms(in_schema, in_schema, &p), takes, "{p}");
+    }
+
+    let out_schema = output_schema_for::<FeatureResult>();
+    let out_schema = out_schema.as_value();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "body_name": "B"})).unwrap();
+    let r = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15, 0, 10], [15, 20, 10]],
+                "distance": 1,
+                "distance2": 3,
+                "flip_edges": [[15, 20, 10]],
+                "body": "B",
+                "tangent_chain": false
+            }),
+        )
+        .unwrap();
+    assert!(conforms(out_schema, out_schema, &r), "{r}");
+    assert!(r.get("param_warnings").is_none(), "{r}");
+    assert_eq!(r["changed_bodies"], json!(["B"]));
 }
 
 /// #12893: Mirror's contract takes what its input schema allows: each call's check finds no issue

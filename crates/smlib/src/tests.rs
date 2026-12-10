@@ -191,6 +191,8 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_chain_edges",
     "chamfer_sides",
     "chamfer_sides_edges",
+    "chamfer_sides_flips",
+    "chamfer_sides_flips_edges",
     "chamfer_sides_firsts",
     "chamfer_sides_firsts_edges",
     "chamfer_end",
@@ -367,6 +369,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_flips", a.chamfer_sides_flips(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0), &[true]));
+    says("chamfer_sides_flips_edges", a.chamfer_sides_flips_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0), &[true]));
     says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
     says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
     says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));

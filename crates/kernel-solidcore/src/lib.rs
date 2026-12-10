@@ -36,7 +36,8 @@ pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
 pub use blend::{
-    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback,
+    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, chamfer_sides_flips, chamfer_sides_flips_carrying_face,
+    fillet, fillet_each, fillet_removing, fillet_setback,
 };
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
@@ -270,7 +271,9 @@ pub use blend::blend_edges;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
+pub use blend::chamfer_sides_flips_max_why;
 pub use blend::chamfer_sides_max_why;
+pub use blend::connected_tangent_chain_edges;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
 pub use blend::fillet_g2_with_g2_corners;

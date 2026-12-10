@@ -698,3 +698,52 @@ fn a_fillet_arrow_dragged_past_the_largest_radius_that_fits_stops_there() {
     h.frames_after_preview(4);
     assert!((value(&h) - 950.0).abs() < 1e-9, "a typed radius is not limited: {}", value(&h));
 }
+
+#[test]
+fn chamfer_per_edge_flip_swaps_its_arrows() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let top_front = Vec3::new(20.0, 0.0, 20.0);
+    let top_back = Vec3::new(20.0, 30.0, 20.0);
+    let (along_top, along_front) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+    let (back_along_top, back_along_side) = (Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+    let front_sel = edge(&h, top_front);
+    let back_sel = edge(&h, top_back);
+    h.app.session.selection = vec![front_sel.clone(), back_sel.clone()];
+    h.app.start("solid.chamfer");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { ctype, flip, .. } = &mut d.kind else { panic!("a chamfer window") };
+        (*ctype, *flip) = (1, false);
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    let (t1, t2) = crate::canvas::chamfer_face_dirs(&h.app, d, top_front).expect("both faces");
+    assert!(close(t1, along_top) && close(t2, along_front), "unflipped: {t1:?} {t2:?}");
+    let others = crate::canvas::chamfer_other_edge_indicators(&h.app, d);
+    assert_eq!(others.len(), 1, "one non-anchor indicator: {others:?}");
+    assert!(close(others[0].1, back_along_top), "unflipped back indicator: {:?}", others[0]);
+
+    // Flipping only the non-anchor back edge updates its viewport indicator without moving the anchor.
+    h.app.dialog.as_mut().unwrap().flipped_edges.push(back_sel.clone());
+    let d = h.app.dialog.as_ref().unwrap();
+    let (t1, _) = crate::canvas::chamfer_face_dirs(&h.app, d, top_front).expect("anchor unchanged");
+    assert!(close(t1, along_top), "anchor stays along top: {t1:?}");
+    let others = crate::canvas::chamfer_other_edge_indicators(&h.app, d);
+    assert_eq!(others.len(), 1);
+    assert!(close(others[0].1, back_along_side), "flipped back indicator points down side face: {:?}", others[0]);
+    h.app.dialog.as_mut().unwrap().flipped_edges.clear();
+
+    // Flipping the anchor edge in flipped_edges swaps its arrows without toggling global flip.
+    h.app.dialog.as_mut().unwrap().flipped_edges.push(front_sel);
+    let d = h.app.dialog.as_ref().unwrap();
+    let (t1, t2) = crate::canvas::chamfer_face_dirs(&h.app, d, top_front).expect("both faces");
+    assert!(close(t1, along_front) && close(t2, along_top), "per-edge flipped: {t1:?} {t2:?}");
+
+    // Global flip XORs with per-edge flip, turning the anchor edge back to unflipped.
+    if let Kind::Fillet { flip, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *flip = true;
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    let (t1, t2) = crate::canvas::chamfer_face_dirs(&h.app, d, top_front).expect("both faces");
+    assert!(close(t1, along_top) && close(t2, along_front), "global + per-edge XOR: {t1:?} {t2:?}");
+}

@@ -167,10 +167,7 @@ pub fn sides_kept_along_chains_tied(
         .iter()
         .map(|&[(f0, l0), (f1, l1)]| if l1 > l0 { f1 } else { f0 })
         .collect();
-    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
-    for &e in edges {
-        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
-    }
+    let ends = edge_ends(b, edges)?;
     let apart = |i: &usize| {
         leans
             .get(*i)
@@ -182,53 +179,32 @@ pub fn sides_kept_along_chains_tied(
     let mut set = vec![false; edges.len()];
     let mut from_apart = vec![false; edges.len()];
     for root in roots {
-        match set.get_mut(root) {
-            Some(s) if !*s => *s = true,
-            _ => continue,
+        if set.get(root) != Some(&false) {
+            continue;
         }
         let rooted_apart = apart(&root);
         if let Some(slot) = from_apart.get_mut(root) {
             *slot = rooted_apart;
         }
-        let mut queue = vec![root];
-        let mut next = 0;
-        while let Some(&i) = queue.get(next) {
-            next += 1;
-            let (Some(&e), Some(&[(f0, _), (f1, _)]), Some(&fi), Some(at)) =
-                (edges.get(i), leans.get(i), first.get(i), ends.get(i))
+        let _ = walk_tangent_chain(k, b, edges, leans, &ends, root, &mut set, |i, j| {
+            let (Some(&[(f0, _), (f1, _)]), Some(&fi), Some(&[(g0, _), (g1, _)])) =
+                (leans.get(i), first.get(i), leans.get(j))
             else {
-                continue;
+                return;
             };
             let second = if fi == f0 { f1 } else { f0 };
-            for (j, (&g, other)) in edges.iter().zip(&ends).enumerate() {
-                if j == i || set.get(j) != Some(&false) {
-                    continue;
-                }
-                let Some(&[(g0, _), (g1, _)]) = leans.get(j) else {
-                    continue;
-                };
-                let side = if g0 == fi || g1 == fi {
-                    fi
-                } else if g0 == second {
-                    g1
-                } else if g1 == second {
-                    g0
-                } else {
-                    continue;
-                };
-                if !runs_on(k, b, e, g, at, other)? {
-                    continue;
-                }
-                if let (Some(f), Some(s), Some(a)) =
-                    (first.get_mut(j), set.get_mut(j), from_apart.get_mut(j))
-                {
-                    *f = side;
-                    *s = true;
-                    *a = rooted_apart;
-                }
-                queue.push(j);
+            let side = if g0 == fi || g1 == fi {
+                fi
+            } else if g0 == second {
+                g1
+            } else {
+                g0
+            };
+            if let (Some(f), Some(a)) = (first.get_mut(j), from_apart.get_mut(j)) {
+                *f = side;
+                *a = rooted_apart;
             }
-        }
+        })?;
     }
     // (#25844) Tied-lean edges not already placed by a leaning tangent chain keep a consistent
     // side across any face they share (for instance, the two vertical edges on either side of
@@ -280,6 +256,98 @@ pub fn sides_kept_along_chains_tied(
     }
     let tied = from_apart.iter().map(|a| !a).collect();
     Ok((first, tied))
+}
+
+/// The tangent-chain components of `edges` (with each edge's two adjacent faces `leans`, as
+/// [`sides_kept_along_chains`] takes them): each returned component holds the indices into
+/// `edges` of one connected tangent chain, sorted ascending so `chain[0]` is the chain's first
+/// edge in `edges`. Two edges belong to the same chain when they share a face and run on
+/// tangentially into each other at a shared vertex ([`SIDES_CHAIN_TURN`]).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for `leans` not one per edge; the topology's and the edge
+/// directions' errors ([`crate::query::edge_turn::turn_at`]).
+pub fn tangent_chains_in(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+) -> Result<Vec<Vec<usize>>> {
+    if edges.len() != leans.len() {
+        return Err(invalid("one pair of leaning faces per edge"));
+    }
+    let ends = edge_ends(b, edges)?;
+    let mut visited = vec![false; edges.len()];
+    let mut chains = Vec::new();
+    for root in 0..edges.len() {
+        let mut chain =
+            walk_tangent_chain(k, b, edges, leans, &ends, root, &mut visited, |_, _| {})?;
+        if !chain.is_empty() {
+            chain.sort_unstable();
+            chains.push(chain);
+        }
+    }
+    Ok(chains)
+}
+
+/// Start and end vertices of each edge in `edges`.
+fn edge_ends(b: &Brep, edges: &[EdgeId]) -> Result<Vec<[Option<VertexId>; 2]>> {
+    let mut ends = Vec::new();
+    for &e in edges {
+        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    }
+    Ok(ends)
+}
+
+/// Walk one connected tangent-chain component starting at `root`, marking visited indices in
+/// `visited` and calling `on_step(from, to)` for each newly reached neighbour. Two edges are
+/// neighbours when they share a face in `leans` and run on tangentially at a shared vertex
+/// ([`SIDES_CHAIN_TURN`]).
+#[allow(clippy::too_many_arguments)]
+fn walk_tangent_chain(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+    ends: &[[Option<VertexId>; 2]],
+    root: usize,
+    visited: &mut [bool],
+    mut on_step: impl FnMut(usize, usize),
+) -> Result<Vec<usize>> {
+    match visited.get_mut(root) {
+        Some(v) if !*v => *v = true,
+        _ => return Ok(Vec::new()),
+    }
+    let mut chain = vec![root];
+    let mut next = 0;
+    while let Some(&i) = chain.get(next) {
+        next += 1;
+        let (Some(&e), Some(&[(f0, _), (f1, _)]), Some(at)) =
+            (edges.get(i), leans.get(i), ends.get(i))
+        else {
+            continue;
+        };
+        for (j, (&g, other)) in edges.iter().zip(ends).enumerate() {
+            if j == i || visited.get(j) != Some(&false) {
+                continue;
+            }
+            let Some(&[(g0, _), (g1, _)]) = leans.get(j) else {
+                continue;
+            };
+            if g0 != f0 && g0 != f1 && g1 != f0 && g1 != f1 {
+                continue;
+            }
+            if !runs_on(k, b, e, g, at, other)? {
+                continue;
+            }
+            if let Some(v) = visited.get_mut(j) {
+                *v = true;
+            }
+            on_step(i, j);
+            chain.push(j);
+        }
+    }
+    Ok(chain)
 }
 
 /// Whether edge `g` (ends `other`) runs on from edge `e` (ends `at`) at a vertex they share,

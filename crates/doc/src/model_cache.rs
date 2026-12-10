@@ -787,6 +787,9 @@ impl Writer {
         if !st.pattern_body_layouts.is_empty() {
             r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
         }
+        if !st.blend_flips.is_empty() {
+            r["blend_flips"] = serde_json::to_value(&st.blend_flips).ok()?;
+        }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
@@ -1316,6 +1319,13 @@ impl SavedModel {
                     held = held.saturating_add(1).saturating_add(slots.len());
                 }
             }
+            if let Some(flips) = s.get("blend_flips") {
+                let invalid = || bad("saved model: blend flips");
+                for flags in flips.as_object().ok_or_else(invalid)?.values() {
+                    let list = flags.as_array().ok_or_else(invalid)?;
+                    held = held.saturating_add(1).saturating_add(list.len());
+                }
+            }
             if held > MAX_HELD {
                 return Err(bad("saved model: states"));
             }
@@ -1396,6 +1406,11 @@ impl SavedModel {
                 sketch_keys,
                 blend_edges: serde_json::from_value(field("blend_edges")?).map_err(invalid)?,
                 fitted: serde_json::from_value(field("fitted")?).map_err(invalid)?,
+                // Older saved models have no per-edge chamfer flip map.
+                blend_flips: match s.get("blend_flips") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 tapered: serde_json::from_value(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
