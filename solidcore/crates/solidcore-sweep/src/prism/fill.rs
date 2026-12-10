@@ -602,9 +602,7 @@ fn build(k: &Kernel, section: &Channel, options: &FillOptions) -> Result<Filled>
                 ProfileRefusal::LineOrArc => {
                     "a line or arc of the section that does not build (too short or too small)"
                 }
-                ProfileRefusal::Budget | ProfileRefusal::FreeForm => {
-                    "a section that is not one closed loop"
-                }
+                _ => "a section that is not one closed loop",
             },
         ));
     }

@@ -453,7 +453,10 @@ fn hostile_profiles_are_refused_by_kind() {
     };
     assert_eq!(
         check_regions([&open].into_iter(), 1e-7, ZONE),
-        Err(ProfileRefusal::Budget)
+        Err(ProfileRefusal::OpenLoop {
+            number: 1,
+            after_segment: 3,
+        })
     );
     assert_eq!(check_regions([&plate].into_iter(), 1e-7, ZONE), Ok(()));
 }

@@ -22,6 +22,7 @@ pub mod line_family;
 
 use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::fmt;
 
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
@@ -1058,12 +1059,15 @@ impl Loop2 {
     /// Whether each segment ends within `tol` of where the next starts, round the loop.
     #[must_use]
     pub fn is_closed(&self, tol: f64) -> bool {
-        !self.segs.is_empty()
-            && self
-                .segs
-                .iter()
-                .zip(self.segs.iter().cycle().skip(1))
-                .all(|(a, b)| a.end().distance(b.start()) <= tol)
+        !self.segs.is_empty() && self.first_open_join(tol).is_none()
+    }
+
+    /// Index of the first segment whose end does not meet the following segment's start.
+    fn first_open_join(&self, tol: f64) -> Option<usize> {
+        self.segs
+            .iter()
+            .zip(self.segs.iter().cycle().skip(1))
+            .position(|(a, b)| !(a.end().distance(b.start()) <= tol))
     }
 
     /// Whether the loop holds `p` by the even–odd rule, decided exactly with the half-open
@@ -1594,10 +1598,25 @@ pub fn sections_back_to_back(
 
 /// Why a profile is refused ([`check_regions`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProfileRefusal {
-    /// A loop without segments, not closed within its distance, or more segments than
-    /// [`MAX_SEGMENTS`] in all.
-    Budget,
+    /// More than [`MAX_SEGMENTS`] segments. The check stops as soon as the count crosses the limit.
+    SegmentBudget {
+        /// Segments counted up to and including the loop that crossed the limit.
+        counted: usize,
+    },
+    /// A loop without segments.
+    EmptyLoop {
+        /// One-based loop number across the supplied regions, with each outer loop first.
+        number: usize,
+    },
+    /// A segment ends too far from the start of the next segment, including the join back to the first.
+    OpenLoop {
+        /// One-based loop number across the supplied regions, with each outer loop first.
+        number: usize,
+        /// One-based number of the segment before the gap.
+        after_segment: usize,
+    },
     /// A line or arc not finite or of no length, or an arc of no positive radius or one that
     /// does not build at the zone tolerance given (its whole circle within it, its `|sweep|` past
     /// [`largest_arc_sweep`] or at most [`smallest_arc_sweep`], or within 0.01 degrees short of a
@@ -1605,6 +1624,33 @@ pub enum ProfileRefusal {
     LineOrArc,
     /// A free-form segment not finite or of no length, or a conic weight not positive.
     FreeForm,
+}
+
+impl fmt::Display for ProfileRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SegmentBudget { counted } => {
+                write!(
+                    f,
+                    "at least {counted} segments, past the limit of {MAX_SEGMENTS}"
+                )
+            }
+            Self::EmptyLoop { number } => write!(f, "loop {number} is empty"),
+            Self::OpenLoop {
+                number,
+                after_segment,
+            } => {
+                write!(
+                    f,
+                    "loop {number} does not close after segment {after_segment}"
+                )
+            }
+            Self::LineOrArc => {
+                f.write_str("lines and circular arcs must be finite and of some length")
+            }
+            Self::FreeForm => f.write_str("free-form segments must be finite and of some length"),
+        }
+    }
 }
 
 /// The loops of `regions` checked: each closed within ten times `tol`, the segments within
@@ -1628,10 +1674,13 @@ pub fn check_regions<'a>(
     let mut count = 0usize;
     let finite = |p: Point2| finite2(p) && p.x.abs() < 1e9 && p.y.abs() < 1e9;
     let apart = |a: Point2, b: Point2| a.distance(b) > 1e-12;
-    for lp in regions.flat_map(Region2::loops) {
+    for (index, lp) in regions.flat_map(Region2::loops).enumerate() {
         count = count.saturating_add(lp.segs.len());
-        if count > MAX_SEGMENTS || lp.segs.is_empty() {
-            return Err(ProfileRefusal::Budget);
+        if count > MAX_SEGMENTS {
+            return Err(ProfileRefusal::SegmentBudget { counted: count });
+        }
+        if lp.segs.is_empty() {
+            return Err(ProfileRefusal::EmptyLoop { number: index + 1 });
         }
         for s in &lp.segs {
             let ok = match *s {
@@ -1672,8 +1721,11 @@ pub fn check_regions<'a>(
                 });
             }
         }
-        if !lp.is_closed(tol * 10.0) {
-            return Err(ProfileRefusal::Budget);
+        if let Some(join) = lp.first_open_join(tol * 10.0) {
+            return Err(ProfileRefusal::OpenLoop {
+                number: index + 1,
+                after_segment: join + 1,
+            });
         }
     }
     Ok(())
