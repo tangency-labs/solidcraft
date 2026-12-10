@@ -3486,6 +3486,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Split into Part Files names each part's file as Insert STEP's split names its files: a
+    /// component named like a Windows device (`AUX`, `nul`) gets a leading `_`, and a long name is
+    /// cut short, so every part file is written and the design opens on any system.
+    #[test]
+    fn split_all_names_part_files_every_file_system_takes() {
+        let dir = folder("split-names");
+        let long = "\u{1D538}".repeat(128);
+        let mut s = Session::default();
+        for (name, x) in [("AUX", 0), ("nul", 20), (long.as_str(), 40)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let out = s.execute("component.split_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<String> = out["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| std::path::Path::new(p["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 3, "{out}");
+        for name in &names {
+            assert!(!solidcraft_io::vfs::is_windows_device_name(name), "{name} is a Windows device");
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        assert_eq!(names[..2], ["_AUX.scprt", "_nul.scprt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Save as Part File: the part file goes beside the design, named after the component, and is
     /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
     #[test]

@@ -249,7 +249,7 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
 /// spaces, rename Windows device names with a leading `_`, empty → `Part`.
-fn sanitize_stem(name: &str) -> String {
+pub(crate) fn sanitize_stem(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
         match ch {

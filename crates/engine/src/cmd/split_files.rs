@@ -56,12 +56,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
-/// The component's name as a file name: what a file system refuses in one is a `_`.
+/// The component's name as a file name, as Insert STEP's split names its files
+/// ([`super::file::split_step::sanitize_stem`]): what a file system refuses in one is a `_`, a long
+/// name is cut short, and a Windows device name (`AUX`, `nul`) gets a leading `_`. A name with
+/// nothing to keep is `Untitled`.
 fn file_stem(name: &str) -> String {
-    let stem: String =
-        name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let stem = stem.trim().trim_end_matches('.').trim().to_string();
-    if stem.is_empty() { "Untitled".to_string() } else { stem }
+    if name.trim().trim_end_matches('.').trim().is_empty() {
+        return "Untitled".to_string();
+    }
+    super::file::split_step::sanitize_stem(name)
 }
 
 /// The folder new files go in: `folder` when given, else the design's own; refused for a design
