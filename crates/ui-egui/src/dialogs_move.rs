@@ -1159,9 +1159,9 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -1551,7 +1551,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
 }
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
-/// cone or torus face (`dialogs::axis_of`), or a straight edge of a body where it was modelled;
+/// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
 /// on a moved body, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
@@ -1571,7 +1571,7 @@ fn turn_about(s: &Sel) -> Option<Value> {
 }
 
 fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
-    if let Some(a) = crate::dialogs::axis_of(app, s) {
+    if let Some(a) = crate::dialogs::picked_axis(app, s) {
         return Some(a);
     }
     let Sel::Edge { body, index, .. } = s else { return None };

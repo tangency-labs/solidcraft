@@ -679,32 +679,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
-    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.dof });
+    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let mut n_text = 0;
-    for t in texts {
-        if let Geom2::Text { text, at, height, angle: own } = t {
-            // Not `sketch_store::update`: a text that can't be linked is skipped, not refused.
-            let mut doc = (*s.doc).clone();
-            let mut sk = sketch_store::read(&doc, id)?.clone();
-            if super::sketch_project::add_link(
-                s,
-                &doc,
-                id,
-                &mut sk,
-                LinkKind::Text,
-                LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() },
-                None,
-            )
-            .is_ok()
-            {
-                sketch_store::write(&mut doc, id, sk)?;
-                s.set_doc(doc);
-                n_text += 1;
-            }
-        }
-    }
+    let n_text = add_texts(s, id, texts, angle)?;
     if made.is_some() && n_text > 0 {
         warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
     }
@@ -731,6 +709,39 @@ fn insert_dxf(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn insert_svg(s: &mut Session, p: &Value) -> Result<Value> {
     insert(s, p, "sketch.insert_svg", true)
+}
+
+/// Link the drawing's texts into sketch `id`, in order, turned by the insert's `angle`; returns
+/// how many were linked. A text that can't be linked is skipped, not refused, and leaves nothing
+/// behind. All of them go into one copy of the design and the sketch, kept once at the end
+/// (#28869): linking a text reads the design only for the sketch's plane and frame, which the
+/// texts before it don't change, and the ids each one gets come from the sketch as the texts
+/// before it left it, as when each text was kept on its own.
+fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<usize> {
+    if !texts.iter().any(|t| matches!(t, Geom2::Text { .. })) {
+        return Ok(0);
+    }
+    #[cfg(test)]
+    super::sketch::design_copies::record();
+    let mut doc = (*s.doc).clone();
+    let mut sk = sketch_store::read(&doc, id)?.clone();
+    let mut n = 0;
+    for t in texts {
+        let Geom2::Text { text, at, height, angle: own } = t else { continue };
+        let mark = sk.added_mark();
+        let source = LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+        if super::sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
+            n += 1;
+        } else {
+            sk.drop_added(mark);
+        }
+    }
+    // Nothing linked: the design stays as it was, not even replaced by its copy.
+    if n > 0 {
+        sketch_store::write(&mut doc, id, sk)?;
+        s.set_doc(doc);
+    }
+    Ok(n)
 }
 
 /// The airfoil file's text, from `text` or the file at `path`.
@@ -855,7 +866,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         let (cs, _) = add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
         Ok((ids_of(sk, &cs), Left::Unsolved))
     })?;
-    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.dof });
+    let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     reply(
         cmd,
         AirfoilInserted {
@@ -1529,6 +1540,76 @@ EOF
         s.execute("sketch.finish", &json!({})).unwrap();
         let e = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap_err().to_string();
         assert!(e.contains("at most 20000"), "{e}");
+    }
+
+    /// #28869: an insert's texts go into one copy of the design and the sketch.
+    mod texts_on_one_copy {
+        use super::*;
+        use crate::cmd::{sketch::design_copies, sketch_project, sketch_store};
+        use solidcraft_sketch::{CurveKind, LinkKind, LinkSource};
+
+        /// The text loop before #28869: each text linked on its own copy of the design and the
+        /// sketch, kept before the next.
+        fn one_copy_each(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> usize {
+            let mut n = 0;
+            for t in texts {
+                let Geom2::Text { text, at, height, angle: own } = t else { continue };
+                design_copies::record();
+                let mut doc = (*s.doc).clone();
+                let mut sk = sketch_store::read(&doc, id).unwrap().clone();
+                let source =
+                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                if sketch_project::add_link(s, &doc, id, &mut sk, LinkKind::Text, source, None).is_ok() {
+                    sketch_store::write(&mut doc, id, sk).unwrap();
+                    *s.doc_mut() = doc;
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        /// A sketch with a rectangle, then (given `room`) circles until it has room for only
+        /// `room` more curves.
+        fn sketch_with_room(room: Option<usize>) -> (Session, u64) {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.insert_dxf", &json!({"text": RECT_DXF})).unwrap();
+            let id = s.active_sketch.unwrap();
+            if let Some(room) = room {
+                let sk = s.doc_mut().sketch_mut(id).unwrap();
+                let c = sk.add_point(Vec2::new(-50.0, -50.0), None).unwrap();
+                let mut batch = sk.batch();
+                while batch.sketch().curves.len() + room < solidcraft_sketch::limits::max_curves() {
+                    batch.add_curve(CurveKind::Circle { c, r: 1.0 }, None).unwrap();
+                }
+            }
+            (s, id)
+        }
+
+        /// The same count, ids and sketch as one copy a text gave, with texts skipped before
+        /// anything is made (no height, nothing to draw, not finite) and, once the sketch has no
+        /// room for their curves, partway; the design is copied once instead of once a text.
+        #[test]
+        fn texts_go_into_one_copy_as_they_went_one_copy_each() {
+            let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let text = |t: &str, x: f64, height: f64| Geom2::Text { text: t.into(), at: Vec2::new(x, 40.0), height, angle: 0.3 };
+            let mut texts = vec![text("Ab", 0.0, 5.0), text("", 10.0, 5.0), text("C", 20.0, 0.0), text("D", f64::NAN, 5.0), text("e9", 30.0, 4.0)];
+            texts.extend((0..8).map(|i| text("WM", 40.0 + 12.0 * f64::from(i), 5.0)));
+            for room in [None, Some(60)] {
+                let ((mut one, id), (mut each, _)) = (sketch_with_room(room), sketch_with_room(room));
+                design_copies::take();
+                let n = super::super::add_texts(&mut one, id, texts.clone(), 0.5).unwrap();
+                let copies = design_copies::take();
+                let n_each = one_copy_each(&mut each, id, texts.clone(), 0.5);
+                assert_eq!((n, copies), (n_each, 1), "room {room:?}");
+                assert_eq!(design_copies::take(), texts.len(), "room {room:?}");
+                assert_eq!(sketch_store::read(&one.doc, id).unwrap(), sketch_store::read(&each.doc, id).unwrap(), "room {room:?}");
+                match room {
+                    None => assert_eq!(n, texts.len() - 3),
+                    Some(_) => assert!(n > 0 && n < texts.len() - 3, "{n} texts had room"),
+                }
+            }
+        }
     }
 
     /// A dense outline is simplified by the distance asked: the curves kept follow the drawing

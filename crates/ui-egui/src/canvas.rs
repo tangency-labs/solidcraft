@@ -127,8 +127,10 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // A feature picked as a whole (a pattern or mirror of features): the middle of what it
         // made, as a body sits at the middle of its box.
         Sel::Feature { id } => (crate::viewport::feature_bounds(app, *id)?.center(), None),
-        Sel::Plane { name } => {
-            let pl = cad_values::Plane::named(name)
+        Sel::Plane { name, feature } => {
+            let pl = crate::dialogs::plane_of_pick(&app.session, name, *feature)
+                .filter(|_| feature.is_some())
+                .or_else(|| cad_values::Plane::named(name))
                 .or_else(|| solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, pl)| pl))
                 .or_else(|| {
                     // A component origin remains a valid Offset Plane input when its folder is hidden.
@@ -214,7 +216,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::PatternRect { .. } => {
             let heading = pattern_heading(&d.extra, 0);
             let dir1 = match d.inputs.get(1).and_then(|i| i.items.first()) {
-                Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+                Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
                 None => d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
             };
             (at, dir1.map(|n| n * heading))
@@ -240,7 +242,7 @@ fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
         Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
-            Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+            Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
         }
         .map(|n| n * pattern_heading(&d.extra, 1)),
@@ -3481,7 +3483,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         return None;
     }
     if let Some(selected) = d.inputs.get(1)?.items.first() {
-        if let Sel::Axis { name } = selected
+        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "X" | "Y" | "Z")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
@@ -3494,7 +3496,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             };
             return Some((solidcraft_engine::doc::apply_point(&frame, Vec3::ZERO), solidcraft_engine::doc::apply_vector(&frame, dir)));
         }
-        if let Sel::Axis { name } = selected
+        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
@@ -3703,7 +3705,7 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
             return None;
         }
         let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
-            Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
+            Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature),
             _ => None,
         })?;
         (base, crate::dialogs::angle_axis(app, d)?)
@@ -3762,9 +3764,10 @@ fn angle_pivot_point(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
             let st = crate::open_meshing::session_world(&app.session);
             sketch_point_at(app, &st, id)
         }
-        Sel::ConstructionPoint { name } => {
-            solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)
-        }
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
+            .into_iter()
+            .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
+            .map(|(_, _, p)| p),
         _ => None,
     }
 }
@@ -4891,7 +4894,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
-        h.app.session.selection = vec![Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         for view in [cad_values::Vec3::new(1.0, -1.0, 1.0), cad_values::Vec3::new(0.0, -1.0, 0.0), cad_values::Vec3::new(-1.0, -0.3, 0.4)] {
             for distance in [60.0, 150.0, 400.0, 1200.0] {

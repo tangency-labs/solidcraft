@@ -1886,7 +1886,7 @@ fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcra
 /// [`surfaces_named`]'s sheet in `st`, read where it is.
 fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(b))),
         None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }

@@ -185,6 +185,68 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+/// #29333: `construction: true` makes every offset curve construction, on both sides and in every
+/// instance, so the offsets add no profile. The curves stay construction when the distance
+/// changes and the offset is rebuilt. Without it, the offset curves are normal geometry.
+#[test]
+fn offset_with_construction_makes_construction_curves_that_stay_after_a_distance_change() {
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2, "distance2": 3, "instances": 2, "construction": true}));
+    let made = ids(&r["curves"]);
+    assert_eq!(made.len(), 16, "{r}");
+    let all_construction = |s: &Session| {
+        let sk = sketch(s);
+        made.iter().all(|id| sk.curves[sk.curve_index(id).unwrap()].construction)
+    };
+    assert!(all_construction(&s), "{r}");
+    assert!(sides.iter().all(|id| !sketch(&s).curves[sketch(&s).curve_index(id).unwrap()].construction));
+    assert_eq!(profiles(&s), [400.0]);
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 1}))["errors"], json!([]));
+    assert!(all_construction(&s), "the curves stay construction when the offset is rebuilt");
+    assert_eq!(profiles(&s), [400.0]);
+
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 2}));
+    let sk = sketch(&s);
+    assert!(ids(&r["curves"]).iter().all(|id| !sk.curves[sk.curve_index(id).unwrap()].construction), "{r}");
+}
+
+/// #29333: a construction offset of a rounded square 3 mm in has no corner arcs, because the
+/// 2 mm fillets shrink away. At 1 mm the arcs come back, and they are construction too, like the
+/// sides.
+#[test]
+fn construction_offset_corner_arcs_that_come_back_are_construction() {
+    let mut s = new_sketch();
+    let sides = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}))["curves"]);
+    for i in 0..4 {
+        run(&mut s, "sketch.fillet", json!({"a": sides[i], "b": sides[(i + 1) % 4], "radius": 2}));
+    }
+    let r = run(&mut s, "sketch.offset", json!({"curves": [sides[0]], "distance": 3, "side": [0, 0], "construction": true}));
+    let live = |s: &Session| {
+        let sk = sketch(s);
+        let topology = sk.offsets.iter().find_map(|o| o.topology.clone()).expect("a topology offset");
+        topology
+            .roles
+            .iter()
+            .filter(|role| !role.retired)
+            .map(|role| {
+                let curve = &sk.curves[sk.curve_index(&role.output).unwrap()];
+                (matches!(curve.kind, CurveKind::Arc { .. }), curve.construction)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = live(&s);
+    assert!(before.iter().all(|(arc, construction)| !arc && *construction), "{r}: {before:?}");
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(run(&mut s, "parameters.change", json!({"name": param, "expression": 1}))["errors"], json!([]));
+    let after = live(&s);
+    assert_eq!(after.iter().filter(|(arc, _)| *arc).count(), 4, "{after:?}");
+    assert!(after.iter().all(|(_, construction)| *construction), "{after:?}");
+}
+
 #[test]
 fn offset_leaves_out_only_a_curve_on_a_corner_of_a_shape_the_picks_close() {
     let (mut s, [arc, top, right, bottom, left]) = arch();
@@ -6603,6 +6665,91 @@ fn mirror_origin_axis_in_rotated_plane_reuses_projection_and_rejects_invalid_lin
     }
 }
 
+/// #29270: a component's origin axis, by the key the Browser picks it by (`o:<id>/origin/Y`), is a
+/// mirror line: in a sketch of that component, and from another component where it stands. Its
+/// axis square to the sketch is refused, leaving the design as it was.
+#[test]
+fn a_components_origin_axis_is_a_mirror_line() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let part = s.doc.occurrence_of(s.doc.find_component("Part").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [100, 0, 0], "move_grounded": true}));
+    let copy_of = |s: &mut Session, axis: String| {
+        let out = run(s, "sketch.mirror", json!({"entities": ["source"], "line": {"axis": axis}}));
+        let sk = sketch(s);
+        let copy = out["curves"][0].as_str().unwrap().to_string();
+        let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+        (at("source.start"), at("source.end"), at(&format!("{copy}.end")), at(&format!("{copy}.start")))
+    };
+    // In a sketch of the active component, on its own XY: its Y axis is the sketch's y line.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.mirror", &json!({"entities": ["source"], "line": {"axis": format!("o:{part}/origin/Z")}})).unwrap_err().to_string();
+    assert!(err.contains("perpendicular"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.finish", json!({}));
+    // From the design, on XY: the component's Y axis stands at x = 100.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(200.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(200.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let from_root = s.active_sketch.unwrap();
+    // A construction axis, by its name: x = 30 in the design's XY.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": "Guide"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, "Guide".to_string());
+    assert!(ca.dist(Vec2::new(60.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(60.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A construction axis named as the part's X axis, at y = 20, comes before that axis (at
+    // y = 0), as everywhere a name or Browser key is read.
+    let shadowed = format!("o:{part}/origin/X");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 20, 0]}, "b": {"point": [10, 20, 0]}, "name": shadowed}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, shadowed);
+    assert!(ca.dist(Vec2::new(a.x, 40.0 - a.y)) < 1e-6 && cb.dist(Vec2::new(b.x, 40.0 - b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // In a sketch of a part turned a quarter about Z and moved: the part's Y axis is the sketch's
+    // own y line, where the mirror puts its line straight away.
+    run(&mut s, "component.create", json!({"name": "Turned", "parent": 0}));
+    let turned = s.doc.occurrence_of(s.doc.find_component("Turned").unwrap()).unwrap().id;
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": turned, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let key = format!("o:{turned}/origin/Y");
+    let (a, b, ca, cb) = copy_of(&mut s, key.clone());
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let sk = sketch(&s);
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the part's Y axis is a link");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!(a.x.abs() < 1e-6 && b.x.abs() < 1e-6, "the sketch's y line: {a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+    // A construction axis given the part's Y key later in the timeline leaves the earlier
+    // sketch's link on the part's axis: it is not lost, and the copy stays at 200 - x.
+    run(&mut s, "sketch.finish", json!({}));
+    let key = format!("o:{part}/origin/Y");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": key}));
+    let st = s.model.state();
+    let sk = &st.sketch(from_root).unwrap().sketch;
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the earlier sketch's link");
+    assert!(!link.lost, "the earlier sketch keeps the part's axis");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!((a.x - 100.0).abs() < 1e-6 && (b.x - 100.0).abs() < 1e-6, "{a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+}
+
 /// #8201: a sketch on a face or on any other plane that an origin axis does not lie in still
 /// mirrors about that axis, using the axis's projection into the sketch plane.
 #[test]
@@ -8796,6 +8943,7 @@ fn copy_through_reference(
             infinite,
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
+            cut_from: None,
         };
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);

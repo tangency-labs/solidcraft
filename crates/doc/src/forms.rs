@@ -1,6 +1,7 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
+pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
 use solidcraft_geom::prelude::*;
 
@@ -131,7 +132,12 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     Ok(())
 }
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
-    let (body, report, _) = convert_source(definition, tolerance)?;
+    convert_with(definition, tolerance, StarFit::Independent)
+}
+/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
+/// finished Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
+    let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
     Ok((body, report))
 }
 /// Exact skin and logical guide routes from the very same source fit.
@@ -146,19 +152,20 @@ pub fn convert_with_selection(
     definition: &Definition,
     tolerance: f64,
 ) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides, SelectionFrames)> {
-    let (body, report, source) = convert_source_with_preview(definition, tolerance, true)?;
+    let (body, report, source) = convert_source_with_preview(definition, tolerance, true, StarFit::Independent)?;
     let mut frames = SelectionFrames::from_faces(definition, &source);
     let guides = selection_guides::from_source(definition, source);
     frames.add_guides(definition, &guides);
     Ok((body, report, guides, frames))
 }
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
-    convert_source_with_preview(definition, tolerance, false)
+    convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
 }
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
     compact_preview: bool,
+    stars: StarFit,
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     validate_definition(definition)?;
     #[cfg(test)]
@@ -170,7 +177,7 @@ fn convert_source_with_preview(
         .transpose()
         .map_err(|error| DocError::Invalid(error.to_string()))?
         .unwrap_or_default();
-    let mut source = fitted_source(definition, tolerance)?;
+    let mut source = fitted_source_with(definition, tolerance, stars)?;
     for (face, rim) in caps {
         quad_cap::FittedQuadCap::append(definition, &mut source, face, rim)?;
     }
@@ -336,6 +343,9 @@ struct FittedSource {
     quad_caps: Vec<quad_cap::FittedQuadCap>,
 }
 fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource> {
+    fitted_source_with(definition, tolerance, StarFit::Independent)
+}
+fn fitted_source_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<FittedSource> {
     if let Some(hierarchy) = &definition.hierarchy
         && hierarchy.has_trim_wall()
     {
@@ -358,7 +368,7 @@ fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource
     {
         return Ok(FittedSource { fit, sheets, trimmed_roots: true, quad_caps: Vec::new() });
     }
-    let mut fit = definition.cage.fit_patches(tolerance).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let mut fit = definition.cage.fit_patches_with(tolerance, stars).map_err(|e| DocError::Invalid(e.to_string()))?;
     if let Some(hierarchy) = &definition.hierarchy {
         filter_evaluator_patches(&mut fit, hierarchy)?;
     }

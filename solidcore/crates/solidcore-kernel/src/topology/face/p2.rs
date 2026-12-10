@@ -5489,6 +5489,95 @@ mod tests {
         );
     }
 
+    /// A face whose edges carry a larger tolerance than their vertices, as a shell's
+    /// working body leaves a face it offset (solidcore#3505): the internal point's first
+    /// constant-V line runs along the face's `v_min` edge and meets the two edges across it
+    /// at their ends, where `sm_InsertSolutions` raises each end vertex to its edge's
+    /// tolerance (`SmVertex::SetTolerance`). The raise is made on the face's B-rep, through
+    /// the boundary pass of the line's classification, rather than refused there as an
+    /// edit the pass could not make. Here the face's trimmed cache is up to date, so the
+    /// pass takes its cached branch.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(false);
+    }
+
+    /// As [`an_internal_point_raises_a_vertex_below_its_edges_tolerance`], with the face's
+    /// kept trimmed cache marked modified while its B-rep is edited: the cache is reused
+    /// as it is, and the boundary pass takes its branch over every vertex use and edge use.
+    #[test]
+    fn an_internal_point_raises_a_vertex_below_its_edges_tolerance_without_the_cache() {
+        internal_point_raises_the_vertices_below_their_edges_tolerance(true);
+    }
+
+    fn internal_point_raises_the_vertices_below_their_edges_tolerance(face_modified: bool) {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        // the top face, z = 50
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - 50.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let face_vertices = crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+        let vertex_tol = b.vertex(face_vertices[0]).unwrap().tolerance;
+        assert!(face_vertices
+            .iter()
+            .all(|&v| b.vertex(v).unwrap().tolerance == vertex_tol));
+        // four times the vertices' tolerance on every edge of the face, its vertices
+        // left as they are
+        let edge_tol = 4.0 * vertex_tol;
+        let edges = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        for &e in &edges {
+            b.edge_mut(e).unwrap().tolerance = edge_tol;
+        }
+        if face_modified {
+            // keep the face's trimmed cache, mark it modified, and edit the B-rep, so
+            // the lookup reuses it as it is
+            crate::query::face::p2::face_surface_cache(&k, &mut b, f)
+                .unwrap()
+                .release();
+            b.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .mark_trim_cache_face_modified();
+            b.set_editing_enabled(true);
+        }
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        b.set_editing_enabled(false);
+        assert!(
+            (p.z - 50.0).abs() < 1e-9 && p.x > 0.0 && p.x < 50.0 && p.y > 0.0 && p.y < 50.0,
+            "{p:?}"
+        );
+        // the two vertices on the first line are raised to their edges' tolerance, the
+        // other two are not met at an edge's end
+        let mut tols: Vec<f64> = face_vertices
+            .iter()
+            .map(|&v| b.vertex(v).unwrap().tolerance)
+            .collect();
+        tols.sort_by(f64::total_cmp);
+        assert_eq!(tols, [vertex_tol, vertex_tol, edge_tol, edge_tol]);
+        // the raised two are the ends of one edge, the one the line runs along
+        let raised: Vec<_> = face_vertices
+            .iter()
+            .copied()
+            .filter(|&v| b.vertex(v).unwrap().tolerance == edge_tol)
+            .collect();
+        assert!(edges.iter().any(|&e| {
+            let ends = crate::topology::edge::vertices(&b, e, None).unwrap();
+            ends.len() == 2 && raised.iter().all(|&v| ends.contains(&Some(v)))
+        }));
+    }
+
     /// A whole ball's first constant-V line is its pole row, one point, on which the
     /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
     /// come from the later lines, in place and on the snapshot.
