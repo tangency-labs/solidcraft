@@ -1246,7 +1246,9 @@ fn build_to(
         }
     }
     // What the source placement hides, its copy hides (#25107).
-    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
+        && !s.visibility.hidden_bodies.is_empty()
+    {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
         let before = s.placed_body_names();
         scratch.hide_copied_bodies(
