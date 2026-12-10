@@ -461,7 +461,7 @@ fn turned_outward(body: &Body) -> Option<Body> {
         return None;
     }
     let turned = turned_outward_of(body);
-    if turned.is_none() {
+    if turned.is_none() && crate::validation::settled(body) {
         crate::validation::know(body, |k| k.tried.outward = true);
     }
     turned

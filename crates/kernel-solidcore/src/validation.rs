@@ -802,6 +802,14 @@ pub(crate) fn tried_gap(body: &Body, gap: f64, on: &Option<CheckFailure>) -> Opt
     known.gaps.iter().find(|(g, c, _)| *g == gap.to_bits() && c == on).map(|(_, _, refused)| refused.clone())
 }
 
+/// Whether what a heal of `body` just found is the record's for good, so it may be kept
+/// ([`Known::tried`]): the work was not stopped or cancelled, and the body's solidcore-ops form,
+/// which every heal starts from, was made or refused for good ([`Body::ops_settled`]), not left
+/// unmade by a conversion stopped part way.
+pub(crate) fn settled(body: &Body) -> bool {
+    !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) && !crate::watch::cancelled() && body.ops_settled()
+}
+
 /// Record what was found of `body`'s record ([`Known`]).
 pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
     if body.held_body().is_some() {

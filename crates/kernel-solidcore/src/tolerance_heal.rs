@@ -210,7 +210,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         return heal.untaken.again();
     }
     let healed = tolerance_heal_of(body, own);
-    if let Some(untaken) = crate::validation::Untaken::of(&healed) {
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.tolerance = Some(crate::validation::Heal { untaken, on }));
     }
@@ -368,7 +368,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
         return heal.untaken.again();
     }
     let healed = curve_cusp_heal_of(body, own);
-    if let Some(untaken) = crate::validation::Untaken::of(&healed) {
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
     }
@@ -536,7 +536,7 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
         Ok(GapRepairOutcome::Healed(..)) | Err(KernelError::Heal(HealFailure::Stopped) | KernelError::Internal(_)) => None,
         Err(e) => Some(Err(e.clone())),
     };
-    if let Some(tried) = tried {
+    if let Some(tried) = tried.filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.gaps.push((max_gap.to_bits(), on, tried)));
     }
@@ -731,7 +731,7 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
         Ok(SeamHealOutcome::Healed(..)) => None,
         Err(e) => crate::validation::Untaken::of::<()>(&Err(e.clone())),
     };
-    if let Some(untaken) = untaken {
+    if let Some(untaken) = untaken.filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));
     }
