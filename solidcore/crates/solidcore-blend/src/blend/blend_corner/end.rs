@@ -302,6 +302,218 @@ pub fn end_at_smooth_vertex(
     Ok(!found.is_empty())
 }
 
+/// Whether a 1-blend End at `vertex` has no transverse end face because the blended edge
+/// `fil_eu` continues tangentially along one of its faces into an edge of the opposite
+/// convexity while its other side edge at `vertex` is a knife edge whose adjacent face folds
+/// back away from the blend (for example, a tab overhanging a rounded edge, #29842).
+///
+/// In that geometry neither the continuing edge's other face nor the knife edge's other face
+/// crosses the blend's rail above the knife edge, so an End on an extended end face cannot
+/// close the blend; capping on the plane through `vertex` ([`super::BlendEnd::Capped`]) closes
+/// it cleanly along the knife edge.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for missing edge/face topology; those of convexity and surface
+/// curvature evaluations (cancellations and `Unported` propagate).
+pub fn end_at_knife_overhang(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+    earlier_pass_faces: &[FaceId],
+) -> Result<bool> {
+    use crate::topology::edgeuse::p3 as eu3;
+
+    let total = all_eus.len();
+    if total < 3 {
+        return Ok(false);
+    }
+    let Some(idx) = all_eus.iter().position(|&eu| eu == fil_eu) else {
+        return Ok(false);
+    };
+    let prev_idx = if idx == 0 { total - 1 } else { idx - 1 };
+    let next_idx = if idx + 1 == total { 0 } else { idx + 1 };
+    let (Some(&prev_eu), Some(&next_eu)) = (all_eus.get(prev_idx), all_eus.get(next_idx)) else {
+        return Ok(false);
+    };
+    let sides = [prev_eu, next_eu];
+    if sides[0] == sides[1] {
+        return Ok(false);
+    }
+    let fil_edge = edge_of(target, fil_eu)?;
+    if edge::is_closed(target, fil_edge)? || !edge::is_manifold(target, fil_edge)? {
+        return Ok(false);
+    }
+    let tan_tol_rad = tan_tol_deg * (PI / 180.0);
+    if crate::blend::fillet_solver::p5::is_knife_edge(k, target, fil_edge, tan_tol_rad)? {
+        return Ok(false);
+    }
+    let Some(leave_fil) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(false);
+    };
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let cos_tol = det::cos(tan_tol_rad);
+    let fillet_concave = is_concave_edge(k, target, fil_edge)?;
+
+    for (cont_eu, knife_eu) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+        let cont_edge = edge_of(target, cont_eu)?;
+        let knife_edge = edge_of(target, knife_eu)?;
+        if cont_edge == fil_edge
+            || knife_edge == fil_edge
+            || cont_edge == knife_edge
+            || edge::is_closed(target, cont_edge)?
+            || edge::is_closed(target, knife_edge)?
+            || !edge::is_manifold(target, cont_edge)?
+            || !edge::is_manifold(target, knife_edge)?
+        {
+            continue;
+        }
+        let cont_faces = [face_of(target, cont_eu)?, radial_face(target, cont_eu)?];
+        let knife_faces = [face_of(target, knife_eu)?, radial_face(target, knife_eu)?];
+        if cont_faces.iter().any(|f| earlier_pass_faces.contains(f))
+            || knife_faces.iter().any(|f| earlier_pass_faces.contains(f))
+        {
+            continue;
+        }
+        // `cont_eu` and `knife_eu` must lie on the two distinct faces of `fil_eu`.
+        let Some(&f_cont) = fil_faces.iter().find(|f| cont_faces.contains(f)) else {
+            continue;
+        };
+        let Some(&f_knife) = fil_faces
+            .iter()
+            .find(|&&f| f != f_cont && knife_faces.contains(&f))
+        else {
+            continue;
+        };
+        // Continuing edge: sharp, collinearly opposite to `fil_eu`, opposite convexity.
+        if check_tangential_edgeuse_at_vertex(k, target, cont_eu, vertex, tan_tol_deg)? {
+            continue;
+        }
+        let Some(leave_cont) = leaving_vertex(k, target, cont_edge, vertex)? else {
+            continue;
+        };
+        if leave_fil.dot(leave_cont) >= -cos_tol {
+            continue;
+        }
+        if same_convexity_edges_round_vertex(k, target, fil_eu, cont_edge)? {
+            continue;
+        }
+        // Knife edge: leaves across `fil_eu` (not a collinear cusp), and its two faces have
+        // antiparallel normals at `vertex`.
+        let Some(leave_knife) = leaving_vertex(k, target, knife_edge, vertex)? else {
+            continue;
+        };
+        if leave_fil.dot(leave_knife).abs() >= cos_tol {
+            continue;
+        }
+        // Find the material-side edge use of `knife_edge` on `f_knife` so its face normal
+        // points into the solid.
+        let mut mat_knife_eu = None;
+        for eu in edge::edgeuses(target, knife_edge, None, None)? {
+            if eu1::face(target, eu)? != Some(f_knife) {
+                continue;
+            }
+            let Some(shell) = eu1::shell(target, eu)? else {
+                continue;
+            };
+            let Some(region) = eu1::shell_region(target, shell)? else {
+                continue;
+            };
+            if target.region(region)?.is_void() == 0 {
+                mat_knife_eu = Some(eu);
+                break;
+            }
+        }
+        let Some(eu_knife) = mat_knife_eu else {
+            continue;
+        };
+        let eu_across = radial_of(target, eu_knife)?;
+        let ivl = edge::interval(target, knife_edge)?;
+        let t = if edge::start_vertex(target, knife_edge)? == Some(vertex) {
+            ivl.min()
+        } else if edge::end_vertex(target, knife_edge)? == Some(vertex) {
+            ivl.max()
+        } else {
+            continue;
+        };
+        let opts = eu3::BinormalOptions {
+            want_uv_vector: true,
+        };
+        let ev_knife = match eu3::evaluate_binormal_uv(k, target, eu_knife, t, false, &opts) {
+            Ok(ev) => ev,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        let ev_across = match eu3::evaluate_binormal_uv(k, target, eu_across, t, false, &opts) {
+            Ok(ev) => ev,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        let n_knife = ev_knife.eval.face_normal;
+        let n_across = ev_across.eval.face_normal;
+        if !(n_knife.dot(n_across) < 0.0 && n_knife.is_parallel_to(n_across, tan_tol_deg)) {
+            continue;
+        }
+        // Check which side of `f_knife` the adjacent face curves toward: for a convex blend
+        // (removing solid on the `+n_knife` side), `f_across` must fold away into air
+        // (`delta < 0` in `n_knife`); for a concave blend (adding material on the `-n_knife`
+        // side), `f_across` must fold into solid (`delta > 0`).
+        let (Some(uv_dir_k), Some(uv_dir_a)) = (ev_knife.uv_vector, ev_across.uv_vector) else {
+            continue;
+        };
+        let f_across = face_of(target, eu_across)?;
+        let (Some(s_knife), Some(s_across)) = (
+            target.face(f_knife)?.surface.as_ref(),
+            target.face(f_across)?.surface.as_ref(),
+        ) else {
+            continue;
+        };
+        let dk =
+            match s_knife.evaluate_directional_derivs(k, ev_knife.eval.uv, uv_dir_k, 2, true, true)
+            {
+                Ok(d) => d,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+        let da = match s_across.evaluate_directional_derivs(
+            k,
+            ev_across.eval.uv,
+            uv_dir_a,
+            2,
+            true,
+            true,
+        ) {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        let (Some(dk1), Some(dk2), Some(da1), Some(da2)) =
+            (dk.get(1), dk.get(2), da.get(1), da.get(2))
+        else {
+            continue;
+        };
+        let (sk, sa) = (dk1.dot(*dk1), da1.dot(*da1));
+        if sk < EFF_ZERO || sa < EFF_ZERO {
+            continue;
+        }
+        let kappa_knife = n_knife.dot(*dk2) / sk;
+        let kappa_across = n_knife.dot(*da2) / sa;
+        let delta = kappa_across - kappa_knife;
+        let tol_kappa = EFF_ZERO * (1.0 + kappa_knife.abs() + kappa_across.abs());
+        let clears_blend = if fillet_concave {
+            delta > tol_kappa
+        } else {
+            delta < -tol_kappa
+        };
+        if clears_blend {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The edges of `all_eus` (edge uses of the edges round `vertex`) that the edge of `fil_eu`
 /// runs on into at `vertex`, tangentially, each of its convexity (the fork's
 /// `EndAtSmoothVertex`'s test, 41a39ec; `first`: only the first found). Such an edge runs

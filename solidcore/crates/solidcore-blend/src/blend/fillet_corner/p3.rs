@@ -1140,6 +1140,25 @@ impl FilletCorner {
                             BlendCornerEvent::End,
                             BlendEnd::AtSmooth,
                         ))
+                    } else if crate::blend::blend_corner::end::end_at_knife_overhang(
+                        k,
+                        b,
+                        vertex,
+                        eu0,
+                        &all_eus,
+                        tan_tol_deg,
+                        earlier_pass_faces,
+                    )? {
+                        // Not the fork's (#29842): a blended edge continuing tangentially into
+                        // an edge of the opposite convexity where its other side meets a knife
+                        // edge folded away from the blend (e.g. a tab overhanging a rounded
+                        // edge) has no transverse end face; cap it on the plane through the
+                        // vertex (`MakeEndAtSmoothVertex`).
+                        Some(blend_corner(
+                            FilletCornerKind::NByTwo,
+                            BlendCornerEvent::End,
+                            BlendEnd::Capped,
+                        ))
                     } else {
                         Some(blend_corner(
                             FilletCornerKind::NByOne,
