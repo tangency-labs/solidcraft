@@ -3255,3 +3255,31 @@ fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
 fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
     failed_save_keeps_temporary_sketch_history(true);
 }
+
+// ---------------------------------------------------------------------------------------------
+// A long line through a batch (#28864)
+
+/// Without `infer`, `sketch.line` adds its segments through a batch of the sketch's ids; with
+/// it, one by one as before. On a closed polyline where `infer` finds nothing to add, both make
+/// the same reply and the same sketch, with ids taken before the call and a reused point, and
+/// the same refusal for an id already taken.
+#[test]
+fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
+    let mut points = vec![json!("l3.end")];
+    points.extend((0..400).map(|i| {
+        let t = f64::from(i) * 0.015 + 0.003;
+        let r = 50.0 + 9.0 * (7.0 * t).det_sin();
+        json!([r * t.det_cos(), r * t.det_sin()])
+    }));
+    let draw = |infer: bool, ids: &[&str]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-100, -100], [-90, -100]], "ids": ["l3"]}));
+        let reply = s.execute("sketch.line", &json!({"points": points, "closed": true, "infer": infer, "ids": ids}));
+        (reply.map_err(|e| e.to_string()), sketch(&s))
+    };
+    for ids in [&["l5", "p9"][..], &["l2", "l3"]] {
+        let batched = draw(false, ids);
+        assert_eq!(batched, draw(true, ids), "{ids:?}");
+        assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
+    }
+}
