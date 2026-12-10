@@ -779,7 +779,6 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    require_source_operands(st, src)?;
     let lookup = cache_lookup(st, plane, kind, src, skip);
     if let Some(lookup) = &lookup
         && let Some(hit) = cache_get(lookup)
@@ -1368,7 +1367,6 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
 /// body, and the kernel's result: its curves, how far they may be from the true offset, whether
 /// they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    require_source_operands(st, src)?;
     let LinkSource::FaceOffset { body, at, from, distance, tolerance } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
@@ -2034,7 +2032,6 @@ fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, 
 /// moved onto it.
 fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str, index: usize, near: Vec3) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
-    target.require_model_operand()?;
     let lookup = CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
@@ -2106,7 +2103,6 @@ fn resolve_named_face(
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
-    target.require_model_operand()?;
     let lookup = CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
@@ -2204,7 +2200,6 @@ fn resolve_anchored_face_omitting(
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
-    body.require_model_operand()?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
     let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
     let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
@@ -2230,7 +2225,6 @@ pub fn resolve_face_indices(
     pieces: Option<&mut Vec<EdgePieces>>,
 ) -> Result<Resolved> {
     let body = st.body(body_name).ok_or_else(|| lost("projection body"))?;
-    body.require_model_operand()?;
     let lookup = pieces.is_none().then(|| CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
@@ -2870,7 +2864,6 @@ pub(crate) fn refresh_sketch_links_with(
         if l.frozen {
             continue;
         }
-        require_source_operands(placed.raw, &l.source)?;
         // A link carrying the source-sketch frames captured when it was made (#17980) is read as
         // those frames say: the sketch stays where it was relative to the author through
         // assembly motion. Otherwise a link with a placement reads its source at that placement.
@@ -2888,7 +2881,6 @@ pub(crate) fn refresh_sketch_links_with(
             },
         };
         let st = framed.as_ref();
-        require_source_operands(st, &source)?;
         let plane = &plane;
         let mut named_face = None;
         if !l.auto_face
@@ -3309,24 +3301,16 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
 // ---------------------------------------------------------------------------------------------
 // Model lookups
 
-fn require_source_operands(st: &ModelState, src: &LinkSource) -> Result<()> {
-    for body in src.bodies().into_iter().filter_map(|name| st.body(name)) {
-        body.require_model_operand()?;
-    }
-    Ok(())
-}
-
 /// The body by name (or, when it is gone or unnamed, the one with geometry nearest `at`) and
 /// its display mesh.
 fn body_mesh(st: &ModelState, name: &str, at: Vec3) -> Result<(usize, std::sync::Arc<Mesh>)> {
     if let Some(i) = st.bodies.iter().position(|b| b.name == name)
         && let Some(b) = st.bodies.get(i)
     {
-        b.require_model_operand()?;
         return Ok((i, b.mesh()));
     }
     let mut best: Option<(usize, f64)> = None;
-    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| b.lattice.is_none()) {
+    for (i, b) in st.bodies.iter().enumerate() {
         let m = b.mesh();
         if let Some((_, _, d)) = nearest_face(&m, at)
             && best.is_none_or(|(_, bd)| d < bd)

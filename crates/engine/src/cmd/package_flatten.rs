@@ -70,7 +70,6 @@ struct Base {
 /// The base feature of body `b` kept as a mesh: a mesh body's own mesh, or the body exported as
 /// one at `quality` (what the export could not keep goes to `left_out`).
 fn mesh_base(s: &Session, b: &ModelBody, quality: solidcraft_io::MeshQuality, left_out: &mut Vec<String>) -> Result<FeatureKind> {
-    b.require_model_operand()?;
     let mesh = if b.body.is_mesh() {
         b.mesh()
     } else {

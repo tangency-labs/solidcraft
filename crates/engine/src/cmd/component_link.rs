@@ -2407,9 +2407,6 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         }
     }
     let linked = |b: &solidcraft_doc::ModelBody| source.is_empty() || owners.get(&b.name).is_some_and(|(_, primary)| *primary);
-    for body in world.bodies.iter().filter(|b| linked(b)) {
-        body.require_model_operand()?;
-    }
     if !world.bodies.iter().any(|b| !b.body.is_mesh() && linked(b)) {
         return Err(EngineError::Other(format!("{shown}: the design has no solid bodies to link")));
     }

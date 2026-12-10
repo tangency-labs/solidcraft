@@ -3923,8 +3923,8 @@ pub enum FeatureKind {
     },
     /// A lattice body (#18155): a strut lattice or a network gyroid filling a box, as a closed mesh
     /// within a proved distance of the exact surface, with a proved volume
-    /// (`solidcraft_feature_lattice`). The body is terminal: a mesh body, made for export and
-    /// printing, which no later feature models on.
+    /// (`solidcraft_feature_lattice`). Its mesh is certified as built. Modelling that changes
+    /// its geometry produces an ordinary mesh without that certificate.
     Lattice {
         spec: solidcraft_feature_lattice::LatticeSpec,
     },
@@ -7848,11 +7848,6 @@ impl Document {
             .iter()
             .find(|x| x.name == name && !matches!(x.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. }))
             .or_else(|| self.resolve_feature_name(name).ok())
-    }
-
-    /// Whether model caches must be rebuilt to recover lattice certificates.
-    pub fn has_lattice_features(&self) -> bool {
-        self.features.iter().any(|f| matches!(f.kind, FeatureKind::Lattice { .. }))
     }
 
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.

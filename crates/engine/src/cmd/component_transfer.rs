@@ -54,7 +54,6 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
 fn transfer(s: &mut Session, name: &str, to: u64, frames: &UniqueFrames, cmd: &str) -> Result<u64> {
     let state = s.model.state();
     let body = state.body(name).ok_or_else(|| bad(cmd, "body is missing"))?;
-    body.require_model_operand()?;
     let from = s.doc.model_body_component(body);
     let doc = s.design_document();
     let unique = |component| {

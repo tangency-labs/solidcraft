@@ -76,8 +76,7 @@ pub struct ModelBody {
     /// Kept apart so a Move never shifts sketches already drawn on the body's faces (T-2073).
     pub(crate) support_frame: Option<crate::Mat>,
     pub body: Body,
-    /// Certified definition mesh for a terminal lattice, shared by its placements.
-    pub lattice: Option<Arc<solidcraft_feature_lattice::LatticeMesh>>,
+    lattice: Option<Arc<(Body, Arc<solidcraft_feature_lattice::LatticeMesh>)>>,
     /// Feature that created it.
     pub feature: u64,
     /// Sketch line that produced this frame member, independent of its current body name.
@@ -196,9 +195,10 @@ const CUTS_KEPT: usize = 2;
 const SECTIONS_KEPT: usize = 2;
 
 impl ModelBody {
-    /// Refuse a terminal lattice as an operand of a modelling operation.
-    pub fn require_model_operand(&self) -> Result<()> {
-        if self.lattice.is_some() { Err(DocError::TerminalLattice(self.name.clone())) } else { Ok(()) }
+    /// The mesh certificate while the body still has the certified geometry.
+    pub fn lattice_certificate(&self) -> Option<&Arc<solidcraft_feature_lattice::LatticeMesh>> {
+        let (shape, mesh) = self.lattice.as_deref()?;
+        self.body.same_shape(shape).then_some(mesh)
     }
 
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
@@ -1893,6 +1893,12 @@ impl ModelState {
             {
                 b.frame_member_line = old.frame_member_line.clone();
             }
+            if b.lattice_certificate().is_none() {
+                b.lattice = olds.iter().find_map(|old| {
+                    let mesh = old.lattice_certificate()?;
+                    b.body.same_shape(&old.body).then(|| Arc::new((b.body.clone(), mesh.clone())))
+                });
+            }
             let kept = olds.iter().find(|x| x.body.same(&b.body));
             match kept {
                 Some(x) => {
@@ -1940,7 +1946,7 @@ impl ModelState {
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
                     b.bytes = b.body.retained_bytes();
-                    if let Some(mesh) = &b.lattice {
+                    if let Some(mesh) = b.lattice_certificate() {
                         b.bytes += std::mem::size_of_val(mesh.positions.as_slice()) + std::mem::size_of_val(mesh.indices());
                     }
                 }
@@ -7499,7 +7505,6 @@ fn proofs_cannot_change(error: &DocError) -> bool {
             | DocError::Reselect { .. }
             | DocError::LostProjections { .. }
             | DocError::LatticeBuild(_)
-            | DocError::TerminalLattice(_)
     )
 }
 
@@ -11410,13 +11415,6 @@ fn apply_traced_with(
             target_idx.push(i);
         }
     }
-    if named {
-        for body in target_idx.iter().filter_map(|&i| state.bodies.get(i)) {
-            body.require_model_operand()?;
-        }
-    } else {
-        target_idx.retain(|&i| state.bodies.get(i).is_none_or(|b| b.lattice.is_none()));
-    }
     if op == Operation::NewBody || target_idx.is_empty() {
         if op == Operation::Cut || op == Operation::Intersect {
             return Err(empty_boolean_targets(doc, state, f, &tools, targets.is_empty()));
@@ -12197,12 +12195,7 @@ fn through_all_side_reaches(st: &ModelState, plane: &Plane, start: f64, targets:
     let mut neg: f64 = 0.0;
     let mut pos: f64 = 0.0;
     let mut any = false;
-    let automatic = targets.is_empty() || targets == ["*"];
-    for b in st.bodies.iter().filter(|b| automatic || targets.contains(&b.name)) {
-        if automatic && b.lattice.is_some() {
-            continue;
-        }
-        b.require_model_operand()?;
+    for b in st.bodies.iter().filter(|b| targets.is_empty() || targets.contains(&b.name)) {
         let bb = b.body.exact_bounds().map_err(|e| DocError::Invalid(e.to_string()))?;
         if bb.is_empty() {
             continue;
@@ -21942,10 +21935,6 @@ fn copy_plan<'a>(
                 continue;
             }
             let src = source_feature(doc, *id)?;
-            if matches!(src.kind, FeatureKind::Lattice { .. }) {
-                let name = st.bodies.iter().find(|b| b.feature == src.id).map(|b| &b.name).or_else(|| src.body_names.first());
-                return Err(DocError::TerminalLattice(name.filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| "Lattice".to_string())));
-            }
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
                     *left = left
@@ -25709,15 +25698,6 @@ fn eval_feature_kind(
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
-    if !matches!(f.kind, FeatureKind::Remove { .. }) {
-        let mut terminals = st.bodies.iter().filter(|b| b.lattice.is_some()).peekable();
-        if terminals.peek().is_some() {
-            let names = f.kind.input_bodies();
-            for b in terminals.filter(|b| names.iter().chain(&f.participants).any(|name| name == &b.name)) {
-                b.require_model_operand()?;
-            }
-        }
-    }
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
@@ -27576,7 +27556,6 @@ fn eval_feature_kind(
                 // the same box it always did.
                 let mut bb = solidcraft_geom::Aabb3::EMPTY;
                 for b in st.bodies.iter().filter(|b| bodies.is_empty() || bodies.iter().any(|t| *t == b.name)) {
-                    b.require_model_operand()?;
                     bb = bb.union(&b.mesh().bounds());
                 }
                 bb
@@ -27781,7 +27760,7 @@ fn eval_feature_kind(
             let body = kernel::mesh_body(&mesh.points(), mesh.indices())?;
             let name = BodyNames::new(st).import_copy(&f.body_names, 0, "Lattice");
             let mut body = ModelBody::new(name, body, f.id);
-            body.lattice = Some(Arc::new(mesh));
+            body.lattice = Some(Arc::new((body.body.clone(), Arc::new(mesh))));
             st.bodies.push(body);
             Ok(())
         }
@@ -28487,7 +28466,7 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
     let all = names.iter().any(|n| n == "*");
     let mut out: Option<ModelState> = None;
     for (i, b) in st.bodies.iter().enumerate() {
-        if b.lattice.is_some() || !(all || names.contains(&b.name)) {
+        if !(all || names.contains(&b.name)) {
             continue;
         }
         let Some(back) = tool_frame(&b.name).and_then(|m| crate::mat_inverse(&m)) else { continue };
@@ -28964,7 +28943,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
-    moved.lattice.clone_from(&b.lattice);
+    moved.lattice = b.lattice_certificate().map(|mesh| Arc::new((moved.body.clone(), mesh.clone())));
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
@@ -29142,7 +29121,7 @@ fn world_state_placed(
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
             placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
-            placed.lattice.clone_from(&b.lattice);
+            placed.lattice = b.lattice_certificate().map(|mesh| Arc::new((placed.body.clone(), mesh.clone())));
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();

@@ -688,6 +688,9 @@ fn parts(
         let mut fitted = Vec::new();
         let imported = expanded.get(&c).map(|e| &e.imported);
         for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c && !imported.is_some_and(|i| i.contains(&b.feature))) {
+            if b.lattice_certificate().is_some() {
+                return Err(IoError::LatticeSimulatorStl(b.name.clone()));
+            }
             let (mut m, notes) = export_mesh_noted(&b.body, options.quality)?;
             out.warnings.extend(notes.into_iter().map(|n| format!("body `{}`: {n}", b.name)));
             if let Some(o) = doc.model_body_offset(b) {

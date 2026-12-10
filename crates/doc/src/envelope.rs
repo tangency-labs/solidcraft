@@ -65,9 +65,6 @@ fn placed_bounds(body: &kernel::Body, m: &Mat) -> Result<Aabb3> {
 /// none). The bodies are measured on all cores: an imported assembly places hundreds.
 pub(crate) fn contents_bounds(doc: &Document, st: &ModelState, component: u64) -> Result<Aabb3> {
     let placed = placed_contents(doc, st, component)?;
-    for (body, _) in &placed {
-        body.require_model_operand()?;
-    }
     let boxes = kernel::map_on_threads(&placed, 16, |(b, m)| placed_bounds(&b.body, m));
     let mut bb = Aabb3::EMPTY;
     for (found, (b, _)) in boxes.into_iter().zip(&placed) {

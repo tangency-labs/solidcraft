@@ -1,9 +1,9 @@
 //! Lattices: strut lattices and network gyroids that fill a box, as a closed triangle mesh with a
 //! proved distance bound and a proved volume, for printing.
 //!
-//! A lattice body is terminal: it is a mesh, with no exact boundary to fillet, cut or join, and is
-//! meant to be exported (STL, 3MF) and printed. What it stands for is exact, and both numbers
-//! returned with the mesh are proofs about that exact solid, not estimates:
+//! The lattice is a mesh body with a certificate for its as-built geometry. A modelling operation
+//! that changes the geometry produces an ordinary uncertified mesh. The two bounds describe the
+//! exact solid represented by the original mesh:
 //!
 //! - [`LatticeMesh::deviation`]: every point of the mesh is within this distance of the solid's
 //!   surface, and every point of the surface within it of the mesh.
@@ -134,10 +134,10 @@ impl LatticeMesh {
         &self.triangles
     }
 
-    /// Vertices for STL at this placement, if the placed and encoded facets stay within tolerance.
+    /// Vertices at file precision, if the placed and encoded facets stay within tolerance.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
-    pub fn stl_points(&self, m: &[[f64; 4]; 4]) -> Option<Vec<Vec3>> {
+    pub fn export_points(&self, m: &[[f64; 4]; 4], single_precision: bool) -> Option<Vec<Vec3>> {
         use solidcraft_math::interval::Ivl;
 
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -166,7 +166,8 @@ impl LatticeMesh {
                 let mut error_squared = Ivl::from(0.0);
                 for (i, coordinate) in encoded.iter_mut().enumerate() {
                     let linear_part = (0..3).fold(Ivl::from(0.0), |sum, j| sum + Ivl::from(m[j][i]) * Ivl::from(f64::from(point[j])));
-                    *coordinate = f64::from((linear_part.mid() + m[3][i]) as f32);
+                    let placed = linear_part.mid() + m[3][i];
+                    *coordinate = if single_precision { f64::from(placed as f32) } else { placed };
                     if !coordinate.is_finite() {
                         return None;
                     }
@@ -177,7 +178,7 @@ impl LatticeMesh {
             })
             .collect::<Option<_>>()?;
         let mut seen = std::collections::HashSet::with_capacity(points.len());
-        if points.iter().any(|p| !seen.insert(p.to_f32().map(|x| (x + 0.0).to_bits()))) {
+        if points.iter().any(|p| !seen.insert(<[f64; 3]>::from(*p).map(|x| (x + 0.0).to_bits()))) {
             return None;
         }
         let origin = <[f64; 3]>::from(*points.first()?);

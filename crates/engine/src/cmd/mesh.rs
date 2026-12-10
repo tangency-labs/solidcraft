@@ -200,7 +200,6 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let given = target(s, p, cmd)?;
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    source.require_model_operand()?;
     if !source.body.is_mesh() {
         return Err(bad(cmd, "select a mesh body"));
     }
@@ -440,7 +439,6 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // component, as `appearance.assign` reads it (#9740).
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    source.require_model_operand()?;
     if !source.body.is_mesh() {
         return Err(bad(cmd, "select a mesh body"));
     }
@@ -471,7 +469,6 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let state = s.model.state();
     let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
-    source.require_model_operand()?;
     let original = source.body.triangle_mesh().ok_or_else(|| bad(cmd, "select a mesh body"))?.1.len();
     let owner = s.doc.model_body_component(source);
     if !s.doc.component_within(owner, s.active_component) {

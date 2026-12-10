@@ -74,7 +74,7 @@ fn a_far_occurrence_cannot_export_an_uncertified_stl() {
     s.execute("component.activate", &json!({"component": 0})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
     let state = s.world_state().unwrap();
-    let refused = |e| assert!(matches!(e, solidcraft_io::IoError::LatticeStlDeviation(name) if name == "Lattice"));
+    let refused = |e| assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
     for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
         refused(solidcraft_io::export(&state, &[], format, "Cell").unwrap_err());
     }
@@ -105,9 +105,7 @@ fn a_saved_lattice_opens_as_the_same_body() {
     let names: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["Lattice"]);
     assert_eq!(mesh(&s), authored_mesh);
-    assert!(st.body("Lattice").unwrap().lattice.is_some());
-    let error = s.execute("mesh.convert", &json!({"body": "Lattice"})).unwrap_err().to_string();
-    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
+    assert!(st.body("Lattice").unwrap().lattice_certificate().is_some());
     let feature = s.doc.find_feature("Core").unwrap();
     let solidcraft_doc::FeatureKind::Lattice { spec } = &feature.kind else { panic!("expected the saved lattice") };
     assert_eq!(
@@ -145,35 +143,36 @@ fn a_refused_lattice_names_its_cause_and_leaves_the_design() {
 }
 
 #[test]
-fn lattice_is_terminal_in_commands_and_saved_replay() {
+fn modelling_changes_the_lattice_as_an_ordinary_mesh() {
     let mut s = Session::default();
-    let r = run(&mut s, one_cell());
-    let before = s.doc.to_json();
-    for (cmd, params) in [
-        ("solid.scale", json!({"bodies": ["Lattice"], "factor": 2})),
-        ("solid.move", json!({"bodies": ["Lattice"], "translate": [1, 0, 0]})),
-        ("solid.mirror", json!({"bodies": ["Lattice"], "plane": "YZ"})),
-        ("solid.pattern.rectangular", json!({"features": [r["name"]], "dir1": [1, 0, 0], "spacing1": 8, "count1": 2})),
-        ("solid.bounding_solid", json!({"bodies": ["Lattice"]})),
-        ("component.from_bodies", json!({"bodies": ["Lattice"]})),
-        ("mesh.convert", json!({"body": "Lattice"})),
-        ("mesh.convert", json!({"body": "Lattice", "method": "reconstruct"})),
-        ("mesh.reduce", json!({"body": "Lattice", "percentage": 50})),
-        ("mesh.section_stack", json!({"body": "Lattice", "plane": "XY", "spacing": 1})),
-    ] {
-        let e = s.execute(cmd, &params).unwrap_err().to_string();
-        assert!(e.contains("body `Lattice` is a terminal lattice"), "{cmd}: {e}");
-        assert_eq!(s.doc.to_json(), before, "{cmd} changed the design");
-    }
+    run(&mut s, one_cell());
+    s.execute("solid.scale", &json!({"bodies": ["Lattice"], "factor": 2})).unwrap();
+    let state = s.model.state();
+    let scaled = state.body("Lattice").unwrap();
+    assert!(scaled.body.is_mesh());
+    assert!(scaled.lattice_certificate().is_none());
+    let bounds = scaled.body.exact_bounds().unwrap();
+    assert!((bounds.max.x - 8.0).abs() < 0.5, "the 4 mm cell was not doubled");
+    assert!(solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Scaled").is_ok());
+}
 
-    let mut doc = solidcraft_doc::Document::from_json(&before).unwrap();
-    let kind = serde_json::from_value(json!({"type": "scale", "bodies": ["Lattice"], "factor": "2", "origin": [0, 0, 0]})).unwrap();
-    let id = doc.add_feature(kind, None).unwrap();
-    let doc = solidcraft_doc::Document::from_json(&doc.to_json()).unwrap();
-    let mut model = solidcraft_doc::Model::new();
-    model.evaluate(&doc);
-    let error = model.result(id).unwrap().error.as_deref().unwrap();
-    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
+#[test]
+fn inactive_lattices_allow_model_cache_reuse() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let lattice = run(&mut s, one_cell());
+    let base = s.doc.clone();
+    for (cmd, params) in
+        [("timeline.suppress", json!({"feature": lattice["feature"], "suppressed": true})), ("timeline.rollback", json!({"position": 1}))]
+    {
+        let mut session = Session { doc: base.clone(), ..Session::default() };
+        session.refresh();
+        session.execute(cmd, &params).unwrap();
+        let saved = session.model.saved(&session.doc).unwrap();
+        let adopted = solidcraft_doc::Model::adopt(&session.doc, &saved).unwrap();
+        assert_eq!(adopted.state().bodies.len(), 1);
+        assert!(Session::provisional_from((*session.doc).clone(), &saved).is_some());
+    }
 }
 
 #[test]
@@ -221,7 +220,7 @@ fn authoring_and_moving_a_graded_lattice_use_the_component_frame() {
 }
 
 #[test]
-fn stl_refuses_a_thin_lattice_that_rounds_to_a_plane_within_tolerance() {
+fn float_mesh_exports_refuse_to_flatten_a_thin_lattice() {
     let mut s = Session::default();
     let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
     run(&mut s, json!({"fill": "cubic", "size": 4, "radius": 0.5, "min": [0, 0, 0], "max": [0.001, 0.125, 0.125], "tolerance": 0.237}));
@@ -229,31 +228,45 @@ fn stl_refuses_a_thin_lattice_that_rounds_to_a_plane_within_tolerance() {
     let state = s.world_state().unwrap();
     for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
         let e = solidcraft_io::export(&state, &[], format, "Thin").unwrap_err();
-        assert!(matches!(e, solidcraft_io::IoError::LatticeStlDeviation(name) if name == "Lattice"));
+        assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
     }
     assert!(matches!(
         solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()),
-        Err(solidcraft_io::IoError::LatticeStlDeviation(name)) if name == "Lattice"
+        Err(solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" }) if name == "Lattice"
     ));
+    assert!(matches!(
+        solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Thin"),
+        Err(solidcraft_io::IoError::LatticeMeshDeviation { body, format: "3MF" }) if body == "Lattice"
+    ));
+    let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMfTagged, "Thin").unwrap();
+    let imported = solidcraft_io::mesh_import_feature(&bytes, "thin.3mf").unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.kind else { panic!("expected a 3MF mesh") };
+    let mesh = &meshes[0];
+    let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
+    assert_eq!(mesh.triangles.len(), 3 * source.indices().len());
+    let x = || mesh.positions.iter().step_by(3).copied();
+    assert!(x().fold(f64::NEG_INFINITY, f64::max) > x().fold(f64::INFINITY, f64::min));
 }
 
 #[test]
-fn reach_and_sketch_sections_exclude_terminal_lattice_geometry() {
+fn simulator_writers_refuse_as_built_certificates() {
     let mut s = Session::default();
-    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
-    let plane = solidcore_record::Plane::XY;
-    let reach = |s: &Session| solidcraft_doc::through_all_distance(&s.model.state(), &plane, 0.0, &[]).unwrap();
-    let before = reach(&s);
-    let mut p = one_cell();
-    p["min"] = json!([0, 0, 20]);
-    p["max"] = json!([4, 4, 24]);
-    run(&mut s, p);
-    assert_eq!(reach(&s), before);
-    let explicit = solidcraft_doc::through_all_distance(&s.model.state(), &plane, 0.0, &["Lattice".into()]);
-    assert!(matches!(explicit, Err(solidcraft_doc::DocError::TerminalLattice(name)) if name == "Lattice"));
-    s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 22], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
-    let e = s.execute("sketch.fit_curves_to_section", &json!({"body": "Lattice"})).unwrap_err().to_string();
-    assert!(e.contains("body `Lattice` is a terminal lattice"), "{e}");
+    run(&mut s, one_cell());
+    let state = s.model.state();
+    let options = solidcraft_io::SdfOptions {
+        name: "Lattice".into(),
+        is_static: true,
+        model_uris: false,
+        folder: String::new(),
+        quality: solidcraft_io::MeshQuality::default(),
+        bodies: Vec::new(),
+        decals: Vec::new(),
+        description: String::new(),
+    };
+    assert!(matches!(solidcraft_io::sdf_model(&s.doc, &state, &options),
+        Err(solidcraft_io::IoError::LatticeSimulatorStl(body)) if body == "Lattice"));
+    assert!(matches!(solidcraft_io::urdf(&s.doc, &state, "Lattice", &solidcraft_io::UrdfOptions::default()),
+        Err(solidcraft_io::IoError::LatticeSimulatorStl(body)) if body == "Lattice"));
 }
 
 #[test]
@@ -290,7 +303,7 @@ fn parallel_turned_components_accept_lattice_move_and_paste() {
 }
 
 #[test]
-fn native_component_link_refuses_to_flatten_a_lattice() {
+fn native_component_link_can_carry_a_lattice_as_an_ordinary_mesh() {
     let dir = std::env::temp_dir().join(format!("solidcraft-lattice-link-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.sc").to_string_lossy().to_string();
@@ -300,8 +313,10 @@ fn native_component_link_refuses_to_flatten_a_lattice() {
     part.execute("file.save_as", &json!({"path": path})).unwrap();
 
     let mut assembly = Session::default();
-    let error = assembly.execute("component.insert_design", &json!({"path": path})).unwrap_err().to_string();
-    assert!(error.contains("body `Lattice` is a terminal lattice"), "{error}");
-    assert!(assembly.doc.links.is_empty());
+    assembly.execute("component.insert_design", &json!({"path": path})).unwrap();
+    assert_eq!(assembly.doc.links.len(), 1);
+    let state = assembly.model.state();
+    let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).unwrap();
+    assert!(mesh.lattice_certificate().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

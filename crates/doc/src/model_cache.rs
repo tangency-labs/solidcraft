@@ -797,7 +797,7 @@ impl Model {
     /// save one right now (`None` when the model is ready to save or when every non-skipped
     /// feature has an error, which the caller names specifically).
     pub fn cache_skip_reason(&self, doc: &Document) -> Option<&'static str> {
-        if doc.has_lattice_features() {
+        if self.has_certified_lattice_states(doc) {
             return Some("lattice certificates are rebuilt from the design");
         }
         if self.checking_imports() {
@@ -829,6 +829,11 @@ impl Model {
         None
     }
 
+    fn has_certified_lattice_states(&self, doc: &Document) -> bool {
+        doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Lattice { .. }))
+            && self.results.iter().any(|result| result.state.bodies.iter().any(|body| body.lattice_certificate().is_some()))
+    }
+
     /// [`Self::saved`] without waiting for the imports' checks: the records hold what each import
     /// found before its check, and [`PendingChecks::settle`] adds what the check finds.
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
@@ -840,7 +845,7 @@ impl Model {
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
-            || doc.has_lattice_features()
+            || self.has_certified_lattice_states(doc)
         {
             return None;
         }
@@ -983,6 +988,21 @@ impl PendingChecks {
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
 impl SavedModel {
+    /// Whether these cache records can hold lattice geometry without its certificate.
+    pub fn has_lattice_mesh_records(&self, doc: &Document) -> bool {
+        let ids: std::collections::HashSet<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Lattice { .. })).map(|f| f.id).collect();
+        !ids.is_empty()
+            && self.records.get("model_bodies").and_then(Json::as_array).into_iter().flatten().any(|record| {
+                record.get("feature").and_then(Json::as_u64).is_some_and(|id| ids.contains(&id))
+                    && record
+                        .get("body")
+                        .and_then(Json::as_u64)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| self.bodies.get(i))
+                        .is_some_and(Body::is_mesh)
+            })
+    }
+
     /// The states the records hold, every record checked.
     fn states(&self) -> Result<Vec<Arc<ModelState>>> {
         let bodies = &self.bodies_with_rounds()?;
@@ -1701,7 +1721,7 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
-        if doc.has_lattice_features() {
+        if saved.has_lattice_mesh_records(doc) {
             return Err(bad("saved model: lattice certificates need reevaluation"));
         }
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))

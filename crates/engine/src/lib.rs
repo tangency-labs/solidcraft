@@ -1773,7 +1773,7 @@ impl Session {
     /// fingerprints features otherwise). `None` when neither can be read, or showing it would
     /// need an evaluation first.
     pub fn provisional_from(mut doc: Document, stale: &solidcraft_doc::SavedModel) -> Option<Self> {
-        if doc.has_lattice_features() || solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+        if stale.has_lattice_mesh_records(&doc) || solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
             return None;
         }
         solidcraft_io::vfs::install_checks();

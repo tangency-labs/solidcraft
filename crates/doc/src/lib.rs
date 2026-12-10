@@ -350,10 +350,8 @@ pub use solidcraft_sketch as sketch;
 pub enum DocError {
     #[error(transparent)]
     LatticeBuild(#[from] solidcraft_feature_lattice::LatticeError),
-    #[error("a terminal lattice can only be reframed by translation; the frame changes its orientation or scale")]
+    #[error("a lattice feature can only be reframed by translation; the frame changes its orientation or scale")]
     LatticeReframe,
-    #[error("body `{0}` is a terminal lattice and cannot be used for further modelling")]
-    TerminalLattice(String),
     #[error("expression: {0}")]
     Expr(String),
     #[error("{0}")]

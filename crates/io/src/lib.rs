@@ -384,8 +384,10 @@ pub const MAX_DESIGN_BYTES: usize = 256 << 20;
 pub enum IoError {
     #[error("unsupported format `{0}` (use stl, obj, step, 3mf, glb, urdf or sc)")]
     Format(String),
-    #[error("STL placement or float encoding of terminal lattice `{0}` cannot preserve its closed mesh within tolerance")]
-    LatticeStlDeviation(String),
+    #[error("{format} placement or coordinate encoding of certified lattice `{body}` cannot preserve its closed mesh within tolerance")]
+    LatticeMeshDeviation { body: String, format: &'static str },
+    #[error("simulator STL export uses metres and cannot preserve the certificate of lattice `{0}`")]
+    LatticeSimulatorStl(String),
     #[error("nothing to export: the design has no bodies")]
     Empty,
     #[error("{0}")]
@@ -1411,9 +1413,10 @@ fn stl_solid_name(raw: &str) -> String {
     if name.is_empty() { "_".to_string() } else { name }
 }
 
-fn certified_stl_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>> {
-    let Some(lattice) = &b.lattice else { return Ok(None) };
-    let positions = lattice.stl_points(&b.source_transform).ok_or_else(|| IoError::LatticeStlDeviation(b.name.clone()))?;
+fn certified_lattice_mesh(b: &solidcraft_doc::ModelBody, format: &'static str, single_precision: bool) -> Result<Option<Mesh>> {
+    let Some(lattice) = b.lattice_certificate() else { return Ok(None) };
+    let positions =
+        lattice.export_points(&b.source_transform, single_precision).ok_or_else(|| IoError::LatticeMeshDeviation { body: b.name.clone(), format })?;
     let mut triangles = lattice.indices().to_vec();
     if solidcraft_kernel::affine::linear_determinant(&b.source_transform) < 0.0 {
         for triangle in &mut triangles {
@@ -1436,7 +1439,7 @@ fn certified_stl_mesh(b: &solidcraft_doc::ModelBody) -> Result<Option<Mesh>> {
 pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: MeshQuality) -> Result<(Vec<u8>, Vec<String>)> {
     let sel = selected(state, bodies)?;
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-        if let Some(mut mesh) = certified_stl_mesh(b)? {
+        if let Some(mut mesh) = certified_lattice_mesh(b, "STL", true)? {
             let faces = std::mem::take(&mut mesh.tri_face);
             return Ok(((mesh, faces), Vec::new()));
         }
@@ -1964,7 +1967,7 @@ fn per_placed_body<'a, R: Send>(
                 successful.push((*b, val));
                 notes.extend(item_notes);
             }
-            Some(Err(e @ IoError::LatticeStlDeviation(_))) => return Err(e),
+            Some(Err(e @ IoError::LatticeMeshDeviation { .. })) => return Err(e),
             Some(Err(e)) => {
                 if failures == MeshFailures::RequireAllSelected {
                     return Err(IoError::Invalid(format!("3MF export could not mesh selected body `{}`: {e}", b.name)));
@@ -2108,7 +2111,7 @@ pub fn export_with_parts_noted(
             // Each body welded on its own (as for 3MF), so shared vertices are written identically
             // and the file is closed where faces meet.
             let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-                if let Some(mesh) = certified_stl_mesh(b)? {
+                if let Some(mesh) = certified_lattice_mesh(b, "STL", true)? {
                     return Ok((mesh, Vec::new()));
                 }
                 let (m, mut n) = body_mesh(b, body, quality)?;
@@ -2230,7 +2233,12 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
 /// each triangle keeps the B-rep face it came from.
 fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshQuality) -> Result<(MeshObject, Vec<String>)> {
-    let (m, mut notes) = body_mesh(b, body, quality)?;
+    let certified = certified_lattice_mesh(b, "3MF", !tagged)?;
+    let preserves_facets = certified.is_some();
+    let (mut m, mut notes) = match certified {
+        Some(mesh) => (mesh, Vec::new()),
+        None => body_mesh(b, body, quality)?,
+    };
     // Faces with colours of their own tag their triangles.
     let paint = b.body.paint();
     let mut looks = Vec::new();
@@ -2239,7 +2247,13 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         looks.push((f.color, 1.0 - f.opacity));
         by_face.insert(f.face, looks.len() as u32);
     }
-    let (positions, triangles, origin) = weld_for_3mf(b, &m, tagged, &mut notes)?;
+    let (positions, triangles, origin) = if preserves_facets {
+        let Mesh { positions, triangles, .. } = &mut m;
+        let count = u32::try_from(triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
+        (std::mem::take(positions), std::mem::take(triangles), (0..count).collect())
+    } else {
+        weld_for_3mf(b, &m, tagged, &mut notes)?
+    };
     let face_of = |t: &u32| m.tri_face.get(*t as usize).copied().unwrap_or(0);
     let tri_looks =
         if looks.is_empty() { Vec::new() } else { origin.iter().map(|t| by_face.get(&(face_of(t) as usize)).copied().unwrap_or(0)).collect() };
