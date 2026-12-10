@@ -19,17 +19,20 @@ use crate::schema::inspect::{
     BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
-    FaceCylinder, FaceSphere, FaceTorus, KernelCounts, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
+    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
     ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, TimelineEntry, TimelineSummary,
-    WireArcInfo, WireControlInfo,
+    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
+    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
+const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
+const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
 const BODY_LIST_CONTRACT: TypedContract<BodyListParams> = TypedContract::new();
 const THREADS_CONTRACT: TypedContract<ModelThreadsParams> = TypedContract::new();
 const BODY_FEATURES_CONTRACT: TypedContract<BodyFeaturesParams> = TypedContract::new();
@@ -63,6 +66,17 @@ pub static COMMANDS: &[CommandSpec] = &[
              modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
              in model.faces order",
         ),
+    CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&FACE_KERNEL_INFO_CONTRACT)
+        .output(output_schema_for::<FaceKernelInfo>)
+        .params(
+            "body: name; face: model.faces index → kind (plane|plane_through|cylinder|cone|sphere|ball_patch|torus|spline|nurbs|revolution|\
+             blend|sweep|mesh|other: the label the kernel stores), blend?, profile?, nurbs_form, net? ({degree, points, knots, rational}), forward, \
+             loops, edges, seam_edges, vertices, edge_curves [{curve, count}], domain, tolerance, area, cylinder?/cone?/sphere?/torus?, made_by and \
+             body_built_by ({id, name, ms}: the feature's build time; the kernel keeps none per face)",
+        ),
     CommandSpec::new("inspect.colored_components", "Component Colors", crate::checked!("inspect.colored_components", colored_components))
         .at("SOLID", "INSPECT")
         .icon("colored_components")
@@ -70,6 +84,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COLORED_COMPONENTS_CONTRACT)
         .output(output_schema_for::<ColoredComponentsResult>)
         .params("enabled?: bool (omitted: toggle); temporary component colours, without changing appearances"),
+    CommandSpec::new("inspect.surface_types", "Surface Types", crate::checked!("inspect.surface_types", surface_types))
+        .at("SOLID", "INSPECT")
+        .icon("inspect")
+        .noundo()
+        .contract(&SURFACE_TYPES_CONTRACT)
+        .output(output_schema_for::<SurfaceTypesResult>)
+        .params(
+            "enabled?: bool (omitted: toggle); colours every face by the surface label the kernel stores it on (plane, cylinder, ..., \
+             B-spline, NURBS), in the component colours' palette, without changing appearances",
+        ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
         .at("SOLID", "INSPECT")
         .icon("measure")
@@ -166,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -789,7 +813,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
-                let note = r.and_then(solidcraft_doc::FeatureResult::hole_start_note);
+                let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -1235,6 +1259,14 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
                 None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
             };
+            // A clear at the point a look is stored at takes that look away, face or no face: a
+            // rebuild can leave the point on none, and its look could not be removed (#29206).
+            let named = v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body"));
+            let stored = || {
+                let a = &s.doc.appearances;
+                a.faces.iter().find(|f| f.point.dist(pt) < 1e-9 && named.is_none_or(|n| f.body == n)).map(|f| f.body.clone())
+            };
+            let body = body.or_else(|| if look.is_none() { stored() } else { None });
             faces.push((body.ok_or_else(|| bad(cmd, format!("no face at {pt}")))?, pt));
         }
     }
@@ -1689,6 +1721,114 @@ fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
         s.colored_components = None;
     }
     typed_reply("inspect.colored_components", ColoredComponentsResult { enabled, param_warnings: Vec::new() })
+}
+
+fn surface_types(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("inspect.surface_types", "enabled must be a boolean"));
+    }
+    let enabled = bool_(p, "enabled").unwrap_or(!s.surface_types);
+    s.surface_types = enabled;
+    typed_reply("inspect.surface_types", SurfaceTypesResult { enabled, param_warnings: Vec::new() })
+}
+
+fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "inspect.face_kernel_info";
+    let face = p.get("face").and_then(Value::as_u64).and_then(|f| usize::try_from(f).ok()).ok_or_else(|| bad(CMD, "`face` must be a face index"))?;
+    let st = s.world_state()?;
+    let b = body_of(&st, p, CMD)?;
+    let d = solidcraft_kernel::face_debug(&b.body, face)
+        .ok_or_else(|| bad(CMD, format!("`{}` has {} faces; there is no face {face}", b.name, b.body.face_count())))?;
+    let name = solidcraft_doc::naming::face_names(b).get(face).cloned().filter(|n| !n.is_empty());
+    let found = if b.body.is_mesh() { None } else { solidcraft_kernel::face_surface(&b.body, face) };
+    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(FaceSurfaceKind::of_found(&b.body, face, found));
+    let feature_time = |id: u64| {
+        let name = s.doc.feature(id)?.name.clone();
+        Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
+    };
+    let made_by = name.as_deref().and_then(made_by_feature).and_then(feature_time);
+    let body_built_by = feature_time(b.feature);
+    let info = FaceKernelInfo {
+        body: b.name.clone(),
+        face,
+        exact: solidcraft_doc::naming::face_name_exact(b, face),
+        name,
+        kind: kernel_face_kind(d.kind),
+        blend: d.blend.map(kernel_blend_kind),
+        profile: d.profile.map(kernel_curve_kind),
+        nurbs_form: d.nurbs_form,
+        net: d.net.map(|n| KernelSplineNet { degree: n.degree, points: n.points, knots: n.knots, rational: n.rational }),
+        forward: d.forward,
+        loops: d.loops,
+        edges: d.edges,
+        seam_edges: d.seam_edges,
+        vertices: d.vertices,
+        edge_curves: d.edge_curves.iter().map(|(c, count)| KernelEdgeCurves { curve: kernel_curve_kind(*c), count: *count }).collect(),
+        domain: d.domain,
+        tolerance: d.tolerance,
+        area: if b.body.is_mesh() { None } else { super::measure_exact::face_area(&b.body, face) },
+        cylinder,
+        cone,
+        sphere,
+        torus,
+        made_by,
+        body_built_by,
+        param_warnings: Vec::new(),
+    };
+    typed_reply(CMD, info)
+}
+
+/// The feature a face's name says made it: the id in its leading `F<id>:`.
+fn made_by_feature(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix('F')?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    if digits.is_empty() || !rest[digits.len()..].starts_with(':') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn kernel_face_kind(k: solidcraft_kernel::FaceKind) -> KernelFaceKind {
+    use solidcraft_kernel::FaceKind as K;
+    match k {
+        K::Plane => KernelFaceKind::Plane,
+        K::PlaneThrough => KernelFaceKind::PlaneThrough,
+        K::Cylinder => KernelFaceKind::Cylinder,
+        K::Cone => KernelFaceKind::Cone,
+        K::Sphere => KernelFaceKind::Sphere,
+        K::BallPatch => KernelFaceKind::BallPatch,
+        K::Torus => KernelFaceKind::Torus,
+        K::Spline => KernelFaceKind::Spline,
+        K::Nurbs => KernelFaceKind::Nurbs,
+        K::Revolution => KernelFaceKind::Revolution,
+        K::Blend => KernelFaceKind::Blend,
+        K::Sweep => KernelFaceKind::Sweep,
+        K::Mesh => KernelFaceKind::Mesh,
+        K::Other => KernelFaceKind::Other,
+    }
+}
+
+fn kernel_blend_kind(k: solidcraft_kernel::BlendKind) -> KernelBlendKind {
+    use solidcraft_kernel::BlendKind as K;
+    match k {
+        K::Procedural => KernelBlendKind::Procedural,
+        K::ExactRound => KernelBlendKind::ExactRound,
+        K::Offset => KernelBlendKind::Offset,
+        K::BlendOffset => KernelBlendKind::BlendOffset,
+    }
+}
+
+fn kernel_curve_kind(k: solidcraft_kernel::CurveKind) -> KernelCurveKind {
+    use solidcraft_kernel::CurveKind as K;
+    match k {
+        K::Line => KernelCurveKind::Line,
+        K::Circle => KernelCurveKind::Circle,
+        K::Ellipse => KernelCurveKind::Ellipse,
+        K::Polyline => KernelCurveKind::Polyline,
+        K::Spline => KernelCurveKind::Spline,
+        K::Nurbs => KernelCurveKind::Nurbs,
+        K::Intersection => KernelCurveKind::Intersection,
+    }
 }
 
 #[cfg(test)]
