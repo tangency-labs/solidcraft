@@ -5898,4 +5898,77 @@ fn chamfer_dialog_flips_individual_edges_undoes_and_reopens_with_flips() {
         let cmds = apply_commands(&h2.app, d).unwrap();
         assert!(cmds[0].1.get("flip_edges").is_none(), "no stale flip_edges emitted: {}", cmds[0].1);
     }
+
+    // With Tangent Chain off: picked edges separated by an unpicked gap flip independently, while
+    // connected picked edges on a tangent chain flip together so the dialog never submits
+    // disagreeing flags.
+    let mut h3 = Harness::new();
+    h3.app.home.open = false;
+    h3.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "B"})).unwrap();
+    h3.app.run("solid.fillet", json!({"edges": [[0.0, 0.0, 5.0]], "radius": 3.0, "tangent_chain": false})).unwrap();
+    let front_edge = pick_edge(&h3, Vec3::new(20.0, 0.0, 10.0));
+    let arc_edge = pick_edge(&h3, Vec3::new(3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0));
+    let left_edge = pick_edge(&h3, Vec3::new(0.0, 10.0, 10.0));
+    let back_edge = pick_edge(&h3, Vec3::new(20.0, 20.0, 10.0));
+
+    // Gap case: front and left picked without the connecting corner arc stay independent.
+    h3.app.session.selection = vec![front_edge.clone(), left_edge.clone()];
+    h3.app.start("solid.chamfer");
+    {
+        let d = h3.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { chamfer: true, ctype, radius, distance2, chain, .. } = &mut d.kind else {
+            panic!("Chamfer dialog");
+        };
+        *ctype = 1;
+        *radius = "1 mm".into();
+        *distance2 = "3 mm".into();
+        *chain = false;
+        d.sync_fillet_chain(&h3.app.session);
+    }
+    h3.frames(3);
+    h3.step(&json!({"click": {"handle": "dialog:list_toggle:Edges"}})).unwrap();
+    h3.frames(2);
+    h3.step(&json!({"click": {"handle": "dialog:list:Edges:0:flip"}})).unwrap();
+    h3.frames(2);
+    {
+        let d = h3.app.dialog.as_ref().unwrap();
+        assert!(crate::dialogs::chamfer_edge_flipped(d, &front_edge), "front edge flipped");
+        assert!(!crate::dialogs::chamfer_edge_flipped(d, &left_edge), "left edge across unpicked arc gap stays independent");
+    }
+    // Bridging the gap by adding the connecting arc edge propagates the flip across the whole
+    // newly connected component (including the previously unflipped left edge).
+    {
+        let d = h3.app.dialog.as_mut().unwrap();
+        d.pick(&h3.app.session, arc_edge.clone());
+        assert!(crate::dialogs::chamfer_edge_flipped(d, &front_edge), "front stays flipped after bridge");
+        assert!(crate::dialogs::chamfer_edge_flipped(d, &arc_edge), "bridging arc inherits flip");
+        assert!(crate::dialogs::chamfer_edge_flipped(d, &left_edge), "previously unflipped left edge flips when bridged into chain");
+    }
+
+    // Connected case: picking front, connecting corner arc, left, and back flips the 3 connected
+    // chain edges together while leaving back independent.
+    h3.app.dialog = None;
+    h3.app.session.selection = vec![front_edge.clone(), arc_edge.clone(), left_edge.clone(), back_edge.clone()];
+    h3.app.start("solid.chamfer");
+    {
+        let d = h3.app.dialog.as_mut().unwrap();
+        let Kind::Fillet { chamfer: true, ctype, radius, distance2, chain, .. } = &mut d.kind else {
+            panic!("Chamfer dialog");
+        };
+        *ctype = 1;
+        *radius = "1 mm".into();
+        *distance2 = "3 mm".into();
+        *chain = false;
+        d.sync_fillet_chain(&h3.app.session);
+    }
+    h3.frames(3);
+    h3.step(&json!({"click": {"handle": "dialog:list_toggle:Edges"}})).unwrap();
+    h3.frames(2);
+    h3.step(&json!({"click": {"handle": "dialog:list:Edges:0:flip"}})).unwrap();
+    h3.frames(2);
+    let d = h3.app.dialog.as_ref().unwrap();
+    assert!(crate::dialogs::chamfer_edge_flipped(d, &front_edge), "front edge flipped");
+    assert!(crate::dialogs::chamfer_edge_flipped(d, &arc_edge), "connected corner arc flips with front edge");
+    assert!(crate::dialogs::chamfer_edge_flipped(d, &left_edge), "connected left edge flips with front edge even with Tangent Chain off");
+    assert!(!crate::dialogs::chamfer_edge_flipped(d, &back_edge), "unrelated back edge stays unflipped");
 }

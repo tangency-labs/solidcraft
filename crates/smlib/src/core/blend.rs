@@ -204,6 +204,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::RoundTooSmall { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
+        | Ops::ChamferChainFlipDisagreement { .. }
         | Ops::RoundsCross { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),
     }
@@ -618,6 +619,13 @@ fn chamfer_sides_with(
     };
     match (firsts, flips) {
         ([first], Some(flips)) => {
+            for (i, &place) in picked.place.iter().enumerate() {
+                if let (Some(&first_i), Some(&f_cur), Some(&edge)) = (picked.first.get(place), flips.get(i), picked.entities.get(place))
+                    && flips.get(first_i).copied().is_some_and(|f_first| f_first != f_cur)
+                {
+                    return Err(Error::Refused(solidcore_ops::Error::ChamferChainFlipDisagreement { edge, other: edge }));
+                }
+            }
             let edge_flips: Vec<bool> = picked.first.iter().filter_map(|&i| flips.get(i).copied()).collect();
             ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_flips(&w, &picked.entities, distance, second, *first, &edge_flips))?;
         }

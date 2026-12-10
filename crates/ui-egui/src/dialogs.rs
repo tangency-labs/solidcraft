@@ -3112,10 +3112,19 @@ impl Dialog {
                 self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
                 self.flipped_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
             } else {
+                let mut pool = inp.items.clone();
+                for p in &picked {
+                    if !pool.iter().any(|x| selection::same_item(x, p)) {
+                        pool.push(p.clone());
+                    }
+                }
                 for p in single {
                     if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
                         self.picked_edges.push(p);
                     }
+                }
+                if matches!(self.kind, Kind::Fillet { chamfer: true, .. }) {
+                    propagate_connected_chamfer_flips(s, &picked, &pool, &mut self.flipped_edges);
                 }
             }
         }
@@ -3208,6 +3217,7 @@ impl Dialog {
             inp.chain_written.clear();
         }
         let mut accepted = false;
+        let mut chamfer_added: Vec<Sel> = Vec::new();
         for x in sels {
             if inp.rejects(&x) {
                 continue;
@@ -3241,9 +3251,13 @@ impl Dialog {
                 if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
                     self.picked_edges.push(x.clone());
                 }
-                for y in fillet_edges(s, &x, chain) {
+                let added = fillet_edges(s, &x, chain);
+                for y in added {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
-                        inp.items.push(y);
+                        inp.items.push(y.clone());
+                    }
+                    if matches!(self.kind, Kind::Fillet { chamfer: true, .. }) {
+                        chamfer_added.push(y);
                     }
                 }
             } else if !inp.items.iter().any(|y| selection::same_item(y, &x)) {
@@ -3256,6 +3270,9 @@ impl Dialog {
                 // same: unticking Tangent Chain keeps it.
                 inp.chain_seeds.push((x, None));
             }
+        }
+        if !chamfer_added.is_empty() {
+            propagate_connected_chamfer_flips(s, &chamfer_added, &inp.items, &mut self.flipped_edges);
         }
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
@@ -3295,25 +3312,33 @@ impl Dialog {
         self.extra.remove("tangent_chain");
         let Some(inp) = self.inputs.first_mut() else { return };
         let was_flipped = std::mem::take(&mut self.flipped_edges);
-        // Independent overrides on explicit picks survive chain toggles; derived chain overrides
-        // are rebuilt from the current seed overrides so stale propagated edges are discarded.
-        for pick in &self.picked_edges {
-            if was_flipped.iter().any(|y| selection::same_item(y, pick)) && !self.flipped_edges.iter().any(|y| selection::same_item(y, pick)) {
-                self.flipped_edges.push(pick.clone());
-            }
-        }
         let mut items = Vec::new();
         for pick in &self.picked_edges {
-            let flipped = was_flipped.iter().any(|y| selection::same_item(y, pick));
             for x in fillet_edges(s, pick, *chain) {
                 if !items.iter().any(|y| selection::same_item(y, &x)) {
-                    if flipped
-                        && !self.picked_edges.iter().any(|p| selection::same_item(p, &x))
-                        && !self.flipped_edges.iter().any(|y| selection::same_item(y, &x))
-                    {
-                        self.flipped_edges.push(x.clone());
-                    }
                     items.push(x);
+                }
+            }
+        }
+        // Each connected tangent-chain component among `items` takes its flip from its first edge
+        // in `picked_edges` (matching solidcore), keeping independent flips across unpicked gaps
+        // and discarding any stale derived entries when Tangent Chain toggles off/on.
+        let mut handled: Vec<Sel> = Vec::new();
+        for pick in &self.picked_edges {
+            if handled.iter().any(|h| selection::same_item(h, pick)) {
+                continue;
+            }
+            let component = connected_chamfer_chain(s, pick, &items);
+            for c in &component {
+                if !handled.iter().any(|h| selection::same_item(h, c)) {
+                    handled.push(c.clone());
+                }
+            }
+            if was_flipped.iter().any(|y| selection::same_item(y, pick)) {
+                for c in component {
+                    if !self.flipped_edges.iter().any(|y| selection::same_item(y, &c)) {
+                        self.flipped_edges.push(c);
+                    }
                 }
             }
         }
@@ -5267,24 +5292,67 @@ pub(crate) fn chamfer_edge_flipped(d: &Dialog, item: &Sel) -> bool {
     *flip ^ d.flipped_edges.iter().any(|x| selection::same_item(x, item))
 }
 
-/// Toggle the per-edge flip of `item` (and its grouped rim / tangent chain pieces) in an unequal
-/// Chamfer dialog.
-fn toggle_chamfer_edge_flip(d: &mut Dialog, s: &Session, item: &Sel) {
-    let fillet_chain = matches!(d.kind, Kind::Fillet { chamfer: true, chain: true, .. }) && d.chain_applied;
+/// Picked edges in `pool` belonging to `item`'s connected tangent-chain component (without
+/// crossing unpicked gaps), plus `item`'s grouped seam pieces.
+fn connected_chamfer_chain(s: &Session, item: &Sel, pool: &[Sel]) -> Vec<Sel> {
     let mut group = crate::viewport::grouped_selection(s, item);
     group.push(item.clone());
-    if fillet_chain {
-        let seeds: Vec<Sel> = d
-            .picked_edges
+    if let Sel::Edge { body, index, point } = item
+        && let Some(b) = crate::open_meshing::session_world(s).body(body)
+    {
+        let m = b.mesh();
+        let at = m.edges.get(*index).map_or(*point, |e| polyline_mid(e));
+        let body_picks: Vec<usize> = pool
             .iter()
-            .filter(|seed| fillet_edges(s, seed, true).iter().any(|x| group.iter().any(|g| selection::same_item(x, g))))
-            .cloned()
+            .filter_map(|x| match x {
+                Sel::Edge { body: xb, index: xi, .. } if xb == body => Some(*xi),
+                _ => None,
+            })
             .collect();
-        for seed in &seeds {
-            group.extend(fillet_edges(s, seed, true));
+        for idx in b.connected_blend_chain(*index, at, &body_picks) {
+            if let Some(sel) = pool.iter().find(|x| matches!(x, Sel::Edge { body: xb, index: xi, .. } if xb == body && *xi == idx))
+                && !group.iter().any(|g| selection::same_item(g, sel))
+            {
+                group.push(sel.clone());
+            }
         }
-        group.extend(seeds);
     }
+    group
+}
+
+/// When adding edges (`added`) to an unequal Chamfer dialog, propagate any existing flip across
+/// every connected tangent-chain component they join (including previously unflipped edges
+/// bridged into a flipped component by a newly added edge), while leaving unpicked gaps
+/// independent.
+fn propagate_connected_chamfer_flips(s: &Session, added: &[Sel], pool: &[Sel], flipped: &mut Vec<Sel>) {
+    if flipped.is_empty() {
+        return;
+    }
+    let mut to_flip: Vec<Sel> = Vec::new();
+    for item in added {
+        let comp = connected_chamfer_chain(s, item, pool);
+        if comp.iter().any(|c| flipped.iter().any(|f| selection::same_item(f, c))) {
+            for c in comp {
+                if !to_flip.iter().any(|x| selection::same_item(x, &c)) {
+                    to_flip.push(c);
+                }
+            }
+        }
+    }
+    for c in to_flip {
+        if !flipped.iter().any(|x| selection::same_item(x, &c)) {
+            flipped.push(c);
+        }
+    }
+}
+
+/// Toggle the per-edge flip of `item` (and every connected picked edge in its grouped rim or
+/// tangent chain, whether Tangent Chain is ticked or not: a two-sided chamfer cannot change sides
+/// along connected tangent edges, while picked edges separated by an unpicked gap stay
+/// independent) in an unequal Chamfer dialog.
+fn toggle_chamfer_edge_flip(d: &mut Dialog, s: &Session, item: &Sel) {
+    let listed = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or(&[]);
+    let group = connected_chamfer_chain(s, item, listed);
     let was = d.flipped_edges.iter().any(|x| selection::same_item(x, item));
     if was {
         d.flipped_edges.retain(|x| !group.iter().any(|g| selection::same_item(x, g)));

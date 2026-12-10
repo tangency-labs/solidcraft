@@ -2215,14 +2215,16 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
         // Keep per-edge chamfer flips aligned when `edges` is reordered, trimmed or extended
-        // without an explicit replacement `edge_flips` list.
+        // without an explicit replacement `edge_flips` list, keeping inherited flips on their
+        // original body.
         if !sets_path(set, "edge_flips")
             && let (
-                FeatureKind::Chamfer { edges: new_edges, edge_flips: new_flips, .. },
-                FeatureKind::Chamfer { edges: old_edges, edge_flips: old_flips, flip: old_flip, .. },
+                FeatureKind::Chamfer { body: new_body, edges: new_edges, edge_flips: new_flips, .. },
+                FeatureKind::Chamfer { body: old_body, edges: old_edges, edge_flips: old_flips, flip: old_flip, .. },
             ) = (&mut nf.kind, &f.kind)
             && !old_flips.is_empty()
         {
+            let same_body = new_body == old_body;
             *new_flips = new_edges
                 .iter()
                 .enumerate()
@@ -2232,7 +2234,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                         .get(i)
                         .filter(|name| !name.is_empty())
                         .and_then(|name| f.edge_names.iter().position(|old| old == name))
-                        .or_else(|| old_edges.iter().position(|e| e == pt));
+                        .or_else(|| {
+                            same_body.then(|| {
+                                old_edges.iter().enumerate().position(|(j, e)| {
+                                    e == pt
+                                        && match (nf.edge_refs.get(i), f.edge_refs.get(j)) {
+                                            (Some(nr), Some(or)) => nr.min == or.min && nr.max == or.max,
+                                            _ => true,
+                                        }
+                                })
+                            })?
+                        });
                     prev.and_then(|j| old_flips.get(j).copied()).unwrap_or(*old_flip)
                 })
                 .collect();

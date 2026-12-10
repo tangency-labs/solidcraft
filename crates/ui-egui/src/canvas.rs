@@ -590,6 +590,21 @@ pub(crate) fn chamfer_face_dirs<'a>(app: &SolveApp, d: &Dialog, target: impl Int
     Some(if (n2.dot(up) > n1.dot(up)) != flip { (t2, t1) } else { (t1, t2) })
 }
 
+type ChamferOtherCache = (
+    std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    Sel,
+    Vec<Sel>,
+    // Per distinct non-anchor edge: `(selection, point, unflipped_first_dir, flipped_first_dir)`.
+    Vec<(Sel, Vec3, Vec3, Vec3)>,
+);
+
+thread_local! {
+    /// Cached per-edge chamfer first-face directions for [`chamfer_other_edge_indicators`],
+    /// rebuilt only when the model state, anchor or edge selection changes (flip state is
+    /// excluded from the key so flip toggles stay immediate without rescanning the mesh).
+    static CHAMFER_OTHER_EDGES: std::cell::RefCell<Option<ChamferOtherCache>> = const { std::cell::RefCell::new(None) };
+}
+
 /// First-face indicator `(at, dir)` for every non-anchor picked edge of an unequal Chamfer
 /// dialog, so toggling any edge's flip reflects in the viewport (#28323).
 pub(crate) fn chamfer_other_edge_indicators(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
@@ -598,19 +613,38 @@ pub(crate) fn chamfer_other_edge_indicators(app: &SolveApp, d: &Dialog) -> Vec<(
     }
     let Some(anchor) = anchor_item(app, d) else { return Vec::new() };
     let Some(items) = d.inputs.first().map(|i| i.items.as_slice()) else { return Vec::new() };
-    let mut seen: Vec<&Sel> = Vec::new();
-    let mut out = Vec::new();
-    for item in items {
-        let Sel::Edge { point, .. } = item else { continue };
-        if crate::selection::same_item(item, &anchor) || seen.iter().any(|s| crate::selection::same_item(s, item)) {
-            continue;
+    let st = crate::open_meshing::session_world(&app.session);
+    let cached = CHAMFER_OTHER_EDGES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, a, list, _)| k.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, &st)) && *a == anchor && list.as_slice() == items)
+            .map(|(.., entries)| entries.clone())
+    });
+    let entries = cached.unwrap_or_else(|| {
+        let mut seen: Vec<&Sel> = Vec::new();
+        let mut built = Vec::new();
+        for item in items {
+            let Sel::Edge { point, .. } = item else { continue };
+            if crate::selection::same_item(item, &anchor) || seen.iter().any(|s| crate::selection::same_item(s, item)) {
+                continue;
+            }
+            seen.push(item);
+            let Some((first_dir, second_dir)) = chamfer_face_dirs(app, d, ChamferAt::Edge(item, *point)) else {
+                continue;
+            };
+            let (unflipped, flipped) = if crate::dialogs::chamfer_edge_flipped(d, item) { (second_dir, first_dir) } else { (first_dir, second_dir) };
+            built.push((item.clone(), *point, unflipped, flipped));
         }
-        seen.push(item);
-        if let Some((first_dir, _)) = chamfer_face_dirs(app, d, ChamferAt::Edge(item, *point)) {
-            out.push((*point, first_dir));
-        }
-    }
-    out
+        CHAMFER_OTHER_EDGES.with(|c| *c.borrow_mut() = Some((std::sync::Arc::downgrade(&st), anchor, items.to_vec(), built.clone())));
+        built
+    });
+    entries
+        .into_iter()
+        .map(|(item, point, unflipped, flipped)| {
+            let dir = if crate::dialogs::chamfer_edge_flipped(d, &item) { flipped } else { unflipped };
+            (point, dir)
+        })
+        .collect()
 }
 
 /// Whether a dynamically registered canvas handle owns this point before navigation.

@@ -379,6 +379,17 @@ mod imp {
     fn in_turns(
         body: &Body,
         picked: &Picked,
+        op: impl FnMut(&Body, &[usize], &[Vec3]) -> Result<(Body, Vec<bool>)>,
+    ) -> Result<Option<(Body, Vec<bool>)>> {
+        in_turns_checking(body, picked, |_, _| Ok(()), op)
+    }
+
+    /// [`in_turns`] with a hook `on_merged_dup(first_pick, dup_pick)` invoked whenever an earlier
+    /// turn's blend merges two picks of a later group onto one edge before deduplicating them.
+    fn in_turns_checking(
+        body: &Body,
+        picked: &Picked,
+        mut on_merged_dup: impl FnMut(usize, usize) -> Result<()>,
         mut op: impl FnMut(&Body, &[usize], &[Vec3]) -> Result<(Body, Vec<bool>)>,
     ) -> Result<Option<(Body, Vec<bool>)>> {
         let Some(groups) = crate::blend::closing_groups(body, &picked.edges)? else { return Ok(None) };
@@ -393,18 +404,18 @@ mod imp {
             if k > 0
                 && let Ok(now) = resolve(&out, &at)
             {
-                let mut seen = Vec::new();
-                let keep: Vec<usize> = now
-                    .edges
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, e)| {
-                        let first = !seen.contains(e);
-                        seen.push(*e);
-                        first
-                    })
-                    .map(|(n, _)| n)
-                    .collect();
+                let mut seen: Vec<(usize, usize)> = Vec::new();
+                let mut keep: Vec<usize> = Vec::with_capacity(now.edges.len());
+                for (n, &e) in now.edges.iter().enumerate() {
+                    if let Some(&(_, first_n)) = seen.iter().find(|&&(edge, _)| edge == e) {
+                        if let (Some(&first_i), Some(&dup_i)) = (group.get(first_n), group.get(n)) {
+                            on_merged_dup(first_i, dup_i)?;
+                        }
+                    } else {
+                        seen.push((e, n));
+                        keep.push(n);
+                    }
+                }
                 group = keep.iter().filter_map(|&n| group.get(n).copied()).collect();
                 at = keep.iter().filter_map(|&n| at.get(n).copied()).collect();
             }
@@ -615,10 +626,29 @@ mod imp {
         }
         sizes_ok("chamfer", &vec![d1; edges.len()])?;
         let picked = resolve(body, edges)?;
-        if let Some((done, _)) = in_turns(body, &picked, |b, group, at| {
-            let sub: Vec<bool> = group.iter().filter_map(|&i| flips.get(i).copied()).collect();
-            sides_flips(b, at, d1, side, &sub).map(|b| (b, Vec::new()))
-        })? {
+        if let Some((done, _)) = in_turns_checking(
+            body,
+            &picked,
+            |first_i, dup_i| {
+                if flips.get(first_i) != flips.get(dup_i) {
+                    let fmt = |idx: usize| match picked.edges.get(idx).copied() {
+                        Some(edge) => edge_at(body, None, edge),
+                        None => format!("edge {idx}"),
+                    };
+                    return Err(KernelError::Invalid(format!(
+                        "the edges at {} and {} lie in one tangent chain and cannot be flipped differently: a two-sided chamfer cannot change \
+                         sides along a tangent chain",
+                        fmt(first_i),
+                        fmt(dup_i),
+                    )));
+                }
+                Ok(())
+            },
+            |b, group, at| {
+                let sub: Vec<bool> = group.iter().filter_map(|&i| flips.get(i).copied()).collect();
+                sides_flips(b, at, d1, side, &sub).map(|b| (b, Vec::new()))
+            },
+        )? {
             return Ok(done);
         }
         let second = match side {
@@ -741,6 +771,12 @@ mod imp {
                      tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
                     edge_at(body, order.as_ref(), edge),
                     edge_at(body, order.as_ref(), continues_into)
+                )),
+                SmError::Refused(solidcore_ops::Error::ChamferChainFlipDisagreement { edge, other }) => KernelError::Invalid(format!(
+                    "the edges at {} and {} lie in one tangent chain and cannot be flipped differently: a two-sided chamfer cannot change sides \
+                     along a tangent chain",
+                    edge_at(body, order.as_ref(), edge),
+                    edge_at(body, order.as_ref(), other)
                 )),
                 // #24765: a round that failed on a closed edge whose law has a corner where the edge
                 // closes, named by a point on the edge, the round's own failure after it

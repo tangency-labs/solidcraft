@@ -1319,6 +1319,13 @@ impl SavedModel {
                     held = held.saturating_add(1).saturating_add(slots.len());
                 }
             }
+            if let Some(flips) = s.get("blend_flips") {
+                let invalid = || bad("saved model: blend flips");
+                for flags in flips.as_object().ok_or_else(invalid)?.values() {
+                    let list = flags.as_array().ok_or_else(invalid)?;
+                    held = held.saturating_add(1).saturating_add(list.len());
+                }
+            }
             if held > MAX_HELD {
                 return Err(bad("saved model: states"));
             }

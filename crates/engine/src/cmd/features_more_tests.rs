@@ -5814,6 +5814,30 @@ fn chamfer_flip_edges_flips_picked_edges_individually() {
     run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"flip": false, "edge_flips": [false, true]}}));
     let (ymin, ymax) = top_y_bounds(&s, "B");
     assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "atomic flip -> edge_flips: ({ymin}, {ymax})");
+
+    // 9. Mixed flip_edges on a single rounded-corner tangent chain are refused with the typed
+    // kernel reason naming both disagreeing edges.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 0.0, 5.0]], "radius": 3.0, "tangent_chain": false}));
+    let arc_mid = [3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0], arc_mid, [0.0, 10.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [arc_mid],
+                "tangent_chain": false
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("one tangent chain") && err.contains("(16.500, 0.000, 10.000)") && err.contains("(0.879, 0.879, 10.000)"),
+        "expected tangent-chain refusal naming both edges, got: {err}"
+    );
 }
 
 /// #12906: a pick as near to two edges that do not meet there was refused as a point "where 2

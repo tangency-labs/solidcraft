@@ -693,6 +693,14 @@ impl ModelBody {
         out
     }
 
+    /// Edges in `picked` that belong to `edge`'s tangent chain and are connected to `edge`
+    /// through other edges in `picked`, always including `edge`. Computed by the kernel's
+    /// single tangent-chain grouping rule (`kernel::connected_tangent_chain_edges`) so unpicked
+    /// gaps stay independent and app code matches `solidcore`'s `tangent_chains_in`.
+    pub fn connected_blend_chain(&self, edge: usize, at: Vec3, picked: &[usize]) -> Vec<usize> {
+        kernel::connected_tangent_chain_edges(&self.body, edge, at, picked).unwrap_or_else(|_| vec![edge])
+    }
+
     /// The display edges' ends where one piece of an edge runs on into the next
     /// ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's seam ends on
     /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
@@ -29802,7 +29810,14 @@ fn eval_feature_kind(
                 }
                 if let Some(all) = each_flip {
                     for &(i, p) in &res.points {
-                        flip_of.insert(key(*ti, &p), all.get(i).copied().unwrap_or(default_flip));
+                        let flip = all.get(i).copied().unwrap_or(default_flip);
+                        let k = key(*ti, &p);
+                        if let Some(&prev) = flip_of.get(&k)
+                            && prev != flip
+                        {
+                            return Err(DocError::Invalid("two picked edges resolve to the same edge with different flips (`edge_flips`)".into()));
+                        }
+                        flip_of.insert(k, flip);
                     }
                 }
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
@@ -29913,16 +29928,25 @@ fn eval_feature_kind(
                     if chain {
                         // Expand each tangent loop once so propagated edges inherit the flip of
                         // the seed that first reaches them, while explicit picks keep their own.
+                        // Reject picks that resolve to the same edge with conflicting flips.
                         let mut out_edges = Vec::with_capacity(picked_edges.len());
                         let mut out_flips = Vec::with_capacity(picked_edges.len());
-                        let mut seen = std::collections::BTreeSet::new();
+                        let mut seen: BTreeMap<usize, bool> = BTreeMap::new();
                         let mut expanded_seen = std::collections::BTreeSet::new();
                         let pick_ids = kernel::blend_edges(&mb.body, picked_edges)?;
                         for (p, &edge_id) in picked_edges.iter().copied().zip(&pick_ids) {
-                            if seen.insert(edge_id) {
-                                out_edges.push(p);
-                                out_flips.push(flip_of.get(&key(ti, &p)).copied().unwrap_or(default_flip));
+                            let flip = flip_of.get(&key(ti, &p)).copied().unwrap_or(default_flip);
+                            if let Some(&prev) = seen.get(&edge_id) {
+                                if prev != flip {
+                                    return Err(DocError::Invalid(
+                                        "two picked edges resolve to the same edge with different flips (`edge_flips`)".into(),
+                                    ));
+                                }
+                                continue;
                             }
+                            seen.insert(edge_id, flip);
+                            out_edges.push(p);
+                            out_flips.push(flip);
                         }
                         for (p, &edge_id) in picked_edges.iter().zip(&pick_ids) {
                             if !expanded_seen.insert(edge_id) {
@@ -29933,7 +29957,8 @@ fn eval_feature_kind(
                             let expanded_ids = kernel::blend_edges(&mb.body, &expanded)?;
                             for (q, id) in expanded.into_iter().zip(expanded_ids) {
                                 expanded_seen.insert(id);
-                                if seen.insert(id) {
+                                if let std::collections::btree_map::Entry::Vacant(slot) = seen.entry(id) {
+                                    slot.insert(seed_flip);
                                     out_edges.push(q);
                                     out_flips.push(seed_flip);
                                 }

@@ -273,6 +273,7 @@ pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_flips_max_why;
 pub use blend::chamfer_sides_max_why;
+pub use blend::connected_tangent_chain_edges;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
 pub use blend::fillet_g2_with_g2_corners;

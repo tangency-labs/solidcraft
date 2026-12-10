@@ -3181,6 +3181,66 @@ fn chamfers_by_sides_flip_each_edge_individually() {
         Err(Error::Argument)
     );
     assert!(rel(volume(&b), ABC) < 1e-12);
+
+    // Mixed flags on a rounded-corner tangent chain are refused with a typed error naming the two
+    // disagreeing edges, while uniform flags on that chain (alongside an opposite flag on a
+    // separate edge) succeed.
+    let rounded_block = || {
+        let b = block();
+        let corner = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Round, &[corner], &[3.0], &[], Corners::Filled).unwrap();
+        let chain = [
+            edge_at(&b, [15.0, 0.0, 10.0]),
+            edge_at(
+                &b,
+                [
+                    3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2,
+                    3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2,
+                    10.0,
+                ],
+            ),
+            edge_at(&b, [0.0, 10.0, 10.0]),
+        ];
+        let back = edge_at(&b, [15.0, 20.0, 10.0]);
+        (b, chain, back)
+    };
+    let (b, chain, _) = rounded_block();
+    let before = volume(&b);
+    assert_eq!(
+        chamfer_sides_facing_flips(
+            &b,
+            &chain,
+            1.0,
+            ChamferSecond::Distance(3.0),
+            up,
+            &[false, true, false]
+        ),
+        Err(Error::ChamferChainFlipDisagreement {
+            edge: chain[0],
+            other: chain[1],
+        })
+    );
+    assert!(
+        rel(volume(&b), before) < 1e-12,
+        "refusal leaves body unchanged"
+    );
+
+    let (b, chain, back) = rounded_block();
+    let edges = [chain[0], chain[1], chain[2], back];
+    chamfer_sides_facing_flips(
+        &b,
+        &edges,
+        1.0,
+        ChamferSecond::Distance(3.0),
+        up,
+        &[true, true, true, false],
+    )
+    .unwrap();
+    let (ymin, ymax) = top_y_bounds(&b);
+    assert!(
+        (ymin - 3.0).abs() < 1e-6 && (ymax - 19.0).abs() < 1e-6,
+        "flipped rounded-corner chain + unflipped back edge: ({ymin}, {ymax})"
+    );
 }
 
 /// The slot bar with a post on its rounded end of the kernel case
