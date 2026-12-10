@@ -2141,18 +2141,7 @@ fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
 /// cylinders of one thread into different axes and radius groups.
 fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
     let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(None) };
-    // The stored axis can carry rounding from the cross product of the radial axes.
-    // For a coordinate-axis cylinder the quarter-turn of X is an exact signed
-    // permutation, so both axes of the retained circular frame have the same scale.
-    let axis = placement.z_axis();
-    let x = placement.x_axis();
-    let y = placement.y_axis();
-    let placement = if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis) && axis.dot(x) == 0.0 && axis.dot(y) == 0.0 {
-        Axis2Placement::from_stored(placement.origin(), x, axis.cross(x))
-    } else {
-        placement
-    };
-    let label = match Cone::create_canonical_cylinder(k, &placement, radius) {
+    let label = match Cone::create_canonical_cylinder_from_written_frame(k, &placement, radius) {
         Ok(cylinder) => Surface::from(cylinder),
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("SmCylinder::CreateCanonical")(e)),
         Err(_) => return Ok(None),
