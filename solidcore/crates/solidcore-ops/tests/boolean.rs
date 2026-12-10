@@ -211,6 +211,29 @@ fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
     assert!(near(volume(&reversed), v));
 }
 
+/// #26689: the two crossing coil stacks from the 12-coil join also reach the
+/// union that keeps its operands, which fails while placing a copied face.
+#[test]
+fn union_copies_unites_two_crossing_coil_stacks() {
+    all_fixes();
+    let a = smb_gz(include_bytes!("data/issue_26689_coils_a.smb.gz"));
+    let b = smb_gz(include_bytes!("data/issue_26689_coils_b.smb.gz"));
+    let (a_volume, b_volume) = (volume(&a), volume(&b));
+    let joined = union_copies(&a, &b)
+        .unwrap_or_else(|e| panic!("union_copies: {e:?}"))
+        .expect("overlapping coil stacks have a nonempty union");
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let joined_volume = volume(&joined);
+    assert!(
+        a_volume.max(b_volume) < joined_volume && joined_volume < a_volume + b_volume,
+        "{joined_volume} against {a_volume} and {b_volume}"
+    );
+    let owned = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    assert!(near(joined_volume, volume(&owned)));
+}
+
 /// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
 /// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
 /// builds a 2D curve that fails `SmBSplineCurve` Test #13 (`Bad CurveCusp`), a failure despite
