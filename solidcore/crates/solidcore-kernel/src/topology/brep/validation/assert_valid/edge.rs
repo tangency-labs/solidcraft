@@ -264,25 +264,32 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
     })
 }
 
-/// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge `e`'s
-/// uses lies on a plane ([`EdgeEnds::bounds_plane`]).
+/// Whether the edge bounds a planar outline, excluding an edge supported entirely
+/// by two or more planes. Distinct intersecting planes constrain their common edge
+/// to a line: coincident poles there are a removable parametrisation defect, not
+/// the intrinsic zero-speed end of a curved glyph. Coplanar supports still use the
+/// existing tangent-face rule. A sheet outline and a cap adjoining a curved wall
+/// retain the planar-boundary exemption.
 ///
 /// # Errors
 ///
 /// The arena lookups'.
 fn bounds_plane(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut planes = BTreeSet::new();
+    let mut has_other_support = false;
     for &eu in &b.edge(e)?.edgeuses {
         let Some(f) = eu1::face(b, eu)? else {
             continue;
         };
-        if matches!(
-            b.face(f)?.surface.as_ref().map(Surface::kind),
-            Some(SurfaceKind::Plane(_))
-        ) {
-            return Ok(true);
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(_)) => {
+                planes.insert(f);
+            }
+            Some(_) => has_other_support = true,
+            None => {}
         }
     }
-    Ok(false)
+    Ok(!planes.is_empty() && (planes.len() == 1 || has_other_support))
 }
 
 /// Whether the faces of the edge `e`'s uses are tangent at its parameter `edge_end`:

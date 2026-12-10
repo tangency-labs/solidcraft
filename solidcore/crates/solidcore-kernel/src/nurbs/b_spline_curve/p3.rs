@@ -606,8 +606,8 @@ pub(crate) struct EdgeEnds {
     /// only when the end is consulted).
     pub faces_tangent: [Result<bool>; 2],
     /// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge's
-    /// uses lies on a plane, so the edge bounds a planar face (the cap of a sweep of a
-    /// planar profile, a planar sheet's outline).
+    /// uses lies on a plane, excluding edges supported entirely by multiple planes
+    /// (whose intersection is a line; coplanar faces use `faces_tangent`).
     pub bounds_plane: bool,
 }
 
@@ -617,7 +617,8 @@ pub(crate) struct EdgeEnds {
 /// the end is a vertex of its edge at which the edge's faces are tangent.
 ///
 /// Not in the fork (tangency-labs/solidcraft#26442): at a vertex of an edge that bounds
-/// a planar face ([`EdgeEnds::bounds_plane`]) whatever the angle between its faces. A
+/// a planar outline ([`EdgeEnds::bounds_plane`]), except at an intersection of
+/// planes, whatever the angle between its faces. A
 /// planar outline drawn with cubics whose handle on a shared point is collapsed (as
 /// fonts draw letters) has that point for a zero-speed end, and no polynomial or
 /// rational curve traces the same points with a non-zero speed there: near the end the
