@@ -11777,12 +11777,12 @@ fn extrude_taper_sign_sets_far_face_size() {
 #[test]
 fn a_tapered_extrude_on_a_tilted_plane_rises_along_its_normal() {
     let (big, h) = (10.0_f64, 30.0_f64);
-    let small = big - h * 3f64.to_radians().tan();
+    let small = big - h * 3f64.to_radians().det_tan();
     let sum = big * big + big * small + small * small;
     let volume_exact = PI * h * sum / 3.0;
     let along = h * (big * big + 2.0 * big * small + 3.0 * small * small) / (4.0 * sum);
     for tilt in [8.0_f64, 3.0, 11.0, 20.0] {
-        let (sin, cos) = tilt.to_radians().sin_cos();
+        let (sin, cos) = tilt.to_radians().det_sin_cos();
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": big}));
