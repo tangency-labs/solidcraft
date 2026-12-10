@@ -8863,7 +8863,7 @@ mod tests {
         assert!(shown.origin_shown(), "Shown keeps it");
     }
 
-    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body, and
+    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body (or a sketch), and
     /// again when the body is undone or rolled back. It saves nothing in the design, the Browser's
     /// eye wins over it, and each design decides by its own bodies.
     #[test]

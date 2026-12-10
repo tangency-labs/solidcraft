@@ -951,7 +951,7 @@ pub enum OriginDisplay {
     /// Also what a value this version doesn't know reads as (`lenient`).
     #[default]
     Shown,
-    /// Shown until the design has a body, as the model is at the history marker.
+    /// Shown until the first sketch starts or the design has a body, as the model is at the history marker.
     Automatic,
     Hidden,
 }

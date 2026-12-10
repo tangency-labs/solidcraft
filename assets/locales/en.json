@@ -4538,7 +4538,7 @@
   "prefs.origin_display": "Origin visibility",
   "prefs.origin_display_automatic": "Automatic",
   "prefs.origin_display_hidden": "Hidden",
-  "prefs.origin_display_note": "Automatic shows the Origin until the design has a body. Once you show or hide the Origin in a design, that design keeps your choice. Tools that pick a plane still show it.",
+  "prefs.origin_display_note": "Automatic shows the Origin until the first sketch starts or the design has a body. Once you show or hide the Origin in a design, that design keeps your choice. Tools that pick a plane still show it.",
   "prefs.origin_display_shown": "Shown",
   "prefs.origin_plane_names": "Origin plane names",
   "prefs.origin_plane_names_note": "Names shown in the browser, dialogs and lists. {top} is XY, {front} is XZ and {right} is YZ, with Z up. Commands, scripts and saved designs keep XY, XZ and YZ.",
