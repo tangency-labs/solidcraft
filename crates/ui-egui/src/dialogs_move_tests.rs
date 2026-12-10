@@ -1,5 +1,6 @@
 //! The Move window's main value: the one the canvas box shows and the keyboard types into.
 //! It follows the move type, because each type uses a different value.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::PickMode;
 
@@ -206,7 +207,7 @@ fn rotate_handle_follows_an_offset_axis_and_preserves_full_turns() {
         let e1 = axis.any_perp();
         let e2 = axis.cross(e1);
         let th = 37.3_f64.to_radians();
-        let target = centre + (e1 * th.cos() + e2 * th.sin()) * radius;
+        let target = centre + (e1 * th.det_cos() + e2 * th.det_sin()) * radius;
         h.step(&json!({"drag": [{"handle": "move_rotate"}, {"world": [target.x, target.y, target.z]}], "ctrl": free, "steps": 12})).unwrap();
         let d = h.app.dialog.as_ref().unwrap();
         let p = params(&h.app, d).unwrap();
@@ -2431,7 +2432,7 @@ fn a_ring_turns_about_the_axis_it_shows_after_another_turn() {
     let radius = gizmo::ring_radius(&proj, centre).unwrap();
     // The scenario handle sits 60 degrees round the ring: turn it on by 35.
     let th = 95_f64.to_radians();
-    let target = centre + (Vec3::Y * th.cos() + Vec3::Z * th.sin()) * radius;
+    let target = centre + (Vec3::Y * th.det_cos() + Vec3::Z * th.det_sin()) * radius;
     h.step(&json!({"drag": [{"handle": "move_rx"}, {"world": [target.x, target.y, target.z]}], "steps": 12})).unwrap();
     let want = gizmo::mul(&gizmo::rotation(Vec3::X, 35_f64.to_radians()), &gizmo::rotation(Vec3::Y, 40_f64.to_radians()));
     let mut d = h.app.dialog.clone().unwrap();

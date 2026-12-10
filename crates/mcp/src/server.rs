@@ -240,8 +240,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -252,13 +261,13 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
-back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
+back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
@@ -277,8 +286,17 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Plan: work the numbers out first (the parameters, the expected volume and bounding box after each stage, the world point you \
-will use for each edge or face pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
+Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
+and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
+and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
+fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
+Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
+`batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
+wrong. Give the cause in one line and fix the cause.\n\n\
+Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
+pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
 `save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
@@ -289,9 +307,9 @@ Parametric: a size or position that must follow a parameter is an expression in 
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
 or face and follows it when parameters change.\n\n\
-Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
-that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
+did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
@@ -335,7 +353,8 @@ fn design_files(name: &str, args: &Value) -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn side_call(line: &str) -> Option<(Value, String, Value)> {
     let msg: Value = serde_json::from_str(line.trim()).ok()?;
-    let id = msg.get("id").filter(|id| !id.is_null())?.clone();
+    // Any other id takes its turn and is refused there, as when nothing is in flight.
+    let id = msg.get("id").filter(|id| matches!(id, Value::String(_)) || matches!(id, Value::Number(n) if n.is_i64() || n.is_u64()))?.clone();
     if msg["method"] != "tools/call" {
         return None;
     }
@@ -869,6 +888,31 @@ impl Tools for Agent {
     }
 }
 
+/// Tests: set while every thread `serve` asks for is to be refused.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type Refuse = Arc<AtomicBool>;
+/// Outside tests the operating system alone refuses threads.
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+struct Refuse;
+
+/// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
+/// thread limit is reached), where `Scope::spawn` would panic and end the session (#26214).
+#[cfg(not(target_arch = "wasm32"))]
+fn start_thread<'scope, T: Send + 'scope>(
+    refuse: &Refuse,
+    name: &str,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    #[cfg(test)]
+    if refuse.load(Ordering::SeqCst) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    #[cfg(not(test))]
+    let _ = refuse;
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
+}
+
 /// SolidCraft's MCP server over a [`Backend`].
 pub struct Server {
     inner: solidcraft_mcp_server::Server<Agent>,
@@ -876,6 +920,10 @@ pub struct Server {
     poll_interval: Duration,
     #[cfg(not(target_arch = "wasm32"))]
     last_failed_poll: Option<Instant>,
+    /// Tests: while set, every thread `serve` asks for is refused, as at the operating system's
+    /// thread limit.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) refuse_threads: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -905,6 +953,8 @@ impl Server {
             poll_interval: DEFAULT_POLL_INTERVAL,
             #[cfg(not(target_arch = "wasm32"))]
             last_failed_poll: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            refuse_threads: Arc::new(AtomicBool::new(false)),
         }
     }
     /// Install a thread-safe sink for server-to-client notifications (`notifications/progress`).
@@ -992,8 +1042,13 @@ impl Server {
             }
         })));
         self.inner.tools().defer_remote_baseline = true;
+        #[cfg(test)]
+        let refuse: Refuse = Arc::clone(&self.refuse_threads);
+        #[cfg(not(test))]
+        let refuse = Refuse;
         let result = std::thread::scope(|outer| {
-            let writer = outer.spawn(move || -> std::io::Result<()> {
+            // With no thread to write or read on there is no session: an error, not a panic (#26214).
+            let writer = start_thread(&refuse, "mcp stdout writer", outer, move || -> std::io::Result<()> {
                 let mut output = output;
                 for line in out_rx {
                     output.write_all(line.as_bytes())?;
@@ -1002,12 +1057,20 @@ impl Server {
                 }
                 Ok(())
             });
+            let writer = match writer {
+                Ok(writer) => writer,
+                Err(e) => {
+                    self.inner.set_notifier(None);
+                    return Err(e);
+                }
+            };
             let read = std::thread::scope(|scope| {
                 let (in_flight, flight, side) = (&in_flight, &flight, &side);
                 let (tx, rx) = mpsc::channel::<ServeEvent>();
                 let reader_out = out_tx.clone();
                 let reader_tx = tx.clone();
-                let reader = scope.spawn(move || -> std::io::Result<()> {
+                let refuse = &refuse;
+                let reader = start_thread(refuse, "mcp stdin reader", scope, move || -> std::io::Result<()> {
                     let _done = ReaderDoneGuard(&reader_tx);
                     let mut input = input;
                     while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
@@ -1015,19 +1078,32 @@ impl Server {
                             if let Some(cancelled) = cancelled_notification(line) {
                                 let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
                                 if cancel_remote && let Some((mut remote, _, _, _)) = side_probe(side) {
-                                    scope.spawn(move || {
+                                    let sent = start_thread(refuse, "mcp cancel", scope, move || {
                                         let _ = remote.cancel_side_channel();
                                     });
+                                    // A cancel with no thread of its own is sent from here: it must
+                                    // reach the app (#26214).
+                                    if sent.is_err()
+                                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                                    {
+                                        let _ = remote.cancel_side_channel();
+                                    }
                                 }
                                 continue;
                             }
+                            // A call whose arguments its tool's schema refuses is not answered here: it
+                            // takes its turn and gets that refusal, as it does when nothing is in
+                            // flight. Answered here it ran with the argument dropped.
                             if in_flight.load(Ordering::SeqCst) > 0
                                 && let Some((id, tool_name, args)) = side_call(line)
                                 && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
+                                && solidcraft_mcp_server::check_arguments(&tool_definitions_with(options), &tool_name, &args).is_ok()
                             {
                                 let side_out = reader_out.clone();
                                 let own_args = with_own_document(&tool_name, &args, own.as_deref());
-                                scope.spawn(move || {
+                                // A side call with no thread of its own takes its turn below, as when
+                                // nothing is in flight (#26214).
+                                let answered = start_thread(refuse, "mcp side call", scope, move || {
                                     let args = own_args.as_ref().unwrap_or(&args);
                                     let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
                                     say_own_tab_gone(&mut result, own_args.as_ref());
@@ -1037,7 +1113,9 @@ impl Server {
                                     // The client may be gone; the main loop sees that on its own write.
                                     let _ = side_out.send(response(id, result).to_string());
                                 });
-                                continue;
+                                if answered.is_ok() {
+                                    continue;
+                                }
                             }
                         }
                         let ids = match &incoming {
@@ -1053,7 +1131,7 @@ impl Server {
                         }
                     }
                     Ok(())
-                });
+                })?;
                 let mut watch = WatchMode::Idle;
                 let mut use_poll_timeout = self.sync_watch(&mut watch, &tx, &out_tx);
                 while let Some((incoming, ids)) = self.next_serve_message(&rx, &tx, &out_tx, &mut watch, &mut use_poll_timeout) {

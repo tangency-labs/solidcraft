@@ -1,6 +1,7 @@
 //! Sketch modify tools: trim, extend, break, fillet, chamfer, offset, mirror, circular and
 //! rectangular patterns, move/copy and scale.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -3790,7 +3791,7 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
 }
 
 /// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
-fn plain_millimetres(v: f64) -> String {
+pub(super) fn plain_millimetres(v: f64) -> String {
     let whole = v.round();
     if whole.is_finite() && whole.abs() < 1e15 && (v - whole).abs() <= 1e-6 {
         return format!("{}", whole as i64);
@@ -3920,17 +3921,17 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());
     let u = (pa - pc).normalized().ok_or_else(|| bad(cmd, "degenerate line"))?;
     let v = (pb - pc).normalized().ok_or_else(|| bad(cmd, "degenerate line"))?;
-    let half = 0.5 * u.cross(v).atan2(u.dot(v)).abs();
+    let half = 0.5 * u.cross(v).det_atan2(u.dot(v)).abs();
     if !(1e-6..=std::f64::consts::FRAC_PI_2 - 1e-9).contains(&half) {
         return Err(bad(cmd, "the lines are parallel"));
     }
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
     // The tangent point lands on a line's far end within the sketch's own end-join tolerance:
     // that line leaves the profile. Any further and the radius does not fit.
     let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
-        let largest = len_a.min(len_b) * half.tan();
+        let largest = len_a.min(len_b) * half.det_tan();
         return Err(bad(
             cmd,
             format!(
@@ -3960,7 +3961,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         }
     }
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
-    let center = pc + bis * (r / half.sin());
+    let center = pc + bis * (r / half.det_sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
     let (ta, tb, _, mut kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
     kept.moved.extend(split_moved);
@@ -4209,7 +4210,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
     let (la, lb, c, fa, fb) = corner(sk, p, cmd)?;
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());
     let (u, v) = ((pa - pc).normalized().unwrap_or(Vec2::X), (pb - pc).normalized().unwrap_or(Vec2::Y));
-    let corner_angle = u.cross(v).atan2(u.dot(v)).abs();
+    let corner_angle = u.cross(v).det_atan2(u.dot(v)).abs();
     // Lines in line with each other, or lying on each other, have no corner to cut, as a
     // fillet refuses them: on two lines lying on each other the chamfer was a line of no
     // length between their cut-back ends.
@@ -4226,7 +4227,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
             if !(angle > 1e-6 && opposite > 1e-6) {
                 return Err(bad(cmd, "that angle does not meet the other line"));
             }
-            distance * angle.sin() / opposite.sin()
+            distance * angle.det_sin() / opposite.det_sin()
         }
     };
     // Keep the sharp corner even when no existing dimension measures to it. Its index stays
@@ -4706,7 +4707,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
             (Walked::Arc { ccw, .. }, Some((c, r, a, sweep))) => {
                 let way = if ccw { 1.0 } else { -1.0 };
                 // The region between the arc and its chord, its own way round.
-                area2 += way * r * r * (sweep - sweep.sin());
+                area2 += way * r * r * (sweep - sweep.det_sin());
                 // Split at the top and bottom of the circle, where it stops rising or falling;
                 // the arc's own ends stay its points, so they meet the next pieces exactly.
                 let start = (a - c).angle();
@@ -4714,7 +4715,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
                 let mut turn = ((start - FRAC_PI_2) / PI).floor() + 1.0;
                 while FRAC_PI_2 + turn * PI < start + sweep {
                     let t = FRAC_PI_2 + turn * PI;
-                    cuts.push((t, c + Vec2::new(r * t.cos(), r * t.sin())));
+                    cuts.push((t, c + Vec2::new(r * t.det_cos(), r * t.det_sin())));
                     turn += 1.0;
                 }
                 let end = if ccw { to } else { from };
@@ -4726,7 +4727,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
                         continue;
                     }
                     // Right or left half of the circle, by the stretch's middle.
-                    let half = if ((t0 + t1) * 0.5).cos() >= 0.0 { 1.0 } else { -1.0 };
+                    let half = if ((t0 + t1) * 0.5).det_cos() >= 0.0 { 1.0 } else { -1.0 };
                     let x = c.x + half * (r * r - (q.y - c.y) * (q.y - c.y)).max(0.0).sqrt();
                     if x > q.x {
                         // Rising anticlockwise, walked the arc's own way.
@@ -5289,7 +5290,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
     }
     let (value, expression) = offset_length(s, p, "distance", false)?;
-    let expression = if value > 0.0 { expression } else { format!("-({expression})") };
+    let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
     let side = p.get("side").and_then(vec2);
     let use_chain = bool_(p, "chain").unwrap_or(true);
@@ -5865,7 +5866,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
                     link
                 }
             };
-            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the origin axis does not resolve to a straight line"))?
+            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the axis does not resolve to a straight line"))?
         } else {
             line_or_axis_ref(sk, p.get("line"), cmd, "line")?
         };
@@ -5917,7 +5918,7 @@ fn point_or_ref(sk: &Sketch, p: &Value, k: &str, cmd: &str) -> Result<Vec2> {
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
     move |q: Vec2| {
         let d = q - c;
-        let (s, co) = ang.sin_cos();
+        let (s, co) = ang.det_sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     }
 }
@@ -6041,7 +6042,7 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
         let expr = if solidcraft_doc::expr::references(&param.expr).is_empty() {
             format!("{} deg", (turned.to_degrees() * 1e6).round() / 1e6)
         } else {
-            format!("({}) + {degrees} deg", param.expr)
+            format!("({}) + {degrees} deg", solidcraft_doc::expr::without_formula_marker(&param.expr))
         };
         doc.set_param(&name, &expr, None, None)?;
     }
@@ -6561,8 +6562,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
             let expression = if solidcraft_doc::expr::references(&param.expr).is_empty() {
                 format!("{} mm", doc.eval(name, solidcraft_doc::expr::Kind::Length)? * factor)
             } else {
-                let formula = param.expr.trim().strip_prefix('=').unwrap_or(&param.expr);
-                format!("({formula}) * {factor}")
+                format!("({}) * {factor}", solidcraft_doc::expr::without_formula_marker(&param.expr))
             };
             expressions.insert(name.clone(), expression);
         }

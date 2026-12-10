@@ -12,6 +12,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+use cad_geom::det::DetMath;
+
 mod pair;
 mod segments;
 
@@ -216,7 +218,7 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
         }
     }
     let far = |x: f64, y: f64| x.abs().max(y.abs());
-    let across = layers.iter().flat_map(|l| &l.segs).map(|(_, b)| far(b.min.x, b.max.x).hypot(far(b.min.y, b.max.y)));
+    let across = layers.iter().flat_map(|l| &l.segs).map(|(_, b)| far(b.min.x, b.max.x).det_hypot(far(b.min.y, b.max.y)));
     let reach = across.fold(0.0, f64::max) + levels.iter().fold(0.0, |most: f64, h| most.max(h.abs()));
     (!layers.is_empty()).then_some(Outline { plane, layers, reach })
 }

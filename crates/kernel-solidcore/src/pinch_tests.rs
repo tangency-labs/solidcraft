@@ -3,6 +3,7 @@
 //! along a line give separate shells, and near-tangent numbers from the sketch solver (a
 //! circle 1e-13 mm past the side) behave like exact ones.
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 
@@ -124,7 +125,7 @@ fn hole_touching_the_outline_stays_one_piece() {
 fn hole_tangent_inside_a_stepped_boss_cuts_exactly() {
     use std::f64::consts::PI;
     for (turn, flip) in [(0.0, 1.0), (PI / 6.0, 1.0), (0.0, -1.0)] {
-        let at = |x: f64, y: f64| Vec2::new(x * turn.cos() - flip * y * turn.sin(), x * turn.sin() + flip * y * turn.cos());
+        let at = |x: f64, y: f64| Vec2::new(x * turn.det_cos() - flip * y * turn.det_sin(), x * turn.det_sin() + flip * y * turn.det_cos());
         let circle = |x: f64, r: f64| Loop2::circle(at(x, 0.), r);
         let base = prism(circle(0., 20.), 0., 5.);
         let boss = prism(circle(10., 10.), 5., 15.);
@@ -171,7 +172,7 @@ fn stepped_cuts_touching_along_a_line_keep_their_pieces() {
     let res = res.unwrap().unwrap();
     let n = 400_000;
     let dx = 31.0 / n as f64;
-    let post = |x: f64| (29.0 - (4.0 + (625.0 - (x - 18.5).powi(2)).max(0.0).sqrt()).min(29.0)).max(0.0);
+    let post = |x: f64| (29.0 - (4.0 + (625.0 - (x - 18.5).det_powi(2)).max(0.0).sqrt()).min(29.0)).max(0.0);
     let volume: f64 = (0..n)
         .map(|i| {
             let x = (i as f64 + 0.5) * dx;

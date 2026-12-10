@@ -62,14 +62,19 @@ pub fn unquote(s: &str) -> String {
     t.to_string()
 }
 
-/// A text parameter's text as a parameters export writes it (#26038): a text as typed that reads
-/// like one built from parameters (`"A" + k`) as one quoted text with its quotes doubled, so an
-/// import gives back the same text instead of building it; anything else as it is.
+/// A text parameter's text as a parameters export writes it (#26038): a text as typed that an
+/// import would read as something else, as one quoted text with its quotes doubled, so the import
+/// gives back the same text. That is a text that reads like one built from parameters
+/// (`"A" + k`), which the import would build, and a text with a space at an end or in quotes
+/// itself (`"A"`), which the import would take off ([`unquote`]). Anything else as it is. The
+/// quote is the one the text holds fewer of, so the export is never longer than the text as it
+/// was typed, and an import, which takes at most 4096 bytes, takes it back.
 pub fn exported(text: &str, built: bool) -> String {
-    if built || !is_built(text) {
+    if built || (!is_built(text) && unquote(text) == text) {
         return text.to_string();
     }
-    format!("'{}'", text.replace('\'', "''"))
+    let q = if text.matches('"').count() < text.matches('\'').count() { '"' } else { '\'' };
+    format!("{q}{}{q}", text.replace(q, &format!("{q}{q}")))
 }
 
 /// Whether a text parameter's input is a words expression built from parameters rather than a
@@ -93,6 +98,28 @@ const MAX_BUILT_READS: usize = 256;
 struct Reads {
     path: std::cell::Cell<Vec<String>>,
     count: std::cell::Cell<usize>,
+}
+
+/// The text parameters indexed by name, for reading many texts at once: the words of every built
+/// text look up the names they read in the text list, and a scan of the list per name per text
+/// made a design with many text parameters take quadratic time to list (#29895). Built once per
+/// listing; of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
+pub(crate) struct TextLookup<'a> {
+    by_name: BTreeMap<&'a str, &'a TextParam>,
+}
+
+impl<'a> TextLookup<'a> {
+    pub(crate) fn new(params: &'a [TextParam]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for p in params {
+            by_name.entry(p.name.as_str()).or_insert(p);
+        }
+        Self { by_name }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a TextParam> {
+        self.by_name.get(name).copied()
+    }
 }
 
 enum Term {
@@ -367,6 +394,8 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
 
 impl Document {
     pub fn text_param(&self, name: &str) -> Option<&TextParam> {
+        #[cfg(test)]
+        crate::params::param_rows_tests::count_text_search();
         self.text_params.iter().find(|p| p.name == name)
     }
 
@@ -382,17 +411,25 @@ impl Document {
 
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
-        self.eval_words_in(e, vals, &Reads::default())
+        let lookup = TextLookup::new(&self.text_params);
+        self.eval_words_with(e, vals, &Reads::default(), &lookup)
     }
 
     /// What text parameter `name` reads now: its text, or what the words expression of a text
     /// built from parameters comes to, number parameters from `vals`.
     pub fn text_value(&self, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
-        self.text_value_in(name, vals, &Reads::default())
+        let lookup = TextLookup::new(&self.text_params);
+        self.text_value_with(&lookup, name, vals, &Reads::default())
     }
 
-    fn text_value_in(&self, name: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
-        let Some(p) = self.text_param(name) else { return Err(DocError::Expr(format!("unknown text parameter `{name}`"))) };
+    /// [`Document::text_value`] against an index the caller already built: a caller that reads
+    /// every text parameter in turn builds the index once for the whole listing (#29895).
+    pub(crate) fn text_value_indexed(&self, lookup: &TextLookup<'_>, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.text_value_with(lookup, name, vals, &Reads::default())
+    }
+
+    fn text_value_with(&self, lookup: &TextLookup<'_>, name: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
+        let Some(p) = lookup.get(name) else { return Err(DocError::Expr(format!("unknown text parameter `{name}`"))) };
         if !p.built {
             return Ok(p.text.clone());
         }
@@ -412,17 +449,17 @@ impl Document {
         reads.count.set(reads.count.get() + 1);
         path.push(name.to_string());
         reads.path.set(path);
-        let words = self.eval_words_in(&p.text, vals, reads);
+        let words = self.eval_words_with(&p.text, vals, reads, lookup);
         let mut path = reads.path.take();
         path.pop();
         reads.path.set(path);
         words
     }
 
-    fn eval_words_in(&self, e: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
+    fn eval_words_with(&self, e: &str, vals: &BTreeMap<String, Value>, reads: &Reads, lookup: &TextLookup<'_>) -> Result<String> {
         let number = |expr: &str, show: Show| {
             let value = crate::expr::eval_with(expr, &|n| {
-                if self.text_param(n).is_some() {
+                if lookup.get(n).is_some() {
                     return Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number")));
                 }
                 vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
@@ -432,9 +469,9 @@ impl Document {
         };
         eval_with_numbers(
             e,
-            &|n, show| match (self.text_param(n), vals.get(n)) {
+            &|n, show| match (lookup.get(n), vals.get(n)) {
                 (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-                (Some(_), _) => self.text_value_in(n, vals, reads),
+                (Some(_), _) => self.text_value_with(lookup, n, vals, reads),
                 (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
                 (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
                 (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),

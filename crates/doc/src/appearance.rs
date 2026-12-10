@@ -10,6 +10,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::Document;
+use crate::document::BodyCreators;
 
 /// A look: a name (a library entry's, or "Custom"), sRGB colour and opacity (1 = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -302,11 +303,14 @@ pub fn library(name: &str) -> Option<Look> {
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
 
-/// The look a physical material gives a body that has no appearance of its own.
+/// The look a built-in physical material gives a body that has no appearance of its own. The
+/// name is found as the material's density is (case-insensitive, spaces trimmed), so a body
+/// stored as `steel` looks like the Steel it weighs as.
 pub fn material_look(material: &str) -> Option<Look> {
-    let color = crate::material_color(material)?;
-    let opacity = if material == "Glass" { 0.25 } else { 1.0 };
-    Some(Look { name: material.to_string(), color, opacity, pbr: None })
+    let (name, _) = crate::MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(material.trim()))?;
+    let color = crate::material_color(name)?;
+    let opacity = if *name == "Glass" { 0.25 } else { 1.0 };
+    Some(Look { name: name.to_string(), color, opacity, pbr: None })
 }
 
 impl Document {
@@ -319,7 +323,7 @@ impl Document {
         match target {
             AppearanceTarget::Body(name) | AppearanceTarget::Face { body: name, .. } => {
                 let body = state.body(name).ok_or_else(|| crate::DocError::Invalid(format!("no body `{name}`")))?;
-                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body));
+                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body), &BodyCreators::search(self));
                 if let AppearanceTarget::Face { face, .. } = target {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
@@ -347,23 +351,26 @@ impl Document {
                         self.body_components.get(&b.name).copied().or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
                     }
                 };
+                let creators = BodyCreators::indexed(self);
                 let mut materials = state
                     .bodies
                     .iter()
                     .filter(|b| owner(b) == id)
-                    .map(|b| self.resolved_body_material(b.definition_name()).and_then(|m| self.material_look(m)));
+                    .map(|b| self.resolved_body_material_with(b.definition_name(), &creators).and_then(|m| self.material_look(m)));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
         }
     }
 
-    fn body_appearance_chain(&self, name: &str, component: u64) -> AppearanceChain {
+    /// `creators` finds the features that made the body and its seeds, for its material
+    /// ([`BodyCreators::indexed`] when building the chains of many bodies).
+    fn body_appearance_chain<'a>(&'a self, name: &str, component: u64, creators: &BodyCreators<'a>) -> AppearanceChain {
         AppearanceChain {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.resolved_body_material(name).and_then(|material| self.material_look(material)),
+            material: self.resolved_body_material_with(name, creators).and_then(|material| self.material_look(material)),
         }
     }
 
@@ -414,6 +421,7 @@ impl Document {
     pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
         let owners = self.model_body_components(state);
         let overrides = self.face_overrides_by_body();
+        let creators = BodyCreators::indexed(self);
         let mut faces_done = std::collections::HashSet::new();
         let mut body_done = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -436,7 +444,7 @@ impl Document {
                 }
             }
             faces_done.insert(name.to_string());
-            let chain = self.body_appearance_chain(name, owner);
+            let chain = self.body_appearance_chain(name, owner, &creators);
             if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
                 continue;
             }
@@ -452,14 +460,15 @@ impl Document {
         out
     }
 
-    /// Shared definition appearance for a computed occurrence body whose owning component is already known.
-    pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
+    /// Shared definition appearance for a computed occurrence body whose owning component is
+    /// already known, its material found through `creators` (see [`Self::body_appearance_chain`]).
+    pub(crate) fn model_body_look_in<'a>(&'a self, body: &crate::ModelBody, component: u64, creators: &BodyCreators<'a>) -> Option<Look> {
+        self.body_appearance_chain(body.definition_name(), component, creators).resolved().cloned()
     }
 
     /// Shared definition appearance for a computed occurrence body.
     pub fn model_body_look(&self, body: &crate::ModelBody) -> Option<Look> {
-        self.model_body_look_in(body, self.model_body_component(body))
+        self.model_body_look_in(body, self.model_body_component(body), &BodyCreators::search(self))
     }
 
     /// Effective body opacity given an already-resolved [`Self::model_body_look`].
@@ -477,7 +486,7 @@ impl Document {
     /// A body's look (without face appearances): its own, else its component's, else its
     /// material's.
     pub fn body_look(&self, name: &str, feature: u64) -> Option<Look> {
-        self.body_appearance_chain(name, self.body_component(name, feature)).resolved().cloned()
+        self.body_appearance_chain(name, self.body_component(name, feature), &BodyCreators::search(self)).resolved().cloned()
     }
 
     /// Face appearances on a body: (point on the face, look).
@@ -783,6 +792,7 @@ pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Only an appearance change is appearance-only: with any other field changed too, or with
     /// nothing changed, the model must be evaluated as usual.
@@ -1101,12 +1111,29 @@ mod tests {
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
     }
 
+    /// A body's built-in material is found whatever its case, as its mass finds it (#4783): a
+    /// body stored as `steel` shows the Steel look it weighs as, and ` GLASS ` is see-through.
+    #[test]
+    fn a_miscased_material_shows_the_look_of_the_material_it_weighs_as() {
+        let (mut doc, state) = chain_fixture();
+        let body = &state.bodies[0];
+        for (stored, material) in [("steel", "Steel"), (" GLASS ", "Glass"), ("Brass", "Brass")] {
+            doc.materials.insert("B".into(), stored.into());
+            assert_eq!(doc.body_material("B"), material, "{stored}");
+            let want = material_look(material).unwrap();
+            let chain = doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap();
+            assert_eq!(chain.material.as_ref(), Some(&want), "{stored}");
+            assert_eq!(doc.body_color(body), Some(want.rgb()), "{stored}");
+            assert_eq!(doc.model_body_opacity(body), want.opacity, "{stored}");
+        }
+    }
+
     fn prism_solid(sides: usize, radius: f64, height: f64) -> solidcraft_kernel::Body {
         use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
         let pts: Vec<Vec2> = (0..sides)
             .map(|i| {
                 let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
-                Vec2::new(radius * angle.cos(), radius * angle.sin())
+                Vec2::new(radius * angle.det_cos(), radius * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
@@ -1441,6 +1468,7 @@ mod tests {
     mod starter_pack {
         use crate::appearance::Look;
         use crate::appearance_pack::*;
+        use cad_geom::det::DetMath;
         use std::collections::BTreeSet;
 
         #[test]
@@ -1502,7 +1530,7 @@ mod tests {
                 assert_eq!(preset.requirements, &[Requirement::Refraction, Requirement::CertifiedThinOrClosed]);
                 // Compatibility of illustrative values only: the real optics adapter must
                 // derive and admit these absorption values after geometry certification.
-                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.ln() / recipe.reference_path_mm) <= 100.0));
+                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.det_ln() / recipe.reference_path_mm) <= 100.0));
                 for channel in [0.0, -1.0, 1.01, f64::NAN, f64::INFINITY] {
                     let mut bad = recipe;
                     bad.transmission_linear_rgb[0] = channel;

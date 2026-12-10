@@ -8,6 +8,7 @@
 //! or missing. The bodies on a wide web and on a thin one, cut to it, against
 //! their closed-form volumes, every body through the kernel's check; the refusals.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcraft_kernel::profiles::ProfileCurve;
@@ -264,7 +265,7 @@ fn radius(d: f64) -> f64 {
 
 /// The area of a circle of radius `r` within `|x| <= a`.
 fn disc_in_strip(r: f64, a: f64) -> f64 {
-    if r <= a { PI * r * r } else { 2.0 * (r * r * (a / r).asin() + a * (r * r - a * a).sqrt()) }
+    if r <= a { PI * r * r } else { 2.0 * (r * r * (a / r).det_asin() + a * (r * r - a * a).sqrt()) }
 }
 
 /// The zone between `d0` and `d1` below the top along a 20 mm line, within `|x| <= a`: its

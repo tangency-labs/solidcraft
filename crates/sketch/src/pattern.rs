@@ -1,5 +1,6 @@
 //! Stored parameters and stable entity ids for editing an existing sketch pattern.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -458,7 +459,7 @@ impl Sketch {
                             let Some(seed) = self.point(p) else { continue };
                             let c = center.and_then(|c| self.point(c)).unwrap_or(Vec2::ZERO);
                             let d = seed - c;
-                            let (sin, cos) = angle.sin_cos();
+                            let (sin, cos) = angle.det_sin_cos();
                             if let Some(copy) = self.points.get_mut(q) {
                                 copy.pos = c + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + offset;
                             }
@@ -824,7 +825,7 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
     move |q: Vec2| {
         let d = q - c;
-        let (s, co) = ang.sin_cos();
+        let (s, co) = ang.det_sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     }
 }

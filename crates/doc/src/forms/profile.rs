@@ -4,6 +4,7 @@ use super::{
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
 use crate::{DocError, ModelBody, ModelState, Result, kernel};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::Cage;
 use solidcraft_geom::prelude::*;
@@ -553,7 +554,7 @@ impl QuiltRim {
             let coordinates: Vec<_> = distances.iter().map(|d| (phase + sign * d / length).rem_euclid(1.0)).collect();
             let mut error = 0.0;
             for (point, &fraction) in points.iter().zip(&coordinates) {
-                error += point.dist(support.at(fraction)?.0).powi(2);
+                error += point.dist(support.at(fraction)?.0).det_powi(2);
             }
             if !error.is_finite() {
                 return Err(invalid("Form Surface display has invalid fixed rim coordinates"));

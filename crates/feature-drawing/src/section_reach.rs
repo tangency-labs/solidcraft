@@ -12,6 +12,7 @@
 //! ([`covered_on_both_sides`]) and so which of a jog's edges is drawn, clipped or left out
 //! ([`jog_edge`]).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -262,7 +263,7 @@ pub fn jog_edge(ends: [f64; 2], covered: &[[f64; 2]], tol: f64) -> JogEdge {
 #[must_use]
 pub fn close_short_segments(points: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> = points.to_vec();
-    let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).det_hypot(b[1] - a[1]);
     let mut i = 1;
     // Segment `i - 1` to `i`; inner segments only (both ends are inner points).
     while i + 1 < out.len() {
@@ -294,7 +295,7 @@ pub fn inner_segment_within(points: &[[f64; 2]], tol: f64) -> Option<f64> {
     inner
         .windows(2)
         .filter_map(|w| match *w {
-            [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
+            [a, b] => Some((b[0] - a[0]).det_hypot(b[1] - a[1])),
             _ => None,
         })
         .filter(|length| *length <= tol)
@@ -317,7 +318,7 @@ pub fn accumulated_step(points: &[[f64; 2]], tol: f64) -> Option<f64> {
             .unwrap_or_default()
             .windows(2)
             .filter_map(|w| match *w {
-                [a, b] => Some((b[0] - a[0]).hypot(b[1] - a[1])),
+                [a, b] => Some((b[0] - a[0]).det_hypot(b[1] - a[1])),
                 _ => None,
             })
             .collect()
@@ -342,7 +343,7 @@ fn join_straight_runs(points: Vec<[f64; 2]>, tol: f64) -> Vec<[f64; 2]> {
         if let [.., before, last] = out.as_slice() {
             let (u, v) = ([last[0] - before[0], last[1] - before[1]], [p[0] - last[0], p[1] - last[1]]);
             let along = u[0] * v[0] + u[1] * v[1];
-            let across = (u[0] * v[1] - u[1] * v[0]) / u[0].hypot(u[1]).max(f64::MIN_POSITIVE);
+            let across = (u[0] * v[1] - u[1] * v[0]) / u[0].det_hypot(u[1]).max(f64::MIN_POSITIVE);
             if along > 0.0 && across.abs() <= tol {
                 out.pop();
             }

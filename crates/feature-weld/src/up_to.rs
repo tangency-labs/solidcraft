@@ -3,6 +3,8 @@
 //! weld rises against; the leg lies on the joint's other face. Plain numbers here; the faces' planes
 //! and the edge's line come from the kernel.
 
+use cad_geom::det::DetMath;
+
 /// A plane: a point on it and two axes spanning it, `x × y` pointing out of the material.
 pub type Plane = [[f64; 3]; 3];
 
@@ -64,9 +66,9 @@ pub fn plane_off_plane(plane: &Plane, other: &Plane) -> Option<f64> {
 /// faces are parallel (no corner between them).
 fn corner(rising: &Plane, lying: &Plane) -> Option<(f64, f64)> {
     let (n, m) = (normal(rising)?, normal(lying)?);
-    let angle = length(cross(n, m)).atan2(dot(n, m));
-    let sine = angle.sin();
-    (sine > ALONG).then(|| (sine, (angle / 2.0).sin()))
+    let angle = length(cross(n, m)).det_atan2(dot(n, m));
+    let sine = angle.det_sin();
+    (sine > ALONG).then(|| (sine, (angle / 2.0).det_sin()))
 }
 
 /// The leg along the `lying` face whose toe lies `offset` in front of the `rising` face: the offset
@@ -98,6 +100,7 @@ pub fn across_to(from: &Plane, to: &Plane) -> Option<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A web's right face, x = 4 facing +x, and a plate's top, z = 8 facing +z.
     const WEB: Plane = [[4.0, 0.0, 20.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -135,10 +138,10 @@ mod tests {
         assert!(near(leg_along(8.0, &WEB, &TOP), 8.0));
         assert!(near(throat_of_legs(8.0, &WEB, &TOP), 8.0 / 2f64.sqrt()));
         // a web leaning at 60° to the plate: its face's normal 120° from the plate's
-        let (c, s) = (60f64.to_radians().cos(), 60f64.to_radians().sin());
+        let (c, s) = (60f64.to_radians().det_cos(), 60f64.to_radians().det_sin());
         let leaning = [[0.0, 0.0, 8.0], [0.0, 1.0, 0.0], [c, 0.0, s]];
         assert!(near(leg_along(8.0, &leaning, &TOP), 8.0 / s));
-        assert!(near(throat_of_legs(8.0, &leaning, &TOP), 8.0 * 60f64.to_radians().sin()));
+        assert!(near(throat_of_legs(8.0, &leaning, &TOP), 8.0 * 60f64.to_radians().det_sin()));
         // parallel faces meet nowhere
         assert_eq!(leg_along(8.0, &TOP, &TOP), None);
     }

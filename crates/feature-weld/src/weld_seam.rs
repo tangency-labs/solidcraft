@@ -73,6 +73,7 @@
 //! sheets as found: curved sheets keep refusing a gap or an overlap, as
 //! [`crate::weld_spot::spot_site_curved`] does, naming the size measured and the fix.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -359,7 +360,7 @@ impl Lens {
         let r = (self.a * self.a + h * h) / (2.0 * h);
         let toward = scale(self.n, sense);
         let center = add(p, scale(toward, h - r));
-        let half = self.a.atan2(r - h);
+        let half = self.a.det_atan2(r - h);
         // about n x e, from the rim at -e over the depth to the rim at e, so the depth side is
         // reached from the reference turning towards e
         let axis = affine::apply_point(&self.quarter, e);

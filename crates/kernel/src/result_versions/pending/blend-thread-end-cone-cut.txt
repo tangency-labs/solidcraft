@@ -1,1 +1,0 @@
-blend: a modelled thread's chamfered end and a Chamfer of a threaded rim are one cone cut, and a Chamfer past a groove's square end builds where it was refused (#29243)

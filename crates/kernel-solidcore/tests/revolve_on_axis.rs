@@ -4,6 +4,8 @@
 //! a centreline lying in a face of a plate, as a cut, takes what it should.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -33,7 +35,7 @@ fn half_slot() -> Region2 {
 
 #[test]
 fn revolves_that_end_on_the_axis_along_a_curve_have_their_volume() {
-    let sphere = 4.0 / 3.0 * PI * R.powi(3);
+    let sphere = 4.0 / 3.0 * PI * R.det_powi(3);
     let cylinder = PI * R * R * 14.0;
     let shapes = [
         ("half slot", half_slot(), cylinder + sphere),
@@ -71,7 +73,7 @@ fn a_half_slot_revolved_about_a_centreline_in_a_face_cuts_it() {
     let whole = measure(&plate).unwrap().volume;
     // The half slot from x = 10 to 30 with its centreline on y = 10 of the top face; the plate
     // holds the half of the capsule below it.
-    let inside = (PI * R * R * 14.0 + 4.0 / 3.0 * PI * R.powi(3)) / 2.0;
+    let inside = (PI * R * R * 14.0 + 4.0 / 3.0 * PI * R.det_powi(3)) / 2.0;
     let r = half_slot();
     // The sketch plane facing out of the plate and into it (its y running the other way).
     for flip in [1.0, -1.0] {

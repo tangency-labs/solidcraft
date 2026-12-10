@@ -1,6 +1,7 @@
 use super::*;
 use crate::scenario::Harness;
 use crate::viewport::NavMode;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_viewport::StandardView;
 
@@ -63,7 +64,7 @@ fn assert_navigator_shared_zoom(app: &crate::SolveApp, camera: Camera) {
         for pitch in [-1.0, 1.0] {
             directions.push(Camera {
                 yaw: yaw * std::f64::consts::FRAC_PI_4,
-                pitch: pitch * (1.0_f64 / 3.0_f64.sqrt()).asin(),
+                pitch: pitch * (1.0_f64 / 3.0_f64.sqrt()).det_asin(),
                 roll: 0.17,
                 ..camera
             });

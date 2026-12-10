@@ -1,5 +1,6 @@
 //! Reference triangles belong to a definition, even while its occurrences move. Keep one lazy
 //! source mesh and map it into each pose; retain the exact placed B-rep separately in ModelBody.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -278,7 +279,7 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u
     }
     sides.sort_unstable();
     let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
-    let cos = 30f64.to_radians().cos();
+    let cos = 30f64.to_radians().det_cos();
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let Some(&(a, b, _)) = side.first() else { continue };
@@ -418,6 +419,7 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::{Plane, Vec2};
 
     use super::*;
@@ -469,7 +471,7 @@ mod tests {
         // Flat (0 degrees), the sides from Y through the origin to -Y run straight on: one line.
         for (degrees, expected) in [(0.0f64, 3), (15.0, 4), (30.0, 5), (45.0, 5), (90.0, 5)] {
             let angle = degrees.to_radians();
-            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.cos(), angle.sin())];
+            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.det_cos(), angle.det_sin())];
             let triangles = [[0, 1, 2], [1, 0, 3]];
             let edges = mesh_outlines(&p, &triangles, &[]);
             assert_eq!(edges.len(), expected, "hinge angle {degrees}");
@@ -488,7 +490,7 @@ mod tests {
         for z in [0., 10.] {
             p.extend((0..n).map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / f64::from(n);
-                Vec3::new(a.cos(), a.sin(), z)
+                Vec3::new(a.det_cos(), a.det_sin(), z)
             }));
         }
         let triangles: Vec<_> = (0..n)

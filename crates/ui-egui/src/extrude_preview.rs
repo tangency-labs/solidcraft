@@ -1,4 +1,5 @@
 //! Straight extrusion feedback from existing display triangles, without a scratch design.
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -344,7 +345,7 @@ fn walls(edges: &[[Vec3; 2]], normal: Vec3, vertex: &dyn Fn(Vec3) -> bool) -> Op
     // The turn at the start of edge `i`.
     let turn = |i: usize| -> Option<f64> {
         let p = prev.get(i).copied().flatten()?;
-        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).acos())
+        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).det_acos())
     };
     let corner: Vec<bool> = (0..edges.len())
         .map(|i| {

@@ -1309,6 +1309,18 @@ fn revolve_keywords_match_the_handler() {
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
 }
 
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
+}
+
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
 /// schema can't say which names: see `PlaneName`.)
 #[test]

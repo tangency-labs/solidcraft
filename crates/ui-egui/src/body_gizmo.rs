@@ -14,6 +14,7 @@
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::Mesh;
 use std::sync::{Arc, Mutex};
 
@@ -174,7 +175,7 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
             };
             let mut run: Option<[f64; 2]> = None;
             let piece = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64), start: [f64; 2], end: [f64; 2]| {
-                stretch.1 += (end[0] - start[0]).hypot(end[1] - start[1]);
+                stretch.1 += (end[0] - start[0]).det_hypot(end[1] - start[1]);
                 stretch.0.push((e, start, end));
             };
             for s in 0..steps {
@@ -299,7 +300,7 @@ fn face_samples(r: &Raster, mesh: &Mesh) -> Vec<(u32, usize)> {
         let Some(f) = face(t) else { continue };
         let Some((sx, sy, n)) = sums.get(&f) else { continue };
         let (x, y) = xy(i);
-        let d = (x - sx / n).powi(2) + (y - sy / n).powi(2);
+        let d = (x - sx / n).det_powi(2) + (y - sy / n).det_powi(2);
         let e = best.entry(f).or_insert((f64::INFINITY, i));
         if d < e.0 {
             *e = (d, i);

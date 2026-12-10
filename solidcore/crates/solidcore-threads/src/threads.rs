@@ -8,8 +8,8 @@
 //!
 //! # The front door: [`catalogue`]
 //!
-//! [`catalogue`] is one entry point over every family: the 2,176 threads of the database's catalogue in its 4
-//! groups and 29 items, found by designation or by item and numbers, each with the same view whatever its family:
+//! [`catalogue`] is one entry point over every family: the 2,204 threads of the catalogue in its 4 groups and
+//! 30 standard items, found by designation or by item and numbers, each with the same view whatever its family:
 //! its dimensions in the unit of its standard and in millimetres, its form (profile, flank angles, taper), its
 //! tolerance classes with their limits, its tap drills and how well founded it is, the basic groove of each side
 //! (the polygon a screw sweep cuts, with the section that cuts it) and the one drill a tapped hole takes and the
@@ -52,7 +52,7 @@
 //! assert!(drills.iter().any(|d| d.drill.as_ref().and_then(|x| x.fraction.as_deref()) == Some("13/64")));
 //!
 //! // The items and their threads.
-//! assert_eq!(catalogue::all().len(), 2176);
+//! assert_eq!(catalogue::all().len(), 2204);
 //! assert_eq!(Item::Unc.threads().len(), 33);
 //! # Ok::<(), solidcore::SolidError>(())
 //! ```
@@ -66,6 +66,8 @@
 //!   sanitary fitting threads, by the federal handbook H28 (1957) part III and FED-STD-H28/19A.
 //! - [`buttress`]: the inch buttress thread in classes 1, 2 and 3, by handbook H28 (1957) part III section XIV, and
 //!   the sizes and basic dimensions of the metric buttress thread of DIN 513 (no classes).
+//! - [`camera_filter`]: photographic lens filter screw threads (ISO 1948:1987 / JIS B 7111:2019), on the ISO 68-1 M
+//!   profile with ISO 724 basic dimensions and ISO 965-1 tolerance classes.
 //! - [`catalogue`]: the front door above, over every family.
 //! - [`custom`]: custom threads, `Custom <d>x<P>x<angle>` or `Custom <symbol><d>x<P>`: a V of any angle from 20
 //!   to 90 degrees on ISO 68-1's
@@ -166,6 +168,7 @@
 // The families, one module each, and the shared modules `num`, `oracle` and `types`, sorted.
 pub mod acme;
 pub mod buttress;
+pub mod camera_filter;
 pub mod catalogue;
 pub mod custom;
 pub mod hose;

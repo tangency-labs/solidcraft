@@ -2,6 +2,7 @@
 //! getting an end plate (and a face plate when the type has one) drilled with the type's holes.
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result, frame};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -169,7 +170,7 @@ fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
         return Loop2::circle(a, r).reversed();
     }
     let along = (b - a).angle();
-    let side = |c: Vec2, angle: f64| c + Vec2::new(angle.cos(), angle.sin()) * r;
+    let side = |c: Vec2, angle: f64| c + Vec2::new(angle.det_cos(), angle.det_sin()) * r;
     let (right, left) = (along - FRAC_PI_2, along + FRAC_PI_2);
     Loop2 {
         segs: vec![
@@ -321,12 +322,12 @@ pub fn tilt_of(axis: Vec3, normal: Vec3, px: Vec3, py: Vec3) -> Result<(f64, Til
         return Err(invalid("the face lies along the member, not across its end".into()));
     }
     let (nx, ny) = (along(Vec3::ZERO, n, px), along(Vec3::ZERO, n, py));
-    if nx.abs().min(ny.abs()) > ANGLE_TOL.sin() {
+    if nx.abs().min(ny.abs()) > ANGLE_TOL.det_sin() {
         return Err(invalid("the end has a compound cut (tilted about both profile axes); a plated end needs a cut about one".into()));
     }
     // Tilted about x: the normal leans along y, and the other way round.
     let (tilt_axis, slope) = if nx.abs() <= ny.abs() { (TiltAxis::X, ny) } else { (TiltAxis::Y, nx) };
-    Ok((cos.min(1.0).acos(), tilt_axis, if slope < 0.0 { -1 } else { 1 }))
+    Ok((cos.min(1.0).det_acos(), tilt_axis, if slope < 0.0 { -1 } else { 1 }))
 }
 
 /// Whether a profile is symmetric about its x (`TiltAxis::X`) or y axis, so a cut sloping either
@@ -616,7 +617,7 @@ fn cut_back(st: &ModelState, fr: &EndFrame, depth: f64) -> Result<(usize, ModelB
     let mb = st.bodies.get(i).ok_or_else(|| invalid("the member's body no longer exists"))?;
     let bb: solidcraft_geom::Aabb2 = fr.section.first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
     // Behind a face tilted by θ the section lies `depth·tan θ` further along the tilt.
-    let m = 1.0 + 0.01 * (bb.max - bb.min).len() + depth * fr.variant.tilt.tan().abs();
+    let m = 1.0 + 0.01 * (bb.max - bb.min).len() + depth * fr.variant.tilt.det_tan().abs();
     let (lo, hi) = (bb.min - Vec2::new(m, m), bb.max + Vec2::new(m, m));
     let slab = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]), holes: Vec::new() };
     let at = Plane::new(
@@ -905,6 +906,7 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::api::{Plane, Vec3};
 
     fn e(s: &str) -> Expr {
@@ -1171,12 +1173,12 @@ mod tests {
 
     /// `v` turned `deg` degrees about X, or about Y.
     fn rot_x(v: Vec3, deg: f64) -> Vec3 {
-        let (s, c) = deg.to_radians().sin_cos();
+        let (s, c) = deg.to_radians().det_sin_cos();
         Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
     }
 
     fn rot_y(v: Vec3, deg: f64) -> Vec3 {
-        let (s, c) = deg.to_radians().sin_cos();
+        let (s, c) = deg.to_radians().det_sin_cos();
         Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
     }
 

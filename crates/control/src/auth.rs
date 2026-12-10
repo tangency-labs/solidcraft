@@ -357,7 +357,11 @@ fn write_token_file_with(path: &Path, token: &str, restrict: impl FnOnce(&Path) 
     f.sync_all()?;
     let pid = std::process::id();
     let line = process_start(pid).map_or_else(|| format!("{pid}\n"), |start| format!("{pid} {start}\n"));
-    let _ = std::fs::write(pid_path(path), line);
+    // Replaced as the token file is, never written through a link planted in its place, which
+    // would have this launch overwrite the file the link points to.
+    let pid_file = pid_path(path);
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(&pid_file).and_then(|mut f| f.write_all(line.as_bytes()));
     Ok(())
 }
 
@@ -930,6 +934,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         assert!(!std::fs::symlink_metadata(&port_path).unwrap().file_type().is_symlink());
         assert_eq!(parse_port(&std::fs::read_to_string(&port_path).unwrap()), Some(27880));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As the discovery file: a link planted where the token file or its process file goes is
+    /// replaced, and the file it points to is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn write_token_file_replaces_symlinks_without_following_them() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-control-token-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("27880.token");
+        let (token_target, pid_target) = (dir.join("token-outside.txt"), dir.join("pid-outside.txt"));
+        for (target, link) in [(&token_target, path.clone()), (&pid_target, pid_path(&path))] {
+            std::fs::write(target, "untouched").unwrap();
+            std::os::unix::fs::symlink(target, &link).unwrap();
+        }
+
+        write_token_file_with(&path, "secret-token", |_| Ok(())).unwrap();
+        for (target, file) in [(&token_target, path.clone()), (&pid_target, pid_path(&path))] {
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched", "{}", file.display());
+            assert!(!std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink(), "{}", file.display());
+        }
+        assert_eq!(read_token(&path).as_deref(), Some("secret-token"));
+        assert_eq!(read_pid_file(&pid_path(&path)).map(|(pid, _)| pid), Some(std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

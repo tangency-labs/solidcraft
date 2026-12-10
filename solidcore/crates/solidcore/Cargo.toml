@@ -57,6 +57,7 @@ solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
 solidcore-forms = { version = "1.0.1", path = "../solidcore-forms" }
 solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
 solidcore-deform = { version = "1.0.1", path = "../solidcore-deform" }
+solidcore-hlr = { version = "1.0.1", path = "../solidcore-hlr" }
 solidcore-meshfit = { version = "1.0.1", path = "../solidcore-meshfit" }
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 solidcore-develop = { version = "1.0.1", path = "../solidcore-develop" }

@@ -220,6 +220,13 @@ impl<T> Beside<T> {
         k.work_counters.add_counted(&self.counted);
         self.answer
     }
+
+    /// The answer, its counts dropped: for an item whose caller does the work it counted
+    /// again itself, and which keeps the answers it may take with their own counts
+    /// ([`count_apart`]).
+    pub fn uncounted(self) -> T {
+        self.answer
+    }
 }
 
 /// `work_beside` for the kernel's other crates: each item's [`Beside`] answer, in item
@@ -241,6 +248,18 @@ pub fn work_out_beside<T: Send>(
 /// (as `declines`): a caller asks first, before it lists its items.
 pub fn works_alone(k: &Kernel) -> bool {
     declines(k)
+}
+
+/// `work(k)` with the work it counts on `k` kept apart, as a [`Beside`] answer: an item
+/// of [`work_out_beside`] that works out several answers, of which its caller may take
+/// some and not others, keeps each one's counts with it. The counts `k` held before are
+/// left on it.
+pub fn count_apart<R>(k: &Kernel, work: impl FnOnce(&Kernel) -> R) -> Beside<R> {
+    let before = k.work_counters.take_counted();
+    let answer = work(k);
+    let counted = k.work_counters.take_counted();
+    k.work_counters.add_counted(&before);
+    Beside { answer, counted }
 }
 
 /// The items on `workers` threads started for this call, joined before it returns: whether

@@ -1,5 +1,6 @@
 //! Canvases (reference images on planes) and decals (images on planar faces).
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::PlaneRef;
@@ -388,10 +389,10 @@ fn straighten(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the points must differ"));
     }
     let line = b - a;
-    let turn = straighten_turn(line.y.atan2(line.x), target.to_radians());
+    let turn = straighten_turn(line.y.det_atan2(line.x), target.to_radians());
     let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
     // The whole image turns about `a`: its angle and its centre.
-    let (sn, cs) = turn.sin_cos();
+    let (sn, cs) = turn.det_sin_cos();
     let r = c.center - a;
     c.center = a + Vec2::new(r.x * cs - r.y * sn, r.x * sn + r.y * cs);
     c.angle = wrap_angle(c.angle + turn);
@@ -566,7 +567,7 @@ fn fill_outline(s: &Session, sketch: u64, [bl, br, tl]: [Vec2; 3]) -> Option<(St
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+    ((a.x - b.x).det_powi(2) + (a.y - b.y).det_powi(2)).sqrt()
 }
 
 #[cfg(test)]
@@ -677,6 +678,7 @@ mod outline_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
     use solidcraft_geom::PlaneGeom as _;
@@ -1241,7 +1243,7 @@ mod tests {
             s.execute("canvas.insert", &json!({"path": png(400, 200), "width": 80, "center": [10, 5], "angle": 12, "flip": flip})).unwrap();
             let before = s.doc.canvases[0].clone();
             let a = Vec2::new(a[0], a[1]);
-            let b = a + Vec2::new(dir.cos(), dir.sin()) * 25.0;
+            let b = a + Vec2::new(dir.det_cos(), dir.det_sin()) * 25.0;
             let (ia, ib) = (on_image(&before, a), on_image(&before, b));
             let mut p = json!({"canvas": "Canvas1", "a": [a.x, a.y], "b": [b.x, b.y]});
             if let Some(t) = target {
@@ -1261,7 +1263,7 @@ mod tests {
             assert!((na.dist(nb) - 25.0).abs() < 1e-9, "{case}");
             let want = target.unwrap_or(0.0_f64).to_radians();
             // Parallel to the asked direction (either way along it).
-            assert!((line.x * want.sin() - line.y * want.cos()).abs() < 1e-9, "{case}: {line:?}");
+            assert!((line.x * want.det_sin() - line.y * want.det_cos()).abs() < 1e-9, "{case}: {line:?}");
         }
     }
 

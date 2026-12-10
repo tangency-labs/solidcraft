@@ -1,17 +1,5 @@
 {
   "eu": {
-    "creative_mode.cut": "Ebaki",
-    "creative_mode.cut_tip": "Ebaki {tools} {target} gorputzetik.",
-    "creative_mode.intersect": "Ebakidura",
-    "creative_mode.intersect_tip": "Mantendu {target} eta {tools} gainjartzen diren tokia soilik.",
-    "creative_mode.join": "Batu",
-    "creative_mode.join_tip": "Batu {tools} {target} gorputzera: gorputz bakarra bietatik.",
-    "creative_mode.pole": "Erdiko ardatza",
-    "creative_mode.pole_tip": "Gehitu erdiko biraketa-ardatz bat: {target} gorputzaren erdia zeharkatzen duen eraikuntza-ardatza, haren inguruan birarazteko, eredua egiteko edo biratzeko.",
-    "creative_mode.selected_count": "{count} hautatuta",
-    "creative_mode.switch": "Sormena",
-    "creative_mode.switch_off_tip": "Aktibatu sormen modua: moldeatu modeloa aurpegiak eta ertzak arrastatuz, hautapenerako komandoak haren gainean flotatzen direla.",
-    "creative_mode.switch_on_tip": "Sormen modua aktibatuta dago: arrastatu aurpegiak bultzatzeko edo tiratzeko, arrastatu ertzak kanpora biribiltzeko edo barrura alaka egiteko. Egin klik desaktibatzeko.",
     "insert_design.change_configuration_done": "Konfigurazioa aldatuta.",
     "insert_design.change_configuration_help": "Aukeratu gordetako konfigurazio bat kokapen honetarako, edo jarraitu jatorrizko fitxategiaren gordetako egoerari.",
     "insert_design.changing_configuration": "Konfigurazioa aldatzen…",

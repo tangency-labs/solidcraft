@@ -4,6 +4,7 @@
 //! inclusive (LM includes Jacobian and linear solve time), not additive. On wasm the counters
 //! and trace work but clocks are disabled: `std::time::Instant` is unavailable there.
 
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use serde::Serialize;
@@ -182,7 +183,7 @@ pub(crate) fn record_trial(
     }
     let predicted = step.map(|step| {
         let gp: f64 = gradient.iter().zip(step).map(|(g, s)| g * s).sum();
-        let jp2: f64 = (0..j.rows).map(|row| step.iter().enumerate().map(|(c, s)| j.get(row, c) * s).sum::<f64>().powi(2)).sum();
+        let jp2: f64 = (0..j.rows).map(|row| step.iter().enumerate().map(|(c, s)| j.get(row, c) * s).sum::<f64>().det_powi(2)).sum();
         -2.0 * gp - jp2
     });
     let actual = after.map(|after| before - after);
@@ -194,7 +195,7 @@ pub(crate) fn record_trial(
         cost_before: finite(before),
         cost_after: after.and_then(finite),
         gradient_inf: finite(gradient.iter().fold(0.0_f64, |m, g| if g.is_finite() { m.max(g.abs()) } else { f64::INFINITY })),
-        step_norm: step.and_then(|s| finite(s.iter().fold(0.0_f64, |n, x| n.hypot(*x)))),
+        step_norm: step.and_then(|s| finite(s.iter().fold(0.0_f64, |n, x| n.det_hypot(*x)))),
         predicted_reduction: predicted.and_then(finite),
         actual_reduction: actual.and_then(finite),
         rho: predicted.filter(|p| *p > 0.0).zip(actual).and_then(|(p, a)| finite(a / p)),

@@ -2,6 +2,7 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -272,7 +273,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                     let mut s = new_sketch();
                     let c = Vec2::new(10.0, 10.0);
                     let phi = degrees.to_radians();
-                    let (u, v) = (Vec2::X, Vec2::new(phi.cos(), phi.sin()));
+                    let (u, v) = (Vec2::X, Vec2::new(phi.det_cos(), phi.det_sin()));
                     let corner = json!([c.x, c.y]);
                     let far_a = json!([40, 10]);
                     let far = c + v * 30.0;
@@ -297,7 +298,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                         let k = sk(&s);
                         let (pa, pb) = k.curves[k.curve_index(&curves(&out)[0]).unwrap()].kind.ends().unwrap();
                         let opposite = std::f64::consts::PI - phi.abs() - a.to_radians();
-                        let second = d * a.to_radians().sin() / opposite.sin();
+                        let second = d * a.to_radians().det_sin() / opposite.det_sin();
                         let expected = [c + u * d, c + v * second];
                         for (p, want) in [pa, pb].into_iter().zip(expected) {
                             assert!(k.point(p).unwrap().dist(want) < 1e-6, "{degrees} {reverse_a} {reverse_b} {swap}: {:?} vs {want:?}", k.point(p));
@@ -691,7 +692,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
         let Some(Shape::Round { start, sweep, .. }) = k.shape(arc) else { panic!("a round") };
         assert!((sweep.abs() - PI).abs() < 1e-6, "{end}: a half circle, sweep {sweep}");
         let mid = start + sweep * 0.5;
-        assert!((mid.cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
+        assert!((mid.det_cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
         let (a0, a1) = ends(&s, &la);
         let (b0, b1) = ends(&s, &lb);
         if end == "start" {
@@ -783,7 +784,7 @@ fn check_round(s: &Session, before: &solidcraft_sketch::Sketch, arc_id: &str, si
 /// w / (1 + w) again, with w the cosine of half its sweep.
 #[test]
 fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
-    let w = std::f64::consts::FRAC_PI_4.cos();
+    let w = std::f64::consts::FRAC_PI_4.det_cos();
     let rho = w / (1.0 + w);
     let want_c = Vec2::new(2.0, 10.0 - 140f64.sqrt());
     let want_line = Vec2::new(0.0, want_c.y);
@@ -815,8 +816,8 @@ fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
                 panic!("`{c}` stays a conic")
             };
             let (to_end, to_cut) = (Vec2::new(10.0, 0.0), on_round - Vec2::new(0.0, 10.0));
-            let half = 0.5 * to_end.cross(to_cut).atan2(to_end.dot(to_cut)).abs();
-            let w = half.cos();
+            let half = 0.5 * to_end.cross(to_cut).det_atan2(to_end.dot(to_cut)).abs();
+            let w = half.det_cos();
             assert!((kept - w / (1.0 + w)).abs() < 1e-12, "rho {kept} for a sweep of {}°", 2.0 * half.to_degrees());
         }
     }
@@ -1361,13 +1362,13 @@ fn a_fillet_on_3d_lines_lies_in_the_plane_of_the_two_lines() {
     assert!(wires_solved(&s), "{r}");
     let corner = Vec3::new(60.0, 0.0, 0.0);
     let (u, v) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(30.0, 40.0, 30.0) * (1.0 / 3400f64.sqrt()));
-    let half = 0.5 * (-30.0 / 3400f64.sqrt()).acos();
-    let d = 10.0 / half.tan();
+    let half = 0.5 * (-30.0 / 3400f64.sqrt()).det_acos();
+    let d = 10.0 / half.det_tan();
     let (ta, tb) = (corner + u * d, corner + v * d);
     assert!(fit(&s, &c[0])[1].dist(ta) < 1e-6 && fit(&s, &c[1])[0].dist(tb) < 1e-6, "{:?} {:?}", fit(&s, &c[0]), fit(&s, &c[1]));
     let a = arc3(&s, &curves(&r)[0]);
     let bisector = (u + v).normalized().unwrap();
-    assert!(a.center.dist(corner + bisector * (10.0 / half.sin())) < 1e-6, "{a:?}");
+    assert!(a.center.dist(corner + bisector * (10.0 / half.det_sin())) < 1e-6, "{a:?}");
     assert!((a.radius - 10.0).abs() < 1e-9, "{a:?}");
     assert!(a.normal.cross(u.cross(v).normalized().unwrap()).len() < 1e-9, "the arc's plane is the lines' plane: {a:?}");
     // The arc starts on the first line named (`c[1]`) and ends on the second, square to each.
@@ -1523,7 +1524,7 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
     }
     // The outline: both discs, less their lens, and the two webs the rounds fill (a triangle of
     // the three centres, each side 40 mm, less the circles' and the round's 60° sectors in it).
-    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 2000f64.sqrt();
+    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).det_acos() - 20.0 * 2000f64.sqrt();
     let web = 0.5 * 40.0 * h - (900.0 * PI / 3.0 - lens / 2.0) - 100.0 * PI / 6.0;
     let want = 2.0 * PI * 900.0 - lens + 2.0 * web;
     assert!((area(&s) - want).abs() < 1e-6 * want, "area {} against {want}", area(&s));
@@ -1584,12 +1585,13 @@ fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
     // The area by Green's theorem round the outline, counter-clockwise: the large circle from its
     // upper tangent point the long way round, the lower round, the small circle's inner piece
     // (clockwise about its centre), the upper round. Angles from the centres found above.
-    let arc =
-        |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| 0.5 * (r * r * (a1 - a0) + r * (cx * (a1.sin() - a0.sin()) - cy * (a1.cos() - a0.cos())));
-    let (t1, t2) = (h.atan2(23.7), h.atan2(23.7 - 25.0));
-    let on1 = (30.0 * t1.cos(), 30.0 * t1.sin());
-    let on2 = (25.0 + 10.0 * t2.cos(), 10.0 * t2.sin());
-    let (f1, f2) = ((on1.1 - h).atan2(on1.0 - 23.7), (on2.1 - h).atan2(on2.0 - 23.7));
+    let arc = |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| {
+        0.5 * (r * r * (a1 - a0) + r * (cx * (a1.det_sin() - a0.det_sin()) - cy * (a1.det_cos() - a0.det_cos())))
+    };
+    let (t1, t2) = (h.det_atan2(23.7), h.det_atan2(23.7 - 25.0));
+    let on1 = (30.0 * t1.det_cos(), 30.0 * t1.det_sin());
+    let on2 = (25.0 + 10.0 * t2.det_cos(), 10.0 * t2.det_sin());
+    let (f1, f2) = ((on1.1 - h).det_atan2(on1.0 - 23.7), (on2.1 - h).det_atan2(on2.0 - 23.7));
     let round = (f1 - f2).rem_euclid(2.0 * PI);
     let want = arc((0.0, 0.0), 30.0, t1, 2.0 * PI - t1)
         + arc((23.7, -h), 3.0, -f1, -f1 + round)

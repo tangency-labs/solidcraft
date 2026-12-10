@@ -6,6 +6,7 @@
 //! The scale is exact at the camera's target, the point the view turns about, which is the centre
 //! of the view. An orthographic view has that scale everywhere; in a perspective view nearer
 //! things look larger, so the label says where the scale holds.
+use cad_geom::det::DetMath;
 use egui::{Rect, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
@@ -46,12 +47,12 @@ pub(crate) fn bar(mm_per_point: f64, units: &str, longest: f32) -> Option<Bar> {
     // `room` may come out a hair below an exact round length (999.99... for 1000), which must
     // still fit whole: a relative nudge covers that rounding.
     let room = room * (1.0 + 1e-9);
-    let exponent = room.log10().floor();
+    let exponent = room.det_log10().floor();
     // Beyond a micrometre or a thousand kilometres the bar says nothing useful.
     if !(-6.0..=9.0).contains(&exponent) {
         return None;
     }
-    let base = 10f64.powf(exponent);
+    let base = 10f64.det_powf(exponent);
     let step = [5.0, 2.0, 1.0].into_iter().map(|m| m * base).find(|v| *v <= room)?;
     let decimals = if exponent < 0.0 { (-exponent) as usize } else { 0 };
     Some(Bar { points: (step / per_point) as f32, value: format!("{step:.decimals$}"), unit })

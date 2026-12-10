@@ -26,6 +26,8 @@
 //! its key. Most tools keep their place as the face item of one input ([`PlaceSource::Input`]): the
 //! marker reads it from there and moves it by replacing the item, as a click on the input does.
 
+use cad_geom::det::DetMath;
+
 mod boss;
 mod emboss;
 pub(crate) mod frame_anchor;
@@ -310,13 +312,13 @@ pub(crate) fn axes(n: Vec3) -> (Vec3, Vec3) {
 /// The direction in the face at `angle` about `n` from [`axes`]'s x.
 pub(crate) fn dir_at(n: Vec3, angle: f64) -> Vec3 {
     let (x, y) = axes(n);
-    x * angle.cos() + y * angle.sin()
+    x * angle.det_cos() + y * angle.det_sin()
 }
 
 /// The angle of `v` about `n` from [`axes`]'s x.
 pub(crate) fn angle_of(v: Vec3, n: Vec3) -> f64 {
     let (x, y) = axes(n);
-    v.dot(y).atan2(v.dot(x))
+    v.dot(y).det_atan2(v.dot(x))
 }
 
 /// `deg` rounded to `step` degrees unless `free`.
@@ -369,7 +371,7 @@ pub(crate) fn circle(base: Vec3, n: Vec3, r: f64) -> Vec<Vec3> {
     (0..FOOTPRINT_SEGS)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / FOOTPRINT_SEGS as f64;
-            base + (x * a.cos() + y * a.sin()) * r
+            base + (x * a.det_cos() + y * a.det_sin()) * r
         })
         .collect()
 }
@@ -563,14 +565,14 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     // face like the ring and foreshorten with it.
     let per_px = radius / f64::from(RING_PX);
     let on = |a: f64, r_px: f32, t_px: f32| {
-        let (rd, td) = (x * a.cos() + y * a.sin(), y * a.cos() - x * a.sin());
+        let (rd, td) = (x * a.det_cos() + y * a.det_sin(), y * a.det_cos() - x * a.det_sin());
         proj.to_screen(base + rd * (radius + f64::from(r_px) * per_px) + td * (f64::from(t_px) * per_px))
     };
     let at = |a: f64| on(a, 0.0, 0.0);
     let Some(mut gs) = at(angle) else { return };
     let r = motion::handle(ui, hit_area(gs), id("rotate"), egui::Sense::drag());
     let pointer_angle = |p: Pos2| match on_plane(proj, p, base, n) {
-        Some(q) => Some((q - base).dot(y).atan2((q - base).dot(x))),
+        Some(q) => Some((q - base).dot(y).det_atan2((q - base).dot(x))),
         None => crate::canvas::projected_rotation_angle(proj, p, base, x, y, radius, angle, (-std::f64::consts::PI, std::f64::consts::PI)),
     };
     // As for the marker, the press lands somewhere on the grip, not on its exact angle: the drag
@@ -641,7 +643,7 @@ fn ring_radius(proj: &Proj, base: Vec3, x: Vec3, y: Vec3) -> Option<f64> {
     let o = proj.to_screen(base)?;
     let (a, b) = (proj.to_screen(base + x)? - o, proj.to_screen(base + y)? - o);
     let (p, q, r) = (f64::from(a.length_sq()), f64::from(b.length_sq()), f64::from(a.dot(b)));
-    let px_per_mm = ((p + q + ((p - q).powi(2) + 4.0 * r * r).sqrt()) / 2.0).sqrt();
+    let px_per_mm = ((p + q + ((p - q).det_powi(2) + 4.0 * r * r).sqrt()) / 2.0).sqrt();
     (px_per_mm > 1e-6).then(|| f64::from(RING_PX) / px_per_mm)
 }
 

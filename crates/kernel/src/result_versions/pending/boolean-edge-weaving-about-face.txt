@@ -1,0 +1,1 @@
+boolean: a spline edge that weaves about a face of the other operand takes the curves that face cuts beside it (#29376)

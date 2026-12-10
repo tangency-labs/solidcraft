@@ -48,7 +48,16 @@ pub(super) fn configurations_rows(
                 .unwrap_or_else(|| match kind {
                     "material" => format!("{}: {name}", solidcraft_ui_text::tr_label("Material")),
                     "appearance" => format!("{}: {name}", solidcraft_ui_text::tr_label("Appearance")),
-                    "suppress" => format!("{}: {name}", solidcraft_ui_text::tr_label("Suppress")),
+                    "suppress" => {
+                        // A feature that shares its name is keyed by its id: show the name with it.
+                        let feature_name = v["targets"]
+                            .as_array()
+                            .and_then(|targets| targets.iter().find(|target| target["key"].as_str() == Some(c)))
+                            .and_then(|target| target["target"]["suppress"].as_u64())
+                            .and_then(|id| app.session.doc.feature(id).filter(|f| f.name != name).map(|f| format!("{} (#{id})", f.name)))
+                            .unwrap_or_else(|| name.to_owned());
+                        format!("{}: {feature_name}", solidcraft_ui_text::tr_label("Suppress"))
+                    }
                     "suppress_joint" => {
                         let joint_name = v["targets"]
                             .as_array()
@@ -433,8 +442,23 @@ fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
         *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
         return;
     }
+    if kind == "suppress" {
+        // By id: the name may be shared by another feature, and then the key holds the id.
+        let id = app
+            .session
+            .doc
+            .configs
+            .columns
+            .iter()
+            .find_map(|c| match c {
+                solidcraft_engine::doc::config::Column::Suppress(id) if app.session.doc.config_key(c) == column => Some(json!(*id)),
+                _ => None,
+            })
+            .unwrap_or_else(|| json!(name));
+        *error = app.run("config.column", json!({"feature": id, "delete": true})).err();
+        return;
+    }
     let (key, value) = match kind {
-        "suppress" => ("feature", name),
         "suppress_joint" => ("joint", column),
         "face_appearance" => (kind, column),
         _ => (kind, name),
@@ -509,8 +533,12 @@ fn column_menu(
         }
     }
     for f in &app.session.doc.features {
-        if !columns.contains(&format!("suppress:{}", f.name)) {
-            options.push((format!("Suppress {}", f.name), json!({ "feature": f.name })));
+        let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::Suppress(f.id));
+        if !columns.contains(&key) {
+            // Two features may share a name: the id tells them apart, as the column key does.
+            let label =
+                if key == format!("suppress:{}", f.name) { format!("Suppress {}", f.name) } else { format!("Suppress {} (#{})", f.name, f.id) };
+            options.push((label, json!({ "feature": f.id })));
         }
     }
     for j in &app.session.doc.assembly.joints {

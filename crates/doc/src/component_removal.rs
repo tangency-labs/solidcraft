@@ -24,22 +24,47 @@ pub struct RemovedTree {
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
+    /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
+    /// left out, so the parts stand where they did before it (#26617).
     pub fn active_assembly(&self) -> Cow<'_, Document> {
         let inactive = self.inactive_pattern_occurrences();
-        if inactive.is_empty() {
+        let waiting = self.joints_waiting_for_marker();
+        if inactive.is_empty() && waiting.is_empty() {
             return Cow::Borrowed(self);
         }
         let mut active = self.clone();
-        active.remove_occurrences(&inactive);
+        if !inactive.is_empty() {
+            active.remove_occurrences(&inactive);
+        }
+        for j in active.assembly.joints.iter_mut().filter(|j| waiting.contains(&j.id)) {
+            j.suppressed = true;
+        }
         Cow::Owned(active)
     }
 
-    /// Did feature `f` make the component tree it sits at the top of: an inserted file
-    /// (`Feature::inserted`) or a linked design's bodies? Deleting it then removes that tree.
+    /// The joints held from a Capture Position marker at or after the history marker.
+    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+        let Some(marker) = self.marker else { return Vec::new() };
+        self.assembly
+            .joints
+            .iter()
+            .filter(|j| !j.suppressed)
+            .filter(|j| {
+                j.starts_at.and_then(|m| self.feature_index(m)).is_some_and(|at| {
+                    at >= marker && self.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
+                })
+            })
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// Did feature `f` make the component tree it sits at the top of: an inserted file that made
+    /// this very component (`Feature::made_component`), or a linked design's bodies? Deleting it
+    /// then removes that tree. An import moved into another component owns nothing there.
     pub fn feature_owns_component(&self, f: &crate::Feature) -> bool {
         f.component != 0
             && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. })
-            && (f.inserted || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
+            && (f.made_component == Some(f.component) || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
     }
 
     /// Remove component `root` with every component inside it, the features made in them, their

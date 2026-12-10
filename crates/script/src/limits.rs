@@ -18,7 +18,8 @@ pub enum Limit {
     ExpressionDepth,
     /// The bytes of one string, or of all strings inside one value.
     StringSize,
-    /// The items of one array, or of all arrays inside one value.
+    /// The items of one array, or of all arrays inside one value. The values a closure captured
+    /// count as items.
     ArraySize,
     /// The entries of one map, or of all maps inside one value.
     MapSize,
@@ -26,7 +27,7 @@ pub enum Limit {
     Variables,
     /// The script's source, in bytes.
     SourceSize,
-    /// Arrays and maps inside each other.
+    /// Arrays, maps and closures inside each other.
     ValueDepth,
     /// What `print` and `debug` wrote, in bytes.
     Output,
@@ -62,7 +63,7 @@ impl Limit {
             Limit::MapSize => format!("a map holds more than {value} entries"),
             Limit::Variables => format!("it has more than {value} variables at once"),
             Limit::SourceSize => format!("the script is longer than {value} bytes"),
-            Limit::ValueDepth => format!("a value nests arrays or maps more than {value} deep"),
+            Limit::ValueDepth => format!("a value nests arrays, maps or closures more than {value} deep"),
             Limit::Output => format!("print and debug wrote more than {value} bytes"),
             Limit::HostCalls => format!("it made more than {value} host calls"),
         }

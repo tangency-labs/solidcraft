@@ -9,6 +9,7 @@ use super::geom::*;
 use super::mesh::{Mesh, exact_key};
 use super::par::par_map;
 use super::surface::{Kind, Surface};
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -164,7 +165,7 @@ fn fit_cylinder(g: &Gather, axis: V3) -> Option<Fit> {
     let point = add(origin, add(scale(xh, sol[0]), scale(yh, sol[1])));
     let mut e = 0.0;
     for i in 0..pos.n() {
-        let d = ((uu[i] - sol[0]).powi(2) + (vv[i] - sol[1]).powi(2)).sqrt() - radius;
+        let d = ((uu[i] - sol[0]).det_powi(2) + (vv[i] - sol[1]).det_powi(2)).sqrt() - radius;
         e += pos.w[i] * d * d;
     }
     Some(Fit::new(Surface::Cylinder { axis, point, radius }, (e / pos.wsum).sqrt()))
@@ -203,7 +204,7 @@ fn axis_spread(g: &Gather, ax: V3) -> f64 {
         sd += g.w[i] * a;
         sdd += g.w[i] * a * a;
     }
-    let var_na = (sdd / g.wsum - (sd / g.wsum).powi(2)).max(0.0);
+    let var_na = (sdd / g.wsum - (sd / g.wsum).det_powi(2)).max(0.0);
     if g.n < 8 {
         return var_na;
     }
@@ -228,7 +229,7 @@ fn axis_spread(g: &Gather, ax: V3) -> f64 {
         ts += g.w[i] * a;
         tss += g.w[i] * a * a;
     }
-    if tw > 0.0 { (tss / tw - (ts / tw).powi(2)).max(0.0) } else { var_na }
+    if tw > 0.0 { (tss / tw - (ts / tw).det_powi(2)).max(0.0) } else { var_na }
 }
 
 /// What a cone fit needs of a region whatever the axis (Gather::cone): its centre, the point its facets' tangent
@@ -277,7 +278,7 @@ fn fit_cone(g: &Gather, axis: V3, spread: Option<f64>) -> Option<Fit> {
     for i in 0..g.n {
         s_abs += g.w[i] * dot(g.nn[i], axis).abs();
     }
-    let mut angles = vec![(s_abs / g.wsum).clamp(0.0, 1.0).asin()];
+    let mut angles = vec![(s_abs / g.wsum).clamp(0.0, 1.0).det_asin()];
     if let Some(pa) = plane_apex.filter(|_| pos.n() >= 3 && concur < 1e-4) {
         for sgn in [1.0, -1.0] {
             let (mut acc, mut accw) = (0.0, 0.0);
@@ -288,7 +289,7 @@ fn fit_cone(g: &Gather, axis: V3, spread: Option<f64>) -> Option<Fit> {
                     continue;
                 }
                 let c = sgn * dot(d, axis) / l;
-                acc += pos.w[i] * c.clamp(-1.0, 1.0).acos();
+                acc += pos.w[i] * c.clamp(-1.0, 1.0).det_acos();
                 accw += pos.w[i];
             }
             if accw > 0.0 {
@@ -306,8 +307,8 @@ fn fit_cone(g: &Gather, axis: V3, spread: Option<f64>) -> Option<Fit> {
         if !(cand > 1e-4) || cand > MAX_HALF {
             continue;
         }
-        let tan_a = cand.tan();
-        let (ca, sa) = (cand.cos(), cand.sin());
+        let tan_a = cand.det_tan();
+        let (ca, sa) = (cand.det_cos(), cand.det_sin());
         for sg in [1.0, -1.0] {
             let cnd = scale(axis, sg);
             let mut z0 = 0.0;
@@ -335,7 +336,7 @@ fn fit_cone(g: &Gather, axis: V3, spread: Option<f64>) -> Option<Fit> {
     if !finite3(apex) {
         return None;
     }
-    let (ca, sa) = (half.cos(), half.sin());
+    let (ca, sa) = (half.det_cos(), half.det_sin());
     let e = best_cost;
     let mut en = 0.0;
     for i in 0..g.n {
@@ -490,7 +491,7 @@ fn fit_torus(g: &Gather) -> Option<Fit> {
         zz[i] = z;
         w_all += pos.w[i];
     }
-    let tube = |rr: f64, i: usize| ((rho[i] - rr).powi(2) + zz[i] * zz[i]).sqrt();
+    let tube = |rr: f64, i: usize| ((rho[i] - rr).det_powi(2) + zz[i] * zz[i]).sqrt();
     let spread = |rr: f64| {
         let (mut sd, mut sdd) = (0.0, 0.0);
         for i in 0..np {
@@ -819,7 +820,7 @@ fn robust_fit(pos: &Pos, x0: Vec<f64>, steps: &[f64], dist: &dyn Fn(&[f64], &mut
     let mut x = x0;
     let mut sigma = scale_of(&d);
     for _ in 0..8 {
-        let sw: Vec<f64> = (0..n).map(|i| (wn[i] / (1.0 + (d[i] / sigma).powi(2))).sqrt()).collect();
+        let sw: Vec<f64> = (0..n).map(|i| (wn[i] / (1.0 + (d[i] / sigma).det_powi(2))).sqrt()).collect();
         let resid = |xx: &[f64], o: &mut [f64]| {
             dist(xx, o);
             for i in 0..n {
@@ -923,7 +924,7 @@ fn refine(pos: &Pos, start: &Surface) -> Option<(Robust, Option<Fit>)> {
             };
             let dist = |x: &[f64], out: &mut [f64]| {
                 let (rf, a, r0, ang) = unpack(x);
-                let (ca, ta) = (ang.cos(), ang.tan());
+                let (ca, ta) = (ang.det_cos(), ang.det_tan());
                 each(&soa, out, |q| {
                     let d = sub(q, rf);
                     let z = dot(d, a);
@@ -931,7 +932,7 @@ fn refine(pos: &Pos, start: &Surface) -> Option<(Robust, Option<Fit>)> {
                     (rho - r0 - z * ta) * ca
                 });
             };
-            let x0 = vec![0.0, 0.0, 0.0, 0.0, zc * half_angle.tan() / ext, half_angle];
+            let x0 = vec![0.0, 0.0, 0.0, 0.0, zc * half_angle.det_tan() / ext, half_angle];
             let t = robust_fit(pos, x0, &[1e-7; 6], &dist, ext)?;
             let (rf, mut a, r0, mut ang) = unpack(&t.x);
             if ang < 0.0 {
@@ -941,7 +942,7 @@ fn refine(pos: &Pos, start: &Surface) -> Option<(Robust, Option<Fit>)> {
             if !(ang > 1e-4) || !(ang < MAX_HALF) || !t.rms.is_finite() {
                 return Some((t, None));
             }
-            let back = r0 / ang.tan();
+            let back = r0 / ang.det_tan();
             let apex = sub(rf, scale(a, back));
             let fit = finite3(apex).then(|| Fit::new(Surface::Cone { axis: a, apex, half_angle: ang }, t.rms));
             Some((t, fit))
@@ -974,7 +975,7 @@ fn refine(pos: &Pos, start: &Surface) -> Option<(Robust, Option<Fit>)> {
                     let d = sub(q, cc);
                     let z = dot(d, a);
                     let rho = (dot(d, d) - z * z).max(0.0).sqrt();
-                    ((rho - big_r).powi(2) + z * z).sqrt() - r
+                    ((rho - big_r).det_powi(2) + z * z).sqrt() - r
                 });
             };
             let x0 = vec![0.0, 0.0, 0.0, 0.0, 0.0, major / ext, minor / ext];
@@ -1018,7 +1019,7 @@ fn normal_misfit(s: &Surface, g: &Gather) -> Vec<f64> {
                 Surface::Cone { axis, apex, half_angle } => {
                     let a = normalize(axis);
                     let r = radial_unit(q, apex, a);
-                    sub(scale(r, half_angle.cos()), scale(a, half_angle.sin()))
+                    sub(scale(r, half_angle.det_cos()), scale(a, half_angle.det_sin()))
                 }
                 Surface::Torus { axis, center, major, .. } => {
                     let a = normalize(axis);
@@ -1104,10 +1105,10 @@ fn refine_best(g: &Gather, pos: &Pos, starts: Vec<Fit>, dedupe: bool) -> Option<
     for (c, e) in cands.iter().zip(&es) {
         let mut cost = 0.0;
         for i in 0..pos.n() {
-            cost += pos.w[i] * (c.1[i] / sp).powi(2).ln_1p();
+            cost += pos.w[i] * (c.1[i] / sp).det_powi(2).det_ln_1p();
         }
         for i in 0..g.n {
-            cost += g.w[i] * (e[i] / sn).powi(2).ln_1p();
+            cost += g.w[i] * (e[i] / sn).det_powi(2).det_ln_1p();
         }
         if cost < best_cost {
             best_cost = cost;

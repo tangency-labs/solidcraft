@@ -597,6 +597,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -623,7 +624,7 @@ mod tests {
                     match mode {
                         "move" => point + Vec3::Z * 0.15,
                         "rotate" => {
-                            let (sin, cos) = 5.0f64.to_radians().sin_cos();
+                            let (sin, cos) = 5.0f64.to_radians().det_sin_cos();
                             center + Vec3::new(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos, delta.z)
                         }
                         "axis" => center + Vec3::new(delta.x * 1.05, delta.y, delta.z),
@@ -1046,6 +1047,7 @@ mod tests {
 #[cfg(test)]
 mod soft_transform_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1196,7 +1198,7 @@ mod soft_transform_tests {
                 .map(|(&p, &w)| {
                     let d = p - center;
                     let (a, b, z) = (d.x * (1.0 + w), d.y * (1.0 - 0.5 * w), d.z * (1.0 + 0.5 * w));
-                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).sin_cos();
+                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).det_sin_cos();
                     center + Vec3::new(a * cos - b * sin, a * sin + b * cos, z) + Vec3::new(1.0, 2.0, 3.0) * w
                 })
                 .collect();

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -138,10 +139,10 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
         let expected = (0..steps)
             .map(|i| {
                 let t = (f64::from(i) + 0.5) * step;
-                let r = tube_radius + round_radius * (1.0 - t.cos());
-                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let r = tube_radius + round_radius * (1.0 - t.det_cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).det_acos();
                 let span = TAU - 2.0 * blocked;
-                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+                r * span * round_radius * (1.0 - t.det_sin()) * round_radius * t.det_sin()
             })
             .sum::<f64>()
             * step;

@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
@@ -948,7 +949,7 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
     let p = [m.centroid.x - t[3][0], m.centroid.y - t[3][1], m.centroid.z - t[3][2]];
     let own: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| t[i][j] * p[j]).sum());
     let world = [m.centroid.x, m.centroid.y, m.centroid.z];
-    assert!((0..3).map(|i| (own[i] - world[i]).powi(2)).sum::<f64>().sqrt() > 1.0, "the part is placed away from where it is defined");
+    assert!((0..3).map(|i| (own[i] - world[i]).det_powi(2)).sum::<f64>().sqrt() > 1.0, "the part is placed away from where it is defined");
     let stating = |c: [f64; 3]| {
         let [x, y, z] = c;
         let props = format!(

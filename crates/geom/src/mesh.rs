@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use cad_values::Vec3;
@@ -361,7 +362,7 @@ impl MeshGeom for Mesh {
             }
             k
         }
-        let cosine = angle.cos();
+        let cosine = angle.det_cos();
         for (_, (first, second, count)) in edges {
             let Some(second) = second.filter(|_| count == 2) else { continue };
             let (a, b) = (first / 3, second / 3);
@@ -391,7 +392,7 @@ impl MeshGeom for Mesh {
                 let p = self.positions[t[k] as usize];
                 let a = (self.positions[t[(k + 1) % 3] as usize] - p).normalized().ok_or("degenerate smoothing corner")?;
                 let b = (self.positions[t[(k + 2) % 3] as usize] - p).normalized().ok_or("degenerate smoothing corner")?;
-                let weight = a.dot(b).clamp(-1.0, 1.0).acos();
+                let weight = a.dot(b).clamp(-1.0, 1.0).det_acos();
                 let r = root(&mut parent, i * 3 + k);
                 sums[r] += normals[i] * weight;
             }
@@ -521,7 +522,7 @@ impl MeshGeom for Mesh {
     /// Whether the two faces at edge `i` meet tangentially (within `max_angle` radians) there: the
     /// join [`MeshGeom::tangent_chain`] passes through. A crease the model protects is never one.
     fn tangent_join(&self, i: usize, max_angle: f64) -> bool {
-        smooth_seam(self, i, max_angle.cos(), None)
+        smooth_seam(self, i, max_angle.det_cos(), None)
     }
 
     fn tangent_chain(&self, e: usize, max_angle: f64) -> Vec<usize> {
@@ -545,7 +546,7 @@ impl MeshGeom for Mesh {
         };
         let size = self.bounds().diagonal().max(1e-9);
         let tol = size * 1e-7;
-        let cos = max_angle.cos();
+        let cos = max_angle.det_cos();
         let mut chain = vec![e];
         let mut face_tris: Option<FaceTriIndex> = None;
         if smooth_seam(self, e, cos, Some(&mut face_tris)) {

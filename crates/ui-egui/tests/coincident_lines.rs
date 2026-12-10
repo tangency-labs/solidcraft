@@ -1,6 +1,7 @@
 //! Coincident accepts clicked line bodies as well as explicit sketch points: two lines become collinear (#18232).
 
 use crate::support;
+use cad_geom::det::DetMath;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -32,7 +33,7 @@ fn clicked_lines_become_collinear_in_both_orders() {
         let (first, second) = if reverse { ("l2", "l1") } else { ("l1", "l2") };
         let end = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
         let (a, b) = (end(&format!("{first}.start")), end(&format!("{first}.end")));
-        let len = (b.x - a.x).hypot(b.y - a.y);
+        let len = (b.x - a.x).det_hypot(b.y - a.y);
         let dir = ((b.x - a.x) / len, (b.y - a.y) / len);
         for q in [end(&format!("{second}.start")), end(&format!("{second}.end"))] {
             let off = q - a;

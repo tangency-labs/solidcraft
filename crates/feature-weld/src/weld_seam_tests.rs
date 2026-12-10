@@ -9,6 +9,7 @@
 //! shells as found, touching (built) and apart (refused with the gap and the fix). On curved sheets (T343): a seam along a tube's axis against its closed form,
 //! near the tube's end, and round most of it.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use solidcraft_kernel::api::record::Vec3;
@@ -150,7 +151,7 @@ fn spots_apart_are_a_disc_each() {
 fn overlapping_spots_are_their_union() {
     let got = seam_weld(&seam(vec![to(2.0, 0.0)], SeamLook::Spots { pitch: 2.0 })).unwrap();
     let d: f64 = 2.0;
-    let lens = |r: f64| 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let lens = |r: f64| 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
     zones_are(&got, |r| 2.0 * PI * r * r - lens(r), "overlapping");
 }
 
@@ -164,7 +165,7 @@ fn nugget_volume(length: f64, depths: [f64; 2]) -> f64 {
         .iter()
         .map(|&h| {
             let r = (a * a + h * h) / (2.0 * h);
-            let segment = r * r * ((r - h) / r).acos() - (r - h) * a;
+            let segment = r * r * ((r - h) / r).det_acos() - (r - h) * a;
             length * segment + PI * h * h * (3.0 * r - h) / 3.0
         })
         .sum()
@@ -507,7 +508,7 @@ fn a_seam_on_a_tilted_sheet_names_the_gap_the_overlap_and_the_tilt() {
     let lower = sheet(0.0, 1.5);
     let across = tilted([0.0, 1.0, 0.0], 5.0);
     let found = as_found(&lower, &across).unwrap();
-    let off = 10.0 * 5f64.to_radians().tan();
+    let off = 10.0 * 5f64.to_radians().det_tan();
     let (mut gaps, mut overlaps, mut tilts) = (0, 0, 0);
     for notice in &found.notices {
         match *notice {
@@ -533,8 +534,8 @@ fn a_seam_on_a_tilted_sheet_names_the_gap_the_overlap_and_the_tilt() {
         let of = |side| seam.pieces.iter().find(|p| p.zone == zone && p.side == side).expect("a zone on each side");
         let (up, down) = (of(SpotSide::Upper), of(SpotSide::Lower));
         check(&up.body, "a zone on the tilted face");
-        close(volume(&up.body), volume(&down.body) / 5f64.to_radians().cos(), "a zone on the tilted face");
-        assert!(on_face_outside(&up.body, &across, [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()]), "{zone:?} not on the top face");
+        close(volume(&up.body), volume(&down.body) / 5f64.to_radians().det_cos(), "a zone on the tilted face");
+        assert!(on_face_outside(&up.body, &across, [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()]), "{zone:?} not on the top face");
         assert!(on_face_outside(&down.body, &lower, [0.0, 0.0, -1.0]), "{zone:?} not on the picked face");
     }
 
@@ -558,7 +559,7 @@ fn a_seam_arc_reads_the_gap_at_its_middle() {
         SpotNotice::Overlap { sheet: 1, overlap } => Some(overlap),
         _ => None,
     });
-    let want = 10.0 * 5f64.to_radians().tan();
+    let want = 10.0 * 5f64.to_radians().det_tan();
     assert!(overlap.is_some_and(|o| (o - want).abs() < 1e-9), "{:?}", found.notices);
     assert_eq!(found.notices.iter().filter(|n| matches!(n, SpotNotice::Tilted { sheet: 1, .. })).count(), 2, "{:?}", found.notices);
     assert_eq!(seam_weld_fitted(&[&lower, &across], &found, W, SeamShows::Marks).unwrap().pieces.len(), 6);
@@ -581,7 +582,7 @@ fn shell(ri: f64, ro: f64, angle: f64) -> Body {
 
 /// The point at radius `r`, azimuth `phi`, height `z`.
 fn at(r: f64, phi: f64, z: f64) -> [f64; 3] {
-    [r * phi.cos(), r * phi.sin(), z]
+    [r * phi.det_cos(), r * phi.det_sin(), z]
 }
 
 /// The two shells lapped (lower 50 to 51.5, upper 51.5 to 52.5, a radian round), and the site of a
@@ -620,7 +621,7 @@ fn simpson(f: impl Fn(f64) -> f64) -> f64 {
 /// cylinders lie `√(b² - y²) - √(a² - y²)` apart along the line of sight.
 fn shell_strip(a: f64, b: f64, r: f64, length: f64) -> f64 {
     let g = |y: f64| (b * b - y * y).sqrt() - (a * a - y * y).sqrt();
-    simpson(|t| g(r * t.sin()) * (length * r * t.cos() + 2.0 * r * r * t.cos() * t.cos()))
+    simpson(|t| g(r * t.det_sin()) * (length * r * t.det_cos() + 2.0 * r * r * t.det_cos() * t.det_cos()))
 }
 
 /// T343: a seam 20 mm along the axis of two lapped cylinder shells: the line is the picked face's

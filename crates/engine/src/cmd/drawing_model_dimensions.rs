@@ -8,6 +8,7 @@
 //! dimension it shows, and one a dimension of the drawing already shows is skipped, so each shows
 //! once. Everything added is one undo step; nothing is laid out beyond `add`'s default place.
 
+use cad_geom::det::DetMath;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
@@ -315,7 +316,7 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
         }
         ConstraintKind::Radius { c: curve, value } | ConstraintKind::Diameter { c: curve, value } => {
             let on = match sketch.curves.get(*curve).map(|c| &c.kind) {
-                Some(CurveKind::Circle { c: centre, r }) => point(*centre)? + Vec2::new(ON_CIRCLE.cos(), ON_CIRCLE.sin()) * *r,
+                Some(CurveKind::Circle { c: centre, r }) => point(*centre)? + Vec2::new(ON_CIRCLE.det_cos(), ON_CIRCLE.det_sin()) * *r,
                 Some(CurveKind::Arc { c: centre, a, b }) => arc_middle(point(*centre)?, point(*a)?, point(*b)?),
                 Some(CurveKind::Ellipse { .. }) => return Err(not_supported()),
                 _ => return Err(lost(format!("the sketch's curve {curve} is not a circle or an arc"))),
@@ -352,9 +353,9 @@ fn along(axis: Vec3, basis: &Plane) -> LinearDirection {
 /// The middle of the counter-clockwise arc round `centre` from `a` to `b`.
 fn arc_middle(centre: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let (ra, rb) = (a - centre, b - centre);
-    let (start, end) = (ra.y.atan2(ra.x), rb.y.atan2(rb.x));
+    let (start, end) = (ra.y.det_atan2(ra.x), rb.y.det_atan2(rb.x));
     let middle = start + (end - start).rem_euclid(2.0 * PI) / 2.0;
-    centre + Vec2::new(middle.cos(), middle.sin()) * ra.len()
+    centre + Vec2::new(middle.det_cos(), middle.det_sin()) * ra.len()
 }
 
 /// Extrude `f`'s distance: between its two caps, the faces it names by where they lie (`start` on

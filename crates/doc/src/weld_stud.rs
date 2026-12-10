@@ -29,6 +29,7 @@
 //! ends in proportion (Q203). ISO 13918 gives no collar for short-cycle (784) or tip-ignition
 //! (786) studs, which are flanged: those take proportions of the diameter, not from a standard.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;
@@ -337,7 +338,7 @@ fn on_face(
     // the stud's axis out of the face, and how far it leans
     let along = affine::distance_along([0.0; 3], n, a);
     let a = if along < 0.0 { scale(a, -1.0) } else { a };
-    let lean = along.abs().min(1.0).acos().to_degrees();
+    let lean = along.abs().min(1.0).det_acos().to_degrees();
     if lean > band(Deviation::Tilt).map_or(0.0, |b| b.silent) {
         notices.push(StudNotice::Tilted { degrees: lean });
     }

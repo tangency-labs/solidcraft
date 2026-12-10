@@ -1,0 +1,1 @@
+offset: an inward offset of a face revolved from the axis back to it is cut at its second axis crossing (#28696)

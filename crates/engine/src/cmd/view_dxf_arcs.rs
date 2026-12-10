@@ -5,6 +5,7 @@
 //! chain that is neither as a whole is read run by run, so a rounded corner between two straight
 //! edges is an `ARC` too.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 
 use solidcraft_geom::prelude::*;
@@ -234,7 +235,7 @@ pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfSh
     }
     // Consecutive points go the same way round, and each chord sags from the circle by no more than
     // the drawing's own chord tolerance (twice it, for rounding): a polygon's sides sag far more.
-    let angle = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+    let angle = |p: Vec2| (p.y - c.y).det_atan2(p.x - c.x);
     let mut sweep = 0.0;
     let mut direction = 0.0_f64;
     for w in points.windows(2) {

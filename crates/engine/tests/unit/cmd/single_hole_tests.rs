@@ -1,6 +1,7 @@
 //! A Single hole at a sketch point follows the point when the sketch changes (#2110), drilled
 //! into the face it was placed on, and keeps doing so after the design is saved and reopened.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -44,7 +45,7 @@ fn centre(s: &Session) -> (String, Vec3) {
 fn bore_at(s: &Session, at: Vec3) {
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r - Vec3::new(0.0, 0.0, 5.0);
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r - Vec3::new(0.0, 0.0, 5.0);
         assert!(!solid_at(s, p(0.0)) && !solid_at(s, p(2.4)), "the bore about {at:?} is empty {a} rad from +x");
         assert!(solid_at(s, p(2.6)), "the wall about {at:?} is solid {a} rad from +x");
     }
@@ -213,7 +214,7 @@ fn a_single_hole_on_another_components_face_starts_on_that_face() {
 #[test]
 fn a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_starts_on_that_face() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
         run(&mut s, "component.create", json!({"name": "Lid"}));

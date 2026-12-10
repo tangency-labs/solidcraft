@@ -1,6 +1,7 @@
 //! App-bar edit mode. The tray, drag previews and fade are transient; only the item list is saved.
 use crate::ui_kit::{self, Container, Item, Surface};
 use crate::{SolveApp, context_menu};
+use cad_geom::det::DetMath;
 use egui::{FontId, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use ui_kit::app_bar::{self, Control};
@@ -820,7 +821,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     } else if let Some(s) = &returning {
         let progress = ((ctx.input(|i| i.time) - s.started) / 0.15).clamp(0.0, 1.0) as f32;
-        let result = Some((s.id.clone(), s.from.lerp(s.to, 1.0 - (1.0 - progress).powi(3)), false));
+        let result = Some((s.id.clone(), s.from.lerp(s.to, 1.0 - (1.0 - progress).det_powi(3)), false));
         if progress >= 1.0 {
             returning = None;
         }

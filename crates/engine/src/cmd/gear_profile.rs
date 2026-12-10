@@ -5,6 +5,7 @@
 //! middle of one tooth on +x. Each flank is sampled, so the tooth is a polyline whose points
 //! all lie on the true involute.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 /// What defines a spur gear.
@@ -48,7 +49,7 @@ impl GearSpec {
         self.module * f64::from(self.teeth) / 2.0
     }
     pub fn base_radius(&self) -> f64 {
-        self.pitch_radius() * self.pressure_angle.cos()
+        self.pitch_radius() * self.pressure_angle.det_cos()
     }
     /// The tooth tips: outside an external gear, inside an internal one.
     pub fn tip_radius(&self) -> f64 {
@@ -67,7 +68,7 @@ impl GearSpec {
 }
 
 fn inv(a: f64) -> f64 {
-    a.tan() - a
+    a.det_tan() - a
 }
 
 /// Half the angle one tooth spans at radius `r` (radians), or `None` below the base circle.
@@ -77,9 +78,9 @@ fn half_tooth_angle(g: &GearSpec, r: f64) -> Option<f64> {
         return None;
     }
     let backlash = if g.thicker { -g.backlash } else { g.backlash };
-    let thickness = g.module * (PI / 2.0 + 2.0 * g.shift * g.pressure_angle.tan()) - backlash;
+    let thickness = g.module * (PI / 2.0 + 2.0 * g.shift * g.pressure_angle.det_tan()) - backlash;
     let at_base = thickness / (2.0 * g.pitch_radius()) + inv(g.pressure_angle);
-    Some(at_base - inv((rb / r).clamp(-1.0, 1.0).acos()))
+    Some(at_base - inv((rb / r).clamp(-1.0, 1.0).det_acos()))
 }
 
 /// The closed outline, counter-clockwise, without repeating the first point. For an internal
@@ -147,7 +148,7 @@ fn build(g: &GearSpec, ra: f64, rf: f64) -> Result<Vec<[f64; 2]>, String> {
     let mut out = Vec::with_capacity(g.teeth as usize * flank.len() * 2);
     for t in 0..g.teeth {
         let c = pitch * f64::from(t);
-        let at = |r: f64, a: f64| [r * (c + a).cos(), r * (c + a).sin()];
+        let at = |r: f64, a: f64| [r * (c + a).det_cos(), r * (c + a).det_sin()];
         // Up the right flank, then down the left; the chord between two teeth is the root.
         out.extend(flank.iter().map(|&(r, h)| at(r, -h)));
         out.extend(flank.iter().rev().map(|&(r, h)| at(r, h)));
@@ -161,16 +162,17 @@ fn build(g: &GearSpec, ra: f64, rf: f64) -> Result<Vec<[f64; 2]>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn radius(p: &[f64; 2]) -> f64 {
-        p[0].hypot(p[1])
+        p[0].det_hypot(p[1])
     }
 
     #[test]
     fn a_standard_gear_has_the_textbook_circles() {
         let g = GearSpec::new(2.0, 20, 20.0);
         assert!((g.pitch_radius() - 20.0).abs() < 1e-12);
-        assert!((g.base_radius() - 20.0 * 20f64.to_radians().cos()).abs() < 1e-12);
+        assert!((g.base_radius() - 20.0 * 20f64.to_radians().det_cos()).abs() < 1e-12);
         assert!((g.tip_radius() - 22.0).abs() < 1e-12);
         assert!((g.root_radius() - 17.5).abs() < 1e-12);
     }
@@ -192,7 +194,7 @@ mod tests {
         let turn = TAU / 18.0;
         for (i, p) in pts.iter().enumerate().skip(per) {
             let q = pts[i - per];
-            let (c, s) = (turn.cos(), turn.sin());
+            let (c, s) = (turn.det_cos(), turn.det_sin());
             let rot = [q[0] * c - q[1] * s, q[0] * s + q[1] * c];
             assert!((rot[0] - p[0]).abs() < 1e-9 && (rot[1] - p[1]).abs() < 1e-9);
         }
@@ -223,8 +225,8 @@ mod tests {
         let p = pts[3];
         let r = radius(&p);
         let start = half_tooth_angle(&g, rb).unwrap();
-        let expect = -(start - inv((rb / r).acos()));
-        assert!((p[1].atan2(p[0]) - expect).abs() < 1e-9);
+        let expect = -(start - inv((rb / r).det_acos()));
+        assert!((p[1].det_atan2(p[0]) - expect).abs() < 1e-9);
     }
 
     #[test]

@@ -430,6 +430,7 @@ mod sheets {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod planar_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
     #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
@@ -450,7 +451,7 @@ mod planar_tests {
                         let body = result.expect("a positive-height half disc is a solid");
                         assert!(body.validity().is_empty());
                         assert!(body.history().is_some(), "clipped caps and walls retain their operand history");
-                        let expected = std::f64::consts::PI * (2.5 * k).powi(2) * (top - bottom) * k / 2.0;
+                        let expected = std::f64::consts::PI * (2.5 * k).det_powi(2) * (top - bottom) * k / 2.0;
                         let actual = crate::measure(&body).unwrap().volume;
                         assert!((actual - expected).abs() < expected * 2e-3, "{lo} {height} {k}: {actual} != {expected}");
                         let bounds = body.mesh(&crate::MeshTolerance::chord(k * 1e-3)).unwrap().bounds();
@@ -693,7 +694,7 @@ mod planar_tests {
     /// corners: an arc of radius `r` tangent to both edges there, closed by two lines that meet
     /// `reach` out past the corner.
     fn plate_and_corner_fillet(theta: f64, r: f64, reach: f64) -> (Region2, Region2) {
-        let (sn, cs) = theta.sin_cos();
+        let (sn, cs) = theta.det_sin_cos();
         let rot = |x: f64, y: f64| Vec2::new(x * cs - y * sn, x * sn + y * cs);
         let (w, lo, hi) = (200.0, -40.25, -3.25);
         let plate = Region2 { outer: Loop2::polygon(&[rot(0.0, hi), rot(0.0, lo), rot(w, lo), rot(w, hi)]), holes: vec![] };
@@ -740,7 +741,7 @@ mod planar_tests {
     /// lies against its base: the strip's corners on that edge rounded to the nanometre, as a
     /// flange keeps them, and moved by `off`. Both turned by `theta` about the origin.
     fn plate_and_strip_by_a_bent_edge(theta: f64, slope: f64, off: Vec2) -> (Region2, Region2) {
-        let (sn, cs) = theta.sin_cos();
+        let (sn, cs) = theta.det_sin_cos();
         let rot = |x: f64, y: f64| Vec2::new(x * cs - y * sn, x * sn + y * cs);
         let nm = |p: Vec2| Vec2::new((p.x * 1e9).round() / 1e9, (p.y * 1e9).round() / 1e9) + off;
         let plate = [rot(95.0, 50.0 + 5.0 * slope), rot(100.0, 50.0), rot(150.0, 50.0), rot(150.0, 80.0), rot(95.0, 80.0)];

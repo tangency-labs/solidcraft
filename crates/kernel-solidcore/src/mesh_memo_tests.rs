@@ -1,6 +1,7 @@
 use super::*;
 use crate::services::tess::EvaluateMesh as _;
 use crate::{BoolOp, boolean, box_solid, cylinder, measure};
+use cad_geom::det::DetMath;
 
 /// A plate with a row of holes and a rounded rim along one edge (so that it is no prism the 2D
 /// route would take), as a large body many small regions are cut from.
@@ -74,7 +75,7 @@ fn a_placed_copy_is_planned_as_its_original_moved() {
     let part = plate();
     let share = DisplayShare::new(part.clone());
     let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [shift.x, shift.y, shift.z, 1.]];
     let copies: Vec<Body> =
         (0..2).map(|_| crate::transform(&part, shift, Vec3::ZERO, Vec3::Z, angle).unwrap().with_display_share(&share, t)).collect();

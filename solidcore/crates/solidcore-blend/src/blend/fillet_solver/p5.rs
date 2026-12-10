@@ -41,6 +41,7 @@ mod recovery;
 
 #[path = "p5/end_sections_fit.rs"]
 mod end_sections_fit;
+pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
 mod rails_fit;

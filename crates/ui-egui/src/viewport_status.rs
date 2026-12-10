@@ -3,6 +3,7 @@ use crate::{
     SolveApp,
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
+use cad_geom::det::DetMath;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
@@ -100,7 +101,7 @@ pub(crate) fn section_turn(normal: [f64; 3]) -> Option<(usize, [f64; 2])> {
     use solidcraft_kernel::api::Vec2;
     let a = solidcraft_kernel::affine::counterclockwise_sweep(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(cz, -cy)).unwrap_or(0.0);
     let a = if a > std::f64::consts::PI { a - std::f64::consts::TAU } else { a };
-    Some((i, [deg(a), deg(cx.clamp(-1.0, 1.0).asin())]))
+    Some((i, [deg(a), deg(cx.clamp(-1.0, 1.0).det_asin())]))
 }
 
 /// The x, y and normal of origin plane `i` (0 "YZ", 1 "XZ", 2 "XY").
@@ -114,7 +115,7 @@ pub(crate) fn origin_frame(i: usize) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
 pub(crate) fn turned_normal(i: usize, turn: [f64; 2]) -> Option<[f64; 3]> {
     let (x, y, n0) = origin_frame(i)?;
     let (a, b) = (turn[0].to_radians(), turn[1].to_radians());
-    Some(std::array::from_fn(|k| x[k] * b.sin() - y[k] * a.sin() * b.cos() + n0[k] * a.cos() * b.cos()))
+    Some(std::array::from_fn(|k| x[k] * b.det_sin() - y[k] * a.det_sin() * b.det_cos() + n0[k] * a.det_cos() * b.det_cos()))
 }
 
 pub(crate) fn identity(effect: &Effect) -> String {

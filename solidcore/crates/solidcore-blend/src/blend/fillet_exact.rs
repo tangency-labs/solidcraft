@@ -87,8 +87,8 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, classify_faces, coaxial, curve_crosses_quadric, inscribed_radius, lines_meet, meet,
-    meridian, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric,
+    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
@@ -470,8 +470,8 @@ pub fn circle_spine_station(blend: &ExactBlend, near: Point3) -> Option<Point3> 
         return None;
     }
     let (a, d) = (blend.point, blend.dir);
-    let ma = meridian(&blend.offsets[0], a, d)?;
-    let mb = meridian(&blend.offsets[1], a, d)?;
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
     let w = near - a;
     let radial = across(w, d);
     let at = Point2::new(radial.length(), w.dot(d));
@@ -2523,6 +2523,114 @@ mod tests {
             matches!(refused, Err(SolidError::InvalidInput { .. })),
             "{refused:?}"
         );
+    }
+
+    /// #29930: a near-full rim fillet on an R = 10 cylinder (r = 9.99999, leaving a 1e-5
+    /// flat on top, and r = 9.999995 within `inputs.tol = 1e-5`) keeps the exact positive
+    /// remaining cylinder offset radius in its circle-class torus instead of collapsing
+    /// `major` to 0, so `supports_distance` stays at rounding level before and after any
+    /// rigid rotation (quarter turn about Z, quarter turn about X, and general rotation),
+    /// while a full r = 10.0 round still certifies at `major = 0`.
+    #[test]
+    fn near_full_rim_round_certifies_before_and_after_rotation() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::surface::procedural_blend::BlendRef;
+        use crate::topology::face;
+
+        let rot_z = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        let rot_x = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let gen_x = Vec3::new(0.36, 0.48, -0.8).unitize().unwrap();
+        let gen_y = Vec3::new(-0.8, 0.6, 0.0).unitize().unwrap();
+        let rot_gen = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(5.0, -7.0, 3.0),
+            gen_x,
+            gen_y,
+        );
+
+        for (r, expected_faces) in [
+            (9.9999_f64, 4_usize),
+            (9.99999_f64, 3_usize),
+            (9.999995_f64, 3_usize),
+            (10.0_f64, 3_usize),
+        ] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                30.0,
+            )
+            .unwrap();
+            let rim = *b
+                .edge_list()
+                .iter()
+                .min_by(|&&x, &&y| {
+                    let d = |e| {
+                        crate::query::api_queries::edge_closest_point(
+                            &k,
+                            &b,
+                            e,
+                            Point3::new(6.0, 8.0, 30.0),
+                        )
+                        .unwrap()
+                        .closest
+                        .distance
+                    };
+                    d(x).total_cmp(&d(y))
+                })
+                .unwrap();
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert_eq!(
+                b.face_list().len(),
+                expected_faces,
+                "r={r}: unexpected face count"
+            );
+            let surf = b
+                .face_list()
+                .iter()
+                .find_map(|&f| {
+                    let s = face::surface(&b, f).ok()??;
+                    matches!(
+                        s.procedural_blend(),
+                        Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle
+                    )
+                    .then(|| s.clone())
+                })
+                .expect("circle-class round face");
+            let Some(BlendRef::Exact { round, .. }) = surf.procedural_blend() else {
+                unreachable!()
+            };
+            let d0 = round.supports_distance(&k, &surf).unwrap();
+            assert!(d0 < 1e-11, "r={r}: unrotated supports_distance {d0:e}");
+            assert_eq!(round.recertify(&k, &surf).unwrap(), 0.0);
+
+            for (label, place) in [("rot_z", &rot_z), ("rot_x", &rot_x), ("rot_gen", &rot_gen)] {
+                let mut moved = surf.clone();
+                moved.transform(&k, place, None).unwrap();
+                let Some(BlendRef::Exact { round: mr, .. }) = moved.procedural_blend() else {
+                    panic!("r={r} {label}: lost exact round after transform");
+                };
+                let dm = mr.supports_distance(&k, &moved).unwrap();
+                assert!(dm < 1e-11, "r={r} {label}: supports_distance {dm:e}");
+                assert_eq!(mr.recertify(&k, &moved).unwrap(), 0.0);
+            }
+        }
     }
 
     fn plane(point: Point3, normal: Vec3) -> BlendQuadric {

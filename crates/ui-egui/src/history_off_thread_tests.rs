@@ -1225,6 +1225,98 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     assert!(h.app.control_answering.is_empty());
 }
 
+/// A parameter sweep rebuilds the design once per value, and a machinability check compares every
+/// face of a body with the others: both read a copy, with the answers they give here.
+#[test]
+fn a_parameter_sweep_and_a_machinability_check_read_a_copy_off_the_window_thread() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": "tall", "operation": "new", "body_name": "Tall"}))
+        .unwrap();
+    // The answers but their timing.
+    fn untimed(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for key in ["ms", "elapsed_ms", "slowest_ms"] {
+                    o.remove(key);
+                }
+                o.values_mut().for_each(untimed);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(untimed),
+            _ => {}
+        }
+    }
+    let asked = [("inspect.parameter_sweep", json!({"parameter": "tall", "values": [4, "8 mm", 0]})), ("inspect.machinability", json!({}))];
+    let doc = h.app.session.doc.clone();
+    let mut here: Vec<_> = asked.iter().map(|(id, p)| h.app.run(id, p.clone()).unwrap()).collect();
+    here.iter_mut().for_each(untimed);
+    let replies: Vec<_> = asked.iter().map(|(id, p)| ask(&tx, "engine.execute", json!({"command": id, "params": p}))).collect();
+    h.frames(1);
+    assert_eq!(h.app.control_answering.len(), 2, "both read a copy");
+    for (reply, here) in replies.iter().zip(&here) {
+        let r = reply_to(&mut h, reply);
+        let mut there = r["result"].clone();
+        untimed(&mut there);
+        assert_eq!(&there, here, "{r}");
+    }
+    assert!(h.app.control_answering.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "the design is left as it was");
+}
+
+/// Prints how long the window draws nothing while an agent sweeps a parameter of a plate with
+/// many holes, and while it checks the plate's machinability: the longest frame until the reply.
+/// Run with `--ignored --nocapture` in a `profiling` build.
+#[test]
+#[ignore = "a measure, not a check"]
+fn bench_the_window_during_an_agents_sweep() {
+    for n in [6, 12] {
+        let (mut h, tx) = agent_harness();
+        let size = 10 * n + 10;
+        h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"corner": [100, 0, 0], "length": size, "width": size, "height": "tall", "operation": "new", "body_name": "Plate"}),
+            )
+            .unwrap();
+        h.app
+            .run("solid.cylinder", json!({"base": [110, 10, -5], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "name": "Bore"}))
+            .unwrap();
+        h.app
+            .run(
+                "solid.pattern.rectangular",
+                json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+            )
+            .unwrap();
+        h.frames(3);
+        for (id, p) in
+            [("inspect.parameter_sweep", json!({"parameter": "tall", "from": 4, "to": 8, "steps": 10})), ("inspect.machinability", json!({}))]
+        {
+            let reply = ask(&tx, "engine.execute", json!({"command": id, "params": p}));
+            let asked = std::time::Instant::now();
+            let mut longest = Duration::ZERO;
+            let answer = loop {
+                let frame = std::time::Instant::now();
+                h.frames(1);
+                longest = longest.max(frame.elapsed());
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "SWEEP holes={} {id} longest_frame_ms={:.1} answered_ms={:.1}",
+                n * n,
+                longest.as_secs_f64() * 1e3,
+                asked.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
 /// With the preference off (Preferences > AI, the default) an agent's design change runs on the
 /// window thread, as before: answered in the frame it arrives.
 #[test]
@@ -2320,20 +2412,27 @@ fn accepted_plugin_sketch_exits_clear_the_window_tool() {
             "(func $open i32.const 2048 i32.const 11 i32.const 3072 i32.const {} i32.const 0 call $run)\n    (func $execute",
             open_args.len()
         );
-        let wat = include_str!("../../engine/src/plugin/fixture.wat")
-            .replace("__PACKAGE__", package)
-            .replace("__VERSION__", version)
-            .replace("call $box\n      call $box", "call $open\n      call $box")
-            .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
-            .replace("file.export", "sketch.edit")
-            .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
-            .replace(
-                "i32.const 9\n      i32.const 1024\n      i32.const 33",
-                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
-            )
-            .replace("solid.box", command)
-            .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
-        std::fs::write(path.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+        let fixture = include_str!("../../engine/src/plugin/fixture.wat").replace("\r\n", "\n");
+        let component = |source: &str| {
+            let wat = source
+                .replace("\r\n", "\n")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("call $box\n      call $box", "call $open\n      call $box")
+                .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
+                .replace("file.export", "sketch.edit")
+                .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
+                .replace(
+                    "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                    &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+                )
+                .replace("solid.box", command)
+                .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
+            wat::parse_str(wat).unwrap()
+        };
+        let wasm = component(&fixture);
+        assert_eq!(component(&fixture.replace('\n', "\r\n")), wasm, "fixture line endings must not change the invoked command");
+        std::fs::write(path.join("plugin.wasm"), wasm).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("plugin.json")).unwrap()).unwrap();
         manifest["runtime"]["commands"] = json!(["sketch.edit", command]);
         std::fs::write(path.join("plugin.json"), manifest.to_string()).unwrap();

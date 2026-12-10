@@ -2,6 +2,7 @@
 //! placements in world coordinates using the same `from` / `to` / `flip` rules as `solid.align`,
 //! without modifying shared component geometry across other instances.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::{IDENTITY, mat_inverse, mat_mul, rigid};
@@ -189,7 +190,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(a), Some(b)) = (from_normal.and_then(Vec3::normalized), to_normal.and_then(Vec3::normalized)) {
         let want = if flip { b } else { b * -1.0 };
         let cross = a.cross(want);
-        let theta = cross.len().atan2(a.dot(want));
+        let theta = cross.len().det_atan2(a.dot(want));
         if theta.abs() > 1e-12 {
             axis = cross.normalized().unwrap_or_else(|| a.any_perp());
             ang = theta;

@@ -8,6 +8,7 @@
 //! island can sit inside another island's hole, so the contours nest and alternate between
 //! material and hole.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::Vec2;
@@ -688,7 +689,7 @@ fn polygon(points: &[Vec2]) -> Option<Pline> {
 
 /// A line drawn with a round aperture: a stadium.
 fn stadium(a: Vec2, b: Vec2, r: f64) -> Option<Pline> {
-    let len = (b.x - a.x).hypot(b.y - a.y);
+    let len = (b.x - a.x).det_hypot(b.y - a.y);
     if len <= 1e-12 {
         return circle(a, r);
     }
@@ -726,9 +727,9 @@ fn stroke_round(seg: &Seg, r: f64) -> Vec<Island> {
             // Arcs of at most half a turn each.
             let half = sweep > std::f64::consts::PI;
             let k = if half { 2.0 } else { 1.0 };
-            let bulge = (sweep / (4.0 * k)).tan();
-            let t = us.y.atan2(us.x) + sweep / 2.0;
-            let um = Vec2::new(t.cos(), t.sin());
+            let bulge = (sweep / (4.0 * k)).det_tan();
+            let t = us.y.det_atan2(us.x) + sweep / 2.0;
+            let um = Vec2::new(t.det_cos(), t.det_sin());
             let mut pts = vec![(on(us, radius + r), bulge)];
             if half {
                 pts.push((on(um, radius + r), bulge));
@@ -747,10 +748,10 @@ fn stroke_round(seg: &Seg, r: f64) -> Vec<Island> {
 /// An arc too tight for a band, as the union of stadia along chords.
 fn chords(c: Vec2, s: Vec2, sweep: f64, radius: f64, r: f64) -> Vec<Island> {
     let steps = ((sweep / TAU) * 64.0).ceil().clamp(4.0, 64.0) as usize;
-    let t0 = (s.y - c.y).atan2(s.x - c.x);
+    let t0 = (s.y - c.y).det_atan2(s.x - c.x);
     let at = |k: usize| {
         let t = t0 + sweep * k as f64 / steps as f64;
-        Vec2::new(c.x + t.cos() * radius, c.y + t.sin() * radius)
+        Vec2::new(c.x + t.det_cos() * radius, c.y + t.det_sin() * radius)
     };
     let mut area = Area::default();
     for k in 0..steps {
@@ -971,11 +972,11 @@ fn contour(path: &[Seg]) -> Option<Pline> {
                 let n = if sweep > std::f64::consts::PI + 1e-9 { 2 } else { 1 };
                 let piece = sweep / n as f64;
                 let radius = from.dist(c);
-                let t0 = (from.y - c.y).atan2(from.x - c.x);
+                let t0 = (from.y - c.y).det_atan2(from.x - c.x);
                 for k in 0..n {
                     let t = t0 + sign * piece * k as f64;
-                    let p = if k == 0 { from } else { Vec2::new(c.x + t.cos() * radius, c.y + t.sin() * radius) };
-                    pts.push((p, sign * (piece / 4.0).tan()));
+                    let p = if k == 0 { from } else { Vec2::new(c.x + t.det_cos() * radius, c.y + t.det_sin() * radius) };
+                    pts.push((p, sign * (piece / 4.0).det_tan()));
                 }
             }
         }
@@ -991,7 +992,7 @@ fn pline_geom(p: &Pline) -> Vec<Geom2> {
         if (a.bulge - b.bulge).abs() < 1e-9 && (a.bulge.abs() - 1.0).abs() < 1e-9 {
             let (pa, pb) = (a.pos(), b.pos());
             let c = Vec2::new((pa.x + pb.x) / 2.0, (pa.y + pb.y) / 2.0);
-            return vec![Geom2::Circle(c, (pa.x - c.x).hypot(pa.y - c.y))];
+            return vec![Geom2::Circle(c, (pa.x - c.x).det_hypot(pa.y - c.y))];
         }
     }
     let mut out = Vec::with_capacity(n);
@@ -1023,8 +1024,8 @@ fn bulge_centre(a: Vec2, b: Vec2, bulge: f64) -> Vec2 {
 
 /// Counter-clockwise angle from `a` to `b` around `c`, in `[0, 2π)`.
 fn ccw_sweep(c: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ta = (a.y - c.y).atan2(a.x - c.x);
-    let tb = (b.y - c.y).atan2(b.x - c.x);
+    let ta = (a.y - c.y).det_atan2(a.x - c.x);
+    let tb = (b.y - c.y).det_atan2(b.x - c.x);
     (tb - ta).rem_euclid(TAU)
 }
 
@@ -1125,7 +1126,7 @@ fn regular(c: Vec2, r: f64, n: usize, deg: f64) -> Option<Pline> {
     let pts: Vec<Vec2> = (0..n)
         .map(|k| {
             let t = deg.to_radians() + TAU * k as f64 / n as f64;
-            Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+            Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
         })
         .collect();
     polygon(&pts)
@@ -1136,7 +1137,7 @@ fn turn(p: Vec2, deg: f64) -> Vec2 {
     if deg == 0.0 {
         return p;
     }
-    let (s, c) = deg.to_radians().sin_cos();
+    let (s, c) = deg.to_radians().det_sin_cos();
     Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c)
 }
 
@@ -1170,7 +1171,7 @@ fn run_macro(body: &str, params: Vec<f64>) -> Result<Vec<Island>, String> {
             1 => circle(turn(Vec2::new(arg(3), arg(4)), arg(5)), arg(2).abs() / 2.0),
             20 => {
                 let (a, b, w) = (Vec2::new(arg(3), arg(4)), Vec2::new(arg(5), arg(6)), arg(2).abs());
-                let len = (b.x - a.x).hypot(b.y - a.y);
+                let len = (b.x - a.x).det_hypot(b.y - a.y);
                 if len <= 1e-12 {
                     None
                 } else {
@@ -1184,6 +1185,13 @@ fn run_macro(body: &str, params: Vec<f64>) -> Result<Vec<Island>, String> {
                 let count = arg(2).max(0.0) as usize;
                 if count > MAX_OUTLINE_POINTS {
                     return Err(format!("an aperture macro outline has more than {MAX_OUTLINE_POINTS} points"));
+                }
+                // An outline lists the point it starts at and then `count` more. One that lists
+                // fewer is broken, and building the points it leaves out would cost as much as
+                // the ones it claims.
+                let given = words.len().saturating_sub(3) / 2;
+                if given < count + 1 {
+                    return Err(format!("an aperture macro outline needs {} points and lists {given}", count + 1));
                 }
                 let deg = arg(5 + 2 * count);
                 let pts: Vec<Vec2> = (0..=count).map(|k| turn(Vec2::new(arg(3 + 2 * k), arg(4 + 2 * k)), deg)).collect();

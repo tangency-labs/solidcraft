@@ -213,6 +213,7 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Ve
 mod tests {
     use super::*;
     use crate::prelude::*;
+    use cad_geom::det::DetMath;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-10
@@ -244,8 +245,8 @@ mod tests {
     /// with derivative conditions at both ends (values exact at the samples).
     #[test]
     fn spline_interpolation_with_end_derivatives() {
-        let f = |t: f64| (2.0 * t).sin();
-        let df = |t: f64| 2.0 * (2.0 * t).cos();
+        let f = |t: f64| (2.0 * t).det_sin();
+        let df = |t: f64| 2.0 * (2.0 * t).det_cos();
         let ts: Vec<f64> = (0..=8).map(|k| k as f64 / 8.0).collect();
         let mut conds: Vec<Cond> = ts.iter().map(|&t| Cond { t, der: 0 }).collect();
         conds.push(Cond { t: 0.0, der: 1 });
@@ -273,7 +274,7 @@ mod tests {
         let to = Space::with_breaks(3, &[0.0, 0.2, 0.5, 0.7, 1.0]).unwrap();
         let out = embed(&from, &ctrl, &to).unwrap();
         let spline = Space::with_breaks(3, &[0.0, 0.5, 1.0]).unwrap();
-        let sctrl: Vec<f64> = (0..spline.count()).map(|i| (i as f64 * 1.7).sin()).collect();
+        let sctrl: Vec<f64> = (0..spline.count()).map(|i| (i as f64 * 1.7).det_sin()).collect();
         let finer = spline.refined(&[0.25, 0.5, 0.8]).unwrap();
         let sout = embed(&spline, &sctrl, &finer).unwrap();
         for k in 0..=20 {

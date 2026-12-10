@@ -576,3 +576,47 @@ fn moving_parent_with_reparented_jointed_nested_child_and_capture_position_moves
     near(origin(&s, &child_path), [c0[0] + 150.0, c0[1] + 25.0, c0[2]]);
     near(origin(&s, &grand_path), [g0[0] + 150.0, g0[1] + 25.0, g0[2]]);
 }
+
+/// #26617: in Assemble mode a drag is captured where it is made. A slot cut into both boxes from A
+/// stays in B when B is dragged away, and a run of drags records one Capture Position marker with
+/// one move of B.
+#[test]
+fn assemble_mode_drags_are_captured_and_keep_earlier_cuts_on_the_part() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("component.create", json!({"name": "A", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "name": "BoxA", "body_name": "CubeA"})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "B", "parent": "root", "activate": true})),
+        ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 0, 0], "name": "BoxB", "body_name": "CubeB"})),
+        ("component.activate", json!({"component": "A"})),
+        ("sketch.create", json!({"plane": {"x_dir": [1, 0, 0], "y_dir": [0, 1, 0], "origin": [0, 0, 20]}, "name": "CutSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 15]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"sketch": "CutSketch", "distance": 5, "direction": "negative", "operation": "cut", "targets": ["CubeA", "CubeB"], "name": "CutBoth"}),
+        ),
+        ("component.activate", json!({"component": "root"})),
+        ("assemble.begin", json!({})),
+        ("occurrence.drag", json!({"occurrence": "B:1", "at": [40, 10, 20], "point": [45, 10, 20], "continuous": true})),
+        ("occurrence.drag", json!({"occurrence": "B:1", "at": [45, 10, 20], "point": [50, 10, 20], "continuous": true})),
+        ("assemble.finish", json!({})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["CubeB"]}));
+    let (volume, x) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["bbox"]["min"][0].as_f64().unwrap());
+    assert!((volume - 7250.0).abs() < 1e-6 && (x - 40.0).abs() < 1e-6, "B keeps its slot and moves 10 mm: {volume} {x}");
+    let markers: Vec<_> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => Some(moves.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(markers, vec![1], "one marker with one move of B");
+    assert!(s.pending_moves.is_empty() && !s.has_uncaptured_positions());
+}

@@ -146,6 +146,28 @@ pub fn min4(a: f64, b: f64, c: f64, d: f64) -> f64 {
     min2(min2(a, b), min2(c, d))
 }
 
+/// `x` held to `[lo, hi]`, as `f64::clamp` holds it (a NaN stays one), without its panic when
+/// `lo > hi`: then `lo` wins below it and `hi` above it.
+#[must_use]
+pub fn clamp_to(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// The Cartesian point of the homogeneous point `h` = `[x w, y w, z w, w]`, where its weight is
+/// usable.
+#[must_use]
+pub fn project_homogeneous(h: &[f64; 4]) -> Option<Vec3> {
+    let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    (h[3].abs() > f64::MIN_POSITIVE && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .then_some(p)
+}
+
 /// `SM_RAD2DEG(a)` = `a * (180.0 / SM_PI)`: radians to degrees.
 #[must_use]
 pub fn rad_to_deg(a: f64) -> f64 {

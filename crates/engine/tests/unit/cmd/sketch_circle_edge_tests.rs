@@ -4,6 +4,7 @@
 //! inside the other); it drives that distance, follows its parameter, and survives undo and
 //! reopening.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -148,7 +149,7 @@ fn a_tube_keeps_its_bore_when_its_inner_diameter_changes() {
             let annulus = ss.profiles.iter().find(|p| p.outer_curves == ["outside"]).unwrap();
             assert_eq!(annulus.hole_curves, [vec!["bore"]]);
         }
-        let area = std::f64::consts::PI * ((inner + 10.0).powi(2) - inner.powi(2));
+        let area = std::f64::consts::PI * ((inner + 10.0).det_powi(2) - inner.det_powi(2));
         let m = run(s, "inspect.measure", json!({}));
         assert_eq!(m["body_count"], 1, "{m}");
         let volume = m["total"]["volume_mm3"].as_f64().unwrap();

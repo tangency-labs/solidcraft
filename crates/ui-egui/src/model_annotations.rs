@@ -16,6 +16,7 @@
 //!
 //! Where everything stands is worked out when the design or the model changes, not every frame.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -330,7 +331,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
 /// be read. A plane seen square on, from either side, shows fully.
 pub(crate) fn edge_on_fade(proj: &Proj, plane: &cad_values::Plane) -> f32 {
     let Some(cos) = solidcraft_kernel::direction_cosine(proj.cam.back().into(), plane.normal().into()) else { return 1.0 };
-    let off_edge_on = cos.abs().min(1.0).asin().to_degrees();
+    let off_edge_on = cos.abs().min(1.0).det_asin().to_degrees();
     ((off_edge_on - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32
 }
 

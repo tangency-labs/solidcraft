@@ -628,3 +628,128 @@ fn an_arc_of_a_box_is_refused_by_name() {
         "{r:?}"
     );
 }
+
+/// Screw-swept walls from `swept_volume` carry `Surface::Sweep` procedural definitions alongside
+/// their NURBS nets, and the swept volume and the cut of a rod by it stay as before
+/// (tangency-labs/solidcore#3392).
+#[test]
+fn screw_swept_volume_walls_keep_procedural_sweep_labels() {
+    use solidcore_ops::body::Contract;
+    use solidcore_ops::boolean::boolean_with;
+    use solidcore_record::brep::sweep::SweepMotion;
+    use solidcore_record::brep::Surface;
+
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.5, -8.0, -0.45], [7.5, 16.0, 0.9]).unwrap();
+    bar.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(-180.0)).unwrap())
+        .unwrap();
+    bar.transform(&affine::translation([0.0, 0.0, -0.5]).unwrap())
+        .unwrap();
+
+    let swept = swept_volume(
+        &bar,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(360.0),
+            rise: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(swept.counts().unwrap(), [19, 45, 26]);
+
+    let (rec, _) = swept.to_record().unwrap();
+    let mut sweep_faces = 0usize;
+    let mut bare_splines = 0usize;
+    for face in &rec.faces {
+        match &face.surface {
+            Surface::Sweep { definition } => {
+                sweep_faces += 1;
+                assert!(face.nurbs.is_some(), "sweep face must keep its NURBS net");
+                let SweepMotion::Screw {
+                    axis, pitch, law, ..
+                } = &definition.motion;
+                assert!((axis[2] - 1.0).abs() <= 1e-12, "axis {axis:?}");
+                assert!((pitch - 1.0).abs() <= 1e-12, "pitch {pitch}");
+                assert!(law.is_none());
+            }
+            Surface::Spline { .. } | Surface::RationalSpline { .. } => {
+                bare_splines += 1;
+            }
+            _ => {}
+        }
+    }
+    // Of the eleven screw walls, six keep their label through the union of the prisms; the union
+    // gives the other five back as bare splines.
+    assert_eq!(
+        (sweep_faces, bare_splines),
+        (6, 5),
+        "procedural sweep labels / bare spline walls"
+    );
+
+    let threaded = boolean_with(rod, swept, BooleanOp::Subtract, Contract::Proved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(threaded.counts().unwrap(), [8, 17, 11]);
+    // The rod less what the bar sweeps through it, by quadrature of the swept set (below); the
+    // area has no closed form here.
+    let v = threaded.volume(1e-10).unwrap();
+    let want = PI * 25.0 * 20.0 - bar_turn_removes();
+    assert!(
+        (v - want).abs() <= 1e-6 * want,
+        "volume {v}, quadrature {want}"
+    );
+}
+
+/// The volume one right-handed turn with a rise of 1 of the bar `x` in [-12, -4.5], `|y| <= 8`,
+/// `z` in [-0.95, -0.05] sweeps through the rod `r <= 5`, `z >= 0`: at radius `r` the bar covers
+/// the turn fractions within `a(r) = acos(4.5 / r) / 2π` of the point behind it, so a point at
+/// turn fraction `g` is covered at the heights the bar's `z` range takes while its turn is within
+/// `a` of `g` (the union of `[s - 0.95, s - 0.05]` over those `s`, mod 1), above `z = 0`. That
+/// height is piecewise linear in `g`; integrated over `g` (rectangle rule, periodic) and over `r`
+/// as `r = 4.5 + w²` (midpoint rule, smooth in `w`).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn bar_turn_removes() -> f64 {
+    fn covered(g: f64, a: f64) -> f64 {
+        let (lo, hi) = (g - a, g + a);
+        let turns: Vec<(f64, f64)> = if lo < 0.0 {
+            vec![(lo + 1.0, 1.0), (0.0, hi)]
+        } else if hi > 1.0 {
+            vec![(0.0, hi - 1.0), (lo, 1.0)]
+        } else {
+            vec![(lo, hi)]
+        };
+        let mut z: Vec<(f64, f64)> = turns
+            .iter()
+            .map(|&(s1, s2)| ((s1 - 0.95).max(0.0), s2 - 0.05))
+            .filter(|&(a, b)| b > a)
+            .collect();
+        z.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let (mut total, mut run): (f64, Option<(f64, f64)>) = (0.0, None);
+        for (a, b) in z {
+            run = match run {
+                Some((ra, rb)) if a <= rb => Some((ra, rb.max(b))),
+                Some((ra, rb)) => {
+                    total += rb - ra;
+                    Some((a, b))
+                }
+                None => Some((a, b)),
+            };
+        }
+        total + run.map_or(0.0, |(a, b)| b - a)
+    }
+    let (nw, ng) = (200, 8000);
+    let w_max = det::sqrt(0.5);
+    let mut volume = 0.0;
+    for j in 0..nw {
+        let w = (f64::from(j) + 0.5) * w_max / f64::from(nw);
+        let r = 4.5 + w * w;
+        let a = det::acos(4.5 / r) / TAU;
+        let ring: f64 = (0..ng)
+            .map(|i| covered(f64::from(i) / f64::from(ng), a))
+            .sum::<f64>()
+            / f64::from(ng);
+        volume += r * 2.0 * w * ring * w_max / f64::from(nw);
+    }
+    TAU * volume
+}

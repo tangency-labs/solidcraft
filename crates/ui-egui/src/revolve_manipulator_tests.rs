@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FeatureKind, kernel};
 use solidcraft_engine::geom::MeshGeom;
@@ -22,12 +23,12 @@ fn open(h: &mut Harness) {
 }
 fn at_angle(degrees: f64) -> Value {
     let a = degrees.to_radians();
-    json!([12.5 * a.cos(), 2.5, 12.5 * a.sin()])
+    json!([12.5 * a.det_cos(), 2.5, 12.5 * a.det_sin()])
 }
 fn handle_at(h: &mut Harness, name: &str, world: Value) {
     let actual = h.at(&json!({"handle":name})).unwrap();
     let expected = h.at(&json!({"world":world})).unwrap();
-    assert!((actual[0] - expected[0]).hypot(actual[1] - expected[1]) < 1.0, "{actual:?} != {expected:?}");
+    assert!((actual[0] - expected[0]).det_hypot(actual[1] - expected[1]) < 1.0, "{actual:?} != {expected:?}");
 }
 fn volume(h: &Harness) -> f64 {
     kernel::measure(&h.app.session.world_state().unwrap().body("Main").unwrap().body).unwrap().volume
@@ -155,7 +156,7 @@ fn selected_second_placement_custom_axis_handle_and_preview_stay_in_its_frame() 
     let frame = h.app.session.active_component_frame();
     let world = |degrees: f64| {
         let a = degrees.to_radians();
-        let p = solidcraft_engine::doc::apply_point(&frame, cad_values::Vec3::new(12.5 * a.cos(), 2.5, 12.5 * a.sin()));
+        let p = solidcraft_engine::doc::apply_point(&frame, cad_values::Vec3::new(12.5 * a.det_cos(), 2.5, 12.5 * a.det_sin()));
         json!([p.x, p.y, p.z])
     };
     let axis = match &h.app.session.doc.find_feature("Turn").unwrap().kind {
@@ -351,7 +352,7 @@ fn canonical_symmetric_ring_preview_drag_and_reopen_match_material() {
         open(&mut h);
         let at = |degrees: f64| {
             let a = degrees.to_radians();
-            json!([3.0 * a.cos(), 5.0, 3.0 * a.sin()])
+            json!([3.0 * a.det_cos(), 5.0, 3.0 * a.det_sin()])
         };
         handle_at(&mut h, "revolve", at(45.0));
         handle_at(&mut h, "revolve2", at(-45.0));

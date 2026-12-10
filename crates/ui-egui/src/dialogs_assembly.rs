@@ -6,6 +6,7 @@
 //! component shows where it goes, and with Animate the joint plays its motion.
 
 use crate::ui_kit::type_face::RichTextExt as _;
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use crate::dialogs::tool_body::ToolBody;
@@ -321,6 +322,8 @@ pub struct JointForm {
     pub hover: Hover,
     /// Temporary hover mode in this dialog's Options section.
     preview_alignment_on_hover: bool,
+    /// A new joint that moves a part captures the move at once (#26617): `joint.create`'s `capture`.
+    pub capture_position: bool,
     /// Saved secondary references while editing; picked replacements live in the inputs.
     pub alignment: [Option<Value>; 2],
     pub reverse_alignment: [bool; 2],
@@ -376,6 +379,7 @@ impl JointForm {
             phase: 0.0,
             hover: None,
             preview_alignment_on_hover: true,
+            capture_position: true,
             alignment: [None, None],
             reverse_alignment: [false; 2],
             alignment_order: [0, 1],
@@ -2122,6 +2126,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
+                } else {
+                    options.push(Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position));
                 }
                 options.extend([
                     Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
@@ -3775,6 +3781,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
+            p["capture"] = json!(f.capture_position);
             for (i, key) in ["a_alignment", "b_alignment"].into_iter().enumerate() {
                 if let Some(value) = &alignment[i] {
                     p[key] = value.clone();
@@ -3862,7 +3869,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     }
     let kind = f.joint_kind();
     let tau = std::f64::consts::TAU;
-    let wave = (f.phase * tau).sin();
+    let wave = (f.phase * tau).det_sin();
     let values: Vec<String> = (0..kind.dofs().len())
         .map(|i| {
             let limited = f.limits.get(i).filter(|l| l.0);
@@ -3873,7 +3880,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
             }) {
                 // Back and forth between the limits.
                 Some((lo, hi)) => {
-                    let v = lo + (hi - lo) * (0.5 - 0.5 * (f.phase * tau).cos());
+                    let v = lo + (hi - lo) * (0.5 - 0.5 * (f.phase * tau).det_cos());
                     if angle { format!("{} deg", v.to_degrees()) } else { format!("{v} mm") }
                 }
                 None if angle && i == 0 => format!("{} deg", f.phase * 360.0),
@@ -4292,7 +4299,7 @@ fn plane_disc(painter: &egui::Painter, proj: &Proj, at: Vec3, z: Vec3, r: f64, c
     let rim: Vec<Pos2> = (0..SIDES)
         .filter_map(|i| {
             let a = std::f64::consts::TAU * i as f64 / SIDES as f64;
-            proj.to_screen(at + (ax * a.cos() + ay * a.sin()) * r)
+            proj.to_screen(at + (ax * a.det_cos() + ay * a.det_sin()) * r)
         })
         .collect();
     if rim.len() < SIDES {
@@ -5545,7 +5552,7 @@ pub(crate) fn ring_shapes(
                 continue;
             }
             let (p, q) = match name {
-                "angle" => ((v.cos() * r * 0.7, v.sin() * r * 0.7, 0.0), (v.cos() * r * 1.3, v.sin() * r * 1.3, 0.0)),
+                "angle" => ((v.det_cos() * r * 0.7, v.det_sin() * r * 0.7, 0.0), (v.det_cos() * r * 1.3, v.det_sin() * r * 1.3, 0.0)),
                 "distance" if v.abs() < 1e6 => ((-r * 0.3, 0.0, v), (r * 0.3, 0.0, v)),
                 "slide" if v.abs() < 1e6 => ((v, -r * 0.3, 0.0), (v, r * 0.3, 0.0)),
                 _ => continue,
@@ -5567,7 +5574,7 @@ fn motion_ring(screen: &impl Fn(f64, f64, f64) -> Option<Pos2>, r: f64, stroke: 
     let ring: Vec<Pos2> = (0..=32)
         .filter_map(|k| {
             let a = k as f64 / 32.0 * std::f64::consts::TAU;
-            screen(r * a.cos(), r * a.sin(), 0.0)
+            screen(r * a.det_cos(), r * a.det_sin(), 0.0)
         })
         .collect();
     (ring.len() > 1).then(|| egui::Shape::line(ring, stroke))

@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -27,12 +28,12 @@ fn square(h: f64) -> Loop2 {
 
 /// The bulge of the rails: 0 at both ends, 1 halfway up the 40 mm loft.
 fn bulge(z: f64) -> f64 {
-    (PI * z / 40.0).sin()
+    (PI * z / 40.0).det_sin()
 }
 
 /// A rail at angle `a` about the z axis, `r(z)` out from it, from z = 0 to z = 40.
 fn around(a: f64, r: impl Fn(f64) -> f64) -> Vec<Vec3> {
-    (0..=80).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(r(z) * a.cos(), r(z) * a.sin(), z)).collect()
+    (0..=80).map(|i| f64::from(i) * 0.5).map(|z| Vec3::new(r(z) * a.det_cos(), r(z) * a.det_sin(), z)).collect()
 }
 
 /// A rail in the XZ plane at `x(z)`, from z = 0 to z = 40.
@@ -212,7 +213,7 @@ fn a_line_section_drawn_in_a_rails_plane_still_takes_the_rail() {
     // XZ's y runs down world Z: the bow line rises from the keel to the sheer at x = 0.
     let bow = (Plane::XZ, vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, -20.0) }]);
     let keel: Vec<Vec3> = (0..=50).map(|i| Vec3::new(f64::from(i) * 2.0, 0.0, 0.0)).collect();
-    let sheer: Vec<Vec3> = (0..=50).map(|i| Vec3::new(f64::from(i) * 2.0, (f64::from(i) * PI / 100.0).sin() * 40.0, 20.0)).collect();
+    let sheer: Vec<Vec3> = (0..=50).map(|i| Vec3::new(f64::from(i) * 2.0, (f64::from(i) * PI / 100.0).det_sin() * 40.0, 20.0)).collect();
     for sections in [[stern.clone(), bow.clone()], [bow.clone(), stern.clone()]] {
         let b = loft_sheet_with_rails(&sections, &[keel.clone(), sheer.clone()], RailFit::Scale).unwrap();
         let worst = keel.iter().chain(&sheer).map(|p| off(&b, *p)).fold(0.0, f64::max);
@@ -306,7 +307,7 @@ fn six_rails_carry_a_square_into_a_slot() {
 /// A pie of `sweep` radians and radius 10 about the origin: the arc, then two lines through the
 /// centre.
 fn pie(sweep: f64) -> Loop2 {
-    let end = Vec2::new(10.0 * sweep.cos(), 10.0 * sweep.sin());
+    let end = Vec2::new(10.0 * sweep.det_cos(), 10.0 * sweep.det_sin());
     Loop2 {
         segs: vec![
             Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep },
@@ -341,7 +342,7 @@ fn sections_of_an_arc_and_a_line_take_rails() {
     assert!(close(volume(&b), plain, 1e-6), "{} vs the plain loft's {}", volume(&b), plain);
     for z in [5.0, 13.0, 20.0, 31.0] {
         for a in [0.3, 1.1, PI / 2.0, 2.4, 2.9] {
-            let p = Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), z);
+            let p = Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), z);
             assert!(off(&b, p) < 1e-6, "{p:?} is {} mm off the half-cylinder", off(&b, p));
         }
     }
@@ -537,7 +538,7 @@ fn section_normals_face_along_the_loft_and_turn_the_short_way() {
     let n = normals(&[level.clone(), facing(y, x), level.clone()], |v| Some(if v < 0.4 { z } else { z * -1.0 }));
     assert!(n.iter().all(|m| same(*m, n[0])), "{n:?}");
     // A first section along the loft (straight up), then one tilted 20° from level.
-    let (c, s) = (20f64.to_radians().cos(), 20f64.to_radians().sin());
+    let (c, s) = (20f64.to_radians().det_cos(), 20f64.to_radians().det_sin());
     let tilted = facing(x, Vec3::new(0.0, c, s));
     for first in [facing(x, z), facing(z, x)] {
         let n = normals(&[first, tilted.clone()], |_| Some(z));
@@ -703,7 +704,7 @@ fn a_straight_rail_to_the_apex_leaves_the_cone() {
 #[test]
 fn a_curved_rail_to_the_apex_makes_the_solid_of_revolution_of_the_rail() {
     let apex = Vec3::new(0.0, 0.0, 30.0);
-    let r = rail_to_apex(|z| 20.0 * (1.0 - (z / 30.0).powi(2)));
+    let r = rail_to_apex(|z| 20.0 * (1.0 - (z / 30.0).det_powi(2)));
     let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, std::slice::from_ref(&r), RailFit::Scale).unwrap();
     let want = 6400.0 * PI;
     assert!(close(volume(&b), want, 1e-3), "volume {} vs {want}", volume(&b));
@@ -748,7 +749,7 @@ fn four_rails_to_the_apex_of_a_pyramid() {
 fn three_rails_up_a_cone_leave_the_cone() {
     let apex = Vec3::new(0.0, 0.0, 30.0);
     let rails: Vec<Vec<Vec3>> =
-        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.cos(), 20.0 * a.sin(), |t| 1.0 - t)).collect();
+        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.det_cos(), 20.0 * a.det_sin(), |t| 1.0 - t)).collect();
     let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, &rails, RailFit::Scale).unwrap();
     let want = 4000.0 * PI;
     assert!(close(volume(&b), want, 1e-4), "volume {} vs {want}", volume(&b));
@@ -796,7 +797,7 @@ fn a_rail_that_misses_the_apex_is_refused() {
 #[test]
 fn a_stretching_rail_to_the_apex_widens_one_way_and_a_scaling_one_both() {
     let apex = Vec3::new(0.0, 0.0, 30.0);
-    let r = rail_to_apex(|z| 10.0 * (1.0 - (z / 30.0).powi(2)));
+    let r = rail_to_apex(|z| 10.0 * (1.0 - (z / 30.0).det_powi(2)));
     for (fit, want) in [(RailFit::Stretch, 5000.0), (RailFit::Scale, 6400.0)] {
         let b = crate::loft_to_point_with_rails(&at(0.0), &square(10.0), apex, std::slice::from_ref(&r), fit).unwrap();
         assert!(close(volume(&b), want, 1e-3), "{fit:?}: volume {} vs {want}", volume(&b));
@@ -859,7 +860,7 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
         (0..=40)
             .map(|i| {
                 let t = f64::from(i) / 40.0;
-                let b = (PI * t).sin();
+                let b = (PI * t).det_sin();
                 Vec3::new(x0 + (x_mid - x0) * b, 40.0 * t, z0 + (z_mid - z0) * b)
             })
             .collect()
@@ -927,7 +928,7 @@ fn surface_normal(e: &solidcore_ops::eval_surface::ExactSurface, u: f64, v: f64)
 }
 
 fn normal_angle(a: Vec3, b: Vec3) -> f64 {
-    a.dot(b).abs().min(1.0).acos().to_degrees()
+    a.dot(b).abs().min(1.0).det_acos().to_degrees()
 }
 
 fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::ExactSurface>) {
@@ -1155,8 +1156,8 @@ fn sections_alike_within_a_millionth_share_their_knots_and_build() {
 /// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
 /// `la` and `lb` long, bending by `bend` (the design study's shapes).
 fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {
-    let t = Vec2::new(ang.cos(), ang.sin());
-    let n = Vec2::new(-ang.sin(), ang.cos());
+    let t = Vec2::new(ang.det_cos(), ang.det_sin());
+    let n = Vec2::new(-ang.det_sin(), ang.det_cos());
     let a0 = t * -la + n * (bend * la);
     let b1 = t * lb + n * (bend * lb);
     vec![
@@ -1168,7 +1169,7 @@ fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {
 /// A line `a` long, a quarter arc of radius `r` and a line `b` long, each drawn on its own,
 /// meeting tangent, turned by `ang` in the section plane.
 fn line_arc_line(ang: f64, a: f64, r: f64, b: f64) -> Vec<Seg2> {
-    let turn = |p: Vec2| Vec2::new(ang.cos() * p.x - ang.sin() * p.y, ang.sin() * p.x + ang.cos() * p.y);
+    let turn = |p: Vec2| Vec2::new(ang.det_cos() * p.x - ang.det_sin() * p.y, ang.det_sin() * p.x + ang.det_cos() * p.y);
     let e = Vec2::new(a + r, r);
     vec![
         Seg2::Line { a: turn(Vec2::ZERO), b: turn(Vec2::new(a, 0.0)) },

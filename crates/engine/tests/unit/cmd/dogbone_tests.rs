@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -126,7 +127,7 @@ fn a_face_pick_beside_a_round_wall_relieves_the_face_it_is_exactly_nearest() {
             .into_iter()
             .flat_map(|off: f64| {
                 (0..=480).map(move |i| {
-                    let (sin, cos) = (30.0 + f64::from(i) * 0.25).to_radians().sin_cos();
+                    let (sin, cos) = (30.0 + f64::from(i) * 0.25).to_radians().det_sin_cos();
                     [20.0 + (5.0 - off) * cos, 22.0 + (5.0 - off) * sin, 4.0 + 0.8 * off]
                 })
             })
@@ -212,14 +213,14 @@ fn t_bone_and_minimal_reliefs_remove_their_derived_volumes() {
     let mut s = pocketed();
     run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal", "gap": 0.3}));
     let (r, d) = (1.5f64, 1.8 / 2f64.sqrt());
-    let segment = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
     assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
     // Without a gap, minimal stops 5% of the diameter short: 0.15 for a 3 mm bit.
     let mut s = pocketed();
     run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal"}));
     let d = 1.65 / 2f64.sqrt();
-    let segment = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
     assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
     // The T-bone bites the longer (20 mm) wall: the side's choice turns it onto the 14 mm one.
@@ -444,14 +445,14 @@ fn polygon_pocket(n: usize, radius: f64, depth: f64) -> (Session, f64) {
     let pts: Vec<[f64; 2]> = (0..n)
         .map(|k| {
             let a = 2.0 * PI * k as f64 / n as f64 + FRAC_PI_2;
-            [20.0 + radius * a.cos(), 15.0 + radius * a.sin()]
+            [20.0 + radius * a.det_cos(), 15.0 + radius * a.det_sin()]
         })
         .collect();
     run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": depth, "direction": "negative", "operation": "cut"}));
     // The polygon's area: n triangles from its centre.
-    let area = n as f64 / 2.0 * radius * radius * (2.0 * PI / n as f64).sin();
+    let area = n as f64 / 2.0 * radius * radius * (2.0 * PI / n as f64).det_sin();
     let v = PLATE - area * depth;
     assert!(rel(volume(&mut s), v) < 1e-9, "{} vs {v}", volume(&mut s));
     (s, v)
@@ -460,7 +461,7 @@ fn polygon_pocket(n: usize, radius: f64, depth: f64) -> (Session, f64) {
 #[test]
 fn sixty_and_hundred_and_twenty_degree_corners_lose_their_closed_form_reliefs() {
     // One relief removes r² (π − θ − sin θ) of the corner's section: two circular segments.
-    let removed = |r: f64, theta: f64, depth: f64| r * r * (PI - theta - theta.sin()) * depth;
+    let removed = |r: f64, theta: f64, depth: f64| r * r * (PI - theta - theta.det_sin()) * depth;
     // An equilateral triangle: three 60° corners.
     let (mut s, before) = polygon_pocket(3, 13.0, 6.0);
     let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 4]], "diameter": 3}));

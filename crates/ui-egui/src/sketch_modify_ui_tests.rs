@@ -1255,6 +1255,14 @@ fn rectangular_pattern_distance_type_shows_its_fields_and_is_kept_when_editing()
     assert!(p.get("spacing").is_none() && p.get("distance2").is_none(), "only what each type uses: {p}");
     // The drag arrow sets the length that is shown: the extent.
     h.step(&json!({"camera": {"yaw": 0.4, "pitch": 1.2}})).unwrap();
+    // Test change: at this orbit the arrow's tip lands about 560 px right of the view's centre,
+    // under the right column. Since the column docks below the axis navigator, that spot is the
+    // Sketch Options card's header, which a press drags as a card; before, it was one of the card's
+    // option rows, through which the press still reached the arrow. Centre the drags' span (10 mm
+    // before the base to the 80 mm tip) and halve the scale, so the arrow is in the open view.
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+    h.app.cam.target = at + dir.expect("a direction") * 35.0;
+    h.app.cam.distance *= 2.0;
     h.frames(5);
     let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
     let to = at + dir.expect("a direction") * 60.0;
@@ -2290,4 +2298,33 @@ fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
     let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the distance field");
     assert!(view.contains_rect(field), "the field must stay inside the viewport: {field:?} in {view:?}");
     assert!(field.expand(150.0).contains(base), "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}");
+}
+
+/// #29270: Mirror sends a construction axis by its id. With two axes named Guide, at x = 0 and
+/// x = 30, the second one picked is the line the copy goes across, not the first of that name.
+#[test]
+fn mirror_takes_the_picked_one_of_two_construction_axes_of_a_name() {
+    let mut h = Harness::new();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 10, 0]}, "name": "Guide"})).unwrap();
+    h.app.run("construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": "Guide"})).unwrap();
+    let ids: Vec<u64> = h.app.session.doc.features.iter().filter(|f| f.name == "Guide").map(|f| f.id).collect();
+    assert_eq!(ids.len(), 2, "two axes share the name");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]})).unwrap();
+    h.app.start("sketch.mirror");
+    h.frames(1);
+    let d = h.app.dialog.as_mut().expect("the dialog");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: "source".into(), sketch: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Guide".into(), feature: Some(ids[1]) }];
+    let (command, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    h.app.dialog = None;
+    assert_eq!((command.as_str(), &params["line"]), ("sketch.mirror", &json!({"axis": ids[1].to_string()})));
+    let out = h.app.run(&command, params).unwrap();
+    let copy = out["curves"][0].as_str().unwrap().to_string();
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+    // (10, 3) and (15, 8) across x = 30: (50, 3) and (45, 8).
+    let (a, b) = (at(&format!("{copy}.end")), at(&format!("{copy}.start")));
+    assert!(a.dist(cad_values::Vec2::new(50.0, 3.0)) < 1e-6 && b.dist(cad_values::Vec2::new(45.0, 8.0)) < 1e-6, "{a:?} {b:?}");
 }

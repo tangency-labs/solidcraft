@@ -1,6 +1,7 @@
 //! Section Stack: the planes' spacing and the slabs' heights, and the command on mesh bodies
 //! made from kernel solids, measured against values derived by hand.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -291,7 +292,7 @@ fn a_cylinder_mesh_gets_one_circle_on_each_plane() {
     let sketches = ids(&r["sketches"]);
     assert_eq!(sketches.len(), 4, "{r}");
     // The fitter's tolerance is 0.002 of the mesh's diagonal (14 x 14 x 30 mm box).
-    let tol = (14f64.powi(2) * 2.0 + 30f64.powi(2)).sqrt() * 2e-3;
+    let tol = (14f64.det_powi(2) * 2.0 + 30f64.det_powi(2)).sqrt() * 2e-3;
     for id in sketches {
         let (_, curves, _) = sketch_of(&s, id);
         let radii = circles(&curves);
@@ -317,7 +318,7 @@ fn slabs_of_a_plate_keep_its_hole_open() {
         assert_eq!((lines(&curves), circles(&curves).len()), (4, 1), "{curves:?}");
     }
     assert_eq!(ids(&r["slabs"]).len(), 3, "{r}");
-    let tol = (60f64.powi(2) + 40f64.powi(2) + 36.0).sqrt() * 2e-3;
+    let tol = (60f64.det_powi(2) + 40f64.det_powi(2) + 36.0).sqrt() * 2e-3;
     let height = 4.999;
     let want = (2400.0 - 25.0 * std::f64::consts::PI) * height;
     // A circle within `tol` of radius 5 has an area within 2π·5·tol (and tol²π) of 25π.

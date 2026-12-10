@@ -1,4 +1,5 @@
 //! Floating controls reserve drawing space without changing rendering or picking projection.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use solidcraft_engine::geom::Aabb3;
@@ -611,7 +612,7 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     }
     let hh = (hx * h / f64::from(room.width())).max(hy * h / f64::from(room.height())).max(0.5) / share;
     let offset = room.center() - layout.viewport.center();
-    let tangent = if perspective { (fov * 0.5).tan() } else { 0.4 };
+    let tangent = if perspective { (fov * 0.5).det_tan() } else { 0.4 };
     cam.distance = hh / tangent + if perspective { depth } else { 0.0 };
     // Offset the target so the model projects into the free rectangle in the original viewport.
     // Perspective needs a bounded correction because corners have different depths.

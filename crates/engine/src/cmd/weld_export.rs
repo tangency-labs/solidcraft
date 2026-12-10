@@ -7,7 +7,7 @@
 //! column order, a new column only at the end.
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported};
+use crate::schema::weld::{WeldExportFormat, WeldExportParams, WeldExported, WeldStatusEntry};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde::Serialize;
@@ -38,13 +38,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
     .params(concat!(
         "format?: csv|json (default: by the path's ending, else json); path?: the file to write (left out: the text comes back as text); ",
         "bom?: true (csv only: a UTF-8 byte order mark first, for Excel); ids?: [weld identities]; numbers?: [weld numbers]; ",
-        "process?: [ISO 4063 texts as saved]; weld_type?: [types] (each filter given narrows the list; a weld that does not exist is refused) ",
+        "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed] ",
+        "(each filter given narrows the list; a weld that does not exist is refused); with_status?: true (fill status and status_reason ",
+        "as weld.status gives them: each weld built on a copy of the design, which takes longer; statuses does it too) ",
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its size and spans. ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
-        "is null in JSON and empty in CSV (execution_class, joint_length_mm, status and status_reason always, in this version). ",
-        "Nothing is built, measured or changed.",
+        "is null in JSON and empty in CSV (execution_class and joint_length_mm always in this version; status and status_reason ",
+        "unless with_status or statuses is given). Nothing is changed; nothing is built unless the status is asked for.",
     ))];
 
 /// The list as its JSON file holds it.
@@ -87,8 +89,10 @@ struct Entry {
     layer_count: Option<usize>,
     pass_total: Option<u64>,
     sides: Vec<Side>,
-    /// Kept for where the weld stands with its parts, which takes building it (`weld.status`).
+    /// Where the weld stands with its parts (`weld.status`), when the export was asked for it:
+    /// building it takes longer.
     status: Option<String>,
+    /// weld.status's `why`, for a weld that is not built.
     status_reason: Option<String>,
 }
 
@@ -109,7 +113,7 @@ struct Side {
     deposited_length_mm: Option<f64>,
 }
 
-fn entry(record: &WeldRecord) -> Entry {
+fn entry(record: &WeldRecord, status: Option<&WeldStatusEntry>) -> Entry {
     let s = &record.settings;
     let deposited = s.spans.as_ref().map(|spans| f64::from(spans.count) * spans.length_mm);
     let side = |side| Side { side, size: s.size.clone(), spans: s.spans.clone(), deposited_length_mm: deposited };
@@ -138,8 +142,8 @@ fn entry(record: &WeldRecord) -> Entry {
         pass_total: passes.as_ref().map(|layers| layers.iter().map(|&n| u64::from(n)).sum()),
         passes,
         sides,
-        status: None,
-        status_reason: None,
+        status: status.map(|status| super::drawing_view::snake_name(status.status)),
+        status_reason: status.and_then(|status| status.why.clone()),
     }
 }
 
@@ -206,6 +210,7 @@ fn chosen<'a>(welds: &'a [WeldRecord], request: &WeldExportParams) -> Result<Vec
         request.numbers.as_ref().map(Vec::len),
         request.process.as_ref().map(Vec::len),
         request.weld_type.as_ref().map(Vec::len),
+        request.statuses.as_ref().map(Vec::len),
     ];
     if filters.into_iter().flatten().any(|n| n > MAX_WELDS) {
         return Err(bad(CMD, format!("a filter names at most {MAX_WELDS} values")));
@@ -246,7 +251,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if request.bom && format != WeldExportFormat::Csv {
         return Err(bad(CMD, "`bom` is for csv only"));
     }
-    let entries: Vec<Entry> = chosen(&s.doc.welds, &request)?.into_iter().map(entry).collect();
+    let chosen = chosen(&s.doc.welds, &request)?;
+    // Built only when asked for: the chosen welds, on a copy of the design.
+    let statuses: Option<Vec<WeldStatusEntry>> = if request.with_status || request.statuses.is_some() {
+        let mut doc = (*s.doc).clone();
+        doc.welds = chosen.iter().map(|weld| (*weld).clone()).collect();
+        Some(super::weld::statuses_of(s, doc, CMD)?)
+    } else {
+        None
+    };
+    let status_of = |weld: &WeldRecord| statuses.as_ref().and_then(|all| all.iter().find(|status| status.id == weld.id));
+    let entries: Vec<Entry> = chosen
+        .into_iter()
+        .filter(|weld| request.statuses.as_ref().is_none_or(|wanted| status_of(weld).is_some_and(|status| wanted.contains(&status.status))))
+        .map(|weld| entry(weld, status_of(weld)))
+        .collect();
     let welds = entries.len();
     let (mut text, rows) = match format {
         WeldExportFormat::Csv => {

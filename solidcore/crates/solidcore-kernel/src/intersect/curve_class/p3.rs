@@ -2433,6 +2433,173 @@ impl<O: ClassObject> CurveClassification<O> {
         Ok(first_raise)
     }
 
+    /// Not upstream (#29376): a certified upper bound of the distance between the curve over
+    /// interval `index` and the piece of the open edge handle `edge` between the drops of the
+    /// interval's two ends, each point of either within the bound of the other
+    /// ([`run_along_gap_bound`], on enclosures, never on samples), with the two drops'
+    /// parameters on the edge, the interval's start first. `None` for a 2D classification
+    /// curve, an edge that is closed or has no 3D curve, an interval whose ends are within
+    /// `tol` of each other, a failed drop, two drops at one parameter, or a curve of a kind
+    /// with no enclosure. When an end drops `reach` or farther from the edge the bound is
+    /// not computed and is given as infinite: no bound under `reach` exists then.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations and drops.
+    pub(crate) fn interval_gap_from_edge(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        tol: f64,
+        reach: f64,
+    ) -> Result<Option<(f64, [f64; 2])>> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        if curve.dim() != 3 || closed_edge(geometry, edge)? {
+            return Ok(None);
+        }
+        let Some(target) = edge_curve(geometry, edge)? else {
+            return Ok(None);
+        };
+        let ends = [
+            curve.evaluate_point(k, ivl.interval.min())?,
+            curve.evaluate_point(k, ivl.interval.max())?,
+        ];
+        // written so that a NaN distance refuses
+        if ends[0].distance(ends[1]).partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let mut params = [0.0; 2];
+        let mut far = false;
+        for (p, s) in ends.into_iter().zip(params.iter_mut()) {
+            let Some((d, param)) = drop_onto_edge(k, geometry, (edge, target), p, tol)? else {
+                return Ok(None);
+            };
+            // written so that a NaN distance counts as far
+            far |= d.partial_cmp(&reach) != Some(core::cmp::Ordering::Less);
+            *s = param;
+        }
+        let [s0, s1] = params;
+        if !(s0 < s1 || s1 < s0) {
+            return Ok(None);
+        }
+        if far {
+            return Ok(Some((f64::INFINITY, params)));
+        }
+        let gap = run_along_gap_bound(
+            k,
+            curve,
+            &ivl.interval,
+            target,
+            &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
+            tol,
+        )?;
+        Ok(gap.map(|g| (g, params)))
+    }
+
+    /// Not upstream (#29376): for the start and the end of interval `index`, whether the
+    /// curve there runs parallel to the curve of edge handle `edge` at the parameter of
+    /// `params` that end drops onto, either way, within the angle tolerance
+    /// ([`are_parallel`]); `false` for a zero or non-finite tangent, or an edge with no 3D
+    /// curve. Each tangent is read from inside the piece, as [`tangent_to_edge_at_ends`]
+    /// reads it.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations.
+    pub(crate) fn interval_tangent_to_edge(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        [s0, s1]: [f64; 2],
+    ) -> Result<[bool; 2]> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        let Some(target) = edge_curve(geometry, edge)? else {
+            return Ok([false; 2]);
+        };
+        let tangent = |c: &Curve, u: f64, from_left: bool| -> Result<Option<Vec3>> {
+            let d = c.evaluate(k, u, 1, from_left, true)?;
+            Ok(d.get(1)
+                .copied()
+                .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()))
+        };
+        let mut out = [false; 2];
+        for ((t, t_left, s, s_left), slot) in [
+            (ivl.interval.min(), true, s0, s0 < s1),
+            (ivl.interval.max(), false, s1, s1 < s0),
+        ]
+        .into_iter()
+        .zip(out.iter_mut())
+        {
+            *slot = match (tangent(curve, t, t_left)?, tangent(target, s, s_left)?) {
+                (Some(a), Some(b)) => are_parallel(a, b, None),
+                _ => false,
+            };
+        }
+        Ok(out)
+    }
+
+    /// Not upstream (#29376): classify interval `index` as on edge `edge`, whose tolerance
+    /// the caller has raised to the interval's certified distance from it
+    /// ([`Self::interval_gap_from_edge`], which gave `params`). An end within the tolerance
+    /// of one of the edge's vertices is on that vertex; any other end is on the edge at its
+    /// parameter in `params`.
+    ///
+    /// # Errors
+    ///
+    /// An unresolved handle or an index out of range; those of the evaluations.
+    pub(crate) fn set_interval_on_edge(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        index: usize,
+        edge: O,
+        params: [f64; 2],
+    ) -> Result<()> {
+        let ivl = *self.at(index)?;
+        let curve = cc_curve(self, geometry, OP_EDGE_INTERVAL)?;
+        let ends = [
+            curve.evaluate_point(k, ivl.interval.min())?,
+            curve.evaluate_point(k, ivl.interval.max())?,
+        ];
+        let (eb, e) = edge_of(geometry, edge, "SmEdge::GetStartVertex")?;
+        let mut at_vertex: [Option<O>; 2] = [None; 2];
+        for v in [
+            topo_edge::start_vertex(eb, e)?,
+            topo_edge::end_vertex(eb, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (vt, vp) = (topo_vertex::tolerance(eb, v)?, topo_vertex::point(eb, v)?);
+            for (p, slot) in ends.iter().zip(at_vertex.iter_mut()) {
+                if slot.is_none() && p.distance(vp) <= vt {
+                    *slot = geometry.topology_handle_in(eb, EntityRef::Vertex(v));
+                }
+            }
+        }
+        let at = self.at_mut(index)?;
+        at.mid.set_class_object(PointClassType::Edge, Some(edge));
+        for ((pc, vertex), param) in [&mut at.start, &mut at.end]
+            .into_iter()
+            .zip(at_vertex)
+            .zip(params)
+        {
+            if let Some(vertex) = vertex {
+                pc.set_class_object(PointClassType::Vertex, Some(vertex));
+            } else {
+                pc.set_class_object(PointClassType::Edge, Some(edge));
+                pc.set_t_param(param, false);
+            }
+        }
+        Ok(())
+    }
+
     /// Classify interval `raise.index` as on edge `raise.edge`, with each end
     /// [`Self::classify_edge_interval`] found unclassified on it at its parameter there. The
     /// caller of a raise ([`EdgeToleranceRaise::tolerance`]) calls it once the edge's tolerance

@@ -1628,6 +1628,16 @@ impl BSplineSurface {
 
     // ---- Evaluate -------------------------------------------------------------------
 
+    /// Not upstream (#29960): the domain [`BSplineSurface::evaluate`] clamps `uv` into, its
+    /// natural domain; `None` where it evaluates `uv` as given (out-of-bounds evaluation
+    /// enabled, or a surface in power-basis form). Past the domain the point and partials
+    /// are those on its boundary, so a search that steps on them holds its iterate there.
+    #[must_use]
+    pub fn evaluation_domain(&self) -> Option<Extent2d> {
+        (self.form != BSplineSurfaceForm::Polynomial && !self.is_out_of_bounds_enabled())
+            .then(|| self.natural_uv_domain())
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`).
     ///
     /// Returns `D[i][j] = d^(i+j) S / du^i dv^j` for `i <= highest_u_deriv`,
@@ -1741,14 +1751,10 @@ impl BSplineSurface {
         }
 
         // When appropriate, clamp input parameters to surface domain
-        let mut s_uv = cr_uv;
         let natural_uv_domain = self.natural_uv_domain();
-        if self.form != BSplineSurfaceForm::Polynomial
-            && !natural_uv_domain.contains_point(s_uv, 0.0)
-            && !self.is_out_of_bounds_enabled()
-        {
-            s_uv = natural_uv_domain.clamp_point(s_uv);
-        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(cr_uv, |domain| domain.clamp_point(cr_uv));
 
         // Setup for NLib call
         let (uflg, vflg) = (u_side, v_side);

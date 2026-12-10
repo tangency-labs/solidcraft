@@ -42,8 +42,13 @@ fn real(x: f64) -> String {
 }
 
 /// A Hollerith string.
+/// `s` as an IGES string (`nH` and its characters), or a null field when it is empty: a
+/// Hollerith count is at least one, so `0H` is not a string (IGES 5.3, string constants).
 fn holl(s: &str) -> String {
     let clean: String = s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' }).collect();
+    if clean.is_empty() {
+        return String::new();
+    }
     format!("{}H{clean}", clean.len())
 }
 

@@ -1,6 +1,7 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
 
@@ -272,7 +273,7 @@ fn a_bitten_wall_is_not_a_bore() {
 fn partial_wall(from: f64, to: f64, swap: bool) -> Brep {
     let (a, b) = if swap { (to, from) } else { (from, to) };
     let side = |angle: f64| {
-        let p = [3.0 * angle.cos(), 3.0 * angle.sin()];
+        let p = [3.0 * angle.det_cos(), 3.0 * angle.det_sin()];
         line_edge([p[0], p[1], 0.0], [p[0], p[1], 2.0])
     };
     let face = Face {
@@ -337,7 +338,7 @@ fn a_slot_names_both_ends() {
 fn split_side_wall(from: f64, to: f64, swap: bool) -> Brep {
     let mut brep = partial_wall(from, to, swap);
     let (a, _) = if swap { (to, from) } else { (from, to) };
-    let p = [3.0 * a.cos(), 3.0 * a.sin()];
+    let p = [3.0 * a.det_cos(), 3.0 * a.det_sin()];
     if let Some(other) = brep.edges.get(1).cloned() {
         brep.edges.push(other);
     }
@@ -718,6 +719,7 @@ fn too_many_nearly_coaxial_holes_refuse() {
 /// (`reference`), on seeded random inputs and on the inputs the indexes must not trust, and the
 /// counts of the comparisons the indexes save.
 mod parity {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_math::prelude::*;
 
@@ -804,14 +806,14 @@ mod parity {
             let t = [0.0, len];
             let p = site(rng);
             let theta = rng.unit() * std::f64::consts::TAU;
-            let dir = e1 * theta.cos() + e2 * theta.sin();
+            let dir = e1 * theta.det_cos() + e2 * theta.det_sin();
             let (disp, oa) = if slot { (rng.pick(&[3.0, 10.0, 25.0, 25.0]), dir) } else { (rng.pick(&perp), dir) };
             let shift = rng.pick(&shifts);
             let flip = rng.below(4) == 0;
             let bt = if flip { [shift - t[1] - rng.pick(&extent_gap), shift - t[0]] } else { [t[0] - shift, t[1] - shift + rng.pick(&extent_gap)] };
             let baxis = if flip { Vec3::new(-axis.x, -axis.y, -axis.z) } else { axis };
             let angle = rng.pick(&turn);
-            let ob = (oa * -1.0) * angle.cos() + axis.cross(oa) * angle.sin();
+            let ob = (oa * -1.0) * angle.det_cos() + axis.cross(oa) * angle.det_sin();
             out.push(wall(p, axis, r, t, Some(oa), false, std::f64::consts::PI));
             out.push(wall(p + axis * shift + dir * disp, baxis, r + rng.pick(&radius_gap), bt, Some(ob), false, std::f64::consts::PI));
         };

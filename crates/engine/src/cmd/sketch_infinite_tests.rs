@@ -2,6 +2,7 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -53,7 +54,7 @@ fn a_short_horizontal_reference_holds_through_dimension_edits_drag_and_reopen() 
         let axis = solved.sketch.points[end].pos.normalized().unwrap();
         let arm = solved.sketch.points[arm_end].pos.normalized().unwrap();
         assert!(axis.dist(Vec2::X) < 1e-6, "the horizontal reference rotated: {axis:?}");
-        assert!((arm.y.atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
+        assert!((arm.y.det_atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
     };
     let out = run(&mut s, "sketch.dimension", json!({"entities": ["axis", "arm"], "type": "angle", "value": "30 deg"}));
     check(&s, 30.0);

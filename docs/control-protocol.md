@@ -541,7 +541,8 @@ sock.sendall((json.dumps({"id": 1, "method": "ui.inspect", "params": {}, "token"
 
 The channel is untrusted input. A request line may be at most 16 MiB; a longer one is answered
 with `{"ok": false, "error": "request too large"}` and the connection is closed, as are
-connections that send eight lines that are not JSON. At most 16 connections are served at once
+connections that send eight lines that are not JSON. A line that is not UTF-8 is one of those: it
+is answered with `{"ok": false, "error": "bad JSON: the request is not UTF-8"}` and not run. At most 16 connections are served at once
 (further ones get `{"ok": false, "error": "too many connections"}` and are closed, their request
 unrun; the app reads what they sent first, so the refusal is not lost to a reset), at most 64
 queued requests run per frame so a flood cannot starve drawing, and a request that the UI thread has not
@@ -1168,6 +1169,12 @@ rolls the numbering back with the design), so they can go straight into later co
 {"id":8,"method":"engine.execute","params":{"command":"sketch.dimension","params":{"entities":["l1"],"value":50}}}
 ```
 
+The ids of features, components, occurrences, joints and the design's other numbered items work
+the other way. While a design is open, it never gives one of these ids twice, not even after an
+undo. After an undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next
+new item takes a new id. Redo brings an item back with the id it had. A design saved right after
+an undo and opened again can give an undone item's id again.
+
 A bare numeric `value` given to `sketch.dimension` (from the control channel, scripts or MCP) is
 read in the design's units, exactly as if it were typed into the dimension box: in an inch design
 `"value": 2` makes the line 2 in (50.8 mm) long. Point coordinates stay in millimetres. To pin a
@@ -1219,7 +1226,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.menu` | `x?`, `y?`, `target?`, `close?`, `pen?` | with a point: open a context menu there as a right-click would (the viewport's marking menu, a browser menu with `target: {"type": "body", "name"} \| {"type": "sketch", "id"} \| {"type": "component", "id"}`, or a History bar feature's with `{"type": "timeline", "feature": id}`; on a drawing's sheet, the sheet's menu on the view, dimension or note there: Edit, Delete, the tools, Undo and Redo); a target the design doesn't have is refused (`no body \`Name\``); without: the open menu (`radial` and `items`: id, label, shortcut, enabled, icon, placeholder, and `children` for a row that opens a flyout; blank icons on headings/separators have `placeholder: false`). With `pen: true`, opening the viewport menu uses the pen wheel when enabled in Pen & Touch. The description includes `wheel: true` while the wheel is open. |
 | `ui.icon_audit` | `reset?`, `stop?` | `reset: true` enables collection on the UI thread and clears previous requests; returns `{requested: [{name, master, placeholder}]}` sorted by requested id. Each read drains names collected since the previous read/reset. Collection stays enabled until `stop: true` (which returns pending names before disabling it). Includes aliases, variable/table ids and cached paints. |
 | `ui.menuPick` | `item`: id or label | runs an item of the open menu or of any of its flyouts, as clicking it does; a row that only opens a flyout is refused |
-| `ui.selectOther` | `x?`, `y?`, `pick?`, `add?`, `hover?`, `filter?`, `toggle_group?`, `close?` | Select Other: with a point, list compatible hidden and visible geometry near the pointer by default (as holding the left button does; disable `select_other_hidden` for the original visible-only list); the popup fits the available window space and scrolls only for overflow; `pick`: select row `pick` (`add`: as Shift-click; with a dialog open, into its active input); `hover`: light a row up; `filter`: category key (`"sketch"`, `"faces"`, `"edges"`, `"vertices"`, `"bodies"`, `"construction"`, or `"all"`/`null`); `toggle_group`: collapse/expand a tree group key; without: the open list (`open`, `at`, `total`, `filter`, `grouped`, `categories`, `visible_rows`, `groups`, `rows`) |
+| `ui.selectOther` | `x?`, `y?`, `pick?`, `add?`, `hover?`, `filter?`, `toggle_group?`, `close?` | Select Other: with a point, list compatible hidden and visible geometry under the pointer by default (what its ray passes through, and points and curves within click distance) (as holding the left button does; disable `select_other_hidden` for the original visible-only list); the popup fits the available window space and scrolls only for overflow; `pick`: select row `pick` (`add`: as Shift-click; with a dialog open, into its active input); `hover`: light a row up; `filter`: category key (`"sketch"`, `"faces"`, `"edges"`, `"vertices"`, `"bodies"`, `"construction"`, or `"all"`/`null`), applied only while the list shows its chips; `toggle_group`: collapse/expand a tree group key; without: the open list (`open`, `at`, `total`, `filter`, `grouped`, `filters`, `categories`, `visible_rows`, `groups`, `rows`). A list of one component is plain: `grouped` and `filters` (whether the category chips show) are true only when the rows span components |
 | `ui.rename` | `text?`, `commit?` (default true) | finishes the rename box a Rename item opened; a refused name is the error and the box stays open |
 | `ui.selection` | | the selection, the open dialog's inputs, the hovered item, and the active sketch's drawn dimensions (`dimensions`: id and text centre, `dimension_selected`, `dimension_editing`), and finished sketches' dimensions shown in the model view (`shown_dimensions`: sketch, id and text centre; a double-click there edits the value) |
 | `ui.worldToScreen` | `points`: `[[x, y, z]…]` world points | their screen points |

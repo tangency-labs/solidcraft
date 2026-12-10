@@ -1,6 +1,7 @@
 //! World-axis component dimensions use the same endpoints as the displayed measurement.
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -746,7 +747,7 @@ fn panel_with_a_row_of_holes() -> Harness {
 fn hole_wall(h: &Harness, x: f64) -> Sel {
     let st = crate::open_meshing::session_world(&h.app.session);
     let mesh = st.body("Panel").unwrap().mesh();
-    let on_wall = |p: &cad_values::Vec3| ((p.x - x).hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
+    let on_wall = |p: &cad_values::Vec3| ((p.x - x).det_hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
     let index =
         mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(tri, face)| mesh.tri(tri)?.iter().all(on_wall).then_some(*face as usize)).unwrap();
     Sel::Face { body: "Panel".into(), index, point: cad_values::Vec3::new(x + 1.5, 20.0, 2.5) }

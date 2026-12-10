@@ -1676,6 +1676,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::MeshGeom;
 
@@ -1825,7 +1826,7 @@ mod tests {
         let healed = delete_faces(&input, &ball).unwrap();
         assert_eq!(healed.face_count() + 1, input.face_count());
         // The corner gains an octant of three intersecting cylinders less the ball octant.
-        let gained = radius.powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
+        let gained = radius.det_powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
         assert!((healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap() - gained).abs() < 1e-4);
     }
 
@@ -2007,26 +2008,26 @@ mod tests {
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
         let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
         let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
-        let wall = faces_where(&holed, |p| ((p.x - 20.0).hypot(p.y - 15.0) - 4.0).abs() < 1e-2);
+        let wall = faces_where(&holed, |p| ((p.x - 20.0).det_hypot(p.y - 15.0) - 4.0).abs() < 1e-2);
         assert!(!wall.is_empty());
         let filled = delete_faces(&holed, &wall).unwrap();
         assert!((volume(&filled) - 12000.0).abs() < 1e-9 * 12000.0, "{}", volume(&filled));
         // A blind hole: its wall and floor.
         let drill = cylinder(Vec3::new(20.0, 15.0, 4.0), Vec3::Z, 3.0, 7.0).unwrap();
         let blind = boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap();
-        let hole = faces_where(&blind, |p| (p.x - 20.0).hypot(p.y - 15.0) < 3.0 + 1e-3 && p.z > 4.0 - 1e-6);
+        let hole = faces_where(&blind, |p| (p.x - 20.0).det_hypot(p.y - 15.0) < 3.0 + 1e-3 && p.z > 4.0 - 1e-6);
         let filled = delete_faces(&blind, &hole).unwrap();
         assert!((volume(&filled) - 12000.0).abs() < 1e-9 * 12000.0, "{}", volume(&filled));
         // A boss on the plate: deleting its wall and top takes it off.
         let boss = cylinder(Vec3::new(10.0, 10.0, 10.0), Vec3::Z, 3.0, 5.0).unwrap();
         let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
-        let bf = faces_where(&bossed, |p| p.z > 10.0 - 1e-9 && (p.x - 10.0).hypot(p.y - 10.0) < 3.0 + 1e-6);
+        let bf = faces_where(&bossed, |p| p.z > 10.0 - 1e-9 && (p.x - 10.0).det_hypot(p.y - 10.0) < 3.0 + 1e-6);
         let off = delete_faces(&bossed, &bf).unwrap();
         assert!((volume(&off) - 12000.0).abs() < 1e-9 * 12000.0, "{}", volume(&off));
         // A curved neighbour is refused, naming both faces' kinds and the way out.
         let rounded = fillet(&b, &[Vec3::new(20.0, 30.0, 20.0)], 5.0).unwrap();
         let round = faces_where(&rounded, |p| p.y > 25.0 - 1e-6 && p.z > 15.0 - 1e-6 && (p.y < 30.0 - 1e-9 || p.z < 20.0 - 1e-9));
-        let top = faces_where(&rounded, |p| (p.z - 20.0).abs() < 1e-9 && (p.y - 30.0).hypot(p.x - 20.0) > 5.0 + 1e-6);
+        let top = faces_where(&rounded, |p| (p.z - 20.0).abs() < 1e-9 && (p.y - 30.0).det_hypot(p.x - 20.0) > 5.0 + 1e-6);
         let top = top.first().copied().unwrap();
         let why = delete_faces(&rounded, &[top]).unwrap_err().to_string();
         assert!(why.contains(&format!("face {top} (a plane), borders face {}, a cylinder", round[0])), "{why}");
@@ -2242,7 +2243,7 @@ mod tests {
         let rib = box_solid(Vec3::new(0.0, -22.5, 0.0), Vec3::new(20.0, -17.5, 26.0)).unwrap();
         let ribbed = boolean(&wedge, &rib, BoolOp::Union).unwrap().unwrap();
         let rounded = fillet(&ribbed, &[Vec3::new(0.0, -22.5, 13.0)], 2.0).unwrap();
-        let round = faces_where(&rounded, |p| ((p.x - 2.0).hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
+        let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
         assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
@@ -2257,7 +2258,7 @@ mod tests {
         let outer = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         let inner = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 6.0, 22.0).unwrap();
         let tube = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
-        let wall = faces_where(&tube, |p| (p.x.hypot(p.y) - 10.0).abs() < 1e-2);
+        let wall = faces_where(&tube, |p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-2);
         let err = delete_faces(&tube, &wall).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("the neighbouring faces do not close the gap"), "{msg}");
@@ -2300,7 +2301,7 @@ mod tests {
 
     /// The pocket's r2 round about the vertical axis at (`cx`, `cy`).
     fn pocket_round(b: &crate::Body, cx: f64, cy: f64) -> Vec<usize> {
-        let round = faces_where(b, |p| ((p.x - cx).hypot(p.y - cy) - 2.0).abs() < 1e-2 && p.z > 3.0 - 1e-6);
+        let round = faces_where(b, |p| ((p.x - cx).det_hypot(p.y - cy) - 2.0).abs() < 1e-2 && p.z > 3.0 - 1e-6);
         assert_eq!(round.len(), 1, "{round:?}");
         round
     }
@@ -2333,8 +2334,8 @@ mod tests {
         assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
-            let top = (15.0 + (25.0 - (x - 5.0).powi(2)).max(0.0).sqrt()).min(19.0);
-            (top - 17.0 - (4.0 - (x - 3.0).powi(2)).max(0.0).sqrt()).max(0.0)
+            let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
+            (top - 17.0 - (4.0 - (x - 3.0).det_powi(2)).max(0.0).sqrt()).max(0.0)
         };
         let n = 1_000_000;
         let h = 2.0 / f64::from(n);
@@ -2405,7 +2406,7 @@ mod tests {
 
     /// The bracket's inner r5 round.
     fn inner_round(b: &crate::Body) -> Vec<usize> {
-        let round = faces_where(b, |p| ((p.y + 21.0).hypot(p.z - 9.0) - 5.0).abs() < 1e-2);
+        let round = faces_where(b, |p| ((p.y + 21.0).det_hypot(p.z - 9.0) - 5.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         round
     }
@@ -2442,7 +2443,7 @@ mod tests {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
         assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
-        let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).asin()) / 2.0;
+        let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
         let want = 40.0 * (464.0 - (324.0 - 81.0 * std::f64::consts::PI) + lobe);
@@ -2815,7 +2816,7 @@ mod tests {
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
         let pin = cylinder(Vec3::new(-11.0, 0.0, 20.0), Vec3::X, 2.0, 22.0).unwrap();
         let holed = boolean(&rod, &pin, BoolOp::Cut).unwrap().unwrap();
-        let wall = faces_where(&holed, |p| (p.y.hypot(p.z - 20.0) - 2.0).abs() < 1e-2);
+        let wall = faces_where(&holed, |p| (p.y.det_hypot(p.z - 20.0) - 2.0).abs() < 1e-2);
         assert!(!wall.is_empty());
         let whole = 4000.0 * std::f64::consts::PI;
         let back = delete_faces(&holed, &wall).unwrap();
@@ -2958,7 +2959,7 @@ mod tests {
         use std::f64::consts::PI;
         let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         let (grooved, top) = grooved_top(&post);
-        let asin = 0.6f64.asin();
+        let asin = 0.6f64.det_asin();
         let cut = 2000.0 * PI - 1200.0 * asin + 224.0 / 3.0;
         let v = grooved.volume_at(1e-3).unwrap();
         assert!((v - cut).abs() < 1e-6 * cut, "{v} vs {cut}");
@@ -3028,7 +3029,7 @@ mod tests {
     #[test]
     fn deleting_a_shallow_flat_on_a_large_shaft_gives_the_round_shaft() {
         let r = 1.0e5;
-        let x = r * 0.01f64.cos();
+        let x = r * 0.01f64.det_cos();
         let shaft = cylinder(Vec3::ZERO, Vec3::Z, r, r).unwrap();
         let cut = box_solid(Vec3::new(x, -1.1 * r, -1.0), Vec3::new(1.1 * r, 1.1 * r, r + 1.0)).unwrap();
         let flatted = boolean(&shaft, &cut, BoolOp::Cut).unwrap().unwrap();
@@ -3086,7 +3087,7 @@ mod tests {
         let shaft = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
         let cut = box_solid(Vec3::new(8.0, -11.0, -1.0), Vec3::new(13.0, 11.0, 41.0)).unwrap();
         let flatted = boolean(&shaft, &cut, BoolOp::Cut).unwrap().unwrap();
-        let round = |p: Vec3| (p.x.hypot(p.y) - 10.0).abs() < 1e-6;
+        let round = |p: Vec3| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6;
         let side = faces_where(&flatted, round);
         assert_eq!(side.len(), 1, "{side:?}");
         let plane = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..solidcore_record::Plane::XY };
@@ -3113,7 +3114,7 @@ mod tests {
         // the way round: a half that did would have a seam of its own and be two faces.
         let cut = box_solid(Vec3::new(8.0, -11.0, -1.0), Vec3::new(13.0, 11.0, 41.0)).unwrap();
         let flatted = boolean(&shaft, &cut, BoolOp::Cut).unwrap().unwrap();
-        let side = faces_where(&flatted, |p| (p.x.hypot(p.y) - 10.0).abs() < 1e-6);
+        let side = faces_where(&flatted, |p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6);
         assert_eq!(side.len(), 1, "{side:?}");
         let plane = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..solidcore_record::Plane::XY };
         let split = crate::split_faces(&flatted, &side, &crate::SplitTool::Plane(plane)).unwrap();
@@ -3167,7 +3168,7 @@ mod tests {
             .collect();
         assert_eq!(across.len(), 1, "{across:?}");
         let back = delete_faces(&cut, &across).unwrap();
-        let f = |d: f64| 100.0 * (d * (d / 10.0).acos() - (100.0 - d * d).sqrt()) + (100.0 - d * d).powf(1.5) / 3.0;
+        let f = |d: f64| 100.0 * (d * (d / 10.0).det_acos() - (100.0 - d * d).sqrt()) + (100.0 - d * d).det_powf(1.5) / 3.0;
         let whole = 4000.0 * std::f64::consts::PI - (f(8.0) - f(5.0)) / 0.3;
         let v = back.volume_at(1e-3).unwrap();
         assert!((v - whole).abs() < 1e-6 * whole, "{v} vs {whole}");
@@ -3228,8 +3229,8 @@ mod tests {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         use solidcraft_geom::PlaneGeom;
         let (center, radius) = (Vec2::new(130.0, 67.5), 32.5);
-        let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
-        let meet = 12.5f64.atan2(30.0);
+        let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
+        let meet = 12.5f64.det_atan2(30.0);
         let (side_top, from) = match bevel {
             Some(y) => (y, 40f64.to_radians()),
             None => (80.0, meet),

@@ -462,6 +462,7 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
 mod tests {
     use super::*;
     use crate::scenario::{Harness, handle_at};
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::prelude::*;
 
     fn svg_file(name: &str) -> String {
@@ -485,7 +486,7 @@ mod tests {
         let mut path = String::from("M 10 0");
         for k in 1..=n {
             let a = std::f64::consts::PI * k as f64 / n as f64;
-            path.push_str(&format!(" L {:.5} {:.5}", 10.0 * a.cos(), 10.0 * a.sin()));
+            path.push_str(&format!(" L {:.5} {:.5}", 10.0 * a.det_cos(), 10.0 * a.det_sin()));
         }
         svg_text_file(
             name,

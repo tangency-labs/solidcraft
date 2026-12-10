@@ -785,34 +785,25 @@ pub fn corner_leaves_face(
     Ok(found)
 }
 
-/// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
-/// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
-/// of a ball, or of the solver's two offsets, that touches one face at a point of that
-/// face's boundary (an edge not the filleted one nor at its ends) and the other face, with
-/// what it sizes, and the face and the boundary point where it is least (not the fork's,
-/// #24997: a refusal names where its blend runs off the face, not only its edge). `None` where
-/// no boundary point bounds it, or for a radius law.
-///
-/// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled
-/// over a smooth far edge of its face, the whole length, rolls on the face beyond, and its
-/// face's boundary is that face's: less the edges it rolled over, and with the edges at their
-/// ends taken as the side edges the rail ends on (as those at the filleted edge's ends). The
-/// face it rolled off lies inside the band and does not bound it. Each boundary point of a
-/// solver with a rolled rail sizes it only where the solver's own ball of that size touches
-/// that point, or where that cannot be told ([`rolls_through`]): the ball through it may lie
-/// on another sheet of the rolled-onto face's surface (beyond a boss, against the extension
-/// of the other face). Such a solver of another kind than a constant ball is not sized.
+/// How [`largest_size_on_its_faces`] sizes a solver's blend: what the size measures, the
+/// ratio of its two offsets to it, the largest size looked for, and its two edge uses (each
+/// on the face its rail of that index rolls on).
+struct Sizing {
+    kind: FitKind,
+    ratio: [f64; 2],
+    max: f64,
+    edgeuses: [EdgeuseId; 2],
+}
+
+/// The [`Sizing`] of `solver`'s blend (the head of `SmFilletSolver::LargestSizeOnItsFaces`):
+/// a ball by its radius, a chord blend by its chord, two offsets by one factor on both.
+/// `None` for a radius law (no single size), a solver of another kind, or one without its
+/// edge uses or offset surfaces.
 ///
 /// # Errors
 ///
-/// Those of [`ball_through`], [`rolls_through`] and the topology lookups.
-pub fn largest_size_on_its_faces(
-    k: &Kernel,
-    target: &mut Brep,
-    solver: &mut SolverObject,
-    only: Option<FaceId>,
-) -> Result<Option<FaceFit<FaceId>>> {
-    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+/// Those of the solver's lookups.
+fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
     let mut kind = FitKind::Radius;
     let base = solver.base();
     let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
@@ -844,6 +835,101 @@ pub fn largest_size_on_its_faces(
     } else {
         return Ok(None);
     }
+    Ok(Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+    }))
+}
+
+/// Not the fork's (SolidCraft #27668): the size at which `solver`'s rail on its face `face`
+/// passes through `q`, a point of that face's surface that may lie past an end of the
+/// filleted edge (a rail runs on past the edge's ends to the faces that end the blend):
+/// sized as [`largest_size_on_its_faces`] sizes a point of the face's boundary, without
+/// its test of the ball's centre against the edge's ends. `None` where no ball up to twice
+/// the blend's own size touches `q` and the other face, for a blend it does not size, a
+/// rail rolled onto another face, or a face the solver does not roll on.
+///
+/// # Errors
+///
+/// Those of [`ball_through`]'s search and the topology lookups.
+pub fn size_reaching(
+    k: &Kernel,
+    target: &Brep,
+    solver: &mut SolverObject,
+    face: FaceId,
+    q: Point3,
+) -> Result<Option<(f64, FitKind)>> {
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses,
+    }) = sizing_of(solver)?
+    else {
+        return Ok(None);
+    };
+    if solver.base().rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let mut rail = None;
+    for (lk, edgeuse) in edgeuses.into_iter().enumerate() {
+        if eu::face(target, edgeuse)? == Some(face) {
+            rail = Some(lk);
+        }
+    }
+    let Some(lk) = rail else {
+        return Ok(None);
+    };
+    Ok(
+        ball_touching(k, solver, lk, q, max, Some(ratio))?.map(|(rho, chord, _)| {
+            if kind == FitKind::Chord {
+                (chord, kind)
+            } else {
+                (rho, kind)
+            }
+        }),
+    )
+}
+
+/// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
+/// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
+/// of a ball, or of the solver's two offsets, that touches one face at a point of that
+/// face's boundary (an edge not the filleted one nor at its ends) and the other face, with
+/// what it sizes, and the face and the boundary point where it is least (not the fork's,
+/// #24997: a refusal names where its blend runs off the face, not only its edge). `None` where
+/// no boundary point bounds it, or for a radius law.
+///
+/// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled
+/// over a smooth far edge of its face, the whole length, rolls on the face beyond, and its
+/// face's boundary is that face's: less the edges it rolled over, and with the edges at their
+/// ends taken as the side edges the rail ends on (as those at the filleted edge's ends). The
+/// face it rolled off lies inside the band and does not bound it. Each boundary point of a
+/// solver with a rolled rail sizes it only where the solver's own ball of that size touches
+/// that point, or where that cannot be told ([`rolls_through`]): the ball through it may lie
+/// on another sheet of the rolled-onto face's surface (beyond a boss, against the extension
+/// of the other face). Such a solver of another kind than a constant ball is not sized.
+///
+/// # Errors
+///
+/// Those of [`ball_through`], [`rolls_through`] and the topology lookups.
+pub fn largest_size_on_its_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    only: Option<FaceId>,
+) -> Result<Option<FaceFit<FaceId>>> {
+    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+    }) = sizing_of(solver)?
+    else {
+        return Ok(None);
+    };
     let blended = eu::edge(target, eu0)?.ok_or_else(|| edgeuse_without_edge(eu0))?;
     let v0 = edge::vertex(target, blended)?;
     let ends = [v0, edge::other_vertex(target, blended, v0)?];

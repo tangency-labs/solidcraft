@@ -4,6 +4,7 @@
 //! a fillet's quarter round, a bend or a slot's end has none. Read from the body record's analytic
 //! labels and its edges' own curves, so no mesh decides it. The caller names the rims and draws.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -193,7 +194,7 @@ impl Seen<'_> {
             self.span = (self.span.0.min(t), self.span.1.max(t));
         }
         if (d - self.axis * t).len() > self.tol {
-            self.angles.push(d.dot(self.y).atan2(d.dot(self.x)));
+            self.angles.push(d.dot(self.y).det_atan2(d.dot(self.x)));
         }
         Ok(())
     }
@@ -203,7 +204,7 @@ impl Seen<'_> {
     /// it the edge is.
     fn conic(&mut self, centre: Vec3, semi: [Vec3; 2]) {
         let mid = (centre - self.point).dot(self.axis);
-        let half = semi[0].dot(self.axis).hypot(semi[1].dot(self.axis));
+        let half = semi[0].dot(self.axis).det_hypot(semi[1].dot(self.axis));
         if mid.is_finite() && half.is_finite() {
             self.span = (self.span.0.min(mid - half), self.span.1.max(mid + half));
         }
@@ -221,7 +222,7 @@ fn inside_arc(edge: &Edge, centre: Vec3, x: Vec3, y: Vec3) -> Vec<Vec3> {
     if !(t0.is_finite() && t1.is_finite()) {
         return Vec::new();
     }
-    (1..4).map(|k| t0 + (t1 - t0) * f64::from(k) / 4.0).map(|t| centre + x * t.cos() + y * t.sin()).collect()
+    (1..4).map(|k| t0 + (t1 - t0) * f64::from(k) / 4.0).map(|t| centre + x * t.det_cos() + y * t.det_sin()).collect()
 }
 
 /// The points whose hull holds `curve`: a polyline's or spline's points, a rational spline's with a

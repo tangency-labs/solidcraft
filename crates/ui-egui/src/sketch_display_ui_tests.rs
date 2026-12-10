@@ -2,6 +2,7 @@
 use crate::scenario::Harness;
 use crate::sketch_display::{curve_sample, projection_key};
 use crate::viewport::{Hit, Proj, pick, projection};
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -28,7 +29,7 @@ fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f64 {
     let py = f64::from(p.y - a.y);
     let length = dx * dx + dy * dy;
     let t = if length > 0.0 { ((px * dx + py * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
-    (px - t * dx).hypot(py - t * dy)
+    (px - t * dx).det_hypot(py - t * dy)
 }
 
 fn dense_circle_error(path: &SampledPath, plane: &Plane, proj: &Proj, radius: f64, ppp: f32) -> f64 {
@@ -40,7 +41,7 @@ fn dense_circle_error(path: &SampledPath, plane: &Plane, proj: &Proj, radius: f6
     (0..8192)
         .map(|i| {
             let angle = i as f64 * std::f64::consts::TAU / 8192.0;
-            let p = proj.to_screen(plane.to_world(Vec2::new(radius * angle.cos(), radius * angle.sin()))).unwrap();
+            let p = proj.to_screen(plane.to_world(Vec2::new(radius * angle.det_cos(), radius * angle.det_sin()))).unwrap();
             lines.iter().map(|&(a, b)| segment_distance(p, a, b)).fold(f64::INFINITY, f64::min) * f64::from(ppp)
         })
         .fold(0.0, f64::max)
@@ -69,7 +70,7 @@ fn pixel_circle_fit_exact_half_chord_hover_click_and_model_invariance() {
     // Midpoints of the old ten-chord pick outline. No centre/point handle is nearby.
     for k in [0, 2, 5, 7] {
         let angle = (2 * k + 1) as f64 * std::f64::consts::PI / 10.0;
-        let world = plane.to_world(Vec2::new(angle.cos(), angle.sin()));
+        let world = plane.to_world(Vec2::new(angle.det_cos(), angle.det_sin()));
         let screen = proj.to_screen(world).unwrap();
         assert!(pick(&h.app, &proj, screen).iter().any(|hit| matches!(hit, Hit::SketchCurve { sketch, id, .. } if *sketch == sid && id == "c1")));
         h.step(&json!({"move":{"world":[world.x,world.y,world.z]}})).unwrap();
@@ -206,7 +207,7 @@ fn pixel_curve_second_nested_rotated_occurrence_uses_its_world_plane() {
     let tilt = 35.0f64.to_radians();
     assert!(ss.plane.x.dist(Vec3::X) < 1e-8);
     assert!(
-        ss.plane.y.dist(Vec3::new(0.0, tilt.cos(), tilt.sin())) < 1e-8,
+        ss.plane.y.dist(Vec3::new(0.0, tilt.det_cos(), tilt.det_sin())) < 1e-8,
         "independent expected occurrence rotation must tilt the actual sketch plane"
     );
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
@@ -367,7 +368,7 @@ fn a_curves_exact_pieces_are_cut_once_per_model_state() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("sketch.create", json!({"plane":"XY","name":"Wave"})).unwrap();
-    let points: Vec<[f64; 2]> = (0..60).map(|i| [f64::from(i) * 2.0, (f64::from(i) * 0.7).sin() * 10.0]).collect();
+    let points: Vec<[f64; 2]> = (0..60).map(|i| [f64::from(i) * 2.0, (f64::from(i) * 0.7).det_sin() * 10.0]).collect();
     h.app.run("sketch.spline.fit_point", json!({ "points": points })).unwrap();
     h.settle();
     let sid = h.app.session.active_sketch.unwrap();

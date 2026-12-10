@@ -1,0 +1,1 @@
+| assets/locales/pending/es-commands.json | Ehuntabi | Original Spanish (es-ES) translation of the 131 messages of SolidCraft's command names (cmd.*), written with Claude Code from the meaning of each English string and the terms already used in es.json; not yet reviewed by a Spanish speaker with CAD vocabulary; no commercial CAD text used | MIT OR Apache-2.0 |

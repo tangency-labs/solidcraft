@@ -1,6 +1,7 @@
 //! Lengths at the UI boundary. Bare values use the current design unit; explicit units and
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
@@ -107,7 +108,7 @@ pub(crate) fn model(doc: &Document, mm: f64) -> String {
     if !v.is_finite() || v == 0.0 {
         return format!("{} {unit}", if v == 0.0 { 0.0 } else { v });
     }
-    let places = (11 - v.abs().log10().floor() as i32).clamp(0, 17) as usize;
+    let places = (11 - v.abs().det_log10().floor() as i32).clamp(0, 17) as usize;
     let text = format!("{v:.places$}");
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
     format!("{} {unit}", if text == "-0" { "0" } else { text })
@@ -123,7 +124,7 @@ pub(crate) fn model_drag(doc: &Document, mm: f64, step_mm: f64, decimals: u8) ->
         return format!("{mm} {u}");
     }
     let step_u = if step_mm.is_finite() && step_mm > 0.0 { step_mm / scale } else { 0.0 };
-    let step_places = if step_u > 0.0 { (-step_u.log10()).ceil().max(0.0) as u8 } else { 0 };
+    let step_places = if step_u > 0.0 { (-step_u.det_log10()).ceil().max(0.0) as u8 } else { 0 };
     let places = decimals.max(step_places).min(8);
     solidcraft_engine::doc::display_units::format_length(mm, u, places)
 }

@@ -39,7 +39,7 @@ fn c_pierce(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "`curve.sketch` must be the id or name of another sketch")),
     };
     let curve_id = curve.get("curve").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`curve.curve` must be the id of a curve of that sketch"))?;
-    let other = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}` for the pierced curve")))?;
+    let other = super::features::sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}` for the pierced curve")))?;
     if !matches!(other.kind, FeatureKind::Sketch { .. }) {
         return Err(bad(cmd, format!("`{key}` is not a sketch: the pierced curve must be a curve of another sketch")));
     }

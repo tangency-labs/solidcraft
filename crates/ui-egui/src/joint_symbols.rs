@@ -5,6 +5,7 @@
 //! Coordinates run from -1 to 1 with y up. The types with one direction of travel name it, and
 //! their x runs along it on screen ([`along`]); the others stay upright.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -260,7 +261,7 @@ fn arc(centre: [f32; 2], radius: f32, from: f32, sweep: f32) -> Line {
     (0..=ARC)
         .map(|k| {
             let a = from + sweep * k as f32 / ARC as f32;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect()
 }
@@ -274,7 +275,7 @@ fn turn(r: f32) -> Vec<Line> {
 fn turn_at(centre: [f32; 2], r: f32) -> Vec<Line> {
     let k = r / 0.85;
     let (from, end) = (0.9, 0.9 + TAU - 1.3);
-    let (cos, sin) = (end.cos(), end.sin());
+    let (cos, sin) = (end.det_cos(), end.det_sin());
     let tip = [centre[0] + r * cos, centre[1] + r * sin];
     // Back along the ring from the tip, and out to either side of it.
     let barb = |side: f32| [tip[0] + k * (0.45 * sin + side * 0.35 * cos), tip[1] + k * (-0.45 * cos + side * 0.35 * sin)];

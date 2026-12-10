@@ -21,6 +21,7 @@ use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Group;
 use super::par::par_map;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// A facet belongs to an extrusion along d only when its normal is this square to d (|n . d|, about 1 degree).
@@ -166,7 +167,7 @@ impl BSpline2 {
 
     /// nearest, with the curve's samples made beforehand.
     fn nearest_among(&self, q: [f64; 2], samples: &[[f64; 2]]) -> (f64, f64) {
-        let at = |c: [f64; 2]| (c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2);
+        let at = |c: [f64; 2]| (c[0] - q[0]).det_powi(2) + (c[1] - q[1]).det_powi(2);
         let sampled = |i: usize| samples.get(i).map_or(f64::INFINITY, |&c| at(c));
         let (t, d) = minimise_sampled(|t: f64| at(self.eval(t)), sampled, 16 * self.points.len());
         (t, d.sqrt())
@@ -492,7 +493,7 @@ fn fit_profile(pts: &[[f64; 2]], tol: f64, search: bool) -> Option<BSpline2> {
     // chord-length parameters
     let mut t = vec![0.0; m + 1];
     for i in 1..=m {
-        t[i] = t[i - 1] + ((pts[i][0] - pts[i - 1][0]).hypot(pts[i][1] - pts[i - 1][1]));
+        t[i] = t[i - 1] + ((pts[i][0] - pts[i - 1][0]).det_hypot(pts[i][1] - pts[i - 1][1]));
     }
     let len = t[m];
     if !(len > 0.0) {
@@ -563,8 +564,8 @@ fn along_main(points: &[[f64; 2]]) -> Vec<usize> {
         xy += x * y;
         yy += y * y;
     }
-    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
-    let axis = [angle.cos(), angle.sin()];
+    let angle = 0.5 * (2.0 * xy).det_atan2(xx - yy);
+    let axis = [angle.det_cos(), angle.det_sin()];
     let mut order: Vec<usize> = (0..points.len()).collect();
     order.sort_by(|&a, &b| {
         let pa = (points[a][0] - c[0]) * axis[0] + (points[a][1] - c[1]) * axis[1];
@@ -638,7 +639,7 @@ fn extrusion_along(tris: &[usize], mesh: &Mesh, d: V3, fallback: bool) -> Option
             for dy in -1..=1 {
                 if let Some(&i) = grid.get(&(key.0 + dx, key.1 + dy)) {
                     let o = points[i];
-                    if (o[0] - p[0]).hypot(o[1] - p[1]) <= cell {
+                    if (o[0] - p[0]).det_hypot(o[1] - p[1]) <= cell {
                         return i;
                     }
                 }
@@ -868,7 +869,7 @@ fn fit_ruled_to(r: &Ruled, verts: &[V3], n: usize) -> Option<(Ruled, f64)> {
 
 /// The longest run of a row of vertices (by length) with no turn sharper than ROW_CORNER between its segments.
 fn smooth_run(row: &[usize], verts: &[V3]) -> Vec<usize> {
-    let cos = ROW_CORNER.to_radians().cos();
+    let cos = ROW_CORNER.to_radians().det_cos();
     let mut best = (0.0, 0, row.len() - 1);
     let (mut start, mut len) = (0, 0.0);
     for i in 1..row.len() {
@@ -1050,8 +1051,8 @@ fn fit_patch(tris: &[usize], mesh: &Mesh) -> Option<(Patch, f64)> {
         xy += x * y;
         yy += y * y;
     }
-    let ang = 0.5 * (2.0 * xy).atan2(xx - yy);
-    let u = add(scale(e1, ang.cos()), scale(e2, ang.sin()));
+    let ang = 0.5 * (2.0 * xy).det_atan2(xx - yy);
+    let u = add(scale(e1, ang.det_cos()), scale(e2, ang.det_sin()));
     let v = normalize(cross(w, u));
     let pts: Vec<[f64; 3]> = rel.iter().map(|q| [dot(*q, u), dot(*q, v), dot(*q, w)]).collect();
     let range = |k: usize| {

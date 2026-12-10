@@ -1,6 +1,7 @@
 //! `surface.offset_curve` (#22414): curves at a distance along a face, checked against closed-form
 //! values. The same three designs are the command-line examples in the pull request.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -54,8 +55,8 @@ fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
     let r = run(&mut s, "surface.offset_curve", json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 10}));
     // 10 mm along the arc from (0, 0): its angle about the centre (20, −21) turns by 10/29.
-    let phi = 21f64.atan2(-20.0) - 10.0 / 29.0;
-    let (x, y) = (20.0 + 29.0 * phi.cos(), -21.0 + 29.0 * phi.sin());
+    let phi = 21f64.det_atan2(-20.0) - 10.0 / 29.0;
+    let (x, y) = (20.0 + 29.0 * phi.det_cos(), -21.0 + 29.0 * phi.det_sin());
     assert!((x - 8.276).abs() < 1e-3, "{x}");
     assert_eq!(r["clipped"], false, "{r}");
     assert!(r["deviation"].as_f64().unwrap() < 1e-6, "{r}");
@@ -69,9 +70,9 @@ fn offset_curve_on_the_scratch_sheet_is_the_unrolled_offset() {
     let r = run(&mut s, "surface.offset_curve", json!({"face": [20, 8, 15], "from": {"edge": [20, 8, 0]}, "distance": 12, "tolerance": 1e-5}));
     assert!(r["deviation"].as_f64().unwrap() <= 1e-5, "{r}");
     let pieces = wire_points(&s, &r, 400);
-    let sweep = std::f64::consts::PI - 2.0 * 21f64.atan2(20.0);
+    let sweep = std::f64::consts::PI - 2.0 * 21f64.det_atan2(20.0);
     assert!((length(&pieces[0]) - 29.0 * sweep).abs() < 1e-3, "{}", length(&pieces[0]));
-    assert!(pieces[0].iter().all(|p| (p.z - 12.0).abs() < 1e-6 && ((p.x - 20.0).hypot(p.y + 21.0) - 29.0).abs() < 1e-4));
+    assert!(pieces[0].iter().all(|p| (p.z - 12.0).abs() < 1e-6 && ((p.x - 20.0).det_hypot(p.y + 21.0) - 29.0).abs() < 1e-4));
 }
 
 #[test]
@@ -126,7 +127,7 @@ fn offset_curve_up_a_cylinder_is_its_circle() {
     let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": 20}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let rim = [6.0 * 2f64.cos(), 6.0 * 2f64.sin()];
+    let rim = [6.0 * 2f64.det_cos(), 6.0 * 2f64.det_sin()];
     let r = run(
         &mut s,
         "surface.offset_curve",
@@ -137,7 +138,7 @@ fn offset_curve_up_a_cylinder_is_its_circle() {
     // 2π · 6 = 37.699.
     assert!((total - std::f64::consts::TAU * 6.0).abs() < 1e-3, "{total}");
     for p in wire_points(&s, &r, 16).iter().flatten() {
-        assert!((p.z - 5.0).abs() < 1e-6 && (p.x.hypot(p.y) - 6.0).abs() < 1e-4, "{p:?}");
+        assert!((p.z - 5.0).abs() < 1e-6 && (p.x.det_hypot(p.y) - 6.0).abs() < 1e-4, "{p:?}");
     }
 }
 

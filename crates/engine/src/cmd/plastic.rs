@@ -338,6 +338,7 @@ fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_geom::prelude::*;
     use std::f64::consts::PI;
@@ -402,6 +403,40 @@ mod tests {
         run(&mut u, "plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "fillet": 2, "draft": 1}));
         assert!(volume(&mut u) > 10800.0 + PI * 25.0 * 10.0);
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
+    }
+
+    /// A boss with ribs rounds its root between the ribs: its fillet was picked at angle 0, where
+    /// the first rib stands, and rounded that rib's foot instead (one more cylinder face, 0.33 mm³).
+    #[test]
+    fn a_boss_with_ribs_rounds_its_root_between_them() {
+        let faces = |s: &Session| {
+            let st = s.model.state();
+            let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
+            (m.merged.face_types.get("cylinder").copied().unwrap_or(0), m.faces)
+        };
+        // The fillet of radius ρ round a post of radius R: section ρ²(1 − π/4), its centre
+        // ρ(10 − 3π)/(12 − 3π) out from the wall.
+        let (r, rho) = (5.0_f64, 0.5_f64);
+        let ring = 2.0 * PI * (r + rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI)) * rho * rho * (1.0 - PI / 4.0);
+        for ribs in [1, 3, 4] {
+            let boss = json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "ribs": ribs, "rib_thickness": 1.5, "rib_length": 6});
+            let mut plain = Session::default();
+            run(&mut plain, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+            run(&mut plain, "plastic.boss", boss.clone());
+            let mut rounded = Session::default();
+            run(&mut rounded, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+            let mut p = boss;
+            p["fillet"] = json!(rho);
+            run(&mut rounded, "plastic.boss", p);
+            // Every piece of the root between ribs is rounded, no rib's straight foot.
+            let ((plain_cylinders, plain_faces), (cylinders, rounded_faces)) = (faces(&plain), faces(&rounded));
+            assert_eq!(cylinders, plain_cylinders, "{ribs} ribs: a straight edge was rounded");
+            assert_eq!(rounded_faces, plain_faces + ribs, "{ribs} ribs: one round per piece of the root");
+            // The ribs cover asin(t/2R) each side of each: the rest of the ring is rounded.
+            let open = 1.0 - ribs as f64 * 2.0 * (0.75_f64 / r).det_asin() / (2.0 * PI);
+            let added = volume(&mut rounded) - volume(&mut plain);
+            assert!(rel(added, ring * open) < 0.1, "{ribs} ribs: {added} vs about {}", ring * open);
+        }
     }
 
     #[test]
@@ -506,7 +541,7 @@ mod tests {
                         "side": if outside { "outside" } else { "inside" }, "type": if groove { "groove" } else { "lip" }, "gap": 0.2}),
                     );
                     let width = if groove { 1.0 } else { 0.8 };
-                    let area = if outside { PI * (400.0 - (20.0_f64 - width).powi(2)) } else { PI * ((18.0_f64 + width).powi(2) - 324.0) };
+                    let area = if outside { PI * (400.0 - (20.0_f64 - width).det_powi(2)) } else { PI * ((18.0_f64 + width).det_powi(2) - 324.0) };
                     let area = area + if obround { 80.0 * width } else { 0.0 };
                     let want = before + if groove { -area * 1.7 } else { area * 1.5 };
                     let check = |s: &Session| {
@@ -717,7 +752,7 @@ mod tests {
         // Drafted 2°: the section shrinks by 2·s·tan 2° each way at height s.
         let (mut d, v0) = plate();
         run(&mut d, "plastic.rest", json!({"position": [30, 30, 3], "width": 10, "length": 20, "height": 4, "draft": "2 deg"}));
-        let a = 2f64.to_radians().tan();
+        let a = 2f64.to_radians().det_tan();
         let want = 800.0 - a * 30.0 * 16.0 + 4.0 / 3.0 * a * a * 64.0;
         assert!(rel(volume(&mut d) - v0, want) < 1e-6, "{} {want}", volume(&mut d) - v0);
         // A wall thicker than half the width, or a draft that closes the top, is refused.
@@ -741,7 +776,7 @@ mod tests {
         let body = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["name"].as_str().unwrap_or_default().to_string();
         run(&mut s, "plastic.assign_rule", json!({"bodies": [body], "rule": "Thick ABS"}));
         run(&mut s, "plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12}));
-        let rt = 5.0 - 12.0 * 1.5f64.to_radians().tan();
+        let rt = 5.0 - 12.0 * 1.5f64.to_radians().det_tan();
         let want = PI * 12.0 / 3.0 * (25.0 + 5.0 * rt + rt * rt);
         assert!(rel(volume(&mut s) - v0, want) < 1e-3, "{} {want}", volume(&mut s) - v0);
         // Editing the rule rebuilds the boss.

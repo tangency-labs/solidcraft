@@ -1,6 +1,8 @@
 //! Measurements on the anchors of SolidCraft cable and hose routes. The engine places the
 //! anchors and checks against parts; this crate computes only on the placed points.
 
+use cad_geom::det::DetMath;
+
 pub mod shape;
 
 use std::f64::consts::PI;
@@ -70,7 +72,7 @@ pub fn measure(poses: &[Vec<Vec3>], radii: &[Option<f64>], cut_length: Option<f6
             let [(a, l1), (b, l2)] = [pair[0], pair[1]];
             // A turn is the change of travel direction. Treat an unreadable direction at
             // coincident anchors as the worst case, a fold back.
-            let turn = if l1 < 1e-9 || l2 < 1e-9 { PI } else { (a.dot(b) / (l1 * l2)).clamp(-1.0, 1.0).acos() };
+            let turn = if l1 < 1e-9 || l2 < 1e-9 { PI } else { (a.dot(b) / (l1 * l2)).clamp(-1.0, 1.0).det_acos() };
             if turn > *max_turn {
                 *max_turn = turn;
                 *at = sample;
@@ -103,7 +105,7 @@ pub fn measure(poses: &[Vec<Vec3>], radii: &[Option<f64>], cut_length: Option<f6
             at_sample,
             radius_mm,
             arc_mm: radius_mm.map(|r| r * turn),
-            bulge_mm: radius_mm.map(|r| r * (1.0 - (turn / 2.0).cos())),
+            bulge_mm: radius_mm.map(|r| r * (1.0 - (turn / 2.0).det_cos())),
         })
         .collect();
     Some(Measurements {
@@ -219,8 +221,8 @@ impl ArcAt {
         let angle = self.sweep * k as f64 / steps as f64;
         // Offset from the tangent point; avoid subtracting a large world-space centre or
         // losing the normal offset in 1 − cos(angle) for a shallow turn.
-        let half_sine = (angle * 0.5).sin();
-        self.from + self.along * (self.radius * angle.sin()) + self.inward * (self.radius * 2.0 * half_sine * half_sine)
+        let half_sine = (angle * 0.5).det_sin();
+        self.from + self.along * (self.radius * angle.det_sin()) + self.inward * (self.radius * 2.0 * half_sine * half_sine)
     }
 }
 
@@ -272,7 +274,7 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], build: bool) -> (Rounde
         // magnifies the error past any span's tolerance — the span check below then cannot
         // settle the span, and says so instead of fitting it.
         let error = if cos >= 0.0 { 64.0 * f64::EPSILON * r } else { 32.0 * f64::EPSILON * r * (1.0 / sin + (1.0 - cos) / (sin * sin)) };
-        let turn = sin.atan2(cos);
+        let turn = sin.det_atan2(cos);
         arcs += r * turn;
         if sin > 0.0
             && let Some(arc) = built.get_mut(corner)
@@ -418,19 +420,19 @@ fn loop_depth(d: f64, length: f64) -> f64 {
     let (mut lo, mut hi) = (1e-9, PI - 1e-9);
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if mid / mid.sin() < want {
+        if mid / mid.det_sin() < want {
             lo = mid;
         } else {
             hi = mid;
         }
     }
     let theta = 0.5 * (lo + hi);
-    (d / (2.0 * theta.sin())) * (1.0 - theta.cos())
+    (d / (2.0 * theta.det_sin())) * (1.0 - theta.det_cos())
 }
 
 /// The radial shortfall of an inscribed cross-section polygon with `sides >= 3`.
 pub fn tube_chord_error(radius: f64, sides: usize) -> f64 {
-    radius * (1.0 - (PI / sides as f64).cos())
+    radius * (1.0 - (PI / sides as f64).det_cos())
 }
 
 /// The tube of `radius` around `route`, with `sides` to its cross-section polygon, as triangle
@@ -472,7 +474,7 @@ pub fn tube(route: &[Vec3], radius: f64, sides: usize) -> Result<(Vec<Vec3>, Vec
         let ring = |centre: Vec3, positions: &mut Vec<Vec3>| {
             for k in 0..sides {
                 let angle = 2.0 * PI * k as f64 / sides as f64;
-                let (c, s) = (radius * angle.cos(), radius * angle.sin());
+                let (c, s) = (radius * angle.det_cos(), radius * angle.det_sin());
                 positions.push(centre + u * c + v * s);
             }
         };

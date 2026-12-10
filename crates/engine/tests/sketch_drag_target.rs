@@ -1,4 +1,6 @@
 //! Cursor distance is minimized within the design's freedom; lengths stay mandatory.
+use cad_geom::det::DetMath;
+
 #[path = "support/four_bar.rs"]
 mod four_bar;
 
@@ -196,14 +198,14 @@ fn four_bar_live_cursor_motion_updates_driven_dimensions_before_release() {
 #[test]
 fn four_bar_other_joint_follows_the_rocker_arc_and_its_limits() {
     let base = Vec2::new(42.0, 0.0);
-    let lo = -(-1264.0_f64 / 1680.0).acos();
-    let hi = -(0.2_f64).acos();
+    let lo = -(-1264.0_f64 / 1680.0).det_acos();
+    let hi = -(0.2_f64).det_acos();
     for angle in [-2.6_f64, -2.1, -1.5, -1.1] {
         let mut s = four_bar::session().unwrap();
         let side = four_bar::branch(&s).unwrap();
         let from = four_bar::point(&s, "coupler.end").unwrap();
-        let target = base + Vec2::new(angle.cos(), angle.sin()) * 60.0;
-        let nearest = base + Vec2::new(angle.clamp(lo, hi).cos(), angle.clamp(lo, hi).sin()) * 20.0;
+        let target = base + Vec2::new(angle.det_cos(), angle.det_sin()) * 60.0;
+        let nearest = base + Vec2::new(angle.clamp(lo, hi).det_cos(), angle.clamp(lo, hi).det_sin()) * 20.0;
         s.execute("sketch.drag", &json!({"entity":"coupler.end","from":[from.x,from.y],"to":[target.x,target.y],"live":true})).unwrap();
         assert!(four_bar::point(&s, "coupler.end").unwrap().dist(nearest) < 1e-4, "angle {angle}");
         assert!(four_bar::length_error(&s).unwrap() < 1e-6);
@@ -310,14 +312,14 @@ fn crank_edge_large_drag_reaches_the_nearest_material_point() {
 #[test]
 fn rocker_edge_keeps_its_material_point_and_motion_limits() {
     let base = Vec2::new(42.0, 0.0);
-    let lo = -(-1264.0_f64 / 1680.0).acos();
-    let hi = -(0.2_f64).acos();
+    let lo = -(-1264.0_f64 / 1680.0).det_acos();
+    let hi = -(0.2_f64).det_acos();
     for fraction in [0.2, 0.5, 0.8] {
         for angle in [-2.6_f64, -2.1, -1.5, -1.1] {
             let mut s = four_bar::session().unwrap();
             let from = grab(&s, "rocker", fraction);
-            let target = base + Vec2::new(angle.cos(), angle.sin()) * (60.0 * (1.0 - fraction));
-            let closest = base + Vec2::new(angle.clamp(lo, hi).cos(), angle.clamp(lo, hi).sin()) * (20.0 * (1.0 - fraction));
+            let target = base + Vec2::new(angle.det_cos(), angle.det_sin()) * (60.0 * (1.0 - fraction));
+            let closest = base + Vec2::new(angle.clamp(lo, hi).det_cos(), angle.clamp(lo, hi).det_sin()) * (20.0 * (1.0 - fraction));
             s.execute("sketch.drag", &json!({"entity":"rocker","from":[from.x,from.y],"to":[target.x,target.y],"live":true})).unwrap();
             assert!(
                 grab(&s, "rocker", fraction).dist(closest) < 1e-4,
@@ -352,7 +354,7 @@ fn an_off_centre_edge_grab_agrees_for_one_move_split_moves_and_holding_still() {
 }
 
 fn coupler_point(angle: f64, along: f64) -> Vec2 {
-    let a = Vec2::new(angle.cos(), angle.sin()) * 10.0;
+    let a = Vec2::new(angle.det_cos(), angle.det_sin()) * 10.0;
     let d = Vec2::new(42.0, 0.0) - a;
     let len = d.len();
     let u = d * (1.0 / len);
@@ -409,7 +411,7 @@ fn parallelograms() -> solidcraft_engine::Session {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     };
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
-    let at = |deg: f64, r: f64| Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * r;
+    let at = |deg: f64, r: f64| Vec2::new(deg.to_radians().det_cos(), deg.to_radians().det_sin()) * r;
     let p1 = at(147.7, 80.0);
     let m = p1 + Vec2::new(0.0, 20.0);
     let r = m + at(20.0, 80.0);
@@ -524,6 +526,6 @@ fn an_end_dragged_past_its_lines_midpoint_leaves_the_line_a_length() {
         let (a, b) = (four_bar::point(&s, "l1.start").unwrap(), four_bar::point(&s, "l1.end").unwrap());
         assert!(a.dist(b) > 1e-3, "l1 is left {} mm long (live {live})", a.dist(b));
         let d = b - a;
-        assert!((d.y.atan2(d.x) - 6f64.atan2(10.0)).abs() < 1e-6, "l1 turned to {d:?} (live {live})");
+        assert!((d.y.det_atan2(d.x) - 6f64.det_atan2(10.0)).abs() < 1e-6, "l1 turned to {d:?} (live {live})");
     }
 }

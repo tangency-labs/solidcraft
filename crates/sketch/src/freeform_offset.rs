@@ -5,6 +5,7 @@
 //! node limit, interior splits align the curves geometrically instead of requiring
 //! identical parameter speeds; stored nodes and interpolation remain unchanged.
 use crate::{CurveKind, Sketch, SketchError, fit_beziers_mode};
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -124,10 +125,10 @@ impl V {
         Ok(Self { x: self.x.div(b)?, y: self.y.div(b)? })
     }
     fn upper(self) -> f64 {
-        self.x.abs_max().hypot(self.y.abs_max())
+        self.x.abs_max().det_hypot(self.y.abs_max())
     }
     fn lower(self) -> f64 {
-        self.x.abs_min().hypot(self.y.abs_min())
+        self.x.abs_min().det_hypot(self.y.abs_min())
     }
     fn cross(self, b: Self) -> I {
         self.x.mul(b.y).sub(self.y.mul(b.x))
@@ -215,11 +216,11 @@ impl H {
         if speed <= 1e-12 {
             return Err(bad("offset source has an unresolved stationary tangent"));
         }
-        let curvature = v.cross(a).div(I { lo: speed.powi(3), hi: v.upper().powi(3) })?;
+        let curvature = v.cross(a).div(I { lo: speed.det_powi(3), hi: v.upper().det_powi(3) })?;
         if curvature.scale(distance).hi >= 1.0 - 1e-8 {
             return Err(bad("offset crosses a curvature cusp"));
         }
-        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).powi(2));
+        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).det_powi(2));
         if !bound.is_finite() {
             return Err(bad("offset derivative bound overflow"));
         }
@@ -303,8 +304,8 @@ fn certify_hermite(h: &H, cubic: &[Vec2; 4], distance: f64, tolerance: f64, budg
                 return Err(bad("offset source has an unresolved stationary tangent"));
             }
             let (slo, shi) = (speed2.lo.sqrt(), speed2.hi.sqrt());
-            let cube = I { lo: slo.powi(3), hi: shi.powi(3) };
-            let fifth = I { lo: slo.powi(5), hi: shi.powi(5) };
+            let cube = I { lo: slo.det_powi(3), hi: shi.det_powi(3) };
+            let fifth = I { lo: slo.det_powi(5), hi: shi.det_powi(5) };
             let curvature = v.cross(a).div(cube)?;
             if curvature.mul(d).hi >= 1.0 - 1e-8 {
                 return Err(bad("offset crosses a curvature cusp"));
@@ -810,6 +811,7 @@ impl Sketch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn certified_offset_irregular_closed_spline_at_node_limit() {
@@ -863,7 +865,7 @@ mod tests {
         let mut pts: Vec<usize> = (0..300)
             .map(|i| {
                 let a = i as f64 / 300.0 * std::f64::consts::TAU;
-                sk.add_point(Vec2::new(50.0 * a.cos(), 30.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(50.0 * a.det_cos(), 30.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         pts.push(pts[0]);
@@ -988,7 +990,7 @@ mod tests {
         // Simpson integration evaluates the analytic ellipse speed, not offset samples.
         let n = 4096usize;
         let h = std::f64::consts::TAU / n as f64;
-        let speed = |t: f64| (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt();
+        let speed = |t: f64| (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt();
         let perimeter = (0..=n)
             .map(|i| {
                 speed(i as f64 * h)
@@ -1169,7 +1171,7 @@ mod tests {
         let perimeter = (0..=n)
             .map(|i| {
                 let t = i as f64 * h;
-                (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+                (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                     * if i == 0 || i == n {
                         1.0
                     } else if i % 2 == 0 {

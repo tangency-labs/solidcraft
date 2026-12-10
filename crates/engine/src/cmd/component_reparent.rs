@@ -99,9 +99,12 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let world = solidcraft_doc::mat_mul(&from_frame, &local);
     let inverse = solidcraft_doc::mat_inverse(&to_frame).ok_or_else(|| bad(cmd, "the new parent's frame is not invertible"))?;
     let transform = solidcraft_doc::mat_mul(&inverse, &world);
-    if !solidcraft_doc::valid_transfer_matrix(&transform) {
-        return Err(bad(cmd, "the move exceeds the supported rigid coordinate range"));
-    }
+    // The product of the placements down both paths carries the rounding of each; it is stored
+    // as the exact placement nearest it.
+    let placements = from_path.len() + to_path.len() + 1;
+    let transform = solidcraft_doc::exact_placement(&transform)
+        .filter(|_| solidcraft_doc::is_composed_placement(&transform, placements))
+        .ok_or_else(|| bad(cmd, "the move exceeds the supported rigid coordinate range"))?;
     drop(doc);
     let old_path: Vec<u64> = from_path.iter().copied().chain([id]).collect();
     let new_path: Vec<u64> = to_path.iter().copied().chain([id]).collect();
@@ -128,7 +131,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(base) = x.base_transform {
             let reframed = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(&from_frame, &base));
-            x.base_transform = solidcraft_doc::is_placement(&reframed).then_some(reframed);
+            x.base_transform = solidcraft_doc::exact_placement(&reframed).filter(|_| solidcraft_doc::is_composed_placement(&reframed, placements));
         }
         x.parent = to;
         x.transform = transform;
@@ -203,6 +206,41 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.author_path);
                 }
             }
+            FeatureKind::Mirror { plane, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                let skip_members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
+                        for end in [reference1, reference2].into_iter().flatten() {
+                            nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Circular { axis_ref, skip_members, .. } => {
+                        if let Some(geo) = axis_ref {
+                            nested_too_deep |= !geo_paths(geo, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        rebase(path);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -239,7 +277,13 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if too_deep || nested_too_deep {
-        return Err(bad(cmd, format!("moving {} would nest a face attachment or a joint's origin plane more than 64 placements deep", o.name)));
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would nest a face attachment, mirror or pattern placement, or joint origin plane more than 64 placements deep",
+                o.name
+            ),
+        ));
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.

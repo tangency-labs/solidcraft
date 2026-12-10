@@ -1,6 +1,7 @@
 //! Whether a body's arcs of one circle reach both ends of the circle along a way: the test an
 //! overall size dimension makes before it takes a circle's diameter as a body's width or height.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;
@@ -64,7 +65,7 @@ fn arc_spans(a: &CircleArc, point: Vec3) -> bool {
         return true;
     }
     let Some(axis) = a.axis.unitized() else { return false };
-    let turned = axis.dot(from.cross(to)).atan2(from.dot(to)).rem_euclid(TAU);
+    let turned = axis.dot(from.cross(to)).det_atan2(from.dot(to)).rem_euclid(TAU);
     turned <= a.angle + 1e-9
 }
 

@@ -59,6 +59,81 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// A coarse operand can carry a wide tolerance on an edge well away from the join.
+/// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
+/// the third plane while the exact boundary of the box is unchanged.
+#[test]
+fn a_union_keeps_a_carried_edge_within_the_results_tolerance_limit() {
+    use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+    all_fixes();
+    let fine = make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let fine_tolerance = fine.to_record().unwrap().0.tolerance;
+    let (mut coarse, _) = make_box([1.0, 1.0, 1.0], [2.0, 2.0, 2.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    coarse.tolerance = 4.0 * fine_tolerance;
+    for edge in &mut coarse.edges {
+        edge.tolerance = coarse.tolerance;
+    }
+    for vertex in &mut coarse.vertices {
+        vertex.tolerance = coarse.tolerance;
+    }
+    let wide = 2.0 * LARGE_SMALL_SIZE_RATIO * fine_tolerance;
+    let edge = coarse
+        .edges
+        .iter_mut()
+        .find(|edge| {
+            edge.vertices
+                .iter()
+                .all(|&v| coarse.vertices[v as usize].point[0] == 3.0)
+        })
+        .unwrap();
+    edge.tolerance = wide;
+    for v in edge.vertices {
+        coarse.vertices[v as usize].tolerance = wide;
+    }
+    let [displaced, fixed] = edge.vertices.map(|v| v as usize);
+    let fixed = coarse.vertices[fixed].point;
+    for delta in [0.0, 0.001] {
+        let mut operand = coarse.clone();
+        let vertex = &mut operand.vertices[displaced];
+        vertex.point[0] -= delta;
+        let point = vertex.point;
+        let gap = 3.0 - point[0];
+        let (operand, _) = Body::from_record(&operand, true).unwrap();
+        assert!(operand.check(CheckLevel::All).unwrap().is_valid());
+
+        let joined = boolean(fine.copy().unwrap(), operand, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        // The overlap is a unit cube. Both boxes keep all six faces. Two original
+        // corners are interior and six vertices lie on the intersection, so V = 20.
+        // The boundary has one shell of genus zero, so E = V + F - 2 = 30.
+        one_valid_solid_of_volume(&joined, [12, 30, 20], 2.0 * 8.0 - 1.0, 1e-10);
+        let (result, _) = joined.to_record().unwrap();
+        assert_eq!(result.shells.len(), 1);
+        assert_eq!(result.tolerance, fine_tolerance);
+        let kept_edge = result
+            .edges
+            .iter()
+            .find(|edge| {
+                let [a, b] = edge.vertices.map(|v| result.vertices[v as usize].point);
+                [a, b] == [point, fixed] || [b, a] == [point, fixed]
+            })
+            .unwrap();
+        let kept_vertex = result.vertices.iter().find(|v| v.point == point).unwrap();
+        // The vertex check requires twice the gap to x = 3. The record stores twice
+        // that local zone width as its intersection tolerance. The kept edge covers
+        // the vertex bound as well.
+        for width in [kept_edge.tolerance, kept_vertex.tolerance] {
+            assert!(width >= 4.0 * gap, "{width} for gap {gap}");
+            assert!(width < LARGE_SMALL_SIZE_RATIO * fine_tolerance);
+        }
+    }
+}
+
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
 #[test]
 fn a_union_of_overlapping_collars_keeps_both_input_bodies() {
@@ -3697,6 +3772,33 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(near(removed, 32.675328686804 * 1.7), "{removed}");
     let full_check = cut.check(CheckLevel::All).unwrap();
     assert!(full_check.is_valid(), "{}", full_check.text);
+}
+
+/// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
+/// swept along a helix on its side face, the profile starting on the helix. The path is a
+/// spline fitted to 0.01, so the two bead edges that should lie on the cylinder weave about
+/// it by a few thousandths, crossing it several times; the cylinder cut a chain of slivers
+/// off the bead's faces beside them and the join failed ("the intersection loop is left
+/// open across the cut"). The edges now take those curves. The result is one valid solid;
+/// the bead's round profile straddles the cylinder's surface, so the join adds a part of
+/// the bead's volume that is neither a tenth of it nor nine tenths (loose bounds on purpose:
+/// the overlap has no closed form here), to the cylinder's pi 40^2 6.
+#[test]
+fn a_bead_whose_edges_weave_about_a_cylinder_joins_to_it() {
+    all_fixes();
+    let body = traced_operands("issue_29376_bead_on_cylinder_r40");
+    let (core, bead) = (body("core"), body("bead"));
+    let (core_volume, bead_volume) = (volume(&core), volume(&bead));
+    assert!(near(core_volume, PI * 40.0 * 40.0 * 6.0), "{core_volume}");
+    let joined = boolean(core, bead, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = volume(&joined);
+    assert!(
+        v > core_volume + 0.1 * bead_volume && v < core_volume + 0.9 * bead_volume,
+        "volume {v}, cylinder {core_volume}, bead {bead_volume}"
+    );
 }
 
 /// #16237's cut as SolidCraft passed it: the block less a stadium sketched with its bottom

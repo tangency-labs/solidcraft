@@ -96,9 +96,13 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// the face by that gap, which the edge's tolerance holds for the edge's own check (a raised
 /// edge's, [`Assembly::cover_edge`], [`Assembly::raise_edges`]) whatever the file states, but the
 /// check holds a vertex's gap to a quarter of its record tolerance, an edge's to a half
-/// ([`CHECKED_GAP_FACTOR`]). A vertex is raised only where its zone (half the cover) stays short
-/// of every vertex it shares an edge with, so its ball reaches none of them, and the cover is
-/// under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
+/// ([`CHECKED_GAP_FACTOR`]). A vertex on the face lies off the edge's end by that gap instead, so
+/// its gap from the curve is covered too where the same bound reaches it, by the least record
+/// tolerance the check takes for it: twice `geom::tol::vertex_tol_covering_gap`, whose pad covers
+/// the check measuring the gap again. That vertex grows no more than it must, so its ball stays
+/// clear of the edges near it. A vertex is raised only where its zone (half the cover) stays
+/// short of every vertex it shares an edge with, so its ball reaches none of them, and the cover
+/// is under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
 /// keeps its tolerance and the check names the gap, as before. Run on the finished, validated
 /// record, so the reader's own decisions (vertices joined, poles, seams) keep the reach they were
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
@@ -130,10 +134,18 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
                 for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
                     let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
                     let p = v3(x.point);
-                    let mut cover = vertex_cover(end.dist(p), stated);
+                    let gap = end.dist(p);
+                    let mut cover = vertex_cover(gap, stated);
                     if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
                         cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                        // The least record tolerance the check takes for the gap from the curve's
+                        // end: the kernel's zone is half of it.
+                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                        if least <= edge_gap {
+                            cover = cover.max(least);
+                        }
                     }
                     if let Some(n) = need.get_mut(v as usize) {
                         *n = n.max(cover);

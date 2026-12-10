@@ -1,4 +1,5 @@
 //! Analytic cursor oracle plus feasibility checks on every accepted continuation step.
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Sketch, move_line_towards, move_point_towards, solve};
@@ -7,7 +8,7 @@ fn linkage() -> (Sketch, usize, usize) {
     let mut sk = Sketch::new();
     let a = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
     let x = -10.0 + (1600.0 - 400.0 + 52.0 * 52.0) / 104.0;
-    let c = sk.add_point(Vec2::new(x, -(1600.0_f64 - (x + 10.0).powi(2)).sqrt()), None).unwrap();
+    let c = sk.add_point(Vec2::new(x, -(1600.0_f64 - (x + 10.0).det_powi(2)).sqrt()), None).unwrap();
     let b = sk.add_point(Vec2::new(42.0, 0.0), None).unwrap();
     sk.points[b].fixed = true;
     for (p, q, value) in [(0, a, 10.0), (a, c, 40.0), (c, b, 20.0)] {
@@ -48,7 +49,7 @@ fn circle_oracle_all_directions_and_large_targets() {
         for i in 0..24 {
             let (mut sk, a, c) = linkage();
             let angle = std::f64::consts::TAU * i as f64 / 24.0;
-            let target = Vec2::new(angle.cos(), angle.sin()) * radius;
+            let target = Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
             let nearest = target * (10.0 / radius);
             assert!(move_point_towards(&mut sk, a, target, 1.25, None, |before, after| {
                 assert!(after.points[a].pos.dist(target) < before.points[a].pos.dist(target));
@@ -121,12 +122,12 @@ fn cursor_motion_refreshes_driven_dimensions_without_a_followup_solve() {
 #[test]
 fn the_other_moving_joint_reaches_its_rocker_arc_and_motion_limits() {
     let base = Vec2::new(42.0, 0.0);
-    let lo = -(-1264.0_f64 / 1680.0).acos(); // |OC| >= 40 - 10
-    let hi = -(0.2_f64).acos(); // |OC| <= 40 + 10
+    let lo = -(-1264.0_f64 / 1680.0).det_acos(); // |OC| >= 40 - 10
+    let hi = -(0.2_f64).det_acos(); // |OC| <= 40 + 10
     for angle in [-2.6_f64, -2.1, -1.5, -1.1] {
         let (mut sk, a, c) = linkage();
-        let target = base + Vec2::new(angle.cos(), angle.sin()) * 60.0;
-        let nearest = base + Vec2::new(angle.clamp(lo, hi).cos(), angle.clamp(lo, hi).sin()) * 20.0;
+        let target = base + Vec2::new(angle.det_cos(), angle.det_sin()) * 60.0;
+        let nearest = base + Vec2::new(angle.clamp(lo, hi).det_cos(), angle.clamp(lo, hi).det_sin()) * 20.0;
         assert!(move_point_towards(&mut sk, c, target, 1.25, None, |_, after| {
             (base - after.points[a].pos).cross(after.points[c].pos - after.points[a].pos) < 0.0
         }));

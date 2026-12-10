@@ -15,6 +15,7 @@
 //! wall comes from the profile segments its edges in the start plane lie along; a stitched or
 //! offset face carries the tag of the face it was made from through SMLib.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -1689,7 +1690,7 @@ fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
     let mut runs = Vec::new();
     let mut from = 0;
     for (i, w) in ends.windows(2).enumerate() {
-        if w[0].1.dot(w[1].0) < (1e-3f64).cos() {
+        if w[0].1.dot(w[1].0) < (1e-3f64).det_cos() {
             runs.push(from..i + 1);
             from = i + 1;
         }
@@ -2512,6 +2513,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 
 /// SMLib's side of this module.
 mod imp {
+    use cad_geom::det::DetMath;
     use solidcraft_smlib::sweeps::{Affine, Curve, Ends, SweepFrame};
     use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
 
@@ -2716,7 +2718,7 @@ mod imp {
     /// The bisector of a corner from direction `t1` to `t2` (unit, the way the path runs) and the
     /// turn there; a corner that turns the path back on itself is refused.
     fn mitre(t1: Vec3, t2: Vec3) -> Result<(Vec3, f64)> {
-        let turn = t1.dot(t2).clamp(-1.0, 1.0).acos();
+        let turn = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
         if turn > std::f64::consts::PI - 1e-3 {
             return Err(invalid("the path turns back on itself at a corner"));
         }
@@ -2808,8 +2810,8 @@ mod imp {
         let (_, last_t) = path.last().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
         // A closed path ends where it starts; at a corner there the last run meets the first in a
         // mitre too.
-        let closing = (end.dist(start) <= 1e-6 && last_t.dot(first_t) < (1e-3f64).cos()).then_some(first_t);
-        let over = |turn: f64| if translate { 0.0 } else { reach * (turn * 0.5).tan() * 1.1 + reach * 1e-3 + 1e-6 };
+        let closing = (end.dist(start) <= 1e-6 && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
+        let over = |turn: f64| if translate { 0.0 } else { reach * (turn * 0.5).det_tan() * 1.1 + reach * 1e-3 + 1e-6 };
         let mut pose = *plane;
         // The mitre the next run starts from: its point, its normal (along the run) and the turn.
         let mut entry = closing.filter(|_| !translate).map(|t| mitre(last_t, t).map(|(m, turn)| (start, m, turn))).transpose()?;
@@ -2893,7 +2895,7 @@ mod imp {
                 .filter_map(|i| at(s, i as f64 / TURN_SAMPLES as f64).map(|(_, t)| t))
                 .collect::<Vec<_>>()
                 .windows(2)
-                .map(|w| w[0].cross(w[1]).len().atan2(w[0].dot(w[1])))
+                .map(|w| w[0].cross(w[1]).len().det_atan2(w[0].dot(w[1])))
                 .sum(),
         }
     }
@@ -3026,6 +3028,7 @@ mod imp {
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
 
@@ -3124,12 +3127,12 @@ mod tests {
             holes: vec![],
         };
         let (h, alpha) = (10.0, 10f64.to_radians());
-        let grow = h * alpha.tan();
+        let grow = h * alpha.det_tan();
         let walls = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&sq), &corner, 0.0, h, alpha).unwrap();
         assert!(walls.is_surface() && walls.face_count() == 4);
         assert_eq!(walls.open_edge_count().unwrap(), 8, "open at both ends");
         let m = measure(&walls).unwrap();
-        let want = 4.0 * (20.0 + grow) * h / alpha.cos();
+        let want = 4.0 * (20.0 + grow) * h / alpha.det_cos();
         assert!(rel(m.area, want) < 1e-9, "{} vs {want}", m.area);
         // The top loop is the square grown by h tan α on every side; the bottom the square drawn.
         assert!((m.bbox.min.x + grow).abs() < 1e-9 && (m.bbox.max.x - 20.0 - grow).abs() < 1e-9, "{:?}", m.bbox);
@@ -3152,7 +3155,7 @@ mod tests {
         assert!(rel(measure(&closed).unwrap().volume, volume) < 1e-9);
         // Downward from 3 above the plane, leaning in: the square as drawn at 3, smaller at -7.
         let down = measure(&extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&sq), &corner, 3.0, 3.0 - h, -alpha).unwrap()).unwrap();
-        let want = 4.0 * (20.0 - grow) * h / alpha.cos();
+        let want = 4.0 * (20.0 - grow) * h / alpha.det_cos();
         assert!(rel(down.area, want) < 1e-9, "{} vs {want}", down.area);
         assert!((down.bbox.max.z - 3.0).abs() < 1e-9 && (down.bbox.min.z - 3.0 + h).abs() < 1e-9, "{:?}", down.bbox);
         assert!(down.bbox.min.x.abs() < 1e-9 && (down.bbox.max.x - 20.0).abs() < 1e-9, "widest at the start: {:?}", down.bbox);
@@ -3161,30 +3164,30 @@ mod tests {
         let cone = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&disc), &corner, 0.0, h, -alpha).unwrap();
         assert!(cone.is_surface());
         let m = measure(&cone).unwrap();
-        let want = PI * (5.0 + 5.0 - grow) * h / alpha.cos();
+        let want = PI * (5.0 + 5.0 - grow) * h / alpha.det_cos();
         assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area); // (measured on meshes)
         assert!((m.bbox.max.x - 5.0).abs() < 1e-6, "{:?}", m.bbox);
         // The square with a round hole, 5° outward: the walls of the solid, which is the solid's
         // area less its caps (the ring at the bottom, the grown square less the shrunk hole on top).
         let ring = Region2 { outer: sq.outer.clone(), holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 4.0)] };
         let beta = 5f64.to_radians();
-        let g = h * beta.tan();
+        let g = h * beta.det_tan();
         let sheet = extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&ring), &corner, 0.0, h, beta).unwrap();
         assert!(sheet.is_surface());
-        let want = 4.0 * (20.0 + g) * h / beta.cos() + PI * (4.0 + 4.0 - g) * h / beta.cos();
+        let want = 4.0 * (20.0 + g) * h / beta.det_cos() + PI * (4.0 + 4.0 - g) * h / beta.det_cos();
         let area = measure(&sheet).unwrap().area;
         assert!(rel(area, want) < 1e-3, "{area} vs {want}");
         let solid = measure(&crate::extrude_tapered(&Plane::XY, &ring, h, 1.0, beta, corner[0]).unwrap()).unwrap().area;
-        let caps = (400.0 - PI * 16.0) + ((20.0 + 2.0 * g).powi(2) - PI * (4.0 - g).powi(2));
+        let caps = (400.0 - PI * 16.0) + ((20.0 + 2.0 * g).det_powi(2) - PI * (4.0 - g).det_powi(2));
         assert!(rel(area, solid - caps) < 1e-3, "{area} vs {}", solid - caps);
         // A circle of radius r leaning in by 60° closes at its centre r / tan 60° up, before the
         // far end: the sheet is the cone to that apex, as the solid's is, π r · r / sin 60°.
         let steep = 60f64.to_radians();
         let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![] };
         let m = measure(&extrude_sheet_tapered(&Plane::XY, std::slice::from_ref(&disc), &corner, 0.0, h, -steep).unwrap()).unwrap();
-        let want = PI * 5.0 * 5.0 / steep.sin();
+        let want = PI * 5.0 * 5.0 / steep.det_sin();
         assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area);
-        assert!((m.bbox.max.z - 5.0 / steep.tan()).abs() < 1e-6 && m.bbox.min.z.abs() < 1e-6, "{:?}", m.bbox);
+        assert!((m.bbox.max.z - 5.0 / steep.det_tan()).abs() < 1e-6 && m.bbox.min.z.abs() < 1e-6, "{:?}", m.bbox);
     }
 
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or
@@ -3410,7 +3413,7 @@ mod tests {
             revolve_sheet(&Plane::XY, std::slice::from_ref(&sq.segs), Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, std::f64::consts::FRAC_PI_2).unwrap();
         // the turn runs from +x towards +z or -z about +y
         let s = if measure(&ring).unwrap().bbox.max.z > 1.0 { 1.0 } else { -1.0 };
-        let radial = |a: f64| Vec3::new(a.cos(), 0.0, s * a.sin());
+        let radial = |a: f64| Vec3::new(a.det_cos(), 0.0, s * a.det_sin());
         // a point on each wall at angle a round the turn, with the way it faces out of the square
         let walls = |a: f64| {
             [
@@ -3498,7 +3501,7 @@ mod tests {
         let arc: Vec<Vec3> = (0..=40)
             .map(|i| {
                 let t = i as f64 / 40.0 * FRAC_PI_2;
-                Vec3::new(0.0, 30.0 * (1.0 - t.cos()), 30.0 * t.sin())
+                Vec3::new(0.0, 30.0 * (1.0 - t.det_cos()), 30.0 * t.det_sin())
             })
             .collect();
         let curved = sweep_sheet_points(&Plane::XY, std::slice::from_ref(&line), &arc).unwrap();
@@ -3525,7 +3528,7 @@ mod tests {
             (0..=8)
                 .map(|i| {
                     let t = std::f64::consts::TAU * (i % 8) as f64 / 8.0;
-                    Vec3::new(20.0 * t.cos(), 20.0 * t.sin(), z(i % 8))
+                    Vec3::new(20.0 * t.det_cos(), 20.0 * t.det_sin(), z(i % 8))
                 })
                 .collect()
         };
@@ -3906,10 +3909,11 @@ mod tests {
             let pieces = crate::split_by_plane(&ring, &Plane::from_normal(o, n).unwrap()).unwrap();
             ring = pieces.into_iter().find(|b| (measure(b).unwrap().bbox.min - o).dot(n) > -1e-6).unwrap();
         }
-        let (c, s) = (std::f64::consts::FRAC_PI_4.cos(), std::f64::consts::FRAC_PI_4.sin());
+        let (c, s) = (std::f64::consts::FRAC_PI_4.det_cos(), std::f64::consts::FRAC_PI_4.det_sin());
         let face = copy_faces(&ring, &[Vec3::new((20.0 + 5.0 * c) * c, (20.0 + 5.0 * c) * s, 5.0 * s)]).unwrap();
         let mesh = face.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
-        let angles: Vec<(f64, f64)> = mesh.positions.iter().map(|p| (p.z.atan2((p.x * p.x + p.y * p.y).sqrt() - 20.0), p.y.atan2(p.x))).collect();
+        let angles: Vec<(f64, f64)> =
+            mesh.positions.iter().map(|p| (p.z.det_atan2((p.x * p.x + p.y * p.y).sqrt() - 20.0), p.y.det_atan2(p.x))).collect();
         let span = |f: &dyn Fn(&(f64, f64)) -> f64| {
             let (lo, hi) = angles.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
             (lo, hi)
@@ -3917,7 +3921,7 @@ mod tests {
         let ((t0, t1), (p0, p1)) = (span(&|a| a.0), span(&|a| a.1));
         assert!(t1 - t0 < PI && p1 - p0 < PI, "a patch within half a turn each way: {t0}..{t1}, {p0}..{p1}");
         let (r, rr, big) = (5.0f64, 6.0f64, 20.0);
-        let want = (p1 - p0) * (big * (rr * rr - r * r) / 2.0 * (t1 - t0) + (rr.powi(3) - r.powi(3)) / 3.0 * (t1.sin() - t0.sin()));
+        let want = (p1 - p0) * (big * (rr * rr - r * r) / 2.0 * (t1 - t0) + (rr.det_powi(3) - r.det_powi(3)) / 3.0 * (t1.det_sin() - t0.det_sin()));
         let v = measure(&thicken(&face, 1.0, false).unwrap()).unwrap().volume;
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
     }
@@ -3941,7 +3945,7 @@ mod tests {
         assert!(t.validity().is_empty(), "{:?}", t.validity());
         // Into the inside corner the offsets are trimmed where they meet: 10³ − 9³; half each way,
         // 10.5³ − 9.5³.
-        for (t, symmetric, want) in [(-1.0, false, 1000.0 - 729.0), (1.0, true, 10.5f64.powi(3) - 9.5f64.powi(3))] {
+        for (t, symmetric, want) in [(-1.0, false, 1000.0 - 729.0), (1.0, true, 10.5f64.det_powi(3) - 9.5f64.det_powi(3))] {
             let t = thicken(&corner, t, symmetric).unwrap();
             let v = measure(&t).unwrap().volume;
             assert!(rel(v, want) < 1e-9 && t.validity().is_empty(), "{v} vs {want}");
@@ -4090,7 +4094,7 @@ mod tests {
         let frustum = crate::revolve(&xz, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 2.0 * std::f64::consts::PI).unwrap().remove(0);
         // The side comes in several pieces round the axis: picked all the way round.
         let round: Vec<Vec3> =
-            (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4).map(|a| Vec3::new(7.5 * a.cos(), 7.5 * a.sin(), 5.0)).collect();
+            (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4).map(|a| Vec3::new(7.5 * a.det_cos(), 7.5 * a.det_sin(), 5.0)).collect();
         let side = copy_faces(&frustum, &round).unwrap();
         let l = 125f64.sqrt();
         assert!(rel(measure(&side).unwrap().area, std::f64::consts::PI * 15.0 * l) < 2e-3, "the whole side");
@@ -4122,7 +4126,7 @@ mod tests {
         let halves = crate::split_by_plane(&c, &Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap()).unwrap();
         let cut = halves.into_iter().find(|b| measure(b).unwrap().bbox.min.x > -1e-6).unwrap();
         // (It comes in pieces round the axis: picked all the way round.)
-        let round: Vec<Vec3> = (-4..=4).map(|k| f64::from(k) * 0.35).map(|a| Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 10.0)).collect();
+        let round: Vec<Vec3> = (-4..=4).map(|k| f64::from(k) * 0.35).map(|a| Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 10.0)).collect();
         let half = copy_faces(&cut, &round).unwrap();
         assert!(rel(measure(&half).unwrap().area, std::f64::consts::PI * 10.0 * 20.0) < 1e-3, "the half side");
         let v = measure(&thicken(&half, 1.0, false).unwrap()).unwrap().volume;
@@ -4173,9 +4177,9 @@ mod tests {
         use std::f64::consts::{PI, TAU};
         let (a, t, top, inner) = (2.655, 0.03, 0.5f64, outer - 1.0);
         let arc = |r: f64| ProfileCurve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: r, start: 0.0, end: top };
-        let at = |r: f64| [r * top.sin(), 0.0, r * top.cos()];
+        let at = |r: f64| [r * top.det_sin(), 0.0, r * top.det_cos()];
         // 1 − (1 − x)^(3/2) without cancellation.
-        let shell = |x: f64| -(1.5 * (-x).ln_1p()).exp_m1();
+        let shell = |x: f64| -(1.5 * (-x).det_ln_1p()).det_exp_m1();
         let tau = |b: &Body| b.record().edges.iter().map(|e| e.tolerance).fold(b.tolerance(), f64::max);
         let profile = [
             ProfileCurve::Line { start: [0.0, 0.0, inner], end: [0.0, 0.0, outer] },
@@ -4191,16 +4195,17 @@ mod tests {
         // The slab from R0 to R1 (its cone, and within r of the line), and the bound above.
         let cone = |r0: f64, r1: f64| {
             let s = a / outer;
-            2.0 * PI * s * s / (1.0 + (1.0 - s * s).sqrt()) * (r1.powi(3) - r0.powi(3)) / 3.0
+            2.0 * PI * s * s / (1.0 + (1.0 - s * s).sqrt()) * (r1.det_powi(3) - r0.det_powi(3)) / 3.0
         };
-        let within = |r: f64, r0: f64, r1: f64| 2.0 * PI / 3.0 * (r1.powi(3) * shell((r / r1).powi(2)) - r0.powi(3) * shell((r / r0).powi(2)));
+        let within =
+            |r: f64, r0: f64, r1: f64| 2.0 * PI / 3.0 * (r1.det_powi(3) * shell((r / r1).det_powi(2)) - r0.det_powi(3) * shell((r / r0).det_powi(2)));
         let bound = |v: f64, r: f64, r1: f64, tau: f64| {
             let s = r / outer;
-            1e-8 * v + 2.0 * PI * r * t * (r1 / outer).powi(2) * tau * (1.0 + s) / (1.0 - s * s).sqrt()
+            1e-8 * v + 2.0 * PI * r * t * (r1 / outer).det_powi(2) * tau * (1.0 + s) / (1.0 - s * s).sqrt()
         };
         for (turn, counts, what) in [(0.0f64, [2, 3, 6, 8, 4], "across the seam"), (1.0, [1, 1, 3, 3, 2], "off the seam")] {
             let what = format!("R {outer}, {what}");
-            let dir = Vec3::new(0.25f64.sin() * turn.cos(), 0.25f64.sin() * turn.sin(), 0.25f64.cos());
+            let dir = Vec3::new(0.25f64.det_sin() * turn.det_cos(), 0.25f64.det_sin() * turn.det_sin(), 0.25f64.det_cos());
             let tube = |r: f64| cylinder(dir * (outer - 20.0), dir, r, 40.0).unwrap();
             let patch = crate::boolean(&sheet, &tube(a), crate::BoolOp::Intersect).unwrap().unwrap();
             assert_eq!([patch.face_count(), patch.edge_count()], [counts[0], counts[1]], "{what}: the patch");
@@ -4308,9 +4313,9 @@ mod tests {
         let b_out = thicken(&box_sheet, 2.0, false).unwrap();
         let b_in = thicken(&box_sheet, -2.0, false).unwrap();
         let b_sym = thicken(&box_sheet, 2.0, true).unwrap();
-        check_hollow(&b_out, 24.0_f64.powi(3) - 20.0_f64.powi(3), 12, "box +2");
-        check_hollow(&b_in, 20.0_f64.powi(3) - 16.0_f64.powi(3), 12, "box -2");
-        check_hollow(&b_sym, 22.0_f64.powi(3) - 18.0_f64.powi(3), 12, "box sym 2");
+        check_hollow(&b_out, 24.0_f64.det_powi(3) - 20.0_f64.det_powi(3), 12, "box +2");
+        check_hollow(&b_in, 20.0_f64.det_powi(3) - 16.0_f64.det_powi(3), 12, "box -2");
+        check_hollow(&b_sym, 22.0_f64.det_powi(3) - 18.0_f64.det_powi(3), 12, "box sym 2");
         // History on symmetric closed box: 6 Face origins (inner) + 6 Offset origins (outer).
         let bh = b_sym.history().expect("box sym history");
         let n_face = bh.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }])).count();

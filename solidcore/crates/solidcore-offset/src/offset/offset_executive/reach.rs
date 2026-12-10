@@ -756,13 +756,44 @@ fn quadric_pair(a: &Implicit, b: &Implicit, tolerance: f64) -> Option<PlanePair>
     }
 }
 
-/// The ball a near-parallel pair's decision ([`near_parallel_cones`]) holds in: every point
-/// within `radius` of `pivot`. [`local_extension_reach`] takes the decision only where the
-/// face's extension lies inside it.
+/// The ball a near-parallel pair's decision holds in: every point within `radius` of
+/// `pivot`. [`local_extension_reach`] takes the decision only where the face's extension
+/// lies inside it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Horizon {
     pivot: Vec3,
     radius: f64,
+}
+
+/// A ball about `a`'s origin in which the planes are separated. On `a` the height
+/// `b.raw · (x − b.point)` starts at `h` and changes by at most
+/// `|a.raw × b.raw| / |a.raw|` per unit of distance. Leave one tolerance on each plane.
+/// A small angle alone proves nothing: a real crossing limits the radius, which must
+/// cover the *whole extended face* before the corner can be omitted.
+fn planes_apart_near(a: Tangent, b: Tangent, tolerance: f64) -> Option<Horizon> {
+    use crate::geom::expansion;
+    let (na, nb) = (Dv::constant(a.raw), Dv::constant(b.raw));
+    let h = Dv::constant(a.point).sub(Dv::constant(b.point)).dot(nb).v;
+    let room = Ivl::from(h.mig()) - Ivl::from(2.0 * tolerance) * nb.dot(nb).v.sqrt();
+    if !(room.lo > 0.0 && room.is_finite()) {
+        return None;
+    }
+    if expansion::cross(a.raw, b.raw)?
+        .iter()
+        .all(|c| expansion::is_zero(c))
+    {
+        return Some(Horizon {
+            pivot: a.point,
+            radius: f64::INFINITY,
+        });
+    }
+    let cross = na.cross(nb);
+    let slope = cross.dot(cross).v.sqrt() / na.dot(na).v.sqrt();
+    let radius = (room / Ivl::from(slope.hi)).lo;
+    (radius > 0.0 && radius.is_finite()).then_some(Horizon {
+        pivot: a.point,
+        radius,
+    })
 }
 
 /// [`quadric_pair`]'s decision (holding everywhere), else [`near_parallel_cones`]'s (holding
@@ -4032,8 +4063,8 @@ struct Corner {
 /// three quadrics nowhere where two are parallel;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
-/// there), are taken into `found`; the balls near-parallel quadrics' decisions hold in into
-/// `horizons`.
+/// there), are taken into `found`. Decisions about near-parallel pairs record their
+/// balls of validity in `horizons`.
 #[allow(clippy::too_many_arguments)] // the corner's context and its two outputs
 fn corner(
     k: &Kernel,
@@ -4145,7 +4176,8 @@ fn corner(
                     }
                 }
                 (&[x, y], [], [n]) => {
-                    match corner_with_net(p, x, y, n, at.tangent_sine, at.tolerance)? {
+                    let hit = corner_with_net(p, x, y, n, at.tangent_sine, at.tolerance, horizons)?;
+                    match hit {
                         CornerMeeting::Within(reach) => Some(reach),
                         CornerMeeting::Nowhere => None,
                         CornerMeeting::Uncertified => return Err(refuse()),
@@ -4290,14 +4322,14 @@ fn corner(
 }
 
 /// Where the planes `a` and `b` and the net `n` meet at a corner, from the vertex `p`: within
-/// a certified distance of it, nowhere near (the planes parallel), or not proved
+/// a certified distance of it, nowhere near, or not proved
 /// ([`CornerMeeting`]). Where a boundary row of the net lies on one of the planes and passes
-/// the vertex (each within the B-rep's `tolerance`, [`net::Net::rows_through`]), that row is
-/// where the plane and the net
-/// meet, to that tolerance (as two planes within it are one, [`PlanePair::One`]), and the
-/// corner is where it crosses the other plane ([`net::Net::row_meets`]): the
-/// planes' line may run along the net there (a plane tangent to the net along the row,
-/// which the net's extension past the row continues). Else the planes' line meets the net
+/// the vertex (each within the B-rep's `tolerance`, [`net::Net::rows_through`]), that row
+/// is where the plane and the net meet to that tolerance. The corner is where the row
+/// crosses the other plane ([`net::Net::row_meets`]); the planes' line itself may run
+/// along the net. There is no crossing if the planes are separated over the entire row,
+/// including its continuation ([`planes_apart_near`]); a finite separation ball must also
+/// cover the extended face. Without such a row, intersect the planes' line with the net
 /// ([`net::line_meets`]).
 ///
 /// # Errors
@@ -4310,6 +4342,7 @@ fn corner_with_net(
     n: &net::Net,
     tangent_sine: f64,
     tolerance: f64,
+    horizons: &mut Vec<Horizon>,
 ) -> Result<CornerMeeting> {
     let mut through = n
         .rows_through(a, tolerance, p)?
@@ -4322,6 +4355,15 @@ fn corner_with_net(
             .map(|side| (side, a)),
     );
     if let Some(&(side, other)) = through.first() {
+        if let Some(ball) = planes_apart_near(a, b, tolerance) {
+            if ball.radius.is_infinite() {
+                return Ok(CornerMeeting::Nowhere);
+            }
+            if n.closed_row_within(side, ball)? {
+                horizons.push(ball);
+                return Ok(CornerMeeting::Nowhere);
+            }
+        }
         return Ok(match n.row_meets(side, other.point, other.raw, p)? {
             Some(reach) if reach.is_finite() => CornerMeeting::Within(reach),
             _ => CornerMeeting::Uncertified,

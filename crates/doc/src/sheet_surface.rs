@@ -5,6 +5,7 @@
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
@@ -426,13 +427,13 @@ pub(crate) fn holds_clear(region: &Region2, cut: &Region2) -> bool {
                     return None;
                 }
                 let tol = sag.max(radius.abs() * 1e-6).max(1e-9);
-                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos() } else { std::f64::consts::TAU / 8.0 };
+                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).det_acos() } else { std::f64::consts::TAU / 8.0 };
                 let n = ((sweep.abs() / step).ceil() as usize).clamp(2, 4096);
                 let half = sweep.abs() / (2.0 * n as f64);
                 if half > std::f64::consts::FRAC_PI_2 {
                     return None;
                 }
-                Some(radius * (1.0 - half.cos()))
+                Some(radius * (1.0 - half.det_cos()))
             }
             _ => None,
         }

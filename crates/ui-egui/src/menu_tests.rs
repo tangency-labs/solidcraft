@@ -2912,6 +2912,143 @@ fn a_browser_move_cannot_include_a_locked_sibling() {
     assert!(can_move("Other"));
 }
 
+/// Runs the Delete of `row`'s Browser menu as a click on it does, through its check and, when
+/// asked, its confirmation.
+fn delete_from_menu(h: &mut crate::scenario::Harness, row: &Target) {
+    let item = find(&context_menu::items(&h.app, row), "Delete");
+    assert!(item.enabled, "Delete on {row:?}");
+    context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            crate::delete::confirm(&mut h.app, true);
+        }
+        h.frames(1);
+    }
+}
+
+fn shown_bodies(app: &SolveApp, names: &[&str]) -> Vec<String> {
+    let world = crate::open_meshing::session_world(&app.session);
+    names.iter().filter(|name| world.body(name).is_some()).map(|name| name.to_string()).collect()
+}
+
+/// A design with the bodies One, Two, Other and Free and a sketch, Base.
+fn bodies_and_sketch() -> (crate::scenario::Harness, u64) {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("One", 0), ("Two", 20), ("Other", 40), ("Free", 60)] {
+        h.app.run("solid.box", json!({"body_name":name,"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new"})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, -40], "p1": [20, -20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Base").map(|f| f.id).unwrap();
+    h.frames(2);
+    (h, sketch)
+}
+
+/// #29449: Delete on a selected Browser body deletes what the Del key deletes: every selected
+/// body, a selected sketch with them, and not a locked body; one Undo brings them back. A row
+/// outside the selection deletes only itself.
+#[test]
+fn browser_body_delete_takes_the_selection_as_the_del_key_does() {
+    let all = ["One", "Two", "Other", "Free"];
+    for (locked, sketch_too, clicked, gone) in [
+        (None, false, "Two", vec!["One", "Two"]),
+        (Some("One"), false, "Two", vec!["Two", "Other"]),
+        (None, true, "One", vec!["One", "Two"]),
+        (None, false, "Free", vec!["Free"]),
+    ] {
+        let (mut h, sketch) = bodies_and_sketch();
+        let mut items = vec![json!({"type": "body", "name": "One"}), json!({"type": "body", "name": "Two"})];
+        if locked.is_some() {
+            items.push(json!({"type": "body", "name": "Other"}));
+        }
+        if sketch_too {
+            items.push(json!({"type": "feature", "id": sketch}));
+        }
+        if let Some(name) = locked {
+            h.app.session.visibility.locked_bodies.push(name.into());
+        }
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        let case = format!("clicked {clicked}, locked {locked:?}, sketch {sketch_too}");
+        delete_from_menu(&mut h, &Target::Body { name: clicked.into() });
+        let kept: Vec<String> = all.iter().filter(|name| !gone.contains(name)).map(|name| name.to_string()).collect();
+        assert_eq!(shown_bodies(&h.app, &all), kept, "{case}: {:?}", h.app.status);
+        let has_sketch = |h: &crate::scenario::Harness| h.app.session.doc.features.iter().any(|f| f.id == sketch);
+        assert_eq!(has_sketch(&h), !sketch_too, "{case}: the sketch goes with the bodies");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(shown_bodies(&h.app, &all), all, "{case}: one Undo");
+        assert!(has_sketch(&h), "{case}: Undo brings the sketch back");
+    }
+    // A whole-body selection goes as its scope, as the Del key sends it, not as a list of names.
+    let (mut h, _) = bodies_and_sketch();
+    select_every_shown_body(&mut h.app);
+    let delete = find(&context_menu::items(&h.app, &Target::Body { name: "Two".into() }), "Delete");
+    assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)));
+    assert_eq!(delete.params.as_ref().unwrap()["all_bodies"], json!(true));
+}
+
+/// #29449: Remove on a selected Browser body removes every selected body that is not locked, in
+/// one step; a row outside the selection removes only itself.
+#[test]
+fn browser_body_remove_takes_every_selected_body() {
+    for (clicked, locked, expected) in [("Two", None, vec!["One", "Two"]), ("Other", None, vec!["Other"]), ("Two", Some("One"), vec!["Two", "Other"])]
+    {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        if let Some(name) = locked {
+            app.session.visibility.locked_bodies.push(name.into());
+            let all = ["One", "Two", "Other"].map(|name| json!({"type": "body", "name": name}));
+            app.run("select.set", json!({ "items": all })).unwrap();
+        }
+        let remove = find(&context_menu::items(&app, &Target::Body { name: clicked.into() }), "Remove");
+        assert_eq!(remove.params.as_ref().unwrap()["bodies"], json!(expected), "Remove on {clicked}, locked {locked:?}");
+        assert!(remove.enabled);
+    }
+    let mut app = appearance_selection_app();
+    let before = app.session.undo.len();
+    act(&mut app, &Target::Body { name: "Two".into() }, "Remove");
+    assert_eq!(shown_bodies(&app, &["One", "Two", "Other"]), ["Other"], "{:?}", app.status);
+    assert_eq!(app.session.undo.len(), before + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shown_bodies(&app, &["One", "Two", "Other"]), ["One", "Two", "Other"]);
+}
+
+/// Three components, Base, Lid and Pin, each with its body.
+fn three_parts() -> (crate::scenario::Harness, Vec<u64>) {
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+        h.app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids = h.app.session.doc.components.iter().map(|c| c.id).collect();
+    h.frames(2);
+    (h, ids)
+}
+
+/// #29449: Delete on a selected placement's row, or on a picked component's row, deletes every
+/// selected part, as the Del key does; a row outside the selection deletes only its own.
+#[test]
+fn browser_part_delete_takes_every_selected_part() {
+    let placed = |h: &crate::scenario::Harness, ids: &[u64]| ids.iter().map(|id| h.app.session.doc.occurrence_of(*id).is_some()).collect::<Vec<_>>();
+    for (by_component, clicked, expected) in [(false, 1, [false, false, true]), (false, 2, [true, true, false]), (true, 1, [false, false, true])] {
+        let (mut h, ids) = three_parts();
+        let paths: Vec<Vec<u64>> = ids.iter().map(|id| h.app.session.doc.first_path(*id)).collect();
+        let row = if by_component {
+            h.app.tree.picked_components = ids[..2].to_vec();
+            Target::Component { id: ids[clicked] }
+        } else {
+            let items: Vec<_> = paths[..2].iter().map(|path| json!({"type": "occurrence", "path": path})).collect();
+            h.app.run("select.set", json!({ "items": items })).unwrap();
+            Target::Occurrence { path: paths[clicked].clone() }
+        };
+        delete_from_menu(&mut h, &row);
+        assert_eq!(placed(&h, &ids), expected, "{row:?}: {:?}", h.app.status);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(placed(&h, &ids), [true, true, true], "{row:?}: one Undo");
+    }
+}
+
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every
 /// selected body; a row outside the selection, or a lone selected one, opens it with that row only.
 #[test]
@@ -2926,7 +3063,7 @@ fn mesh_export_from_a_selected_browser_body_takes_the_selected_bodies() {
         for (clicked, selected, expected) in &cases {
             let mut app = appearance_selection_app();
             // Send to Slicer needs a way to start a program.
-            app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+            app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
             let items: Vec<_> = selected.iter().map(|name| json!({"type":"body","name":name})).collect();
             app.run("select.set", json!({ "items": items })).unwrap();
             let item = find(&context_menu::items(&app, &Target::Body { name: (*clicked).into() }), label);
@@ -4086,4 +4223,87 @@ fn opacity_checks_the_row_of_the_percentage_set() {
     assert_eq!(checked(&app), ["Custom Opacity"]);
     set(&mut app, 36);
     assert_eq!(checked(&app), Vec::<String>::new());
+}
+
+/// A root body, a part with a nested part placed twice inside it, and the part placed twice:
+/// the nested bodies stand in four placements. With `moved`, the first placement of the part
+/// is ungrounded and moved without capture (an uncaptured move).
+fn placed_assembly(moved: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 5, "corner": [-60, 0, 0], "body_name": "Base"}},
+        {"command": "component.create", "params": {"name": "Sub"}},
+        {"command": "solid.box", "params": {"length": 30, "width": 30, "height": 30, "corner": [0, 0, 0], "body_name": "SubBox"}},
+        {"command": "component.create", "params": {"name": "Leaf", "parent": "Sub"}},
+        {"command": "solid.cylinder", "params": {"radius": 5, "height": 20, "base": [40, 10, 0], "axis": "Z", "body_name": "LeafPin"}},
+        {"command": "component.activate", "params": {"component": "Sub"}},
+        {"command": "occurrence.copy", "params": {"component": "Leaf", "translate": [0, 0, 50]}},
+        {"command": "component.activate", "params": {"component": "root"}},
+        {"command": "occurrence.copy", "params": {"component": "Sub", "translate": [200, 0, 0]}}
+    ]});
+    h.app.session.run_script(&script).unwrap();
+    if moved {
+        let first = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().clone();
+        if first.grounded {
+            h.app.run("occurrence.ground", json!({"occurrence": first.id, "grounded": false})).unwrap();
+        }
+        h.app.run("occurrence.move", json!({"occurrence": first.id, "translate": [7, 0, 0], "capture": false})).unwrap();
+        assert!(!h.app.session.pending_moves.is_empty(), "the move must stay uncaptured");
+    }
+    h.frames(3);
+    h
+}
+
+/// The placement table gives, for every body, what the one-body functions give: the root body,
+/// nested components, several placements of one component, and with an uncaptured move; also
+/// under another active component, where the pick depth changes.
+#[test]
+fn placement_table_answers_like_the_one_body_functions() {
+    use crate::dialogs::{PlacementPaths, body_placement_path, occurrence_path_of_body};
+    for moved in [false, true] {
+        let mut h = placed_assembly(moved);
+        let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert!(names.len() >= 7, "root body, two part bodies, four nested bodies: {names:?}");
+        let sub = h.app.session.doc.find_component("Sub").unwrap();
+        for (active, path) in [(0, None), (sub, None), (sub, Some(vec![h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id]))] {
+            h.app.session.active_component = active;
+            h.app.session.active_occurrence_path = path;
+            let s = &h.app.session;
+            let mut table = PlacementPaths::new(s);
+            let (mut roots, mut nested) = (0, 0);
+            for name in names.iter().map(String::as_str).chain(["no such body"]) {
+                let full = body_placement_path(s, name);
+                assert_eq!(table.full_path(name), full, "full path of {name} (moved={moved})");
+                assert_eq!(table.occurrence_path_of_body(name), occurrence_path_of_body(s, name), "pick of {name} (moved={moved})");
+                match full {
+                    None => roots += 1,
+                    Some(p) if p.len() > 1 => nested += 1,
+                    Some(_) => {}
+                }
+            }
+            assert!(roots >= 2 && nested >= 4, "the fixture must cover a root body and nested placements: {roots} {nested}");
+        }
+    }
+}
+
+/// A menu for many selected bodies builds the placement table once, and not at all when the
+/// first selected body is a root body.
+#[test]
+fn viewport_menu_builds_the_placement_table_once() {
+    use crate::dialogs::PLACEMENT_TABLES_BUILT;
+    let mut h = placed_assembly(false);
+    let st = h.app.session.world_state().unwrap();
+    let doc = &h.app.session.doc;
+    let placed: Vec<String> = st.bodies.iter().filter(|b| doc.model_body_component(b) != 0).map(|b| b.name.clone()).collect();
+    let root = st.bodies.iter().find(|b| doc.model_body_component(b) == 0).map(|b| b.name.clone()).unwrap();
+    drop(st);
+    assert!(placed.len() >= 6);
+    let select = |h: &mut crate::scenario::Harness, names: &[String]| {
+        h.app.session.selection = names.iter().map(|name| solidcraft_engine::Sel::Body { name: name.clone() }).collect();
+        PLACEMENT_TABLES_BUILT.with(|n| n.set(0));
+        drop(context_menu::items(&h.app, &Target::Viewport));
+        PLACEMENT_TABLES_BUILT.with(|n| n.get())
+    };
+    assert_eq!(select(&mut h, &placed), 1);
+    assert_eq!(select(&mut h, std::slice::from_ref(&root)), 0, "a root body has no table");
 }

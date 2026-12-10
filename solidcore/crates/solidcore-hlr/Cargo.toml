@@ -1,0 +1,16 @@
+[package]
+name = "solidcore-hlr"
+description = "solidcore's exact orthographic hidden lines for placed B-rep bodies"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+serde = { version = "1", features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

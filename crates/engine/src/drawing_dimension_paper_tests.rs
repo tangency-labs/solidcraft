@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
@@ -168,7 +169,7 @@ fn a_dimension_is_the_same_size_on_paper_at_any_scale() {
         }
         // Each arrowhead is the arrow's own size: as long as it is, and as wide as its point opens there.
         let Terminator::Arrow { length_mm, angle, .. } = ARROW else { panic!("a dimension's arrowhead is an arrow") };
-        let wide = 2.0 * length_mm * (angle / 2.0).tan();
+        let wide = 2.0 * length_mm * (angle / 2.0).det_tan();
         for item in group.items.iter().filter(|item| matches!(item, Item::Fill { .. })) {
             let size = fill_box(item);
             assert!(close(size.max.x - size.min.x, length_mm) && close(size.max.y - size.min.y, wide), "{scale}: {size:?}");
@@ -249,7 +250,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
     for (other_side, degrees) in [(false, 60.0_f64), (true, 120.0)] {
         let tips = parts(&drawn(kind(other_side), 20.0, &sixty, "1", "1:1")).1;
         assert!(tips.iter().all(|t| close(t.len(), 20.0)), "{tips:?}");
-        let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).acos();
+        let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).det_acos();
         assert!((between - degrees.to_radians()).abs() < 1e-9, "{other_side}: {tips:?}");
     }
 
@@ -308,7 +309,7 @@ fn a_cones_angle_is_drawn_between_its_silhouettes() {
     let sides = [[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]];
     let tips = parts(&drawn(DimensionKind::Cone { face: face() }, 20.0, &sides, "120.0°", "1:1")).1;
     assert!(tips.len() == 2 && tips.iter().all(|t| close(t.len(), 20.0) && t.y < 0.0), "below the apex: {tips:?}");
-    let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).acos();
+    let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).det_acos();
     assert!((between - 120f64.to_radians()).abs() < 1e-9, "{tips:?}");
 }
 
@@ -340,7 +341,7 @@ fn a_narrow_angles_number_goes_outside_the_angle() {
     let angle = || DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
     let ten = 10f64.to_radians();
     let end = Vec2::from_angle(ten);
-    let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.tan()], [0.0, 0.0]];
+    let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.det_tan()], [0.0, 0.0]];
     let group = drawn(angle(), 10.0, &wedge, "10.00°", "1:1");
     let (centre, crossed) = text_crossed(&group, Vec2::ZERO, [Vec2::X, end]);
     // From the tip at 10°, along the tangent there: a tail of 2 arrows, a gap and the box's half reach.
@@ -350,7 +351,7 @@ fn a_narrow_angles_number_goes_outside_the_angle() {
     assert!(!crossed, "{:?}", parts(&group));
 
     // A cone 10° across, its silhouettes running out from its apex: the same.
-    let (c, s) = ((ten / 2.0).cos(), (ten / 2.0).sin());
+    let (c, s) = ((ten / 2.0).det_cos(), (ten / 2.0).det_sin());
     let sides = [[0.0, 0.0], [50.0 * c, -50.0 * s], [0.0, 0.0], [50.0 * c, 50.0 * s]];
     let group = drawn(DimensionKind::Cone { face: face() }, 10.0, &sides, "10.0°", "1:1");
     let rays = [Vec2::new(c, -s), Vec2::new(c, s)];
@@ -1008,7 +1009,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
     let at = Vec2::new;
-    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     for points in [[[0.0, 0.0], [80.0, 0.0]], [[0.0, 0.0], [0.0, 80.0]], [[0.0, 0.0], [80.0 * c, 80.0 * s]]] {
         for text in ["80.00", "80\n00"] {
             let (d, r) = (dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred), read(&points, text));

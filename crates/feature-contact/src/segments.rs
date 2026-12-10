@@ -1,4 +1,5 @@
 //! Lines and arcs against each other: what outlines need beyond [`Seg2Geom`].
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::{Loop2, Seg2, Vec2};
@@ -91,7 +92,7 @@ pub(crate) fn distance(s: &Seg2, t: &Seg2) -> f64 {
 pub(crate) fn inside(p: Vec2, loops: &[Boxed]) -> bool {
     let wound = |s: &Seg2| {
         let (a, b) = (s.start() - p, s.end() - p);
-        let chord = a.cross(b).atan2(a.dot(b));
+        let chord = a.cross(b).det_atan2(a.dot(b));
         match *s {
             Seg2::Arc { center, radius, sweep, .. } if p.dist(center) < radius => {
                 // The side of the chord `p` is on.

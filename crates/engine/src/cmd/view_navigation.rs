@@ -1,4 +1,5 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
@@ -706,14 +707,14 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some(d) => d
                 .as_f64()
                 .filter(|d| d.is_finite() && *d > 0.0 && *d <= 180.0)
-                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().sin_cos() })
+                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().det_sin_cos() })
                 .ok_or_else(|| bad(cmd, "degrees must be a number above 0 and at most 180"))?,
         };
         // The navigator's arrows (no `degrees`) turn about the screen's own axis and keep the roll, so
         // four clicks one way go all the way round, over the top too (#15633). The arrow keys'
         // steps stand the view upright about the world's up axis unless the camera is already rolled.
         let quarter = p.get("degrees").is_none();
-        let step_rad = if quarter { FRAC_PI_2 } else { sin.atan2(cos) };
+        let step_rad = if quarter { FRAC_PI_2 } else { sin.det_atan2(cos) };
         let upright = {
             let roll = cam.roll.rem_euclid(std::f64::consts::TAU);
             roll < 1e-6 || std::f64::consts::TAU - roll < 1e-6
@@ -735,7 +736,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
                 None
             } else {
                 let yaw = cam.yaw + sign * step_rad;
-                Some(Camera { yaw: yaw.sin().atan2(yaw.cos()), roll: 0.0, ..cam })
+                Some(Camera { yaw: yaw.det_sin().det_atan2(yaw.det_cos()), roll: 0.0, ..cam })
             }
         };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
@@ -821,6 +822,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_viewport::UpAxis;
 
@@ -1153,7 +1155,7 @@ mod tests {
         let step = f64::to_radians(15.0);
         let close = |a: f64, b: f64| {
             let d = a - b;
-            d.sin().atan2(d.cos()).abs() < 1e-9
+            d.det_sin().det_atan2(d.det_cos()).abs() < 1e-9
         };
         let (iso_yaw, iso_pitch) = StandardView::Iso.angles();
         for (yaw, pitch) in [(iso_yaw, iso_pitch), (0.3, 0.61), (-2.0, -0.9), (3.0, 1.2), (0.0, std::f64::consts::FRAC_PI_2)] {
@@ -1246,7 +1248,7 @@ mod tests {
             p["free_orbit"] = json!(true);
             let result = s.execute("view.navigate", &p).unwrap();
             let free: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
-            assert!((free.back().dot(cam.back()) - 0.64_f64.cos()).abs() < 1e-8);
+            assert!((free.back().dot(cam.back()) - 0.64_f64.det_cos()).abs() < 1e-8);
             assert_eq!((free.target, free.distance, free.fov), (cam.target, cam.distance, cam.fov));
             assert_eq!(s.doc.to_json(), design);
             assert!(s.undo.is_empty() && s.selection.is_empty());

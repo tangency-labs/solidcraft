@@ -8,6 +8,7 @@
 //! Bézier pieces of degree 7 elsewhere, such as a slanted edge across a bend, which folds to a
 //! helix.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -673,7 +674,7 @@ impl Folded<'_> {
                 return Err(too_bent());
             }
             // The distance falls as the eighth power of the pieces' length.
-            let guess = if off.is_finite() { (each as f64 * (off / CHAIN_TOL).powf(1.0 / 8.0)).ceil() as usize } else { each * 2 };
+            let guess = if off.is_finite() { (each as f64 * (off / CHAIN_TOL).det_powf(1.0 / 8.0)).ceil() as usize } else { each * 2 };
             each = guess.clamp(each + 1, (MAX_CHAIN_PIECES / segs).max(each + 1));
         }
     }
@@ -807,7 +808,7 @@ fn fit_piece((p0, w0): (Vec3, Vec3), (p1, w1): (Vec3, Vec3), points: &[(f64, Vec
     let (mut m, mut rhs) = ([[0.0f64; N]; N], [0.0f64; N]);
     let end = p1 - p0;
     for &(u, q) in points {
-        let b: Vec<f64> = (0..=D).map(|k| binomial(k) * u.powi(k as i32) * (1.0 - u).powi((D - k) as i32)).collect();
+        let b: Vec<f64> = (0..=D).map(|k| binomial(k) * u.det_powi(k as i32) * (1.0 - u).det_powi((D - k) as i32)).collect();
         let (b1, b6, b7) = (b.get(1).copied()?, b.get(D - 1).copied()?, b.get(D).copied()?);
         let target = (q - p0) - end * (b6 + b7);
         for c in 0..3 {
@@ -887,7 +888,7 @@ fn wall(bottom: &EdgeSpec, top: &EdgeSpec) -> Result<SurfSpec> {
             }
             // Round the same axis: a circle round a cone, its wall a cone of its own.
             let (e1, e2) = ((a - c).normalized().unwrap_or(Vec3::X), n.cross((a - c).normalized().unwrap_or(Vec3::X)));
-            let angle = (b - c).dot(e2).atan2((b - c).dot(e1)).rem_euclid(std::f64::consts::TAU);
+            let angle = (b - c).dot(e2).det_atan2((b - c).dot(e1)).rem_euclid(std::f64::consts::TAU);
             Ok(SurfSpec::Revolved { a, b: ta, axis_origin: c, axis: n, angle })
         }
         (EdgeSpec::Chain { .. }, EdgeSpec::Chain { .. }) => Ok(SurfSpec::Ruled { a: bottom.clone(), b: top.clone() }),

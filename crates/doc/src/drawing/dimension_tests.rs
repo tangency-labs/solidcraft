@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -568,6 +569,39 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
+/// A half-way value rounds to even on its decimal digits, as the tolerance beside it does, whichever
+/// way a unit's conversion leaves its last binary digit. 3/8 in is 9.525 mm, which reads back as
+/// 0.37499999999999994 in: two places are 0.38, as 2 3/8 in (2.375 exactly) reads 2.38, and 7/8
+/// and 1 3/8 in read 0.88 and 1.38. 1/8 in and 5/8 in round down to even, as before. In millimetres
+/// 1.015 (1.0149999999999999) reads 1.02. An angle of 7.5° (7.499999999999999 back from radians)
+/// reads 8° at no places, as 1.5° reads 2°, and 52.5° (52.50000000000001) reads 52°, as 2.5° reads 2°.
+#[test]
+fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
+    for (inches, places, expected) in [
+        (0.375, 2, "0.38"),
+        (2.375, 2, "2.38"),
+        (0.875, 2, "0.88"),
+        (1.375, 2, "1.38"),
+        (0.125, 2, "0.12"),
+        (0.625, 2, "0.62"),
+        (0.0625, 3, "0.062"),
+        (0.4375, 3, "0.438"),
+    ] {
+        assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
+    }
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
+    assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
+    assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
+    assert_eq!(reading_label(LabelKind::Length, 12.345, "mm", 2), "12.34");
+    let degrees = |d: f64| d.to_radians();
+    for (angle, places, expected) in [(7.5, 0, "8°"), (1.5, 0, "2°"), (52.5, 0, "52°"), (2.5, 0, "2°"), (22.5, 1, "22.5°")] {
+        assert_eq!(reading_label(LabelKind::Angle, degrees(angle), "mm", places), expected, "{angle}° at {places} places");
+    }
+    // What the shared formatter can't show is written as it always was.
+    assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
+}
+
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
 /// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
 #[test]
@@ -873,7 +907,7 @@ fn lost_leads_list_the_blend_then_its_edges_then_the_makers_faces() {
 
 /// Quarter arcs of radius `r` round `c` in the plane z = 0, from `from` degrees, as a tessellated edge.
 fn arc_at(c: [f64; 2], r: f64, from: f64) -> (usize, Vec<Vec3>) {
-    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().cos(), c[1] + r * (from + d).to_radians().sin(), 0.0);
+    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().det_cos(), c[1] + r * (from + d).to_radians().det_sin(), 0.0);
     (0, (0..=9).map(|i| at(f64::from(i) * 10.0)).collect())
 }
 

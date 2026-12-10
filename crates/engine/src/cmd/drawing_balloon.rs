@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "balloon: its id; set: {at?: [x, y], parts_list?: a table's id, or null to read the only list} → {balloon, changed: [fields]}. What it points at stays: to number another part, add \
+            "balloon: its id; set: {at?: [x, y], tip?: [x, y] or null (manual arrow tip on paper in mm from the view's centre, or null to return it to its edge), along?: 0..1 or null, parts_list?: a table's id, or null to read the only list} → {balloon, changed: [fields]}. The part it numbers stays: to number another part, add \
              a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Balloon", crate::checked!("drawing.balloon.repair", repair)).begins_edit()
@@ -110,7 +110,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let along = leader_along(s, &edge, &request.edge.pick, request.at_edge, ADD)?;
-    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along };
+    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along, tip: None };
     s.edit_drawing(ADD, |d| {
         d.balloons.add([Arc::new(balloon)]);
         Ok(())
@@ -157,6 +157,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(list) = request.set.parts_list.map(|list| list.map(|id| id.0)).filter(|list| *list != balloon.parts_list) {
             balloon.parts_list = list;
             changed.push("parts_list".to_string());
+        }
+        if let Some(along) = request.set.along.filter(|along| *along != balloon.along) {
+            balloon.along = along;
+            changed.push("along".to_string());
+        }
+        if let Some(tip) = request.set.tip.filter(|tip| *tip != balloon.tip) {
+            balloon.tip = tip;
+            changed.push("tip".to_string());
         }
         Ok(changed)
     })?;

@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
@@ -290,6 +291,24 @@ fn a_ring_through_the_commands_is_refused_and_picked_faces_skip_none() {
     assert!(bends.len() == 3 && bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9), "{flat}");
 }
 
+/// #29448: a face that can't be a panel is refused by its name as well as a point on its edge
+/// (which the face beside it shares), and that name passed back as `skip` leaves it out.
+#[test]
+fn a_refused_face_is_named_so_skip_can_leave_it_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.sphere", json!({"center": [20, 20, 10], "diameter": 20, "operation": "join"}));
+    let refused = s.execute("sheet.convert", &json!({"body": "Body1"})).unwrap_err().to_string();
+    assert!(refused.contains("is not developable. Skip it (`"), "{refused}");
+    let name = refused.split("Skip it (`").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default().to_string();
+    assert!(refused.contains(&format!("the face `{name}` at (")), "{refused}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    assert!(faces.to_string().contains(&format!("\"{name}\"")), "{name} is no face of model.faces: {faces}");
+    if let Err(again) = s.execute("sheet.convert", &json!({"body": "Body1", "skip": [name]})) {
+        assert!(!again.to_string().contains(&format!("`{name}`")), "skipping `{name}`: {again}");
+    }
+}
+
 /// A block 20 x 20 x 1 on XY, its corner at the origin.
 fn thin_block(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 20, "height": 1, "body_name": "Block"}));
@@ -315,7 +334,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
-    let flat = 2.0 * (20.0 - 2.0 * cut).powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
+    let flat = 2.0 * (20.0 - 2.0 * cut).det_powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
     assert!((flat - 824.706309).abs() < 1e-6, "{flat}");
     assert!((area(&c) - flat).abs() < 1e-9 * flat, "{} vs {flat}", area(&c));
     let (v, _) = folded(&c);

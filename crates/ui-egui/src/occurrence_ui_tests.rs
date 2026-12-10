@@ -1488,3 +1488,51 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
     assert!(!items.iter().any(|i| i.id == "ui.isolateOccurrence" || i.id == "ui.isolate"));
     assert!(items.iter().find(|i| i.id == "ui.zoomTo").is_some_and(|z| !z.enabled));
 }
+
+/// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off
+/// (as it is by default), drives the sketch Mirror, the sketch Rectangular Pattern and the
+/// Rectangular Pattern of bodies. The part is turned a quarter about Z, so its X axis runs along
+/// the world's Y and the sketch's own x.
+#[test]
+fn a_parts_hidden_origin_axis_mirrors_and_patterns() {
+    use crate::dialogs::apply_commands;
+    let mut h = Harness::new();
+    let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[60,40,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let axis = |item: &str| Sel::Axis { name: solidcraft_engine::origins::key(&[occurrence], item), feature: None };
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,3],[15,8]],"ids":["source"]})).unwrap();
+    let source = Sel::SketchCurve { id: "source".into(), sketch: None };
+    let picked = |h: &mut Harness, command: &str, items: Vec<Vec<Sel>>| {
+        h.app.start(command);
+        h.frames(1);
+        let d = h.app.dialog.as_mut().expect("the dialog");
+        for (input, items) in d.inputs.iter_mut().zip(items) {
+            input.items = items;
+        }
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        h.app.dialog = None;
+        commands
+    };
+    // Mirror about the part's Y axis: the command brings it into the sketch.
+    let (command, params) = picked(&mut h, "sketch.mirror", vec![vec![source.clone()], vec![axis("Y")]]).unwrap().remove(0);
+    assert_eq!((command.as_str(), &params["line"]), ("sketch.mirror", &json!({"axis": solidcraft_engine::origins::key(&[occurrence], "Y")})));
+    let out = h.app.run(&command, params).unwrap();
+    assert_eq!(out["curves"].as_array().map(Vec::len), Some(1), "{out}");
+    // The sketch pattern along the part's X axis: the sketch's own x.
+    let (command, params) = picked(&mut h, "sketch.pattern.rectangular", vec![vec![source], vec![axis("X")]]).unwrap().remove(0);
+    assert_eq!(command, "sketch.pattern.rectangular");
+    let dir = params["dir"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!((dir[0] - 1.0).abs() < 1e-9 && dir[1].abs() < 1e-9, "{params}");
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // The bodies' pattern along the part's X axis: the world's Y.
+    let body = h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap()["bodies"][0].as_str().unwrap().to_string();
+    let (command, params) = picked(&mut h, "solid.pattern.rectangular", vec![vec![Sel::Body { name: body }], vec![axis("X")]]).unwrap().remove(0);
+    assert_eq!(command, "solid.pattern.rectangular");
+    let dir = params["dir1"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(dir[0].abs() < 1e-9 && (dir[1] - 1.0).abs() < 1e-9 && dir[2].abs() < 1e-9, "{params}");
+    assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the folder stays off");
+}

@@ -3,6 +3,7 @@
 //! moves with its parts (see `weld_motion_tests.rs` for the check). Each weld's settings are
 //! saved and read back as a [`WeldRecord`] first, so what builds is what a file holds.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -685,7 +686,7 @@ fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
         profiles::revolve_curves(&p, [0.0; 3], UP, 1.0, true, None).unwrap()
     };
     let (lower, upper) = (shell(50.0, 51.5), shell(51.5, 52.5));
-    let on = |r: f64, z: f64| [r * 0.5f64.cos(), r * 0.5f64.sin(), z];
+    let on = |r: f64, z: f64| [r * 0.5f64.det_cos(), r * 0.5f64.det_sin(), z];
     let hit = |b: &Body, p: [f64; 3]| {
         let out = on(1.0, 0.0);
         b.face_hits_by_ray([p[0] + 5.0 * out[0], p[1] + 5.0 * out[1], p[2]], out.map(|v| -v)).unwrap()[0].face
@@ -777,8 +778,8 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
     // a circular segment 6 wide and h high, 30 long
     let segment = |h: f64| {
         let r = (9.0 + h * h) / (2.0 * h);
-        let th = 2.0 * (3.0 / r).asin();
-        r * r / 2.0 * (th - th.sin()) * 30.0
+        let th = 2.0 * (3.0 / r).det_asin();
+        r * r / 2.0 * (th - th.det_sin()) * 30.0
     };
     let convex = built(&saved("edge", &[("w", 6.0), ("h", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
     assert_eq!(convex.len(), 1);

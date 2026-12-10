@@ -232,15 +232,15 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     }
     match (*cmd, at) {
         (_, Some((p, Some(n)))) => return Some((*p, *n)),
-        // A box at a vertex or on a curved face is centred on the point: the marker at its bottom.
-        ("solid.box", Some((p, None))) => return Some((*p - Vec3::Z * (box_size(app, d).z * 0.5), Vec3::Z)),
+        // A box or wedge at a vertex or on a curved face is centred on the point: the marker at its bottom.
+        ("solid.box" | "solid.wedge", Some((p, None))) => return Some((*p - Vec3::Z * (box_size(app, d).z * 0.5), Vec3::Z)),
         // No face to stand on: the axis it is made along, the stored one or the command's.
         ("solid.cylinder" | "solid.coil" | "solid.cone", Some((p, None))) => return Some((*p, axis())),
         (_, Some((p, None))) => return Some((*p, Vec3::Z)),
         (_, None) => {}
     }
     match *cmd {
-        "solid.box" => box_frame(app, d),
+        "solid.box" | "solid.wedge" => box_frame(app, d),
         "solid.cylinder" | "solid.coil" | "solid.cone" => Some((d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), axis())),
         _ => Some((d.extra.get("center").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), Vec3::Z)),
     }
@@ -299,16 +299,16 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
     }
     match *cmd {
         "solid.cone" | "solid.coil" if n.is_none() => return false,
-        "solid.box" => {
+        "solid.box" | "solid.wedge" => {
             if at.is_none() {
-                // Typed fields stand the box square to the world: on a curved face, the way out of
-                // it at the point; a tilted face or a curved one whose way out there is off the
-                // axes, which has no outline for it, does not take it.
+                // Typed fields stand the box or wedge square to the world: on a curved face, the way
+                // out of it at the point; a tilted face or a curved one whose way out there is off
+                // the axes, which has no outline for it, does not take it.
                 let n = n.or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), p, &[]).map(|d| -d));
                 if n.is_some_and(|n| !STANDS_ON.iter().any(|axis| square_to(n, *axis))) {
                     return false;
                 }
-                crate::primitive_placement::dropped(s, &mut d.extra, p, n.unwrap_or(Vec3::Z), sz, [&texts[0], &texts[1], &texts[2]]);
+                crate::primitive_placement::dropped(s, cmd, &mut d.extra, p, n.unwrap_or(Vec3::Z), sz, [&texts[0], &texts[1], &texts[2]]);
             } else {
                 *at = Some((p, n));
             }
@@ -350,7 +350,7 @@ pub(super) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Primitive { cmd, .. } = &d.kind else { return Vec::new() };
     match *cmd {
-        "solid.box" => {
+        "solid.box" | "solid.wedge" => {
             let sz = box_size(app, d) * 0.5;
             if square_to(n, Vec3::Z) {
                 rect(base, n, Vec3::X, sz.x, sz.y)

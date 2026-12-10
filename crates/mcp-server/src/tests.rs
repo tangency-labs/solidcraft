@@ -166,6 +166,26 @@ fn a_response_we_never_asked_for_is_ignored() {
     assert!(s.tools().log.is_empty());
 }
 
+/// A request's id is a string or an integer (MCP: never null). One with any other id is refused
+/// as an invalid request, with a null id as JSON-RPC answers an id it cannot read, and nothing
+/// runs: the client could not tell which request the reply belongs to, nor cancel it.
+#[test]
+fn a_request_whose_id_is_not_a_string_or_an_integer_is_refused_unrun() {
+    let mut s = Server::new(info(), Echo::default());
+    let refused = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "`id` must be a string or an integer"}});
+    for id in [json!(null), json!(1.5), json!(true), json!({"n": 1}), json!([1])] {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": "hi"}}});
+        assert_eq!(reply(&mut s, &call), Some(refused.clone()), "id {id}");
+        let batch = json!([call, ping(7)]);
+        assert_eq!(reply(&mut s, &batch), Some(json!([refused, {"jsonrpc": "2.0", "id": 7, "result": {}}])), "id {id} in a batch");
+    }
+    assert!(s.tools().calls.is_empty(), "{:?}", s.tools().calls);
+    for id in [json!("a-1"), json!(0), json!(-3), json!(u64::MAX)] {
+        let r = reply(&mut s, &json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+        assert_eq!(r, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+    }
+}
+
 /// A version we speak is echoed; one we don't, or none, gets ours.
 #[test]
 fn an_unknown_protocol_version_gets_ours() {

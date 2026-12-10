@@ -5,7 +5,7 @@
 //! JSON to Rhai and back is adapted from #23175's `generator/script.rs` (`to_dynamic`,
 //! `from_dynamic`), by Ray Kholodovsky.
 
-use rhai::{Array, Dynamic, Map};
+use rhai::{Array, Dynamic, FnPtr, Map};
 use serde_json::Value as Json;
 
 use crate::limits::{Limit, Limits};
@@ -128,16 +128,61 @@ fn from_dynamic_in(d: &Dynamic, limits: &Limits, depth: usize) -> Result<Json, V
     Err(ValueError::Type(format!("a value of type {} can't be passed on; use numbers, text, true/false, (), arrays and maps", d.type_name())))
 }
 
-/// Whether arrays and maps nest in `d` more than `cap` deep. Recurses at most `cap + 1` deep, so
-/// it is safe on a value of any depth. A shared value another borrow holds is not looked into.
-pub(crate) fn nests_deeper_than(d: &Dynamic, cap: usize) -> bool {
-    // Plain values are skipped on their type tag alone: this runs on every variable read.
-    let nested = |x: &Dynamic| (x.is_array() || x.is_map()) && nests_deeper_than(x, cap.saturating_sub(1));
-    if d.is_array() {
-        return d.as_array_ref().is_ok_and(|a| cap == 0 || a.iter().any(nested));
+/// The limit a script's value goes over, if any: arrays, maps and closures nested more than
+/// `value_depth` deep, or more items, entries or string bytes inside it than the limits allow.
+/// A closure holds the values it captured as an array holds its items, so they count as items
+/// and their contents count too: Rhai measures neither, and a closure capturing a closure builds
+/// a chain that is dropped recursively. Recurses at most `value_depth + 1` deep and stops at the
+/// first limit, so it is safe on a value of any depth or size. A shared value another borrow
+/// holds is not looked into.
+pub(crate) fn over_limit(d: &Dynamic, limits: &Limits) -> Option<(Limit, u64)> {
+    measure(d, limits.value_depth, limits, &mut Totals::default()).err()
+}
+
+fn measure(d: &Dynamic, cap: usize, limits: &Limits, totals: &mut Totals) -> Result<(), (Limit, u64)> {
+    if d.is_shared() {
+        return match d.read_lock::<Dynamic>() {
+            Some(inner) => measure(&inner, cap, limits, totals),
+            None => Ok(()),
+        };
     }
-    if d.is_map() {
-        return d.as_map_ref().is_ok_and(|m| cap == 0 || m.values().any(nested));
+    let deeper = || (Limit::ValueDepth, limits.value_depth as u64);
+    // Plain values are told apart on their type tag alone: this runs on every variable read.
+    if let Ok(a) = d.as_array_ref() {
+        if cap == 0 {
+            return Err(deeper());
+        }
+        totals.arrays = totals.arrays.saturating_add(a.len());
+        if totals.arrays > limits.array_items {
+            return Err((Limit::ArraySize, limits.array_items as u64));
+        }
+        return a.iter().try_for_each(|x| measure(x, cap - 1, limits, totals));
     }
-    false
+    if let Ok(m) = d.as_map_ref() {
+        if cap == 0 {
+            return Err(deeper());
+        }
+        totals.maps = totals.maps.saturating_add(m.len());
+        if totals.maps > limits.map_entries {
+            return Err((Limit::MapSize, limits.map_entries as u64));
+        }
+        return m.values().try_for_each(|x| measure(x, cap - 1, limits, totals));
+    }
+    if let Some(f) = d.read_lock::<FnPtr>() {
+        if cap == 0 {
+            return Err(deeper());
+        }
+        totals.arrays = totals.arrays.saturating_add(f.curry().len());
+        if totals.arrays > limits.array_items {
+            return Err((Limit::ArraySize, limits.array_items as u64));
+        }
+        return f.iter_curry().try_for_each(|x| measure(x, cap - 1, limits, totals));
+    }
+    if let Ok(s) = d.as_immutable_string_ref() {
+        totals.strings = totals.strings.saturating_add(s.len());
+        if totals.strings > limits.string_bytes {
+            return Err((Limit::StringSize, limits.string_bytes as u64));
+        }
+    }
+    Ok(())
 }

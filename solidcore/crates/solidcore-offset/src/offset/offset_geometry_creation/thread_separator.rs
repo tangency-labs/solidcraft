@@ -327,6 +327,7 @@ impl OffsetGeometryCreation {
                 Some(original),
                 KeepOld::Decided(false),
                 false,
+                None,
             )?;
             let edge = brep
                 .edgeuse_edge(off)?

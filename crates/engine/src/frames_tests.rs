@@ -691,6 +691,66 @@ fn an_object_form_pick_in_a_list_maps_into_a_moved_component() {
     assert!((array - object).abs() < 1e-9 * array.max(1.0), "{array} against {object}");
 }
 
+/// Scale of a part moved and turned, with the part or the root active: the body grows about the
+/// point given in the world, the block's corner (30, 20, 0) where the part shows it, which stays.
+#[test]
+fn scale_of_a_moved_and_turned_part_is_about_the_world_point() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+        let corner = solidcraft_doc::apply_point(&s.active_component_frame(), Vec3::new(30.0, 20.0, 0.0));
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "origin": [corner.x, corner.y, corner.z]}));
+        let b = s.model.state().body("Block").unwrap().mesh().bounds();
+        let (lo, hi) = (Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0));
+        assert!(b.min.dist(lo) < 1e-6 && b.max.dist(hi) < 1e-6, "root active {root}: {:?} {:?}", b.min, b.max);
+    }
+}
+
+/// A fillet's other points, given in the world, are found in a moved component as its edges are:
+/// the faces of a fillet by faces, a corner setback's vertex, and a variable fillet's start.
+#[test]
+fn fillet_faces_setbacks_and_start_map_into_a_moved_component() {
+    // What a fillet removes from the part where it was made (local points), and from the part
+    // moved 50 mm along X (the same points in the world).
+    let removed = |local: Value, world: Value| {
+        let mut home = moved_part();
+        run(&mut home, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-50, 0, 0]}));
+        let v0 = volume(&mut home);
+        run(&mut home, "solid.fillet", local);
+        let mut moved = moved_part();
+        run(&mut moved, "solid.fillet", world);
+        (v0 - volume(&mut home), v0 - volume(&mut moved))
+    };
+    // The block's top face, rounded all round.
+    let (home, moved) = removed(json!({"faces": [[15, 10, 10]], "radius": 1}), json!({"faces": [[65, 10, 10]], "radius": 1}));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "faces: {home} against {moved}");
+    // Three edges meeting at the corner (30, 0, 10), set back 4 mm there.
+    let corner =
+        |x: f64| json!({"edges": [[x - 15.0, 0, 10], [x, 10, 10], [x, 0, 5]], "radius": 2, "setbacks": [{"vertex": [x, 0, 10], "distance": 4}]});
+    let (home, moved) = removed(corner(30.0), corner(80.0));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "setbacks: {home} against {moved}");
+    // Radius 1 at the start (local x = 0), 3 at the far end: a point 0.5 mm in from both faces
+    // stays in the material at the start and is cut away at the far end. Moved, and also turned a
+    // quarter about Z there (local x along world Y).
+    for (turn, edge, start) in [(false, [65, 0, 10], [50, 0, 10]), (true, [50, 15, 10], [50, 0, 10])] {
+        let mut s = moved_part();
+        if turn {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [50, 0, 0]}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 1, "radius2": 3, "type": "variable", "start": start}));
+        let state = s.model.state();
+        let body = &state.body("Body1").unwrap().body;
+        let at = |x: f64| body.classify_point(Vec3::new(x, 0.5, 9.5)).unwrap();
+        assert_eq!((at(0.5), at(29.5)), (solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside), "turned: {turn}");
+    }
+}
+
 /// A revolve axis given only by its direction passes through the world origin in a moved
 /// component, as one with `origin: [0, 0, 0]` does: solid and surface revolves, made and edited.
 #[test]
@@ -1016,6 +1076,26 @@ fn primitives_in_a_turned_active_component_take_world_axes() {
         let (lo, hi) = world_bbox(&s, &name);
         assert!(lo.dist(Vec3::new(9.0, -1.0, 10.0)) < 1e-3 && hi.dist(Vec3::new(11.0, 1.0, 13.0)) < 1e-3, "cylinder along {axis}: {lo:?} {hi:?}");
     }
+}
+
+/// A box's corner and sizes typed after a formula's `=` (#4681), with a turned component active,
+/// are read as without it: the corner is mapped into the component's frame, and the size along an
+/// axis that points the other way is taken from it. Both put the text inside a larger expression,
+/// where the `=` was refused.
+#[test]
+fn a_box_in_a_turned_active_component_takes_a_leading_equals_sign() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let p = json!({"corner": ["=w", "=0", "=5 * w"], "length": "=4", "width": "=w", "height": "=w / 2", "operation": "new", "body_name": "Key"});
+    run(&mut s, "solid.box", p);
+    let (lo, hi) = world_bbox(&s, "Key");
+    assert!(near(lo, Vec3::new(2.0, 0.0, 10.0)) && near(hi, Vec3::new(6.0, 2.0, 11.0)), "{lo:?} {hi:?}");
 }
 
 /// The volume of one body in its own frame (a component's body once, however often it is placed).
@@ -2041,4 +2121,100 @@ fn vertex_chamfer_refuses_multi_body_picks_and_targets_moved_body() {
     run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 50]], "distance": 3}));
     assert_eq!(body_volume(&s, "Base block"), BLOCK);
     assert!((body_volume(&s, "Cap block") - (BLOCK - 4.5)).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
+}
+
+/// Component Part holds "Block", 30 x 20 x 10 with a pocket 10 x 8 x 4 deep from (10, 6) in its
+/// top, moved by (37, -12, 5) and then turned 30 deg about (1, 2, 3); the root is active when
+/// `root`. With the frame Part shows in, to give picks in the world as the viewport does.
+fn pocketed_turned_part(root: bool) -> (Session, solidcraft_doc::Mat) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 8, "height": 4, "corner": [10, 6, 6], "operation": "cut"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+    let frame = s.active_component_frame();
+    if root {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    (s, frame)
+}
+
+/// Where the part's point (x, y, z) shows in the world, as a pick.
+fn shown(frame: &solidcraft_doc::Mat, x: f64, y: f64, z: f64) -> Value {
+    let p = solidcraft_doc::apply_point(frame, Vec3::new(x, y, z));
+    json!([p.x, p.y, p.z])
+}
+
+/// A dogbone on a part moved and turned in the assembly: its edge picks, its face picks and the
+/// bit's axis are read in the part's frame, with the part or the root active. A 2 mm bit's relief
+/// at a square corner takes (pi/2 - 1) mm2 of section along the pocket's 4 mm depth.
+#[test]
+fn dogbone_picks_map_into_a_moved_and_turned_part() {
+    let relief = (std::f64::consts::FRAC_PI_2 - 1.0) * 4.0;
+    for root in [false, true] {
+        let (mut s, frame) = pocketed_turned_part(root);
+        let v0 = body_volume(&s, "Block");
+        run(&mut s, "solid.dogbone", json!({"edges": [shown(&frame, 10.0, 6.0, 8.0)], "diameter": 2}));
+        let one = v0 - body_volume(&s, "Block");
+        assert!((one - relief).abs() < 1e-6 * v0, "root active {root}: one corner took {one}, want {relief}");
+        // The pocket's floor: all four corners, the bit along the part's Z.
+        let (mut s, frame) = pocketed_turned_part(root);
+        let z = solidcraft_doc::apply_vector(&frame, Vec3::new(0.0, 0.0, 1.0));
+        run(&mut s, "solid.dogbone", json!({"faces": [shown(&frame, 15.0, 10.0, 6.0)], "diameter": 2, "along": [z.x, z.y, z.z]}));
+        let four = v0 - body_volume(&s, "Block");
+        assert!((four - 4.0 * relief).abs() < 1e-6 * v0, "root active {root}: the floor's corners took {four}, want {}", 4.0 * relief);
+    }
+}
+
+/// A nut's mounting hole on a sheet in a part moved and turned, with the part or the root active,
+/// with and without `direction`: it cuts what the same hole cuts in the part left where it was.
+#[test]
+fn press_in_hardware_on_a_moved_and_turned_sheet() {
+    let plate = |turned: bool, root: bool| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+        if turned {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+        }
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        (s, frame)
+    };
+    let (mut s, _) = plate(false, false);
+    let v0 = body_volume(&s, "Plate");
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, 30, 2]}));
+    let hole = v0 - body_volume(&s, "Plate");
+    assert!(hole > 1.0, "{hole}");
+    for root in [false, true] {
+        for with_direction in [false, true] {
+            let (mut s, frame) = plate(true, root);
+            let mut p = json!({"kind": "nut", "thread": "M3", "position": shown(&frame, 50.0, 30.0, 2.0)});
+            if with_direction {
+                let down = solidcraft_doc::apply_vector(&frame, Vec3::new(0.0, 0.0, -1.0));
+                p["direction"] = json!([down.x, down.y, down.z]);
+            }
+            run(&mut s, "sheet.hardware", p);
+            let cut = v0 - body_volume(&s, "Plate");
+            assert!((cut - hole).abs() < 1e-6 * v0, "root active {root}, direction {with_direction}: cut {cut}, want {hole}");
+        }
+    }
+}
+
+/// An extrude in a moved component ends on a plane given as a plane object, where the view shows
+/// it (#8527): the plane goes into the component's frame, as a picked point does.
+#[test]
+fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    // The top face is at world z 20; the plane is at world z 40.
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "to": {"plane": {"origin": [65, 10, 40], "normal": [0, 0, 1]}}, "operation": "new"}));
+    let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let (min, max) = world_bbox(&s, &body);
+    assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
 }

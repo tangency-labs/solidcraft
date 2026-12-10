@@ -2108,6 +2108,45 @@ impl OffsetExecutive {
                 }
             }
 
+            // Not upstream: the intersections of the mates this loop is about to make worked
+            // out ahead on the kept workers, each taken by its mate only where its inputs
+            // read as they did here (`edgeuse::work_out_mates_ahead`). The pairs are the
+            // loop's own, found by the same reads of the input with the marks it will set;
+            // a pair that is not mated, or is mated otherwise, is only work done for
+            // nothing. Nothing here writes to the B-reps, and a failed read only leaves
+            // the mates to work their intersections out themselves.
+            if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
+                let mut will_mark = marked.clone();
+                let mut pairs = Vec::new();
+                for &edgeuse in &mapped {
+                    let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
+                    if self.radial_collapsed_face(original, radial)?.is_some() {
+                        continue;
+                    }
+                    will_mark.insert(edgeuse);
+                    if will_mark.contains(&radial) {
+                        continue;
+                    }
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    // (a lamina edge is extended, not mated)
+                    if eu::edge_is_lamina(original, edge)? {
+                        continue;
+                    }
+                    if let Some(radial) = select_radial(original, radial, &mapped, &will_mark)? {
+                        pairs.push((edgeuse, radial));
+                    }
+                }
+                Ok(pairs)
+            })() {
+                let _ = super::edgeuse::work_out_mates_ahead(
+                    kernel,
+                    self,
+                    original,
+                    &pairs,
+                    notifications.result_key_of,
+                );
+            }
+
             let mut deferred_shell_tangents = Vec::new();
             let open_lenses = self.open_lens_candidates(original)?;
             let mut after_open_lenses = Vec::new();
@@ -2198,6 +2237,8 @@ impl OffsetExecutive {
                 notifications,
                 OP_EXTENDED,
             )?;
+            // (those no mate took)
+            self.mate_ssis_ahead.clear();
 
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -4290,19 +4331,24 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    // A consumed protrusion contributes no inner cavity. Rebuild only the private
-    // offset source: shell_difference must still subtract from the original solid.
+    // Both a consumed protrusion and a chart seam crossed by an expanding bore
+    // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
         && options.offset.extend_convex_edges
         && brep_is_manifold_solid(original)?
     {
-        let mut attributed = original.clone_standing_for_self()?;
+        let t = -options.offset.distance;
+        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
         attributes::write_back_attributes(
             &mut attributed,
             notifications.original_key_of,
             notifications.attributes,
         )?;
-        super::consumed::regularize(kernel, &attributed, faces, -options.offset.distance)?
+        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let was_clipped = clipped.is_some();
+        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let recharted = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
+        (was_clipped || recharted).then_some((source, open))
     } else {
         None
     };

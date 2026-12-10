@@ -27,6 +27,7 @@
 //! not finite or out of range; nothing here panics on input.
 
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use solidcraft_kernel::api::record::brep::Surface;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{UNIT_ZERO_SQ, Vec3};
@@ -178,10 +179,10 @@ fn wedge_relief(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Option
         let dot = if dot_prep < 0.0 { -dot_squared.sqrt() } else { dot_squared.sqrt() };
         // `acos` loses digits near 0 and π: past `cos² = 0.81` the angle is read from the cross.
         if dot_squared < 0.81 {
-            dot.acos()
+            dot.det_acos()
         } else {
             let mag = (a.cross(b).len2() / a_sq / b_sq).sqrt();
-            if dot < 0.0 { std::f64::consts::PI - mag.asin() } else { mag.asin() }
+            if dot < 0.0 { std::f64::consts::PI - mag.det_asin() } else { mag.det_asin() }
         }
     };
     if angle > o.max_angle + ANGLE_SLACK {
@@ -323,10 +324,10 @@ impl Edge {
             let dot_squared = (dot_prep * dot_prep) / d_sq / a_sq;
             let dot = if dot_prep < 0.0 { -dot_squared.sqrt() } else { dot_squared.sqrt() };
             if dot_squared < 0.81 {
-                dot.acos()
+                dot.det_acos()
             } else {
                 let mag = (d.cross(a).len2() / d_sq / a_sq).sqrt();
-                if dot < 0.0 { std::f64::consts::PI - mag.asin() } else { mag.asin() }
+                if dot < 0.0 { std::f64::consts::PI - mag.det_asin() } else { mag.det_asin() }
             }
         };
         Ok(off.min(std::f64::consts::PI - off))

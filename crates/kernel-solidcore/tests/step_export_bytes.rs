@@ -18,6 +18,8 @@
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
@@ -235,6 +237,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cone_band_rims_same_winding.step", "5b6e4ab61f0e83df"),
     ("tests/step-regressions/cone_band_split_rim_same_winding.step", "d0cb565cdcb2a360"),
     ("tests/step-regressions/cr_edgetol_0001.step", "7773eee7c76dc421"),
+    ("tests/step-regressions/curve_warnings_block.step", "abf195323b33a73e"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
@@ -423,9 +426,9 @@ fn the_tiny_knot_span_block_exports_its_knots_scaled_exactly_and_reads_back_as_t
         assert_eq!(knots.len(), 2, "{entity}");
         assert_eq!(knots[0], 0.0, "{entity}");
         let scale = knots[1] / 1e-7;
-        let k = scale.log2().round() as i32;
+        let k = scale.det_log2().round() as i32;
         assert!(k >= 1, "{entity}: scale {scale}: not rescaled");
-        assert_eq!(knots[1].to_bits(), (1e-7 * 2f64.powi(k)).to_bits(), "{entity}: {} is not 1e-7 · 2^{k}", knots[1]);
+        assert_eq!(knots[1].to_bits(), (1e-7 * 2f64.det_powi(k)).to_bits(), "{entity}: {} is not 1e-7 · 2^{k}", knots[1]);
         splines += 1;
     }
     // The 12 edges' curves, and their pcurves on the same parameter.

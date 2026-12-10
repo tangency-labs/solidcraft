@@ -4,6 +4,7 @@
 //! it was and `offset` from it. Both bends take their zones from the panels' own material, so the
 //! flat keeps its size.
 
+use cad_geom::det::DetMath;
 use solidcraft_feature_sheet_metal::JointKind;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Vec2, Vec3};
@@ -45,7 +46,7 @@ impl JogStep<'_> {
 /// The smallest face-to-same-face shift of a jog with bends of `angle` and inside `radius` in a
 /// sheet `t` thick: the one whose straight wall has no length.
 fn min_shift(angle: f64, radius: f64, t: f64) -> f64 {
-    (2.0 * radius + t) * (1.0 - angle.cos())
+    (2.0 * radius + t) * (1.0 - angle.det_cos())
 }
 
 impl SurfaceSheet {
@@ -98,7 +99,7 @@ impl SurfaceSheet {
         let t = self.sheet.thickness;
         let (h, to_faces, name) = step.shift(t)?;
         let min_h = min_shift(angle, radius, t);
-        let wall = (h - min_h) / angle.sin();
+        let wall = (h - min_h) / angle.det_sin();
         if !(wall > 1e-3) {
             return err(format!(
                 "the offset is too small for two bends of radius {radius:.3} mm at {:.1}°: measured {name} it must be more than {:.3} mm (it is {offset:.3} mm)",

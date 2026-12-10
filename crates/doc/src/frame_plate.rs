@@ -1,5 +1,6 @@
 //! Mounting plates: a perforated planar profile extruded as a separate fabrication body.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -124,7 +125,7 @@ pub fn plate_region(shape: &PlateShape, holes: &PlateHoles, mut length: impl FnM
             let centres = (0..*count)
                 .map(|i| {
                     let a = angle + std::f64::consts::TAU * f64::from(i) / f64::from(*count);
-                    Vec2::new(a.cos() * r, a.sin() * r)
+                    Vec2::new(a.det_cos() * r, a.det_sin() * r)
                 })
                 .collect();
             (d, centres)
@@ -196,7 +197,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let z = plate_length(length(offset)?, false)?;
     let (dx, dy) = (plate_length(length(x_offset)?, false)?, plate_length(length(y_offset)?, false)?);
     let support = support_plane(doc, f, st, plane, member)?;
-    let (s, c) = turn.sin_cos();
+    let (s, c) = turn.det_sin_cos();
     let plane = Plane::new(support.origin + support.x * dx + support.y * dy, support.x * c + support.y * s, support.y * c - support.x * s)
         .ok_or_else(|| invalid("plate plane is degenerate"))?;
     let mut bodies = solidcraft_kernel::extrude(&plane, &[region], z, z + t)?;

@@ -10,6 +10,7 @@
 //! and selected interval. Straight edges stay lines, and tilted circles become ellipses or
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -1067,13 +1068,15 @@ fn resolve_uncached(
         }
         LinkSource::Body { body } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
-            let mesh = b.mesh();
             match kind {
-                LinkKind::Intersect => section(plane, &mesh, None, shaded_flat(b)),
-                _ => match exact_silhouette(b, plane) {
-                    Some(g) if !g.is_empty() => g,
-                    _ => silhouette(plane, &mesh, Some(&b.body)),
-                },
+                LinkKind::Intersect => body_section(b, plane, || b.mesh())?,
+                _ => {
+                    let mesh = b.mesh();
+                    match exact_silhouette(b, plane) {
+                        Some(g) if !g.is_empty() => g,
+                        _ => silhouette(plane, &mesh, Some(&b.body)),
+                    }
+                }
             }
         }
         LinkSource::Vertex { body, at } => {
@@ -2970,9 +2973,13 @@ fn placement_frame(doc: &Document, component: u64, path: &[u64], what: &str) -> 
     Ok(frame)
 }
 
-/// Is `m` a rotation (or a reflection) and a translation, as a placement is?
-fn is_rigid(m: &Mat) -> bool {
-    solidcraft_kernel::affine::is_rigid(m, 1e-6, 1e-12)
+/// Is `m`, the product of `placements` placements, a rotation (or a reflection) and a
+/// translation? The document takes each placement within [`crate::ROTATION_TOLERANCE`] of a
+/// rotation (a design file's rotation written to a few decimals), so their product is taken
+/// within that much for each of them.
+fn is_rigid(m: &Mat, placements: usize) -> bool {
+    let tolerance = crate::ROTATION_TOLERANCE * placements.saturating_add(1) as f64;
+    solidcraft_kernel::affine::is_rigid(m, tolerance, 1e-12)
 }
 
 /// The transform from the source's own frame (its body's frame, or its sketch's component
@@ -2990,7 +2997,7 @@ pub fn placement_relative(doc: &Document, author: u64, placement: &LinkPlacement
     }
     let inverse = crate::mat_inverse(&author_frame).ok_or_else(|| DocError::Invalid("the sketch's placement is singular".into()))?;
     let relative = crate::mat_mul(&inverse, &source);
-    if !is_rigid(&relative) {
+    if !is_rigid(&relative, placement.author.len() + placement.source.len()) {
         return Err(DocError::Invalid("the placements between the source and the sketch are not rigid".into()));
     }
     Ok(relative)
@@ -3459,7 +3466,8 @@ pub(crate) fn refresh_sketch_links_with(
                 // A source that turned or moved within the sketch plane since the link was read
                 // is matched where it was, then moved: its curves keep their ids.
                 let motion = relative.as_ref().and_then(|now| {
-                    let seen = l.placement.as_ref()?.seen.filter(is_rigid)?;
+                    let placement = l.placement.as_ref()?;
+                    let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
@@ -4344,7 +4352,7 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     let p0 = *pts.first()?;
     let e1 = (p0 - c).normalized()?;
     let e2 = n.cross(e1);
-    let ang = |p: Vec3| (p - c).dot(e2).atan2((p - c).dot(e1));
+    let ang = |p: Vec3| (p - c).dot(e2).det_atan2((p - c).dot(e1));
     let mut sweep = 0.0;
     for w in pts.windows(2) {
         let mut d = ang(w[1]) - ang(w[0]);
@@ -4358,13 +4366,13 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     }
     let k = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(1, 8);
     let h = sweep / k as f64;
-    let at = |t: f64| c + (e1 * t.cos() + e2 * t.sin()) * r;
-    let w = (h.abs() / 2.0).cos();
+    let at = |t: f64| c + (e1 * t.det_cos() + e2 * t.det_sin()) * r;
+    let w = (h.abs() / 2.0).det_cos();
     let rho = w / (1.0 + w);
     let mut out = Vec::new();
     for i in 0..k {
         let (t0, t1) = (h * i as f64, h * (i + 1) as f64);
-        let apex = c + (e1 * ((t0 + t1) / 2.0).cos() + e2 * ((t0 + t1) / 2.0).sin()) * (r / w);
+        let apex = c + (e1 * ((t0 + t1) / 2.0).det_cos() + e2 * ((t0 + t1) / 2.0).det_sin()) * (r / w);
         out.push(LinkGeom::Conic { a: plane.to_local(at(t0)), apex: plane.to_local(apex), b: plane.to_local(at(t1)), rho });
     }
     Some(out)
@@ -4381,7 +4389,7 @@ fn as_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
     // No sharp corners.
     for w in pts.windows(3) {
         let (Some(u), Some(v)) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized()) else { continue };
-        if u.dot(v) < 30f64.to_radians().cos() {
+        if u.dot(v) < 30f64.to_radians().det_cos() {
             return None;
         }
     }
@@ -5141,26 +5149,94 @@ fn face_facing(body: &solidcraft_kernel::Body, face: u32, n: Vec3, sum: f64) -> 
     }
 }
 
+/// Convert exact axial section pieces from the kernel into sketch-plane [`LinkGeom`] curves.
+fn axial_pieces_to_link_geom(pieces: Vec<solidcraft_kernel::AxialPiece>, plane: &Plane) -> Vec<LinkGeom> {
+    use solidcraft_kernel::AxialPiece;
+    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
+            AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
+            AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
+        })
+        .collect()
+}
+
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
 /// one of revolution (a cylinder, cone, sphere or torus) and the plane holds its axis: lines
 /// and circles from the kernel, trimmed at the face's edges ([`solidcraft_kernel::axial_face_section`],
 /// #17496, #17498, #17499, #17500). `None` for any other face or plane, which [`section`] cuts.
 fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
-    use solidcraft_kernel::AxialPiece;
     let Some(pieces) = solidcraft_kernel::axial_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))? else {
         return Ok(None);
     };
-    let local = |[x, y, z]: [f64; 3]| plane.to_local(Vec3::new(x, y, z));
-    Ok(Some(
-        pieces
-            .into_iter()
-            .map(|piece| match piece {
-                AxialPiece::Line { start, end } => LinkGeom::Line(local(start), local(end)),
-                AxialPiece::Arc { centre, start, end } => LinkGeom::Arc { c: local(centre), a: local(start), b: local(end) },
-                AxialPiece::Circle { centre, radius } => LinkGeom::Circle(local(centre), radius),
-            })
-            .collect(),
-    ))
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
+/// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
+/// ([`solidcraft_kernel::revolved_face_section`]). `None` for any other face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+    let Some(pieces) = solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+}
+
+/// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
+/// ([`revolved_section`]: cylinders, cones, spheres and tori whose axis lies in `plane`, and flat
+/// faces square to `plane`) is sectioned from its exact B-rep geometry; any remaining faces fall
+/// back to [`section_excluding`] on the display mesh.
+fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
+    if body.body.is_mesh() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    let face_count = body.body.face_count();
+    let mut exact = Vec::new();
+    let mut exact_faces = std::collections::BTreeSet::new();
+    for index in 0..face_count {
+        let Ok(face) = u32::try_from(index) else { break };
+        if let Some(pieces) = revolved_section(body, plane, face)? {
+            exact.extend(pieces);
+            exact_faces.insert(face);
+        }
+    }
+    if exact_faces.is_empty() {
+        let mesh = mesh();
+        return Ok(section(plane, &mesh, None, shaded_flat(body)));
+    }
+    let size = body.body.size().max(1e-9);
+    let exact: Vec<_> = exact.into_iter().map(outline_piece).collect();
+    let mut out: Vec<LinkGeom> =
+        solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
+    if exact_faces.len() < face_count {
+        let mesh = mesh();
+        if mesh.tri_face.iter().any(|f| !exact_faces.contains(f)) {
+            out.extend(section_excluding(plane, &mesh, &exact_faces, shaded_flat(body)));
+        }
+    }
+    Ok(out)
+}
+
+/// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.
+#[derive(Clone, Copy)]
+enum SectionFaces<'a> {
+    All,
+    Only(u32),
+    Exclude(&'a std::collections::BTreeSet<u32>),
+}
+
+impl SectionFaces<'_> {
+    fn includes(self, face: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(wanted) => face == wanted,
+            Self::Exclude(excluded) => !excluded.contains(&face),
+        }
+    }
 }
 
 /// Section of a mesh (or one of its faces) with the sketch plane.
@@ -5182,8 +5258,21 @@ const STL_CHORD: f64 = 2e-4;
 /// `shaded_flat`: `m` is the display mesh of a mesh body without shading normals of its own
 /// ([`shaded_flat`]), whose section takes the surface's normals from its facets.
 pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    let faces = match face {
+        Some(f) => SectionFaces::Only(f),
+        None => SectionFaces::All,
+    };
+    section_with_faces(plane, m, faces, shaded_flat)
+}
+
+/// Section of a mesh excluding faces already sectioned from exact geometry.
+fn section_excluding(plane: &Plane, m: &Mesh, excluded: &std::collections::BTreeSet<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+    section_with_faces(plane, m, SectionFaces::Exclude(excluded), shaded_flat)
+}
+
+fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> Vec<LinkGeom> {
     let size = m.bounds().diagonal().max(1e-9);
-    let (segs, exact, sag) = section_segments(plane, m, face, shaded_flat);
+    let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
     let refine = |v: Vec<LinkGeom>| -> Vec<LinkGeom> { refine_rounds(v, &exact, size) };
     let lossy = refine(fit_segments_within(&segs, size, false, size * 2e-3, shaded_flat));
@@ -5397,7 +5486,7 @@ fn plain_distance(g: &LinkGeom, p: Vec2) -> Option<f64> {
 /// its B-rep face), the crossings that lie exactly on the surface (on a ruling), and the
 /// facets' sag there: the furthest the surface strays from a crossed edge, at its middle.
 /// `shaded_flat`: the mesh is a mesh body's shaded flat ([`shaded_flat`]).
-fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
+fn section_segments(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
     let size = m.bounds().diagonal().max(1e-9);
     let q = size * 1e-7;
     let key = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
@@ -5522,8 +5611,8 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
         let (na, nb) = edge_ends.get(&(key(a), key(b))).copied().unwrap_or_else(|| (normal(a), normal(b)));
         let l = match (na, nb) {
             (Some(x), Some(y)) => {
-                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).acos();
-                if half > 1e-9 { d.len() * half / half.sin() } else { d.len() }
+                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).det_acos();
+                if half > 1e-9 { d.len() * half / half.det_sin() } else { d.len() }
             }
             _ => d.len(),
         };
@@ -5569,7 +5658,7 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
     };
     let mut segs: Vec<(Vec2, Vec2, u32)> = Vec::new();
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if face.is_some_and(|x| x != *f) {
+        if !faces.includes(*f) {
             continue;
         }
         let Some(tri) = m.tri(t) else { continue };
@@ -6078,7 +6167,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let next = if i + 1 >= n { if closed { 1 } else { return 0.0 } } else { i + 1 };
             match (p.get(prev), p.get(i), p.get(next)) {
                 (Some(a), Some(b), Some(c)) => match ((*b - *a).normalized(), (*c - *b).normalized()) {
-                    (Some(u), Some(v)) => u.cross(v).atan2(u.dot(v)).abs(),
+                    (Some(u), Some(v)) => u.cross(v).det_atan2(u.dot(v)).abs(),
                     _ => 0.0,
                 },
                 _ => 0.0,

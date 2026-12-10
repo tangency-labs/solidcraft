@@ -1,7 +1,9 @@
 //! The catalogue: one door to every thread of the thread module, without knowing which family module it lives in.
 //!
 //! The database's `catalogue/threads.csv` lists 2,176 threads in 4 [`Group`]s and 29 [`Item`]s (`build_all.CHECKLIST`
-//! names them, `build_catalogue.py` writes the file). This module gives the same view through the families' public
+//! names them, `build_catalogue.py` writes the file). Together with [`Item::CameraFilter`] (28 ISO 1948 / JIS B 7111
+//! screw-in filter threads in [`Group::Speciality`]), the catalogue lists 2,204 threads in 4 groups and 30 standard
+//! [`Item`]s. This module gives the same view through the families' public
 //! APIs: list the items, list the threads of one ([`Item::threads`]), find a thread by its designation ([`find`]) or
 //! by its numbers ([`Item::find`]), and for a [`Thread`] get its dimensions, its form, its tolerance classes with
 //! their limits, its tap drills and how well founded it is, the same way for every family.
@@ -127,8 +129,8 @@ use crate::math::det;
 use crate::threads::num::{inch_decimal_label, inch_fraction_label, parse_fraction};
 use crate::threads::types::{checked_in_range, Limits, Provenance, Side};
 use crate::threads::{
-    acme, buttress, custom, hose, knuckle, metric, pg, pipe, square, sti, tap_drills, trapezoidal,
-    unified, unj, whitworth,
+    acme, buttress, camera_filter, custom, hose, knuckle, metric, pg, pipe, square, sti,
+    tap_drills, trapezoidal, unified, unj, whitworth,
 };
 use crate::SolidError;
 
@@ -368,6 +370,8 @@ pub enum Item {
     StiInch,
     /// `STI, metric`.
     StiMetric,
+    /// `Camera filter (ISO 1948)`: screw-in photographic lens filter threads (ISO 1948 / JIS B 7111).
+    CameraFilter,
     /// `Custom`: the library's own item, in its own group [`Group::Custom`]: a thread off the standards' lists,
     /// `Custom <d>x<P>x<angle>` for a V and `Custom <symbol><d>x<P>` for another profile ([`custom`]). It lists no
     /// threads ([`Item::threads`] is empty); [`read`] gives them.
@@ -376,7 +380,7 @@ pub enum Item {
 
 impl Item {
     /// Every item, in the catalogue's order, [`Item::Custom`] last.
-    pub const ALL: [Item; 30] = [
+    pub const ALL: [Item; 31] = [
         Item::IsoMetricCoarse,
         Item::IsoMetricFine,
         Item::Mj,
@@ -406,6 +410,7 @@ impl Item {
         Item::Knuckle,
         Item::StiInch,
         Item::StiMetric,
+        Item::CameraFilter,
         Item::Custom,
     ];
 
@@ -442,6 +447,7 @@ impl Item {
             Item::Knuckle => "Knuckle (Rd, DIN 405)",
             Item::StiInch => "STI, inch",
             Item::StiMetric => "STI, metric",
+            Item::CameraFilter => "Camera filter (ISO 1948)",
             Item::Custom => "Custom",
         }
     }
@@ -484,7 +490,8 @@ impl Item {
             | Item::Ba
             | Item::Knuckle
             | Item::StiInch
-            | Item::StiMetric => Group::Speciality,
+            | Item::StiMetric
+            | Item::CameraFilter => Group::Speciality,
             Item::Custom => Group::Custom,
         }
     }
@@ -509,6 +516,7 @@ impl Item {
             Item::WhitworthBsw | Item::WhitworthBsf | Item::Ba => Family::Whitworth,
             Item::Knuckle => Family::Knuckle,
             Item::StiInch | Item::StiMetric => Family::Sti,
+            Item::CameraFilter => Family::CameraFilter,
             Item::Custom => Family::Custom,
         }
     }
@@ -532,6 +540,7 @@ impl Item {
             | Item::Npsh
             | Item::StiInch
             | Item::StiMetric
+            | Item::CameraFilter
             | Item::Custom => Form::symmetric(Profile::V, SIXTY_DEGREE_INCLUDED_ANGLE),
             Item::Npt | Item::Nptf => Form {
                 taper: Some(pipe_taper()),
@@ -649,6 +658,7 @@ impl Item {
                 .flat_map(sti::Series::threads)
                 .map(FamilyThread::Sti)
                 .collect(),
+            Item::CameraFilter => of(camera_filter::all_threads(), FamilyThread::CameraFilter),
             // A custom thread is any size its designation gives: the item lists none.
             Item::Custom => Vec::new(),
         }
@@ -773,6 +783,7 @@ impl SeriesFamily {
         let mut found: Vec<(f64, f64, Thread)> = self
             .items()
             .into_iter()
+            .filter(|&item| item != Item::CameraFilter)
             .flat_map(Item::threads)
             .filter_map(|t| {
                 let d = t.dimensions_mm().ok()?;
@@ -830,7 +841,9 @@ impl Item {
     /// series, Unified for UNC, UNF, UNEF, UN and UNS; `None` for every other item.
     pub const fn series_family(self) -> Option<SeriesFamily> {
         match self {
-            Item::IsoMetricCoarse | Item::IsoMetricFine => Some(SeriesFamily::IsoMetric),
+            Item::IsoMetricCoarse | Item::IsoMetricFine | Item::CameraFilter => {
+                Some(SeriesFamily::IsoMetric)
+            }
             Item::Unc | Item::Unf | Item::Unef | Item::UnConstantPitch | Item::Uns => {
                 Some(SeriesFamily::Unified)
             }
@@ -872,6 +885,7 @@ impl Item {
             | Item::Ba
             | Item::Knuckle
             | Item::StiMetric
+            | Item::CameraFilter
             | Item::Custom => Unit::Millimetre,
         }
     }
@@ -926,7 +940,7 @@ impl Item {
     /// series ([`Tip::Iso4753`]); `None` for every other item.
     pub const fn tip(self) -> Option<Tip> {
         match self {
-            Item::IsoMetricCoarse | Item::IsoMetricFine => Some(Tip::Iso4753),
+            Item::IsoMetricCoarse | Item::IsoMetricFine | Item::CameraFilter => Some(Tip::Iso4753),
             _ => None,
         }
     }
@@ -1106,6 +1120,7 @@ impl Item {
             .collect();
         let beyond = self
             .series_family()
+            .filter(|_| self != Item::CameraFilter)
             .zip(self.largest_major())
             .filter(|&(_, largest)| d > largest);
         if let Some((family, largest)) = beyond {
@@ -1162,6 +1177,8 @@ pub enum Family {
     Acme,
     /// [`crate::threads::buttress`].
     Buttress,
+    /// [`crate::threads::camera_filter`].
+    CameraFilter,
     /// [`crate::threads::custom`].
     Custom,
     /// [`crate::threads::hose`].
@@ -1190,9 +1207,10 @@ pub enum Family {
 
 impl Family {
     /// Every family, sorted by module name.
-    pub const ALL: [Family; 14] = [
+    pub const ALL: [Family; 15] = [
         Family::Acme,
         Family::Buttress,
+        Family::CameraFilter,
         Family::Custom,
         Family::Hose,
         Family::Knuckle,
@@ -1212,6 +1230,7 @@ impl Family {
         match self {
             Family::Acme => "acme",
             Family::Buttress => "buttress",
+            Family::CameraFilter => "camera_filter",
             Family::Custom => "custom",
             Family::Hose => "hose",
             Family::Knuckle => "knuckle",
@@ -1280,6 +1299,8 @@ pub enum FamilyThread {
     Acme(acme::Thread),
     /// An inch or metric buttress thread.
     Buttress(buttress::Thread),
+    /// A camera filter thread (ISO 1948 / JIS B 7111).
+    CameraFilter(camera_filter::Thread),
     /// A custom thread, of [`Item::Custom`], which the catalogue never lists.
     Custom(custom::Thread),
     /// A hose coupling thread.
@@ -1314,6 +1335,7 @@ impl FamilyThread {
         match self {
             FamilyThread::Acme(_) => Family::Acme,
             FamilyThread::Buttress(_) => Family::Buttress,
+            FamilyThread::CameraFilter(_) => Family::CameraFilter,
             FamilyThread::Custom(_) => Family::Custom,
             FamilyThread::Hose(_) => Family::Hose,
             FamilyThread::Knuckle(_) => Family::Knuckle,
@@ -1343,6 +1365,7 @@ impl FamilyThread {
                 buttress::Series::Inch => Item::ButtressInch,
                 buttress::Series::Metric => Item::ButtressMetric,
             },
+            FamilyThread::CameraFilter(_) => Item::CameraFilter,
             FamilyThread::Custom(_) => Item::Custom,
             FamilyThread::Hose(t) => match t.series() {
                 hose::Series::Npsh => Item::Npsh,
@@ -2014,6 +2037,7 @@ impl Thread {
         match self.family {
             FamilyThread::Acme(t) => t.designation(),
             FamilyThread::Buttress(t) => t.designation(),
+            FamilyThread::CameraFilter(t) => t.designation(),
             FamilyThread::Custom(t) => t.designation(),
             FamilyThread::Hose(t) => t.designation(),
             FamilyThread::Knuckle(t) => t.designation(),
@@ -2042,7 +2066,8 @@ impl Thread {
             FamilyThread::Sti(t) => t.unit() == sti::Unit::Inch,
             FamilyThread::Whitworth(t) => t.unit() == whitworth::Unit::Inch,
             FamilyThread::Special(s) => s.is_inch(),
-            FamilyThread::Custom(_)
+            FamilyThread::CameraFilter(_)
+            | FamilyThread::Custom(_)
             | FamilyThread::Knuckle(_)
             | FamilyThread::Metric(_)
             | FamilyThread::Pg(_)
@@ -2070,7 +2095,8 @@ impl Thread {
             FamilyThread::Unj(t) => Some(t.tpi()),
             FamilyThread::Whitworth(t) => t.tpi(),
             FamilyThread::Special(s) => s.tpi_value(),
-            FamilyThread::Custom(_)
+            FamilyThread::CameraFilter(_)
+            | FamilyThread::Custom(_)
             | FamilyThread::Metric(_)
             | FamilyThread::Square(_)
             | FamilyThread::Trapezoidal(_) => None,
@@ -2094,6 +2120,7 @@ impl Thread {
                 }
             }
             FamilyThread::Metric(t) => metric_dimensions(t.basic()?, unit),
+            FamilyThread::CameraFilter(t) => metric_dimensions(t.basic()?, unit),
             FamilyThread::Acme(t) => acme_dimensions(t.basic()?, unit),
             FamilyThread::Buttress(t) => buttress_dimensions(t.basic()?, unit),
             FamilyThread::Whitworth(t) => {
@@ -2197,6 +2224,7 @@ impl Thread {
                 .collect(),
             FamilyThread::Hose(t) => t.classes().into_iter().map(Class::Hose).collect(),
             FamilyThread::Metric(t) => t.classes().into_iter().map(Class::Metric).collect(),
+            FamilyThread::CameraFilter(t) => t.classes().into_iter().map(Class::Metric).collect(),
             FamilyThread::Pipe(t) => t.classes().into_iter().map(Class::Pipe).collect(),
             FamilyThread::Sti(t) => t.classes().into_iter().map(Class::Sti).collect(),
             FamilyThread::Trapezoidal(t) => {
@@ -2231,6 +2259,10 @@ impl Thread {
     /// others to special cases.
     fn takes(self, class: Class) -> bool {
         matches!((self.family, class), (FamilyThread::Metric(t), Class::Metric(_)) if t.profile() == metric::Profile::M)
+            || matches!(
+                (self.family, class),
+                (FamilyThread::CameraFilter(_), Class::Metric(_))
+            )
     }
 
     /// The limits of size in a class of [`Thread::classes`], or of another class the thread takes (an ISO metric
@@ -2262,6 +2294,10 @@ impl Thread {
                 (l.limits, Some(l.provenance))
             }
             (FamilyThread::Metric(t), Class::Metric(c)) => {
+                let l = t.limits(c)?;
+                (l.limits, l.provenance)
+            }
+            (FamilyThread::CameraFilter(t), Class::Metric(c)) => {
                 let l = t.limits(c)?;
                 (l.limits, l.provenance)
             }
@@ -2861,6 +2897,9 @@ impl Thread {
         match self.family {
             FamilyThread::Metric(m) if m.profile() == metric::Profile::M => {
                 tap_drills::iso_metric_drill(m.diameter(), m.pitch()).ok()
+            }
+            FamilyThread::CameraFilter(t) => {
+                tap_drills::iso_metric_drill(t.diameter(), t.pitch()).ok()
             }
             FamilyThread::Special(s) if s.item == Item::IsoMetricFine => {
                 tap_drills::iso_metric_drill(s.major_value(), s.pitch_value()).ok()
@@ -3553,6 +3592,7 @@ macro_rules! family_conversions {
 family_conversions!(
     Acme: acme,
     Buttress: buttress,
+    CameraFilter: camera_filter,
     Hose: hose,
     Knuckle: knuckle,
     Metric: metric,
@@ -3598,7 +3638,7 @@ impl TryFrom<Thread> for custom::Thread {
 // Finding threads
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Every thread of the catalogue (2,176), in its order: [`Item::threads`] of every item of [`Item::ALL`].
+/// Every thread of the catalogue (2,204), in its order: [`Item::threads`] of every item of [`Item::ALL`].
 pub fn all() -> Vec<Thread> {
     Item::ALL.into_iter().flat_map(Item::threads).collect()
 }
@@ -3607,11 +3647,16 @@ pub fn all() -> Vec<Thread> {
 pub const MAX_DESIGNATION_BYTES: usize = 64;
 
 /// Each family's reading of a designation, in the order [`read`] tries them first.
-const READERS: [fn(&str) -> Option<FamilyThread>; 13] = [
+const READERS: [fn(&str) -> Option<FamilyThread>; 14] = [
     |s| {
         metric::Thread::from_designation(s)
             .ok()
             .map(FamilyThread::Metric)
+    },
+    |s| {
+        camera_filter::Thread::from_designation(s)
+            .ok()
+            .map(FamilyThread::CameraFilter)
     },
     |s| {
         unified::Thread::from_designation(s)
@@ -3853,9 +3898,12 @@ pub fn read_as_written(designation: &str) -> Result<Reading, Misread> {
     Ok(reading)
 }
 
-/// The ISO metric coarse and fine series, whose classes are ISO 965-1's.
+/// The ISO metric series (coarse, fine, and camera filter), whose classes are ISO 965-1's.
 fn is_iso_metric(item: Item) -> bool {
-    matches!(item, Item::IsoMetricCoarse | Item::IsoMetricFine)
+    matches!(
+        item,
+        Item::IsoMetricCoarse | Item::IsoMetricFine | Item::CameraFilter
+    )
 }
 
 /// The end of an ISO metric designation shaped as a tolerance class that is none ([`Misread::NotAClass`]): the text
@@ -4109,7 +4157,13 @@ fn metric_spelled(text: &str) -> Option<crate::Result<Spelled>> {
     };
     let listed = metric::find(profile, nm_to_mm(d), nm_to_mm(pitch))
         .ok()
-        .map(FamilyThread::Metric);
+        .map(FamilyThread::Metric)
+        .or_else(|| {
+            (profile == metric::Profile::M)
+                .then(|| camera_filter::find(nm_to_mm(d), nm_to_mm(pitch)).ok())
+                .flatten()
+                .map(FamilyThread::CameraFilter)
+        });
     Some(
         listed_or_special(listed, item, d, pitch).map(|thread| Spelled {
             thread,

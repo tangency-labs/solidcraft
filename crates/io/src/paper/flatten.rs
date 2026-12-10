@@ -8,6 +8,7 @@
 //! floors an arc's tolerance at a millionth of its radius and caps a piece at 4096 steps, both
 //! coarser than asked, without a word.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::paper::{GridPath, GridPoint, Invalid, Piece};
 use solidcraft_geom::prelude::*;
@@ -48,7 +49,7 @@ pub(super) fn seg(piece: &Piece, from: GridPoint) -> Seg2 {
             let off = (r * r - half * half).max(0.0).sqrt();
             let side = (to - at).normalized().map_or(Vec2::new(0.0, 0.0), Vec2::perp);
             let center = (at + to) / 2.0 + side * if clockwise { -off } else { off };
-            let sweep = 2.0 * (half / r).min(1.0).asin() * if clockwise { -1.0 } else { 1.0 };
+            let sweep = 2.0 * (half / r).min(1.0).det_asin() * if clockwise { -1.0 } else { 1.0 };
             Seg2::Arc { center, radius: r, start: (at - center).angle(), sweep }
         }
         Piece::Cubic { c1, c2, .. } => Seg2::Cubic { p0: at, p1: vec(c1), p2: vec(c2), p3: to },
