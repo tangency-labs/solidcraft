@@ -61,6 +61,11 @@ does the same.
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass |
 
+Use [`solid.lattice`](../reference/commands.md#command-solid.lattice) from the CLI, a script or MCP
+to create a strut lattice or network gyroid for printing. Give the box corners and any grade
+points in world coordinates in millimetres. You can create the lattice at the root or in a
+component whose axes match the world axes. The command refuses a rotated authoring frame.
+
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
 what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's

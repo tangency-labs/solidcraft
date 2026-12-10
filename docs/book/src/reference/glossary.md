@@ -535,15 +535,11 @@ features are computed.
 
 ### gyroid
 
-A periodic surface, the set where `sin X cos Y + sin Y cos Z + sin Z cos X` equals a level. Connectivity depends on the level. For example, below `-sqrt(2)` the material is
-confined to separate period cells.
+A periodic surface where `sin X cos Y + sin Y cos Z + sin Z cos X` equals a level.
+Connectivity depends on the level. For example, below `-sqrt(2)` the material is confined to
+separate period cells.
 
-- **In SolidCraft:** `fill: gyroid` on `solid.lattice`, with `size` its period and `level` the
-  value it is cut at; the body is the side where the function is at most the level (a network
-  gyroid).
-  Parts of the solid thinner than the tolerance, down to single points where the box touches the
-  surface, can appear as small closed pieces within the reported deviation. Use a finer tolerance
-  or a slightly different box to avoid them.
+- **In SolidCraft:** a network gyroid is one kind of [lattice](#lattice).
 - **Don't use:** TPMS for this one surface (it names the whole family).
 - **Elsewhere:** gyroid infill, gyroid lattice.
 - **For translators:** a named surface; keep the mathematical name.
@@ -605,17 +601,7 @@ carries the chosen one.
 A body made of one cell repeated in three directions, either thin rods (struts) joining the cell's
 corners and centres, or a gyroid, cut to a box.
 
-- **In SolidCraft:** `solid.lattice` and its `LatticeFeature` timeline feature, with `fill` (`cubic`,
-  `body_centred`, `face_centred`, `octet`, `gyroid`), `size`, `radius`, `level`, `grade`, `min`,
-  `max` and `tolerance`. A lattice is a mesh body. STL and 3MF preserve the certificate for an
-  unchanged lattice exported in its own frame, at the root or in a component at identity placement.
-  For text exports the bound applies to the vertex coordinates recovered by parsing the file as
-  32-bit or 64-bit floats. A lattice in a component at non-identity placement exports as an
-  ordinary mesh, even if the component was already placed when the lattice was created. Body
-  transfers, native links and geometry edits also export as ordinary meshes.
-  Parts of the solid thinner than the tolerance, down to single points where the box touches the
-  surface, can appear as small closed pieces within the reported deviation. Use a finer tolerance
-  or a slightly different box to avoid them.
+- **In SolidCraft:** the [Lattice command](commands.md#command-solid.lattice) makes a mesh body.
 - **Don't use:** infill (a slicer's), cell grid (`solid.cell_grid`, which cuts a flat pattern of
   cells through a body).
 - **Elsewhere:** lattice structure, truss lattice, beam lattice.

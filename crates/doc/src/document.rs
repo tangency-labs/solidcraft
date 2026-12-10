@@ -3921,13 +3921,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
     },
-    /// A lattice body (#18155): a strut lattice or a network gyroid filling a box, as a closed mesh
-    /// within a proved distance of the exact surface, with a proved volume
-    /// (`solidcraft_feature_lattice`). STL and 3MF preserve the certificate for an unchanged
-    /// lattice exported in its own frame, at the root or in a component at identity placement.
-    /// A lattice in a component at non-identity placement exports as an ordinary mesh, even if
-    /// the component was already placed when the lattice was created. Body transfers, native
-    /// links and geometry edits also export as ordinary meshes.
+    /// A strut lattice or network gyroid (#18155). Evaluation rebuilds the mesh and its
+    /// certificate from the spec in the owning component's frame.
     Lattice {
         spec: solidcraft_feature_lattice::LatticeSpec,
     },

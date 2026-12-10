@@ -45,8 +45,8 @@ fn lattice_modes(schema: &mut Schema) {
     );
 }
 
-/// Fill a box with a strut lattice or a network gyroid, as a mesh body with a proved distance to
-/// the exact surface and a proved volume. Lengths are in millimetres.
+/// Fill a box with a strut lattice or a network gyroid. Lengths are in millimetres.
+/// Omit unused optional fields. Explicit `null` values are rejected.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = lattice_modes)]
@@ -55,7 +55,7 @@ pub struct LatticeParams {
     pub fill: LatticeFillParam,
     /// The cell's edge, or the gyroid's period, in millimetres.
     pub size: f64,
-    /// The strut radius in millimetres, less than half of `size`. Struts only.
+    /// The strut radius in millimetres, less than half of `size`. Required for strut fills.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub radius: Option<f64>,

@@ -203,6 +203,10 @@ Before #9170 one mesh body left the cache out for the whole model. As for a B-re
 mesh body is kept only when its slice reads back as the same vertices, bit for bit, the
 same triangles, colour and paint; the picture shown while opening draws its triangles.
 
+The model cache stores no lattice certificates. If any evaluated timeline state holds a certified
+lattice, saving omits the model cache. Opening rebuilds the lattice and its certificate from the
+saved feature parameters. The normal cache rules apply if no evaluated state holds a certificate.
+
 `cache/model.json` records `solidcraft-model-cache/10`, the producer revision
 `solidcraft-truck-adapter/4`, the application version, the build (source commit,
 CPU architecture and OS), the evaluation source (below, with the CPU architecture

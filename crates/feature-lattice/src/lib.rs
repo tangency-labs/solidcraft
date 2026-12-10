@@ -1,14 +1,7 @@
 //! Lattices: strut lattices and network gyroids that fill a box, as a closed triangle mesh with a
 //! proved distance bound and a proved volume, for printing.
 //!
-//! STL and 3MF preserve the certificate for an unchanged lattice exported in its own frame,
-//! at the root or in a component at identity placement. For text exports the bound applies to the
-//! vertex coordinates recovered by parsing the file as 32-bit or 64-bit floats.
-//! A lattice in a component at non-identity placement exports as an ordinary mesh, even if the
-//! component was already placed when the lattice was created. Body transfers, native links and
-//! geometry edits also export as ordinary meshes.
-//!
-//! The two bounds describe the exact solid represented by the original mesh:
+//! The two bounds describe the exact solid represented by the mesh in its definition frame:
 //!
 //! - [`LatticeMesh::deviation()`]: every point of the mesh is within this distance of the solid's
 //!   surface, and every point of the surface within it of the mesh.

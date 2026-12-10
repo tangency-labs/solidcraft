@@ -1,7 +1,4 @@
-//! `solid.lattice`: fill a box with a strut lattice or a network gyroid (#18155). The body is a mesh
-//! within a proved distance of the exact surface, with a proved volume, made for export and
-//! printing. STL and 3MF preserve the certificate for an unchanged lattice exported in its own
-//! frame, at the root or in a component at identity placement.
+//! `solid.lattice`: fill a box with a strut lattice or a network gyroid (#18155).
 
 use serde_json::Value;
 use solidcraft_doc::FeatureKind;
