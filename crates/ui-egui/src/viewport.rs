@@ -1152,10 +1152,14 @@ pub(crate) fn failed_sketches(
 /// Where a lost projection's face, edge or vertex was on the model (#5048): the point it was
 /// picked at (`at`) and the point under it in its sketch's plane (`foot`), both placed where the
 /// world places the sketch.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LostSource {
     pub at: Vec3,
     pub foot: Vec3,
+    /// The sketch the lost projection is in.
+    pub sketch: u64,
+    /// The projection's first curve: what a click on its ring selects (#27398).
+    pub curve: Option<String>,
 }
 
 /// The sources of `unplaced`'s lost face, edge and vertex projections, placed as `placed` (the same
@@ -1170,25 +1174,33 @@ fn lost_sources_of(unplaced: &solidcraft_engine::doc::SolvedSketch, placed: &sol
             continue;
         }
         let foot = placed.plane.to_world(unplaced.plane.to_local(*at));
-        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot });
+        let curve = unplaced.sketch.link_curves(&link.id).first().and_then(|c| unplaced.sketch.curves.get(*c)).map(|c| c.id.clone());
+        out.push(LostSource { at: foot + placed.plane.normal() * unplaced.plane.height(*at), foot, sketch: placed.feature, curve });
     }
 }
 
 /// The lost projections' sources to mark: those of the sketch open for editing, and of every
 /// failed sketch shown ([`failed_sketches`]). Display only, as those sketches are.
 pub(crate) fn lost_sources(app: &SolveApp) -> Vec<LostSource> {
+    let mut out = active_lost_sources(app);
+    let built = failed_sketches_built(app);
+    let (placed, _) = failed_sketches(app);
+    for placed in placed.iter() {
+        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
+            lost_sources_of(unplaced, placed, &mut out);
+        }
+    }
+    out
+}
+
+/// The lost projections' sources of the sketch open for editing alone: what a click can pick
+/// ([`pick_hits`]), without building the failed sketches shown, as [`lost_sources`] does.
+fn active_lost_sources(app: &SolveApp) -> Vec<LostSource> {
     let mut out = Vec::new();
     if let Some(sid) = app.session.active_sketch {
         let model = app.session.model.state();
         let world = crate::open_meshing::shown_world(app);
         if let (Some(unplaced), Some(placed)) = (model.sketch(sid), world.sketch(sid)) {
-            lost_sources_of(unplaced, placed, &mut out);
-        }
-    }
-    let built = failed_sketches_built(app);
-    let (placed, _) = failed_sketches(app);
-    for placed in placed.iter() {
-        if let Some(unplaced) = built.iter().find(|b| b.feature == placed.feature) {
             lost_sources_of(unplaced, placed, &mut out);
         }
     }
@@ -6498,6 +6510,24 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A centreline of the Frame Member being made, before the curves (a line member's sketch line
     // lies under it); anything else the click would pick still wins (`dialogs_frame::tube_hover`).
     hits.extend(crate::dialogs_frame::tube_near(app, proj, pos));
+    // The red ring where a lost projection's source was is what the user sees of it: a click on
+    // it picks the projection's curve in the sketch being edited, so Delete can remove it (#27398).
+    if active_tool.is_none()
+        && app.dialog.is_none()
+        && let Some(active) = crate::sketch_view::active_sketch(app)
+    {
+        let ring = active_lost_sources(app)
+            .into_iter()
+            .filter(|source| source.sketch == active)
+            .filter_map(|source| {
+                let d = proj.to_screen(source.at)?.distance(pos);
+                let id = source.curve?;
+                (d <= LOST_SOURCE_RING + 3.0)
+                    .then_some((d, Hit::SketchCurve { sketch: active, id, straight: false, point: source.foot, ink_frame: None }))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        hits.extend(ring.map(|(_, hit)| hit));
+    }
     let before_curves = hits.len();
     hits.extend(bestc.hits());
     for hit in best_straight.hits() {
