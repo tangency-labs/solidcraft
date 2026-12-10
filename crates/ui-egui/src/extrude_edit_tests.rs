@@ -2978,6 +2978,20 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     // OK on the reopened extrude sends the point again, not where it is now.
     let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    // Two Sides: the second side's To Object takes the line's other end as its point too.
+    let d = h.app.dialog.as_mut().unwrap();
+    if let crate::dialogs::Kind::Extrude { direction, .. } = &mut d.kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    h.frames(2);
+    h.step(&json!({"move":{"world":[30, 0, 20]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to2"], json!({"sketch": side, "point": "post.start"}), "{commands:?}");
 }
 
 /// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.

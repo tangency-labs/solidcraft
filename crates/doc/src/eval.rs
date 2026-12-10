@@ -16892,11 +16892,13 @@ fn sketch_plane_follows_face(doc: &Document, sketch: u64) -> bool {
 pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<crate::construct::ObjectAt>> {
     let FeatureKind::Hole { to, to_ref, .. } = &f.kind else { return Ok(None) };
     Ok(match (to_ref, to) {
-        // A sketch's points stand in its own component's frame: moved into the hole's, as
-        // Extrude's To / From are, so the hole ends where the point is shown (#29553).
+        // A sketch's points stand in its own component's frame: moved into the frame the hole
+        // starts in (its spots' sketch's, else its own), as Extrude's To / From are, so the hole
+        // ends where the point is shown (#29553).
         (Some(r @ crate::ObjectRef(crate::construct::GeoRef::SketchPoint { .. })), _) => {
-            let st = &*state_in_frame(doc, st, f.component)?;
-            Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?)
+            let frame = tools_component(doc, f).unwrap_or(f.component);
+            let st = &*state_in_frame(doc, st, frame)?;
+            Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: frame }, r)?)
         }
         (Some(r), _) => Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?),
         (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),

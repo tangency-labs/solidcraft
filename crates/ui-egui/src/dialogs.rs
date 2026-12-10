@@ -8041,7 +8041,11 @@ pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
     use solidcraft_engine::snap::SnapKind;
     let Sel::Vertex { body, point } = &sel else { return sel };
     let object = app.dialog.as_ref().is_some_and(|d| {
-        matches!(d.kind, Kind::Extrude { .. } | Kind::Hole { .. }) && d.active_input().is_some_and(|i| i.label == TO_OBJECT || i.label == FROM_OBJECT)
+        d.active_input().is_some_and(|i| match d.kind {
+            Kind::Extrude { .. } => [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label),
+            Kind::Hole { .. } => i.label == TO_OBJECT,
+            _ => false,
+        })
     });
     if object
         && body.is_empty()
@@ -8054,8 +8058,9 @@ pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
     sel
 }
 
-/// The point of `curve` (in another sketch) at `at`: the curve's own end there, even where
-/// another point of the sketch lies at the same place; else any point of the sketch there.
+/// The point of `curve` (in another sketch) at `at`: the curve's own end there (the nearer one
+/// when both are), even where another point of the sketch lies at the same place; else any
+/// point of the sketch there.
 fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<String> {
     let end = || {
         let st = app.session.world_state().ok()?;
@@ -8064,8 +8069,10 @@ fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<
         let (a, b) = ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?.kind.ends()?;
         [a, b]
             .into_iter()
-            .find(|i| ss.sketch.point(*i).is_some_and(|q| ss.plane.to_world(q).dist(at) <= tol))
-            .and_then(|i| ss.sketch.points.get(i))
+            .filter_map(|i| Some((i, ss.plane.to_world(ss.sketch.point(i)?).dist(at))))
+            .filter(|(_, d)| *d <= tol)
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .and_then(|(i, _)| ss.sketch.points.get(i))
             .map(|p| p.id.clone())
     };
     end().or_else(|| sketch_point_at(app, sketch, at))

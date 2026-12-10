@@ -1286,8 +1286,14 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     }
 }
 
-/// [`object_at`] of `r` in the model `st`, for a feature in `component`.
+/// [`object_at`] of `r` in the model `st` as evaluated (each sketch in its own component's
+/// frame), for a feature in `component`. A sketch point is moved into `component`'s frame first,
+/// as the evaluator reads it (#29553).
 pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<ObjectAt> {
+    if matches!(r.0, GeoRef::SketchPoint { .. }) {
+        let st = &*crate::state_in_frame(doc, st, component)?;
+        return object_at(&Ctx { doc, vals, st, depth: 0, component }, r);
+    }
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 

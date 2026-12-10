@@ -1583,6 +1583,25 @@ fn extrude_between_points_of_another_sketch_follows_them() {
     assert!(err.contains("must come before"), "{err}");
 }
 
+/// `operation: auto` reads a sketch point To Object where its part puts it (#29553): the point
+/// is 5 mm below the profile in its part, which is moved up 40, so it stands 35 mm above. The
+/// extrude goes up, away from the block under the profile, and joins it; read where the point
+/// stands in its own part, it would go down into the block and cut it.
+#[test]
+fn auto_operation_reads_a_sketch_point_where_its_part_puts_it() {
+    let mut s = base_rectangle();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -10], "length": 20, "width": 10, "height": 10, "body_name": "Under"}));
+    run(&mut s, "component.create", json!({"name": "Marker"}));
+    let marker = s.doc.occurrence_of(s.doc.find_component("Marker").unwrap()).unwrap().id;
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, 5]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 40], "move_grounded": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": side, "point": point}, "operation": "auto"}));
+    assert_block(&mut s, "Under", (20.0 * 10.0 * 45.0, -10.0, 35.0));
+}
+
 /// To Object on a point of a sketch inside a part ends where the part puts it, and follows the
 /// part when it moves (#29553): the extrude reads the part's placement, so the move rebuilds it.
 #[test]
