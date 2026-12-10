@@ -1093,4 +1093,24 @@ mod smlib {
         assert!(text.contains("a drafted cone would close within the face"), "{text}");
         assert!(!text.contains("not supported yet"), "{text}");
     }
+
+    /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
+    /// and shelled inward by 3000 mm keeps 0.01 mm inner corner rounds that pass SMLib's
+    /// full decoded check (`EachStep`) and yield the exact volume after the floor hole cut.
+    #[test]
+    fn large_tray_with_small_inner_corner_round_shells_and_passes_check() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(60000.0, 40000.0, 25000.0)).unwrap();
+        let edges =
+            [Vec3::new(0.0, 0.0, 12500.0), Vec3::new(60000.0, 0.0, 12500.0), Vec3::new(0.0, 40000.0, 12500.0), Vec3::new(60000.0, 40000.0, 12500.0)];
+        let rounded = crate::fillet(&b, &edges, 3000.01).unwrap();
+        let (shelled, _) =
+            crate::validation::validating(crate::Validation::EachStep, || crate::shell(&rounded, &[Vec3::new(52500.0, 20000.0, 25000.0)], 3000.0));
+        let shelled = shelled.unwrap();
+        let hole = cylinder(Vec3::new(30000.0, 20000.0, 0.0), Vec3::Z, 5000.0, 25000.0).unwrap();
+        let (final_body, _) = crate::validation::validating(crate::Validation::EachStep, || crate::boolean(&shelled, &hole, crate::BoolOp::Cut));
+        let final_body = final_body.unwrap().unwrap();
+        let expected = 93_539_969_999_994.0 / 5.0 + 1_500_015_000_003.0 / 10.0 * std::f64::consts::PI;
+        let measured = volume(&final_body);
+        assert!((measured - expected).abs() / expected < 1e-10, "measured={measured} expected={expected}");
+    }
 }

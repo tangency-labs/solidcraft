@@ -557,7 +557,11 @@ impl Cone {
     /// (WR-713: upstream's `SetCanonical` status is ignored, so axes it refuses left a
     /// placement that is no frame (a zero axis becomes `Z`, a tiny one stays tiny) and a
     /// cone whose STEP form, generator and NURB disagree.)
-    fn canonical_frame(origin: Point3, x_axis: Vec3, y_axis: Vec3) -> Option<Axis2Placement> {
+    pub(super) fn canonical_frame(
+        origin: Point3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+    ) -> Option<Axis2Placement> {
         // `SetCanonical` can succeed without a frame: an axis whose squared length
         // overflows (a coordinate of 1e300) unitizes to zero
         let unit = |a: Vec3| {
