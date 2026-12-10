@@ -3795,6 +3795,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#7016) rebuild once.
         "thin-taper-7016".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Extrude { thin: Some(_), .. }) {
+        // Saved thin extrudes predating a chain's side summed about its first point, which a
+        // straight chain far from the sketch origin got the other way, rebuild once.
+        "thin-chain-side-local".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {

@@ -2142,7 +2142,6 @@ crates/sketch/src/text.rs:Path::point normalized=2
 crates/sketch/src/thin.rs:Band::contains cross=1,dot=1
 crates/sketch/src/thin.rs:arc_from dot=1,normalized=1
 crates/sketch/src/thin.rs:band_contains dot=3,normalized=1
-crates/sketch/src/thin.rs:chains cross=1
 crates/sketch/src/thin.rs:chord_distance dot=1
 crates/sketch/src/thin.rs:chords_cross cross=1
 crates/sketch/src/thin.rs:offset_freeform cross=1,normalized=1
