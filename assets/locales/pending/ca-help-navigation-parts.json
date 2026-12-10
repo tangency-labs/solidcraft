@@ -58,7 +58,7 @@
     "nav.chord.side": "Esquerre/Dret",
     "nav.chord.tap": "toc",
     "nav.freecad.help": "Arrossegar amb el botó central desplaça, central + esquerre o central + dret orbita; arrossegar amb el dret no mou la càmera",
-    "nav.orbit_around_selection.help": "Mentre hi hagi alguna cosa seleccionada, orbitar amb el ratolí, girar al panell tàctil i girar el ratolí 3D fan girar la vista al voltant del centre de la selecció. Sense res seleccionat, la vista gira al voltant del punt d'Orbita al voltant de.",
+    "nav.orbit_around_selection.help": "Mentre hi hagi alguna cosa seleccionada, orbitar amb el ratolí, girar al panell tàctil i girar el ratolí 3D fan girar la vista al voltant del centre de la selecció. Sense res seleccionat, la vista gira al voltant del punt triat a Orbitar al voltant de.",
     "nav.orbit_around_selection.label": "Orbita al voltant de la selecció",
     "nav.orbit_keep_selection_centre.help": "Després de buidar la selecció, la vista continua girant al voltant del centre de l'última selecció fins que se'n seleccioni una altra.",
     "nav.orbit_keep_selection_centre.label": "Conserva el centre d'òrbita fins a una nova selecció",
