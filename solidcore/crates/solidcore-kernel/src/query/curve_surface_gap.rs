@@ -5107,6 +5107,9 @@ fn composed_trim_gap_bound(
     Ok((any && worst.is_finite()).then_some(worst))
 }
 
+/// Two lists of distinct breakpoints: a curve's and a trim's, or a net's knots in `u` and `v`.
+type BreakpointPair = [Vec<f64>; 2];
+
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
 /// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
 /// where it does not apply.
@@ -5115,7 +5118,7 @@ fn composed_inputs(
     wn: &NurbsCurve,
     net: &Nurbs,
     [lo, hi]: [f64; 2],
-) -> Option<([Vec<f64>; 2], [Vec<f64>; 2])> {
+) -> Option<(BreakpointPair, BreakpointPair)> {
     let degree =
         wn.p.checked_mul(net.p.checked_add(net.q)?)?
             .checked_add(cn.p)?;
@@ -13850,18 +13853,21 @@ mod tests {
             assert_eq!((swapped.p, swapped.q), (probed.q, probed.p));
             let h = structured_trim_gap_bound(&cn, &sw, &swapped, [0.0, 1.0]).unwrap();
             assert_eq!(g.to_bits(), h.to_bits());
-            // (the unswapped trim on the swapped net runs across its circle, not along it:
-            // where it lies in the swapped net, the composition bounds it on the union of its
-            // breakpoints and the row's (#24801), at least its gap; past the net's end it is
-            // left to the bisection)
+            // (the unswapped trim on the swapped net runs across its circle, not along it. The
+            // whole turn ends at `u1`, the circle's length, past the swapped net's `u` end, the
+            // side's height 50: left to the bisection. Half the turn lies in the swapped net:
+            // the composition bounds it on the union of its breakpoints and the row's
+            // (#24801), at least its gap)
+            assert!(
+                swapped.u[swapped.u.len() - 1] < u1 && 0.5 * u1 < swapped.u[swapped.u.len() - 1]
+            );
             let x = structured_trim_gap_bound(&cn, &wn, &swapped, [0.0, 1.0]);
-            let within = |x: f64, k: &[f64]| k[0] <= x && x <= k[k.len() - 1];
-            if within(u0, &swapped.u) && within(end, &swapped.u) && within(v1, &swapped.v) {
+            if end == u1 {
+                assert_eq!(x, None);
+            } else {
                 let x = x.unwrap();
                 let seen = sampled_data_gap(&cn, &wn, &swapped, [0.0, 1.0], 1000);
                 assert!(seen > 1e-5 && x >= seen, "{x:e} against {seen:e}");
-            } else {
-                assert_eq!(x, None);
             }
         }
     }
