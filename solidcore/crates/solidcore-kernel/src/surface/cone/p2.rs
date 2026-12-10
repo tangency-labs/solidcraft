@@ -1429,23 +1429,24 @@ impl Cone {
         };
 
         // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
-        // canonical Z axis: `new_bounded` rebuilds Z as `X × Y` from the canonicalized
-        // (X, Y), so any small component of the end arc's X axis along `step_z_axis`
-        // (for instance rational-weight rounding on a small-radius arc far from the origin)
-        // would otherwise tilt the cone's axis and generator by that angle over the height.
+        // canonical Z axis when keeping the end arc's X axis would tilt the generator
+        // off the form by a noticeable fraction of the model tolerance over the height
+        // (for instance rational-weight rounding on a small-radius arc far from the
+        // origin, #29848); otherwise keep the arc's own X axis bit for bit.
         let step_z_axis = if inside_out {
             -nurb_z_axis
         } else {
             nurb_z_axis
         };
-        let (x_axis, y_axis) = if x_axis.dot(step_z_axis).abs() > 16.0 * f64::EPSILON {
-            let Ok(y) = step_z_axis.cross(x_axis).unitize() else {
-                return Ok(None);
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(step_z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = step_z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(step_z_axis), y)
+            } else {
+                (x_axis, step_z_axis.cross(x_axis))
             };
-            (y.cross(step_z_axis), y)
-        } else {
-            (x_axis, step_z_axis.cross(x_axis))
-        };
 
         // when top and bot radius values are nearly equal - make them exactly equal
         if (bot.radius - top.radius).abs() < EFF_ZERO * (1.0 + bot.radius) {
@@ -1667,49 +1668,49 @@ impl Cone {
         };
 
         // The frame the arcs' circles give, as upstream makes it (the centres' line, the
-        // bottom or top centre, the top arc's X axis), is kept where the generator its
-        // canonical frame actually builds runs from the form's start corner to its far
-        // corner to within the rounding of the points' size: it is then the form's own
-        // frame, to the last bits, and the recovery changes nothing for the cylinders it
-        // already placed well. Testing the canonical frame's own Z (`X × Y`) rather than
-        // `circle_z` alone also catches a small-radius arc far from the origin whose
-        // `top.frame.x_axis()` carries rational-weight rounding along the axis: `circle_z × X`
-        // stays orthogonal to `X`, so `new_cylinder_bounded` would otherwise rebuild a tilted
-        // Z axis and swing the generator off the form over a tall ruling (#29848). Where it
-        // does not (a short arc's normal rounded by its radius over its sweep, or a tilted
-        // arc X axis), the frame is the ruling's: the origin the point of the axis level with
-        // the start corner, since the centre's error is along the axis, and X the unit vector
-        // from it to the corner orthogonalized against the ruling so `X × Y` stays the ruling
-        // even on oblique axes far from the origin.
+        // bottom or top centre, the top arc's X axis), is kept where the generator it starts
+        // runs from the form's start corner to its far corner to within the rounding of the
+        // points' size: it is then the form's own frame, to the last bits, and the recovery
+        // changes nothing for the cylinders it already placed well. Where it does not (a
+        // short arc's normal rounded by its radius over its sweep), the frame is the ruling's:
+        // the origin the point of the axis level with the start corner, since the centre's
+        // error is along the axis, and X the unit vector from it to the corner, not the first
+        // segment's tangent, which a very short first segment rounds.
         let (far, circle_z) = if flip {
             (min_corner, -centre_line.unitize_or_z())
         } else {
             (top_corner, centre_line.unitize_or_z())
         };
-        let circles_x = top.frame.x_axis();
-        let circles_y = circle_z.cross(circles_x);
+        let circles_start = centre + bot.radius * top.frame.x_axis();
+        let circles_far = circles_start + centre_line.length() * circle_z;
         let rounding = f64::EPSILON * 16.0 * (1.0 + corner.max_dimension() + far.max_dimension());
-        let circles_ok = Self::canonical_frame(centre, circles_x, circles_y).is_some_and(|frame| {
-            let frame_x = frame.x_axis();
-            let frame_z = frame_x.cross(frame.y_axis()).unitize_or_z();
-            let circles_start = centre + bot.radius * frame_x;
-            let circles_far = circles_start + centre_line.length() * frame_z;
-            (circles_start - corner).length() <= rounding
-                && (circles_far - far).length() <= rounding
-        });
-        let (origin, x_axis, y_axis, z_axis, height) = if circles_ok {
-            (centre, circles_x, circles_y, circle_z, centre_line.length())
+        let (origin, x_axis, z_axis, height) = if (circles_start - corner).length() <= rounding
+            && (circles_far - far).length() <= rounding
+        {
+            (centre, top.frame.x_axis(), circle_z, centre_line.length())
         } else {
             let origin = centre + (corner - centre).dot(z_axis) * z_axis;
-            let Ok(x_raw) = (corner - origin).unitize() else {
+            let Ok(x_axis) = (corner - origin).unitize() else {
                 return Ok(None);
             };
-            let Ok(y_axis) = z_axis.cross(x_raw).unitize() else {
-                return Ok(None);
-            };
-            let x_axis = y_axis.cross(z_axis);
-            (origin, x_axis, y_axis, z_axis, height)
+            (origin, x_axis, z_axis, height)
         };
+        // `new_cylinder_bounded` builds its canonical frame from (X, Y) and rebuilds Z as
+        // `X × Y`. Because `y_axis = z_axis × x_axis` is orthogonal to `x_axis`, any component
+        // of `x_axis` along `z_axis` (such as rational-weight rounding on a small-radius arc
+        // far from the origin, #29848) tilts the canonical Z axis by `|x_axis · z_axis|` rad
+        // and swings the far end of the generator by `height * |x_axis · z_axis|`. Orthogonalize
+        // `x_axis` against `z_axis` only when that drift exceeds a small fraction of the model
+        // tolerance so well-placed cylinders keep their exact bits.
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(z_axis), y)
+            } else {
+                (x_axis, z_axis.cross(x_axis))
+            };
         // Try to eliminate some numerical inaccurracies (the top radius is not used
         // further)
         let equal_radii = (bot.radius - top.radius).abs() < pt_tol;
