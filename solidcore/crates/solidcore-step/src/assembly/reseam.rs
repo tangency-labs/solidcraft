@@ -91,6 +91,11 @@ pub(crate) fn gap_middle_of(spans: &[[f64; 2]], [a, b]: [f64; 2]) -> Option<f64>
 }
 
 /// Clamped `knots` and closed `lines` started at `at`: the new knots, the lines rewritten.
+/// `items` without the one at `index` (all of them when `index` is past the end).
+fn without_index<T: Copy>(items: &[T], index: usize) -> Vec<T> {
+    items.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, t)| *t).collect()
+}
+
 fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64>> {
     let n = lines.first()?.len();
     let p = knots.len().checked_sub(n)?.checked_sub(1)?;
@@ -129,9 +134,9 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         if !lines.iter().all(|line| matches!((line.get(left), line.get(s)), (Some(a), Some(b)) if a == b)) {
             return None;
         }
-        knots.remove(s);
+        knots = without_index(&knots, s);
         for line in lines.iter_mut() {
-            line.remove(s);
+            *line = without_index(line, s);
         }
         given -= 1;
     } else if given > p {
@@ -160,7 +165,7 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         .collect();
     // Period translation can round a distinct inner knot onto the end clamp. Never
     // publish that collapsed span as an over-multiple knot (nor any other invalid run).
-    if new_knots.windows(p + 2).any(|w| w.first() == w.last()) {
+    if new_knots.iter().zip(new_knots.iter().skip(p + 1)).any(|(lo, hi)| lo == hi) {
         return None;
     }
     for line in lines.iter_mut() {
