@@ -247,6 +247,31 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 _ => false,
             }
         };
+        // The rule needs a piece of an exact face that leaves the edge and returns to it
+        // (`any_returns` below). Where no interval has both its ends on the edge, the edge
+        // is left as it is whatever the distances are, so none is measured: reading the
+        // ends' classes costs nothing, a certified distance costs drops onto the edge.
+        let mut may_return = false;
+        'scan: for &(pi, exact) in &pairs {
+            let Some(pair) = intersections.get(pi).filter(|_| exact) else {
+                continue;
+            };
+            for cc in side_classes(pair, second) {
+                for ll in 0..cc.size() {
+                    let ivl = cc.at(ll)?;
+                    if ivl.mid.point_class() == PointClassType::Face
+                        && on_edge(ivl.start.point_class(), ivl.start.object())
+                        && on_edge(ivl.end.point_class(), ivl.end.object())
+                    {
+                        may_return = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if !may_return {
+            continue;
+        }
         // every interval inside the edge's faces: the near ones parallel to the edge at both
         // ends are the chain along it; another one that grazes the edge stops the rule
         let mut runs: Vec<Run> = Vec::new();
