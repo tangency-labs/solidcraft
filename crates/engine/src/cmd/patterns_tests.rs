@@ -8531,6 +8531,27 @@ fn chamfer_pattern_requires_matching_edges() {
     assert!(warning.contains("Lip copy 2 skipped") && warning.contains("Lip copy 3 skipped"), "{warning}");
 }
 
+/// A 15.5 mm blend pitch misses slots placed at 184/11 mm by 1.22727 mm.
+/// The copy must be rejected by the edge preflight, before chamfer fitting.
+#[test]
+fn chamfer_pattern_fractional_pitch_skips_before_fitting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":3,"spacing1":184.0/11.0}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":15.5})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    for copy in [2, 3] {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
 #[test]
 fn chamfer_pattern_preserves_nearby_source_picks() {
     for offset in [0.0, 0.05] {
