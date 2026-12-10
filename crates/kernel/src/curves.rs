@@ -302,7 +302,7 @@ pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>)
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reversed_metadata(knots, weights),
         #[cfg(not(feature = "solidcore"))]
-        // Until cad-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
+        // Until solidcore-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
         // does: the knots reversed and negated, the weights reversed.
         Which::Stub => (knots.iter().rev().map(|k| -k).collect(), weights.iter().rev().copied().collect()),
     }

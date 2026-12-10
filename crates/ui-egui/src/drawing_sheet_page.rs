@@ -26,6 +26,9 @@
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
+use cad_geom::det::DetMath;
+
+mod detail_region;
 mod view_tools;
 
 use std::collections::HashMap;
@@ -642,7 +645,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &view.objects) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -671,7 +674,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let ppp = f64::from(ui.ctx().pixels_per_point().max(0.1));
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
     let wanted = (TOLERANCE_PX / (at.scale * ppp)).max(1e-5);
-    let tolerance = 2f64.powi(wanted.log2().floor() as i32);
+    let tolerance = 2f64.det_powi(wanted.det_log2().floor() as i32);
     let detail = canvas.width() >= 160.0;
     if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance || m.detail != detail) {
         page.marks = Some(Marks::for_sheet(&view.scene, view.generation, tolerance, detail, page.marks.take()));
@@ -769,6 +772,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         drawing: &drawing,
         sheet,
         objects: &view.objects,
+        stale: &view.stale,
         free: free_area(app, canvas),
     }
     .show(app, ui, placing);
@@ -827,17 +831,22 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         crate::dim_view::show_sheet_editor(app, ui.ctx());
     }
+    let (states, state_words) = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     // What is hovered or selected is drawn again in the accent colour, as a sketch draws its
-    // hovered and selected dimensions and curves: no box round it.
+    // hovered and selected dimensions and curves: no box round it. Between the views' state boxes
+    // and their words, so a view that can't be drawn shows its accent box over its red one, and
+    // its words stay readable over a lit label.
     // Anything that drags lights up under the pointer, a table or revision tag too.
     let mut lit = view_tools::selected(app, drawing.id);
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
-        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &lit, t.accent);
+        marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
+    for (r, text, colour, view) in state_words {
+        say(&painter, r, text, colour, view);
+    }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
@@ -954,10 +963,18 @@ fn message(ui: &egui::Ui, canvas: Rect, text: &str, colour: Color32) {
 
 /// The words for each view whose state isn't simply drawn and current, drawn beside its boundary
 /// with the boundary's shape: dashed when it needs an update, dotted when there's nothing to draw,
-/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`.
-fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::ViewState], stale: &[u64], objects: &[SheetObject]) -> Vec<Value> {
+/// crossed when it can't be drawn. Returns each view's state for `ui.inspect`, and the words with
+/// where and how [`say`] writes them, for the caller to write over what it draws after the boxes.
+fn view_states(
+    painter: &egui::Painter,
+    at: &OnScreen,
+    views: &[drawing_scene::ViewState],
+    stale: &[u64],
+    objects: &[SheetObject],
+) -> (Vec<Value>, Vec<(Rect, String, Color32, u64)>) {
     let t = Tokens::get();
     let mut out = Vec::new();
+    let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
         let words = words(&state.status, out_of_date);
@@ -994,9 +1011,9 @@ fn view_states(painter: &egui::Painter, at: &OnScreen, views: &[drawing_scene::V
         }
         // D26's shape for Needs update, ahead of the words.
         let mark = if out_of_date { "⟳ " } else { "" };
-        say(painter, r, format!("{mark}{}", words.join(" · ")), colour, state.view);
+        said.push((r, format!("{mark}{}", words.join(" · ")), colour, state.view));
     }
-    out
+    (out, said)
 }
 
 /// A view's state in words on a chip above its box `r`, for every state alike.
@@ -1162,6 +1179,8 @@ struct InkKey {
 
 struct GroupMarks {
     owner: u64,
+    /// What the group draws: a view without marks of its own shows its box when lit or moving.
+    kind: ObjectKind,
     /// A detail view's callout belongs to its parent and stays put when the detail moves.
     callout: bool,
     marks: Vec<Mark>,
@@ -1232,6 +1251,11 @@ impl Marks {
         marks
     }
 
+    /// Whether `object`'s `kind` group drew any marks of its own.
+    fn draws(&self, object: u64, kind: ObjectKind) -> bool {
+        self.groups.iter().any(|group| group.owner == object && group.kind == kind && !group.marks.is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Mark> {
         self.groups.iter().flat_map(|group| &group.marks)
@@ -1242,7 +1266,7 @@ impl Marks {
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
         let has_pictures = self.groups.iter().flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
         if has_pictures {
-            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            self.paint_some(painter, at, visible, ink, ppp, pictures, &[], None, false);
             return;
         }
         let key = InkKey {
@@ -1256,7 +1280,7 @@ impl Marks {
             options: painter.ctx().tessellation_options(|options| *options),
         };
         let Ok(mut kept) = self.ink.lock() else {
-            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            self.paint_some(painter, at, visible, ink, ppp, pictures, &[], None, false);
             return;
         };
         if let Some((_, meshes)) = kept.as_ref().filter(|(was, _)| *was == key) {
@@ -1295,7 +1319,8 @@ impl Marks {
     }
 
     /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected
-    /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it.
+    /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it
+    /// unless it has no marks of its own (one of `objects`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_lit(
         &self,
@@ -1304,10 +1329,11 @@ impl Marks {
         visible: Aabb2,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         lit: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(lit), false);
+        self.paint_some(painter, at, visible, accent, ppp, pictures, objects, Some(lit), false);
     }
 
     /// The marks of the objects in `moving` in `accent`, as a drag shows them where they go: a detail
@@ -1320,10 +1346,11 @@ impl Marks {
         visible: Aabb2,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         moving: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, accent, ppp, pictures, Some(moving), true);
+        self.paint_some(painter, at, visible, accent, ppp, pictures, objects, Some(moving), true);
     }
 
     /// Every mark, or with `only` the marks of those objects, in `ink`.
@@ -1336,6 +1363,7 @@ impl Marks {
         ink: Color32,
         ppp: f32,
         pictures: &PictureTextures,
+        objects: &[SheetObject],
         only: Option<&[u64]>,
         skip_callouts: bool,
     ) {
@@ -1390,6 +1418,15 @@ impl Marks {
         }
         flush(&mut shapes, &mut mesh);
         painter.extend(shapes);
+        // A view with no lines of its own (not drawn yet, nothing to draw, or can't be drawn) shows its
+        // box instead, so a click, a hover or a drag on it still shows. Only a view is on the sheet
+        // with nothing drawn: anything else that draws nothing isn't an object.
+        let Some(only) = only else { return };
+        let stroke = Stroke::new(Tokens::get().space_2 * 0.75, ink);
+        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.contains(&o.object) && !self.draws(o.object, o.kind);
+        for object in objects.iter().filter(bare) {
+            painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
+        }
     }
 }
 
@@ -1618,7 +1655,7 @@ fn tile_mesh(at: &OnScreen, grid: &PixelGrid, tile: &Tile, shown: Aabb2, clip: O
 
 /// A circle as a polygon whose edges stray at most `tol` from it, counter-clockwise.
 fn circle(center: Vec2, radius: f64, tol: f64) -> Vec<Vec2> {
-    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).acos();
+    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).det_acos();
     let n = (std::f64::consts::TAU / step.max(1e-3)).ceil().clamp(16.0, 1024.0) as usize;
     (0..n).map(|i| center + Vec2::from_angle(std::f64::consts::TAU * i as f64 / n as f64) * radius).collect()
 }
@@ -1696,7 +1733,7 @@ fn mark_group(
     // A detail view's callout on its parent is the one label group that strokes an outline.
     let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
     if !detail && group.kind == ObjectKind::Fill {
-        return Ok(GroupMarks { owner: group.object, callout, marks, points: 0 });
+        return Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, points: 0 });
     }
     for item in &group.items {
         match item {
@@ -1736,12 +1773,14 @@ fn mark_group(
                 }
             }
             Item::Picture(picture) => {
+                // Its own clip, a detail view's window, takes its object's place, as in the writers.
+                let clip = picture.clip.or(clip);
                 let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
                 marks.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
             }
         }
     }
-    Ok(GroupMarks { owner: group.object, callout, marks, points: before - *budget })
+    Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, points: before - *budget })
 }
 
 fn bounds_of(points: &[Vec2]) -> Aabb2 {

@@ -246,10 +246,17 @@ pub(crate) fn saved_keys(id: &str, v: &Value) -> Option<Vec<String>> {
 /// Every other application-reserved key remains protected for every command.
 pub(crate) fn reserved_for(id: &str, key: &str) -> bool {
     // Undo and Redo own the undo keys: they are ordinary bindings that can be moved or removed.
-    RESERVED.contains(&key)
+    (RESERVED.contains(&key) || interface_zoom_key(key))
         && !(matches!(id, "edit.undo" | "edit.redo") && matches!(key, "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z"))
         && !(solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
             && key.rsplit('+').next().is_some_and(|name| matches!(name, "Left" | "Right" | "Up" | "Down")))
+}
+
+/// The interface zoom's keys (`prefs_appearance::zoom_shortcuts`): Ctrl with 0, Minus, Plus or
+/// Equals. It takes them before any shortcut, whatever Shift or Alt is held with them, as egui
+/// matches its shortcuts.
+fn interface_zoom_key(key: &str) -> bool {
+    key.starts_with("Ctrl+") && key.rsplit('+').next().is_some_and(|name| matches!(name, "0" | "Minus" | "Plus" | "Equals"))
 }
 
 /// Effective registered chords for the host's deferred, focus-checked input path.
@@ -487,7 +494,13 @@ pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option
 /// The keys a command has with no keyboard profile: its registered shortcut, and for Redo also
 /// Ctrl+Shift+Z (#12902).
 pub(crate) fn default_keys(id: &str, shortcut: Option<&'static str>) -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = shortcut.filter(|k| !k.is_empty()).into_iter().collect();
+    default_keys_in(id, shortcut, cfg!(target_arch = "wasm32"))
+}
+
+/// [`default_keys`] where `in_browser` says the app runs in a browser: a key the browser owns in
+/// its own window never reaches the app, so it is not one of the command's keys there (#26128).
+pub(crate) fn default_keys_in(id: &str, shortcut: Option<&'static str>, in_browser: bool) -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = shortcut.filter(|k| !k.is_empty() && crate::ui_kit::key_reaches_the_app(k, in_browser)).into_iter().collect();
     if id == "edit.redo" {
         keys.push("Ctrl+Shift+Z");
     }
@@ -2063,6 +2076,42 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
     }
 
+    /// Ctrl with 0, Minus, Plus or Equals zooms the interface (`prefs_appearance::zoom_shortcuts`),
+    /// which takes the press before any shortcut, with Shift or Alt held too. Those chords are the
+    /// app's own, as Ctrl+Z is: binding one is refused, and a saved one is dropped.
+    #[test]
+    fn interface_zoom_keys_cannot_be_bound() {
+        let mut h = box_harness();
+        for key in ["Ctrl+0", "Ctrl+Minus", "Ctrl+Plus", "Ctrl+Equals", "Ctrl+Shift+Minus", "Ctrl+Alt+0"] {
+            let e = bind(&mut h.app, "edit.undo", key, true).unwrap_err();
+            assert!(e.contains("SolidCraft itself"), "{key}: {e}");
+            assert_eq!(saved_keys("edit.undo", &json!(key)), Some(Vec::new()), "{key}");
+        }
+        // The same digit or sign without Ctrl is still free.
+        bind(&mut h.app, "edit.undo", "Alt+0", true).unwrap();
+        assert_eq!(keys(&h.app, "edit.undo"), vec!["Alt+0".to_string()]);
+    }
+
+    /// New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma. A Shift chord on those keys
+    /// that the user bound runs its command, as a bound Ctrl+Shift+W does; unbound, it acts as before.
+    #[test]
+    fn a_bound_ctrl_shift_chord_on_new_open_or_preferences_runs_its_command() {
+        for key in ["N", "O", "Comma"] {
+            let mut h = box_harness();
+            bind(&mut h.app, "edit.undo", &format!("Ctrl+Shift+{key}"), true).unwrap();
+            let done = h.app.session.undo.len();
+            h.step(&json!({"key": key, "cmd": true, "shift": true})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Shift+{key} runs the command bound to it");
+            assert_eq!(h.app.docs.count(), 1, "Ctrl+Shift+{key} makes no new design");
+            assert!(!h.app.prefs_window.shell.open, "Ctrl+Shift+{key} doesn't open Preferences");
+        }
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
+    }
+
     /// A key press, the text the layout typed with it, and its release, in one frame's order as
     /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
     fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
@@ -2290,7 +2339,7 @@ mod tests {
         assert_eq!(conflict, Some(("sketch.constraint.fix", "P")), "{:?}", h.app.keymap.message);
         // The search shows why, and the choice, above the shortcuts it found.
         let message = h.app.keymap.message.clone().unwrap_or_default();
-        let label = |id: &str| solidcraft_engine::find_command(id).map(|c| c.label).unwrap_or_default();
+        let label = |id: &str| solidcraft_engine_app::find_command(id).map(|c| c.label).unwrap_or_default();
         let holders: Vec<&str> = commands_for(&h.app, "P").into_iter().filter(|o| clash(o, "sketch.constraint.fix")).map(label).collect();
         let button = format!("Move P from {} to {}", holders.join(", "), label("sketch.constraint.fix"));
         assert!(h.widget(&message).is_some() && h.widget(&button).is_some(), "{message} / {button}");
@@ -2893,13 +2942,14 @@ mod tests {
 
     #[test]
     fn every_keyboard_profile_reads_names_real_commands_and_shares_no_key() {
+        solidcraft_engine_app::install();
         use crate::keyboard_profiles::{self, BUILTIN};
         assert_eq!(keyboard_profiles::all().len(), BUILTIN.len(), "every shipped profile reads");
         for (id, text) in BUILTIN {
             let file: Value = serde_json::from_str(text).unwrap();
             let profile = keyboard_profiles::find(id).unwrap();
             for (command, keys) in file["keys"].as_object().unwrap() {
-                assert!(solidcraft_engine::find_command(command).is_some(), "{id}: `{command}` is a command");
+                assert!(solidcraft_engine_app::find_command(command).is_some(), "{id}: `{command}` is a command");
                 let names: Vec<&str> =
                     keys.as_str().map(|k| vec![k]).unwrap_or_else(|| keys.as_array().unwrap().iter().filter_map(Value::as_str).collect());
                 for name in names {
@@ -2921,7 +2971,7 @@ mod tests {
                 }
                 if let Some(first) = keys.first() {
                     assert_eq!(
-                        keys_for_spec(&a, solidcraft_engine::find_command(command).unwrap()).first(),
+                        keys_for_spec(&a, solidcraft_engine_app::find_command(command).unwrap()).first(),
                         Some(&first.as_str()),
                         "{id}: {command}"
                     );
@@ -3065,6 +3115,7 @@ mod tests {
 
     #[test]
     fn a_hostile_profile_file_never_applies_a_reserved_or_unknown_key() {
+        solidcraft_engine_app::install();
         let many: Vec<&str> = vec!["X"; 20];
         let file = json!({"label": " Test ", "provenance": "test", "keys": {
             "view.fit": ["Ctrl+S", "Escape", "Shift+F9", "Shift+F9", "Hyper+Q", ""],
@@ -3183,6 +3234,16 @@ mod tests {
         h.step(&json!({"click": {"handle": "keymap:reset:view.fit"}})).unwrap();
         assert_eq!(keys(&h.app, "view.fit"), ["Ctrl+F"], "Reset restores the profile, not the registered End key");
         assert!(crate::scenario::handle_at("keymap:reset:view.fit").is_none());
+    }
+
+    #[test]
+    fn clean_window_has_no_registered_key_in_a_browser_and_keeps_f11_on_the_desktop() {
+        // F11 toggles the browser's own fullscreen and never reaches the app, so it is not one of
+        // Clean Window's keys there (#26128). The command search, the tooltips and the Shortcuts
+        // page all read a command's keys from here.
+        assert!(default_keys_in("tab.window.clean", Some("F11"), true).is_empty());
+        assert_eq!(default_keys_in("tab.window.clean", Some("F11"), false), ["F11"], "the desktop keeps it");
+        assert_eq!(default_keys_in("edit.redo", Some("Ctrl+Y"), true), ["Ctrl+Y", "Ctrl+Shift+Z"], "only F11 is the browser's own");
     }
 }
 
@@ -3571,7 +3632,7 @@ mod card_tests {
         h.call("ui.prefs", json!({"open":"Shortcuts"}));
         let requested = crate::icon_svg::audit::take();
         crate::icon_svg::audit::stop();
-        let command = solidcraft_engine::find_command("solid.extrude").unwrap();
+        let command = solidcraft_engine_app::find_command("solid.extrude").unwrap();
         let icon = command.info(&h.app.session).icon;
         assert!(!icon.is_empty());
         assert!(requested.iter().any(|r| r.name == icon && !r.placeholder));

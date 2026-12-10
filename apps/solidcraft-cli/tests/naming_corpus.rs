@@ -19,6 +19,9 @@
 //! demo and typical designs in `tests/action_matrix/designs`, the reference recipes), the sample
 //! designs, the engine's design fixtures and the older designs kept by the hole matrix, taper
 //! and projection tests.
+// The checks shared by the sample and the whole corpus print what they report and skip;
+// clippy.toml `allow-print-in-tests` covers only #[test] functions.
+#![allow(clippy::print_stderr)]
 
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
@@ -79,7 +82,7 @@ fn designs() -> Vec<(String, Source)> {
 /// Builds a design. A design file (also a design saved as JSON) is opened, and a script is run. A
 /// `.sc` file (or one of an older extension) is opened whether it holds a container or JSON.
 fn load(source: &Source) -> Result<Session, String> {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
@@ -626,8 +629,52 @@ const HEAVIEST: [&str; 23] = [
     "oracle/60-pipe-flange",                           // 3.7 s
 ];
 
+/// The designs every merge checks: the full corpus (about 230 designs, over two minutes on a CI
+/// runner) runs nightly (`.config/nextest.toml`). One or two of each kind of stored name and of
+/// each way a design is read: fillet and chamfer edges, split pieces, faces a shell, hole, lip or
+/// boss picks, sketches on faces (projected, stacked), sheet metal flanges and hems, patterns, a
+/// revolve, files from before 0.9 and 1.0, a design container, a reference recipe and the samples.
+const SAMPLE: [&str; 13] = [
+    "corpus/naming-split-pieces",
+    "corpus/m0-box-fillet-hole",
+    "corpus/m0-revolve-primitives",
+    "corpus/issue-489-stacked-join",
+    "corpus/modern-path-pattern",
+    "hole_matrix/mirror_bottom_blind",
+    "taper/two_tapered_bosses_filleted",
+    "projection/engraved_face_sketched",
+    "fixtures/shell-outer-sketch-timeline",
+    "typical/filleted-shelled-box",
+    "oracle/73-sm-hem",
+    "samples/sheet-metal-bracket",
+    "samples/plastic-enclosure",
+];
+
+/// A sample of the corpus ([`SAMPLE`]), checked as the whole corpus is.
+#[test]
+fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is_gone() {
+    let designs: Vec<(String, Source)> = designs().into_iter().filter(|(name, _)| SAMPLE.contains(&name.as_str())).collect();
+    let found: Vec<&str> = designs.iter().map(|(name, _)| name.as_str()).collect();
+    for name in SAMPLE {
+        assert!(found.contains(&name), "SAMPLE lists `{name}`, which is not in the corpus any more");
+    }
+    check(designs, false);
+}
+
+/// The whole corpus. Nightly only (`.config/nextest.toml`); every merge checks [`SAMPLE`].
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
+    let designs = designs();
+    for heavy in HEAVIEST {
+        assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
+    }
+    check(designs, true);
+}
+
+/// Every design of `designs` loads, two builds name it alike and its stored names find what they
+/// name. With `whole` (the whole corpus) it also writes `NAMING_CORPUS_DUMP` and compares with
+/// `NAMING_CORPUS_KERNEL`.
+fn check(designs: Vec<(String, Source)>, whole: bool) {
     // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
     let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
     assert!(
@@ -638,11 +685,7 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     // the loopback, which the router handles itself, unless `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`
     // registers its operations).
     let registered = solidcraft_cli::install_kernel();
-    let designs = designs();
     // Every design is built twice, as two jobs: (design, which build). The heaviest go first.
-    for heavy in HEAVIEST {
-        assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
-    }
     let rank = |name: &str| HEAVIEST.iter().position(|h| *h == name).unwrap_or(HEAVIEST.len());
     let mut jobs: Vec<(usize, usize)> = (0..designs.len()).flat_map(|d| [(d, 0), (d, 1)]).collect();
     jobs.sort_by_key(|&(d, build)| (rank(&designs[d].0), d, build));
@@ -670,7 +713,8 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         })
         .collect();
     results.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Err(e) = dump(&results) {
+    // The dump and the comparison with another kernel are of the whole corpus.
+    if let Err(e) = if whole { dump(&results) } else { Ok(()) } {
         eprintln!("{e}");
     }
     if let Some(report) = record_reads_report() {
@@ -700,7 +744,7 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         }
     }
     let mut problems = Vec::new();
-    if let Some((report, verdict)) = kernel_report(&results) {
+    if let Some((report, verdict)) = if whole { kernel_report(&results) } else { None } {
         if let Some(report) = report {
             eprintln!("{report}");
         }
