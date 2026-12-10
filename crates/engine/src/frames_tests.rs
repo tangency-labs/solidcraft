@@ -478,6 +478,21 @@ fn one_move_of_bodies_in_differently_turned_frames_moves_each_in_the_world() {
     }
 }
 
+/// A move split into one feature per frame names, in its reply, the feature its `feature` gives.
+#[test]
+fn a_move_split_by_frame_replies_with_its_first_features_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    let screw = json!({"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [0, 0, 10], "direction": [1, 0, 0], "name": "screw"});
+    run(&mut s, "parts.insert", screw);
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Block", "Body1"], "translate": [0, 0, 3]}));
+    let features = reply["features"].as_array().cloned().unwrap_or_default();
+    assert_eq!(features.len(), 2, "{reply}");
+    let first = features[0].as_u64().unwrap();
+    assert_eq!(reply["feature"], first, "{reply}");
+    assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
@@ -2217,6 +2232,26 @@ fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
     let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     let (min, max) = world_bbox(&s, &body);
     assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
+}
+
+/// Two components may each hold a plane of one name (#11258). A plane name mapped into the frame
+/// of a command's body is the plane the command takes by that name, the active component's own,
+/// not the first plane of that name in the timeline, which here sits in a moved part.
+#[test]
+fn a_plane_name_two_components_share_maps_the_active_components_own_plane() {
+    let mut s = Session::default();
+    let left = run(&mut s, "component.create", json!({"name": "Left", "grounded": false}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 3, "name": "Mid"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": left["occurrence"], "translate": [0, 0, 4]}));
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": "Mid"}));
+    let world = s.world_state().unwrap();
+    let mut tops: Vec<f64> = world.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| b.mesh().bounds().max.z).collect();
+    tops.sort_by(f64::total_cmp);
+    assert_eq!(tops.len(), 2, "{tops:?}");
+    assert!((tops[0] - 5.0).abs() < 1e-6, "split on Right's Mid (z = 5), not Left's (z = 7): {tops:?}");
 }
 
 /// A revolve in a moved component turns to a plane through its axis given as a plane object

@@ -496,6 +496,18 @@ fn a_new_list_lists_what_its_sheet_documents() {
     assert_eq!(named["record"]["kind"]["parts_list"]["of"]["component"], json!(0), "{named}");
 }
 
+/// A component name two components share is refused as ambiguous, with both ids, not as a name
+/// the design hasn't.
+#[test]
+fn a_list_of_a_component_name_two_components_share_says_so() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let (plate, bolt) = (s.doc.find_component("Plate").unwrap(), s.doc.find_component("Bolt").unwrap());
+    s.doc_mut().components.iter_mut().filter(|c| c.id == plate).for_each(|c| c.name = "Bolt".into());
+    let why = refused(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "Bolt"}}}));
+    assert!(why.contains("ambiguous component `Bolt`") && why.contains(&format!("{}, {}", plate.min(bolt), plate.max(bolt))), "{why}");
+}
+
 /// Placing a list saves what its view shows, once: the same numbers, one numbering however many lists
 /// show the view, and the step after it doesn't save them again. A list of another view numbers that
 /// view. An undo puts back the drawing and keeps the numbers, as a drawing's step puts back only the
