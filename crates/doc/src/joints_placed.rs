@@ -212,10 +212,33 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
 /// [`occurrence_world`](super::occurrence_world) of every occurrence of `doc`, in their order,
 /// with the lookups made once for all of them instead of a search of the design for each step.
 pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
-    let (index, poses) = (Index::of(doc), Poses::of(doc));
-    #[cfg(test)]
-    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
-    doc.occurrences.iter().map(|o| poses.as_ref().map_or_else(|| index.designed(o.id), |poses| poses.along(&index.chain(o.id)))).collect()
+    let worlds = Worlds::of(doc);
+    doc.occurrences.iter().map(|o| worlds.world(o.id)).collect()
+}
+
+/// [`occurrence_world`](super::occurrence_world) of any occurrence of one design, with the lookups
+/// made once, for a step that asks it of many occurrences.
+pub(crate) struct Worlds<'a> {
+    index: Index<'a>,
+    poses: Option<Poses<'a>>,
+}
+
+impl<'a> Worlds<'a> {
+    pub(crate) fn of(doc: &'a Document) -> Self {
+        #[cfg(test)]
+        tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+        Worlds { index: Index::of(doc), poses: Poses::of(doc) }
+    }
+
+    /// Where `occurrence` is in the world, as [`occurrence_world`](super::occurrence_world) says.
+    pub(crate) fn world(&self, occurrence: u64) -> Mat {
+        self.poses.as_ref().map_or_else(|| self.index.designed(occurrence), |poses| poses.along(&self.index.chain(occurrence)))
+    }
+
+    /// Does the design have an occurrence `occurrence`?
+    pub(crate) fn has(&self, occurrence: u64) -> bool {
+        self.index.at.contains_key(&occurrence)
+    }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
