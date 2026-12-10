@@ -1806,6 +1806,26 @@ fn path_pattern_start_point_measures_the_copies_from_the_original() {
     );
 }
 
+/// A Pattern on Path saved before `from_seed`, with no start point, measures its copies from the
+/// start of an open path. A negative spacing puts every copy before that start: the pattern is
+/// refused, as it is with a start point, instead of piling every copy onto the path's start.
+#[test]
+fn an_older_path_pattern_whose_copies_run_back_past_the_start_is_refused() {
+    let mut s = ball_on_half_circle(0.0);
+    run(&mut s, "solid.pattern.path", json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": "5 * pi"}));
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed, spacing, .. }, .. } = &mut f.kind {
+            *from_seed = false;
+            *spacing = "-5 * pi".into();
+        }
+    }
+    s.doc = Arc::new(doc);
+    s.refresh();
+    let error = s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("past the start of the path"), "copies at {:?}, error {error:?}", copy_centres(&mut s, "Ball"));
+}
+
 /// #22097: copies follow a closed path from where the body sits, and continue round past the
 /// end. A 6 × 2 × 2 bar centred at (40, 0, 1) on a 90 mm square (360 mm round) is copied four
 /// times 100 mm apart, with Path direction. The stations are 140, 240, 340 and 440 mm: 440 is
