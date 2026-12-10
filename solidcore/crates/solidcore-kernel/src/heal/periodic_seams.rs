@@ -31,6 +31,7 @@ use crate::eval::form;
 use crate::eval::geometry::{Frame, Surface as RecordSurface};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::heal::face_props::LoopObject;
 use crate::kernel::Kernel;
@@ -65,7 +66,7 @@ use crate::topology::face::p4::{
 };
 use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{
-    vertexuse as tvu, Brep, EdgeId, FaceId, NamingScheme, VertexId, VertexuseId,
+    vertexuse as tvu, Brep, EdgeId, EdgeuseId, FaceId, NamingScheme, VertexId, VertexuseId,
 };
 
 const OP: &str = "heal::periodic_seams";
@@ -934,11 +935,15 @@ fn build_candidate_plans(
         }
     }
     let seam_in_dir = find_seam_edge_in_dir(k, b, f, surface, &seam_edges, dir, &domain)?;
+    let can_reframe = can_reframe_in_dir(surface, dir)?;
 
     let mut out = Vec::new();
 
     // Case 1: An existing seam edge lies on `dir`.
     if let Some(seam_e) = seam_in_dir {
+        if !can_reframe {
+            return Ok(out);
+        }
         // 1a. Try aligning the surface's seam parameter onto `seam_e` itself (fixes slightly
         // misaligned seam edges without changing topology).
         if let Some(p_seam) = seam_edge_param(k, b, surface, seam_e, dir, &domain)? {
@@ -948,7 +953,7 @@ fn build_candidate_plans(
         }
         // 1b. If another boundary edge/vertex near-misses `seam_e`, try deleting `seam_e`,
         // moving the seam to the widest clear gap, and splitting cleanly there.
-        let vertex_gaps = boundary_gaps(k, b, f, surface, &non_seam_edges, dir, &domain, true)?;
+        let (_, vertex_gaps) = boundary_gaps_both(k, b, f, surface, &non_seam_edges, dir, &domain)?;
         for (_, mid) in vertex_gaps.into_iter().take(MAX_GAP_CANDIDATES) {
             if let Some(rotated) = reframe_surface_to(k, b, f, surface, dir, mid)? {
                 out.push((
@@ -960,9 +965,19 @@ fn build_candidate_plans(
         return Ok(out);
     }
 
+    if !can_reframe {
+        // Without a reframable surface in `dir`, only splitting at the existing seam can apply.
+        out.push((SeamHealKind::SplitAtSeam, PlanStep::SplitAtSeam));
+        return Ok(out);
+    }
+
+    // Compute full-edge gaps (for Cases 2 & 3) and vertex/narrow-feature gaps (for Case 4)
+    // in a single pass over the boundary edges and vertices.
+    let (edge_gaps, split_gaps) =
+        boundary_gaps_both(k, b, f, surface, &non_seam_edges, dir, &domain)?;
+
     // Case 2: No seam edge in `dir` — try moving the seam outside the face into the widest
     // clear gap of all non-seam edges and vertices.
-    let edge_gaps = boundary_gaps(k, b, f, surface, &non_seam_edges, dir, &domain, false)?;
     for &(_, mid) in edge_gaps.iter().take(MAX_GAP_CANDIDATES) {
         if let Some(rotated) = reframe_surface_to(k, b, f, surface, dir, mid)? {
             out.push((SeamHealKind::MovedSeam, PlanStep::ReplaceSurface(rotated)));
@@ -981,7 +996,6 @@ fn build_candidate_plans(
     // Case 4: Full-period face missing a seam edge — try splitting at the existing seam first,
     // then rotating to the widest vertex/feature-free gap and splitting cleanly there.
     out.push((SeamHealKind::SplitAtSeam, PlanStep::SplitAtSeam));
-    let split_gaps = boundary_gaps(k, b, f, surface, &non_seam_edges, dir, &domain, true)?;
     for (_, mid) in split_gaps.into_iter().take(MAX_GAP_CANDIDATES) {
         if let Some(rotated) = reframe_surface_to(k, b, f, surface, dir, mid)? {
             out.push((
@@ -1186,7 +1200,11 @@ impl ParamSpace {
         }
     }
 
-    /// Projects `point` into `(param, local_pad_in_param)`, or `None` at a pole/axis.
+    /// Projects `point` into `(param, local_pad_in_param, resolved_uv)`, or `None` at a pole/axis.
+    /// For `SurfaceParam`, accepts an optional UV trim hint (verified against `point` within
+    /// `reach_tol`) and falls back to `drop_point` seeded with `guess_uv` so consecutive samples
+    /// along an edge converge locally instead of restarting the global solver on every point.
+    #[allow(clippy::too_many_arguments)]
     fn project_point(
         &self,
         k: &Kernel,
@@ -1195,7 +1213,9 @@ impl ParamSpace {
         dir: SurfParamType,
         point: Point3,
         reach_tol: f64,
-    ) -> Result<Option<(f64, f64)>> {
+        trim_uv: Option<Point2>,
+        guess_uv: Option<Point2>,
+    ) -> Result<Option<(f64, f64, Option<Point2>)>> {
         match *self {
             Self::Azimuth { origin, x, y, .. } => {
                 let d = point - origin;
@@ -1207,7 +1227,7 @@ impl ParamSpace {
                 }
                 let a = det::atan2(dy, dx).rem_euclid(TAU);
                 let pad = (reach_tol / r).min(PI);
-                Ok(Some((a, pad)))
+                Ok(Some((a, pad, None)))
             }
             Self::TorusTube {
                 origin,
@@ -1226,16 +1246,38 @@ impl ParamSpace {
                 } else {
                     PI
                 };
-                Ok(Some((a, pad)))
+                Ok(Some((a, pad, None)))
             }
             Self::SurfaceParam { .. } => {
-                let drop = surface.drop_point::<crate::surface::surface::p4::NoObject>(
-                    k,
-                    point,
-                    domain,
-                    &crate::surface::surface::p5::DropPointOptions::default(),
-                )?;
-                let uv = drop.result_uv;
+                let uv = if let Some(hint) = trim_uv {
+                    let check_tol = reach_tol.max(1e-6);
+                    match surface.evaluate_point(k, hint) {
+                        Ok(s_pt) if (s_pt - point).length_squared() <= check_tol * check_tol => {
+                            hint
+                        }
+                        _ => {
+                            let opts = crate::surface::surface::p5::DropPointOptions {
+                                guess_uv: guess_uv.or(Some(hint)),
+                                ..Default::default()
+                            };
+                            surface
+                                .drop_point::<crate::surface::surface::p4::NoObject>(
+                                    k, point, domain, &opts,
+                                )?
+                                .result_uv
+                        }
+                    }
+                } else {
+                    let opts = crate::surface::surface::p5::DropPointOptions {
+                        guess_uv,
+                        ..Default::default()
+                    };
+                    surface
+                        .drop_point::<crate::surface::surface::p4::NoObject>(
+                            k, point, domain, &opts,
+                        )?
+                        .result_uv
+                };
                 let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
                 let speed = if dir == SurfParamType::U {
                     du.length()
@@ -1248,10 +1290,56 @@ impl ParamSpace {
                 } else {
                     0.0
                 };
-                Ok(Some((p, pad)))
+                Ok(Some((p, pad, Some(uv))))
             }
         }
     }
+}
+
+/// Whether `reframe_surface_to` (or `open_analytic_surface`) can ever produce a candidate for
+/// `(surface, dir)`. Checking this before `boundary_gaps_both` avoids hundreds of surface point
+/// drops on closed splines whose seam rows do not close bit-for-bit.
+fn can_reframe_in_dir(surface: &Surface, dir: SurfParamType) -> Result<bool> {
+    match surface.kind() {
+        SurfaceKind::Cone(cone) => {
+            let angle_dir = if cone.rev.swap_uv {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            Ok(dir == angle_dir)
+        }
+        SurfaceKind::Sphere(sphere) => {
+            let angle_dir = if sphere.base.swap_uv {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            Ok(dir == angle_dir)
+        }
+        SurfaceKind::Torus(_) => Ok(true),
+        SurfaceKind::BSpline(bs) => bs.closes_within(dir, 0.0),
+        SurfaceKind::SurfOfRevolution(rev) => rev.base().closes_within(dir, 0.0),
+        _ => Ok(false),
+    }
+}
+
+/// Returns the single UV trim curve of non-seam edge `e` on face `f`, if available.
+fn edge_uv_trim_on_face(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<&Curve>> {
+    let mut found: Option<(&Curve, EdgeuseId)> = None;
+    for &eu in &b.edge(e)?.edgeuses {
+        if eu1::face(b, eu)? != Some(f) {
+            continue;
+        }
+        if let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? {
+            match found {
+                Some((_, first)) if first != holder => return Ok(None),
+                Some(_) => {}
+                None => found = Some((trim, holder)),
+            }
+        }
+    }
+    Ok(found.map(|(trim, _)| trim))
 }
 
 fn seam_edge_param(
@@ -1272,14 +1360,17 @@ fn seam_edge_param(
     let mid_t = 0.5 * (edge.interval.min() + edge.interval.max());
     let pt = curve.evaluate_point(k, mid_t)?;
     Ok(space
-        .project_point(k, surface, domain, dir, pt, 0.0)?
-        .map(|(p, _)| p))
+        .project_point(k, surface, domain, dir, pt, 0.0, None, None)?
+        .map(|(p, _, _)| p))
 }
 
-/// Computes `(width, midpoint)` gaps in `space` sorted widest-first.
-/// When `vertices_and_narrow_only` is true, full-wrap boundary edges are excluded so a
-/// seam-splitting candidate can still cross them cleanly away from vertices and narrow features.
-fn boundary_gaps(
+/// Computes both `(all_edge_gaps, narrow_and_vertex_gaps)` in `space` sorted widest-first in a
+/// single pass over `edges` and vertices of `f`.
+/// - `all_edge_gaps`: excludes every edge and vertex (for moving a seam clear of a partial face).
+/// - `narrow_and_vertex_gaps`: excludes vertices and narrow edges (`span < 0.25 * period`) so a
+///   seam-splitting candidate can still cross full-wrap boundary edges away from vertices.
+#[allow(clippy::type_complexity)]
+fn boundary_gaps_both(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -1287,15 +1378,17 @@ fn boundary_gaps(
     edges: &[EdgeId],
     dir: SurfParamType,
     domain: &Extent2d,
-    vertices_and_narrow_only: bool,
-) -> Result<Vec<(f64, f64)>> {
+) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
     let Some(space) = ParamSpace::of(surface, dir, domain) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let period = space.period();
     let start = space.start();
     let face_tol = b.face(f)?.tolerance;
-    let mut spans: Vec<[f64; 2]> = Vec::new();
+    let mut all_spans: Vec<[f64; 2]> = Vec::new();
+    let mut narrow_spans: Vec<[f64; 2]> = Vec::new();
+    let is_surface_param = matches!(space, ParamSpace::SurfaceParam { .. });
+    let mut vertex_uvs: BTreeMap<VertexId, Point2> = BTreeMap::new();
 
     for &e in edges {
         let edge = b.edge(e)?;
@@ -1312,20 +1405,61 @@ fn boundary_gaps(
 
         let samples = curve_sample_count(curve);
         let (t0, t1) = (edge.interval.min(), edge.interval.max());
+        let trim_info = if is_surface_param {
+            edge_uv_trim_on_face(b, e, f)?.and_then(|trim| {
+                let ivl = trim.natural_interval();
+                let (u0, u1) = (ivl.min(), ivl.max());
+                if !(u0.is_finite() && u1.is_finite()) {
+                    return None;
+                }
+                let p0 = curve.evaluate_point(k, t0).ok()?;
+                let uv0 = trim.evaluate_point(k, u0).ok()?;
+                let uv1 = trim.evaluate_point(k, u1).ok()?;
+                let s0 = surface.evaluate_point(k, Point2::new(uv0.x, uv0.y)).ok()?;
+                let s1 = surface.evaluate_point(k, Point2::new(uv1.x, uv1.y)).ok()?;
+                let reversed = (s1 - p0).length_squared() < (s0 - p0).length_squared();
+                Some((trim, u0, u1, reversed))
+            })
+        } else {
+            None
+        };
+
         let mut prev: Option<f64> = None;
+        let mut prev_uv: Option<Point2> = None;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         let mut max_pad = 0.0_f64;
 
         for idx in 0..=samples {
-            let t = t0 + (t1 - t0) * (idx as f64 / samples as f64);
+            let frac = idx as f64 / samples as f64;
+            let t = t0 + (t1 - t0) * frac;
             let Ok(pt) = curve.evaluate_point(k, t) else {
                 continue;
             };
-            let Some((p, pad)) = space.project_point(k, surface, domain, dir, pt, reach_tol)?
+            let trim_uv = trim_info.as_ref().and_then(|&(trim, u0, u1, reversed)| {
+                let tf = if reversed { 1.0 - frac } else { frac };
+                let ut = u0 + (u1 - u0) * tf;
+                let q = trim.evaluate_point(k, ut).ok()?;
+                let uv = Point2::new(q.x, q.y);
+                (uv.x.is_finite() && uv.y.is_finite()).then_some(uv)
+            });
+            let Some((p, pad, uv_out)) =
+                space.project_point(k, surface, domain, dir, pt, reach_tol, trim_uv, prev_uv)?
             else {
                 continue;
             };
+            if let Some(uv) = uv_out {
+                prev_uv = Some(uv);
+                if idx == 0 {
+                    if let Some(v) = v0 {
+                        vertex_uvs.entry(v).or_insert(uv);
+                    }
+                } else if idx == samples {
+                    if let Some(v) = v1 {
+                        vertex_uvs.entry(v).or_insert(uv);
+                    }
+                }
+            }
             let unwrapped = match prev {
                 Some(last) => last + wrap_by(p - last, period),
                 None => p,
@@ -1338,8 +1472,10 @@ fn boundary_gaps(
 
         if lo.is_finite() && hi.is_finite() {
             let span = hi - lo;
-            if !vertices_and_narrow_only || span < 0.25 * period {
-                spans.push([lo - max_pad, hi + max_pad]);
+            let padded = [lo - max_pad, hi + max_pad];
+            all_spans.push(padded);
+            if span < 0.25 * period {
+                narrow_spans.push(padded);
             }
         }
     }
@@ -1348,14 +1484,27 @@ fn boundary_gaps(
     for v in fp4::vertices(b, f, None, false, None)? {
         let v_rec = b.vertex(v)?;
         let reach_tol = (face_tol + v_rec.tolerance).max(1e-6) * 1.1;
-        if let Some((p, pad)) =
-            space.project_point(k, surface, domain, dir, v_rec.point, reach_tol)?
-        {
-            spans.push([p - pad, p + pad]);
+        let guess = vertex_uvs.get(&v).copied();
+        if let Some((p, pad, _)) = space.project_point(
+            k,
+            surface,
+            domain,
+            dir,
+            v_rec.point,
+            reach_tol,
+            guess,
+            guess,
+        )? {
+            let padded = [p - pad, p + pad];
+            all_spans.push(padded);
+            narrow_spans.push(padded);
         }
     }
 
-    Ok(gaps_in_period(&spans, start, start + period))
+    Ok((
+        gaps_in_period(&all_spans, start, start + period),
+        gaps_in_period(&narrow_spans, start, start + period),
+    ))
 }
 
 fn curve_sample_count(curve: &Curve) -> usize {

@@ -668,10 +668,15 @@ impl Camera {
             (o, -b)
         }
     }
-    /// Zoom by `factor` (< 1 zooms in) toward a world point that stays put on screen.
+    /// Zoom by `factor` (< 1 zooms in) toward a world point that stays put on screen. The distance
+    /// stays within 1e-3 to 1e7, except that a camera already past a bound (Fit frames a model
+    /// some kilometres across from farther than 1e7) is never pulled to it: zooming in from there
+    /// goes by the factor, and zooming further out leaves the distance as it is.
     pub fn zoom_at(&mut self, factor: f64, anchor: Option<Vec3>) {
         let f = if factor.is_finite() { factor.clamp(0.05, 20.0) } else { 1.0 };
-        let nd = (self.distance * f).clamp(1e-3, 1e7);
+        let (low, high) =
+            if self.distance.is_finite() && self.distance > 0.0 { (self.distance.min(1e-3), self.distance.max(1e7)) } else { (1e-3, 1e7) };
+        let nd = (self.distance * f).clamp(low, high);
         if let Some(a) = anchor {
             if self.fov > 0.0 {
                 self.target = a + (self.target - a) * (nd / self.distance);
@@ -1650,6 +1655,37 @@ mod tests {
         assert!(c.is_valid());
         c.fit(&Bounds::EMPTY);
         assert!(c.is_valid());
+    }
+
+    /// Fit frames a model 10 km across from farther than the zoom's 1e7 bound. A zoom from there
+    /// goes the way it was asked, by its factor, with the anchor kept on screen; it used to snap
+    /// to 1e7, so zooming out zoomed in about twice.
+    #[test]
+    fn a_zoom_from_past_the_distance_bound_goes_the_way_it_was_asked() {
+        let site = Bounds { min: Vec3::new(-5e6, -5e6, 0.0), max: Vec3::new(5e6, 5e6, 1e3) };
+        let anchor = Vec3::new(2e6, -1e6, 0.0);
+        for fov in [0.0, 0.6] {
+            let mut fitted = Camera { fov, ..Camera::default() };
+            fitted.fit(&site);
+            let d = fitted.distance;
+            assert!(d > 1e7, "fov {fov}: the fit is past the bound ({d})");
+            let mut out = fitted;
+            out.zoom_at(1.25, None);
+            assert_eq!(out.distance, d, "fov {fov}: zooming out stays at the fitted distance");
+            let mut closer = fitted;
+            let before = closer.to_screen(anchor, 800.0, 600.0, 1e7).unwrap();
+            closer.zoom_at(0.8, Some(anchor));
+            assert!((closer.distance - d * 0.8).abs() < 1e-6 * d, "fov {fov}: {} for {}", closer.distance, d * 0.8);
+            let after = closer.to_screen(anchor, 800.0, 600.0, 1e7).unwrap();
+            assert!((after.0 - before.0).abs() < 1e-6 && (after.1 - before.1).abs() < 1e-6, "fov {fov}: {before:?} -> {after:?}");
+            // Within the bounds the limits are as before.
+            let mut far = Camera { fov, distance: 9e6, ..Camera::default() };
+            far.zoom_at(2.0, None);
+            assert_eq!(far.distance, 1e7);
+            let mut near = Camera { fov, distance: 1.5e-3, ..Camera::default() };
+            near.zoom_at(0.5, None);
+            assert_eq!(near.distance, 1e-3);
+        }
     }
 
     /// #21480: a navigator click turns the view the shortest way. The turn's axis keeps its place

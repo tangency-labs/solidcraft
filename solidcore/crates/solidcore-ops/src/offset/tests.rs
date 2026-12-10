@@ -437,6 +437,68 @@ fn a_split_sphere_with_a_blind_notch_across_its_seam_shells_closed() {
     assert_eq!(b.counts().unwrap(), [9, 17, 12]);
 }
 
+/// The two original pre-shell operands of #29686. The section calculation in the
+/// corpus entries gives the same answer in either chart; at 1.6 mm its cavity
+/// section has `A_t` = 1626.76694379 and `I_t` = 19.64600227 mm². Volume alone does
+/// not prove that the wall or floor of the blind bore survived.
+#[test]
+fn a_blind_bore_breaking_out_of_a_periodic_spline_shells_in_either_chart() {
+    use crate::measure::PointClass::{Inside, OnBoundary, Outside};
+    use crate::test_corpus::{operand, rig_fixes, valid};
+    use solidcore_record::brep::Surface;
+
+    rig_fixes();
+    for (place, id) in [("at", "b7"), ("off", "b17")] {
+        let case = format!("shell/29686-shell-bore-{place}-spline-seam");
+        for (t, want) in [(0.4, 3072.997354), (1.6, 11501.435214)] {
+            let (body, order) = operand(&case, id);
+            let before = body.to_record().unwrap().0;
+            let outer = &before
+                .faces
+                .iter()
+                .find(|f| matches!(f.surface, Surface::Spline { .. }))
+                .unwrap()
+                .surface;
+            shell(&body, &order, &[], -t).unwrap_or_else(|e| panic!("{place}, t={t}: {e}"));
+            body.check_solid().unwrap();
+            valid(&case, &body);
+            assert_eq!(body.solid_count().unwrap(), 1);
+            let after = body.to_record().unwrap().0;
+            assert_eq!(after.shells.len(), 2);
+            assert!(
+                after.faces.iter().any(|f| &f.surface == outer),
+                "outer chart changed"
+            );
+            let vol = volume(&body);
+            let budget = before.tolerance * 12.5 * (2.0 * PI) * (1.9 + 1.9 + t);
+            assert!(
+                (vol - want).abs() <= budget,
+                "{place}, t={t}: {vol} vs {want}"
+            );
+
+            let samples = [
+                ([28.1, 0., 12.6], Outside),
+                ([28.1, 0., 12.5], OnBoundary),
+                ([28.1, 0., 12.5 - t / 2.], Inside),
+                ([28.1, 0., 12.5 - t], OnBoundary),
+                ([28.1, 0., 12.5 - t - 0.2], Outside),
+                ([28.1 - 1.9, 0., 18.], OnBoundary),
+                ([28.1 - 1.9 - t / 2., 0., 18.], Inside),
+                ([28.1 - 1.9 - t, 0., 18.], OnBoundary),
+                ([28.1 - 1.9 - t - 0.2, 0., 18.], Outside),
+                // At the old chart cut the opening is above the floor only.
+                ([30., 0., 18.], OnBoundary),
+                ([30. - t / 2., 0., 18.], Outside),
+                ([30. - t / 2., 0., 6.], Inside),
+            ];
+            let classes = body.classify_points(&samples.map(|s| s.0)).unwrap();
+            for ((p, want), got) in samples.into_iter().zip(classes) {
+                assert_eq!(got.unwrap(), want, "{place}, t={t}: {p:?}");
+            }
+        }
+    }
+}
+
 /// The block's top, `z = 10`, by its record index.
 fn top(b: &Body, order: &Order) -> usize {
     face(b, order, |bx| {
@@ -2975,8 +3037,8 @@ fn a_hole_whose_rim_is_split_into_arcs_moves_the_general_way() {
 /// bit as the move before carried them. Each bound adds the residual of the trim's surface net
 /// against its surface, and for a hole's cylinder that residual is a sweep of its own
 /// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
-/// So the last hole's move bisects as many trims at equal parameters as the second's, and
-/// encloses no more cylinder nets than the first's. The bounds kept change no result: with the kernel's memos
+/// So the last hole's move encloses no more cylinder nets than the first's. No move bisects a
+/// trim at equal parameters: each carried trim's composed bound settles it (#24801). The bounds kept change no result: with the kernel's memos
 /// off, the plate's record is the same.
 #[test]
 fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
@@ -3030,13 +3092,11 @@ fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
         (record, bisections, residuals)
     };
     let (record, bisections, residuals) = holes(true);
+    // (#24801: the trims a move carries and their edge curves are Bézier chains on different
+    // breakpoints, which the composed bound settles at once, so no move bisects, the first
+    // included)
     assert!(
-        bisections.first().is_some_and(|&n| n > 0),
-        "the first move bisects the trims it carries: {bisections:?}"
-    );
-    assert_eq!(
-        bisections.last(),
-        bisections.get(1),
+        bisections.iter().all(|&n| n == 0),
         "bisections at equal parameters per move, hole by hole: {bisections:?}"
     );
     assert!(
@@ -10991,6 +11051,57 @@ fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
     }
 }
 
+/// #29728: #25014's ellipse drafted 3 degrees and scaled 40 times (semi-axes 1200 and 800,
+/// 1000 tall), shelled closed at 76, 40 times the 1.9 that builds at full size. A shape and
+/// its wall scaled by s give s^3 the volume, so the shell is 40^3 times
+/// [`drafted_ellipse_shell`] at 3 degrees and 1.9: 64000 x 12769.641556909555 =
+/// 817257059.6422115 mm^3 (the deepest inward offset, 1000 tan 3 + 76 / cos 3 = 128.5, is far
+/// inside the least radius of curvature, 800^2 / 1200 = 533.3). The drafted side is built of
+/// pieces that met only in position, and at this wall the shell refused their joints as
+/// creases ("a crease inside the face"); 38 built.
+#[test]
+fn a_large_drafted_spline_extrusion_shells_past_its_pieces_joints() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (1200.0, 800.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    let z = [0.0, 0.0, 1.0];
+    let draft = 3.0 * PI / 180.0;
+    let part = extrude(
+        std::slice::from_ref(&ellipse),
+        z,
+        1000.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = part.own_order();
+    let side = face(&part, &o, |bx| bx.max().z - bx.min().z > 1.0);
+    crate::offset::draft(&part, &o, &[side], [0.0; 3], z, z, draft).unwrap();
+    let o = part.own_order();
+    shell(&part, &o, &[], -76.0).unwrap_or_else(|e| panic!("wall 76: {e:?}"));
+    let want = 64000.0 * drafted_ellipse_shell(draft, 1.9);
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #25333: #25014's ellipse extruded 25 with the draft in the extrusion itself (the taper
 /// extrusion, one step), shelled closed. The side at height z is the outline offset inward by
 /// z tan(draft), as the Draft about the bottom makes it, so the shell is the same closed form
@@ -12563,4 +12674,118 @@ fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
             "{failed:?} moves the general way"
         );
     }
+}
+
+/// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
+/// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
+/// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep
+/// their ruling axis and pass `Surface::assert_valid` (`Test #10 Dist U`).
+#[test]
+fn large_tray_with_small_inner_corner_round_shells() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let curves = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [60000.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [60000.0, 0.0, 0.0],
+            end: [60000.0, 40000.0, 0.0],
+        },
+        Curve::Line {
+            start: [60000.0, 40000.0, 0.0],
+            end: [0.0, 40000.0, 0.0],
+        },
+        Curve::Line {
+            start: [0.0, 40000.0, 0.0],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+    let b0 = extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        25000.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (rec0, _) = b0.to_record().unwrap();
+    let (b, _) = Body::from_record(&rec0, true).unwrap();
+    let edges: Vec<usize> = [
+        [0.0, 0.0, 12500.0],
+        [60000.0, 0.0, 12500.0],
+        [0.0, 40000.0, 12500.0],
+        [60000.0, 40000.0, 12500.0],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+    blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[3000.01; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (rec_mid, _) = b.to_record().unwrap();
+    let (b_mid, _) = Body::from_record(&rec_mid, true).unwrap();
+    let o_mid = order(&b_mid);
+    let top_mid = b_mid
+        .face_at(&o_mid, [30000.0, 20000.0, 25000.0], 1.0)
+        .unwrap()
+        .unwrap();
+    shell_with(&b_mid, &o_mid, &[top_mid], -3000.0, Contract::Closed).unwrap();
+    assert!(b_mid.is_manifold_solid().unwrap());
+    let report = b_mid.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+
+    // Every cylindrical wall (outer r=3000.01 and inner r=0.01) re-recognised by
+    // `Cone::is_nurb_surface_cylinder` must pass `assert_valid` without generator drift.
+    let mut inner_cyls = 0usize;
+    session::with_body("recheck_cylinders", &b_mid, |k, brep| {
+        use solidcore::geom::assert_array::{AssertArray, ObjectKey};
+        use solidcore::surface::cone::Cone;
+        use solidcore::surface::surface::{Surface, SurfaceKind};
+        for (_, face) in brep.faces().iter() {
+            if let Some(SurfaceKind::Cone(c)) = face.surface.as_ref().map(Surface::kind) {
+                if c.is_cylinder() {
+                    if c.base_radius() < 1.0 {
+                        inner_cyls += 1;
+                    }
+                    let found = Cone::is_nurb_surface_cylinder(k, c.rev().base(), 1.0)?
+                        .expect("cylinder wall recognised");
+                    let mut rep = AssertArray::new();
+                    let ok =
+                        Surface::from(found).assert_valid(k, Some(&mut rep), 3, ObjectKey(1))?;
+                    let failed: Vec<_> = rep.reports().iter().filter(|r| !r.ok).collect();
+                    assert!(
+                        ok && failed.is_empty(),
+                        "r={} failed assert_valid: {failed:?}",
+                        c.base_radius()
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(inner_cyls, 4);
+
+    // Cut the floor hole (r = 5000, z in [0, 25000]) and check exact closed-form volume.
+    let hole = make_cylinder([30000.0, 20000.0, 0.0], 5000.0, 25000.0).unwrap();
+    let final_body = crate::boolean::boolean(b_mid, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let expected = 93_539_969_999_994.0 / 5.0 + 1_500_015_000_003.0 / 10.0 * PI;
+    let measured = volume(&final_body);
+    assert!(
+        rel(measured, expected) < 1e-10,
+        "measured={measured} expected={expected}"
+    );
+    let report = final_body.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
 }
