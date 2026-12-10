@@ -28,6 +28,7 @@ use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::p2::cover_widest_tolerance;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
@@ -89,13 +90,21 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// allows is centred on its edges' ends, then marginal edge/vertex, vertex/face and edge/face
 /// gaps are covered by growing tolerances. Only a vertex wider than the check allows moves;
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
-/// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
-/// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
+/// sound result for a sub-micron gap. Then a two-edge sliver whose edges are proved coincident
+/// is collapsed ([`collapse_proved_coincident_two_edge_faces`]), keeping the tighter edge.
+/// Then, where an item's tolerance reaches 1000 times the body's (the pointer check's edge,
+/// face and vertex ratio), the body's tolerance is raised to cover the widest of them
+/// ([`cover_widest_tolerance`]), as a stitch does for a seam. A join keeps edges from the
+/// coarser operand, and the merge allows those edges up to 1000 times the coarser body's
+/// tolerance, while the result body is still the finer operand. The check then refuses every
+/// such edge (Test #59) even though each already covers its gap. The raise does not widen
+/// those edges. Any of these steps can itself fail with the kernel's error, which then comes
+/// back in place of the [`Error::NotSolidBecause`] the check would have given.
 fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
-    Ok(())
+    cover_widest_tolerance(k, r).map(|_| ())
 }
 
 /// What the operands make a boolean's result: a solid when every operand is one under
@@ -754,6 +763,56 @@ mod tests {
         let a = make_box([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap();
         let b = make_box([1.0, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap();
         let u = union_all(vec![a, b]).unwrap();
+        let v = u.volume(1e-8).unwrap();
+        assert!((v - 3.0).abs() < 3.0 * 1e-9, "{v}");
+    }
+
+    /// An edge kept from the coarser side of a join, whose tolerance sits just past 1000 times
+    /// the finer body's zone (0.010013953 against a 1e-5 body, the pointer check's edge ratio,
+    /// Test #59). The edge is the far side of the first box, a millimetre from the overlap, so
+    /// the union does not split it. The result's zone is raised to cover that edge and the
+    /// check accepts the solid. The volume stays the closed form: two 2×1×1 boxes sharing a
+    /// unit cube.
+    #[test]
+    fn a_union_covers_an_edge_just_past_the_body_tolerance_ratio() {
+        all_fixes();
+        let wide = 0.010013953;
+        let a = make_box([0.0, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap();
+        {
+            let mut body = a.lock();
+            let ids: Vec<_> = body.edges().ids().collect();
+            let edge = ids.into_iter().find(|e| {
+                let (Ok(Some(s)), Ok(Some(t))) = (
+                    solidcore::topology::edge::start_vertex(&body, *e),
+                    solidcore::topology::edge::end_vertex(&body, *e),
+                ) else {
+                    return false;
+                };
+                let (Ok(s), Ok(t)) = (body.vertex(s), body.vertex(t)) else {
+                    return false;
+                };
+                s.point.x.abs() < 1e-9 && t.point.x.abs() < 1e-9
+            });
+            let edge = edge.expect("the box has an edge on x = 0");
+            solidcore::topology::edge::set_tolerance(&mut body, edge, wide, false, false)
+                .expect("the far edge takes the wide tolerance");
+        }
+        let b = make_box([1.0, 0.0, 0.0], [2.0, 1.0, 1.0]).unwrap();
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        let report = u.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        let zone = u.tolerance().unwrap();
+        assert!(
+            zone * 1000.0 > wide,
+            "body zone {zone} still leaves the edge past the ratio"
+        );
+        let kept = {
+            let body = u.lock();
+            let ids: Vec<_> = body.edges().ids().collect();
+            ids.into_iter()
+                .any(|e| body.edge(e).is_ok_and(|edge| edge.tolerance >= wide))
+        };
+        assert!(kept, "the wide edge was dropped instead of covered");
         let v = u.volume(1e-8).unwrap();
         assert!((v - 3.0).abs() < 3.0 * 1e-9, "{v}");
     }
