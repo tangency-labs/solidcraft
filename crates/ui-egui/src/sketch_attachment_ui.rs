@@ -167,9 +167,10 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
     let mut base = plane;
     for _ in 0..8 {
         match base {
-            PlaneRef::Offset { base: b, .. } | PlaneRef::Flipped { base: b, .. } | PlaneRef::AtAngle { base: b, .. } | PlaneRef::ThroughPoint { base: b, .. } => {
-                base = b.as_ref()
-            }
+            PlaneRef::Offset { base: b, .. }
+            | PlaneRef::Flipped { base: b, .. }
+            | PlaneRef::AtAngle { base: b, .. }
+            | PlaneRef::ThroughPoint { base: b, .. } => base = b.as_ref(),
             _ => break,
         }
     }
