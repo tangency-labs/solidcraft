@@ -643,10 +643,12 @@ fn not_drawn(name: &str, a: &[(String, String)], referenced: bool) -> bool {
 
 /// The radii of a `rect`'s corners (SVG 1.1, 9.2): `rx` along its width and `ry` along its
 /// height, each standing in for the other where only one is given, and neither more than half the
-/// side it runs along. Both zero where the corners are square.
-fn corner_radii(a: &[(String, String)], w: f64, h: f64) -> (f64, f64) {
-    // A negative radius is an error there: it is read as not given.
-    let given = |k: &str| attr(a, k).map(numbers).and_then(|v| v.first().copied()).filter(|r| *r >= 0.0);
+/// side it runs along. Both zero where the corners are square. A radius is a length like the
+/// rectangle's others ([`Lengths`]): it may carry a unit, and `rx` in percent is of the viewport's
+/// width, `ry` of its height.
+fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
+    // A radius without a number, or a negative one (an error there), is read as not given.
+    let given = |k: &str| attr(l.a, k).filter(|v| !numbers(v).is_empty()).map(|_| if k == "rx" { l.x(k) } else { l.y(k) }).filter(|r| *r >= 0.0);
     let (rx, ry) = match (given("rx"), given("ry")) {
         (Some(rx), Some(ry)) => (rx, ry),
         (Some(r), None) | (None, Some(r)) => (r, r),
@@ -990,7 +992,7 @@ impl SvgReader<'_> {
                     let (x, y, w, h) = (l.x("x"), l.y("y"), l.x("width"), l.y("height"));
                     if w > 0.0 && h > 0.0 {
                         // The four sides in turn, each ending where its corner starts.
-                        let (rx, ry) = corner_radii(&a, w, h);
+                        let (rx, ry) = corner_radii(&l, w, h);
                         let sides = [
                             (Vec2::new(x + rx, y), Vec2::new(x + w - rx, y)),
                             (Vec2::new(x + w, y + ry), Vec2::new(x + w, y + h - ry)),
@@ -1543,6 +1545,21 @@ mod tests {
                     matches!(g[2 * i + 1], Geom2::Arc { c, a, b } if near(c, centres[i]) && near(a, next) && near(b, to)),
                     "{radii}: corner {i} of {g:?}"
                 );
+            }
+        }
+        // A radius is a length like the others: it may carry a unit, and in percent `rx` is of
+        // the viewport's width and `ry` of its height. Each of these is the same rectangle.
+        let bare = |body: &str| read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#)).unwrap();
+        for g in [
+            bare(r#"<rect x="10mm" y="10mm" width="40mm" height="20mm" rx="5mm"/>"#),
+            bare(r#"<rect x="1cm" y="1cm" width="4cm" height="2cm" rx="0.5cm" ry="5mm"/>"#),
+            read(r#"<rect x="10" y="10" width="40" height="20" rx="5%" ry="10%"/>"#),
+        ] {
+            assert_eq!(g.len(), 8, "{g:?}");
+            for i in 0..4 {
+                let (from, to) = sides[i];
+                assert!(matches!(g[2 * i], Geom2::Line(a, b) if near(a, from) && near(b, to)), "side {i} of {g:?}");
+                assert!(matches!(g[2 * i + 1], Geom2::Arc { c, .. } if near(c, centres[i])), "corner {i} of {g:?}");
             }
         }
         // Radii of half the sides leave no straight side: a square becomes a circle in four arcs.
