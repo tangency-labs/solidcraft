@@ -1,4 +1,5 @@
 use crate::test_support::run_all;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 
@@ -836,7 +837,7 @@ fn rotate_member_dial_sits_on_the_turn_pivot() {
     ]);
     // The post runs up Z, so its box centre is the profile's box centre at mid-length.
     let centre = app.session.model.state().body("Post").unwrap().mesh().bounds().center();
-    assert!((centre.z - 150.0).abs() < 1e-6 && centre.x.hypot(centre.y) > 1.0, "an angle's box centre is off its line: {centre:?}");
+    assert!((centre.z - 150.0).abs() < 1e-6 && centre.x.det_hypot(centre.y) > 1.0, "an angle's box centre is off its line: {centre:?}");
     let st = app.session.model.state();
     let b = st.body("Post").unwrap();
     let index = (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some()).unwrap();
@@ -985,7 +986,7 @@ fn rotate_member_dialog_adds_a_parameter_angle_at_the_current_turn() {
     assert!((x(&app) - 20.0).abs() < 1e-6, "{}", x(&app));
     app.run("parameters.change", json!({"name": "tilt", "expression": "30 deg"})).unwrap();
     // Turned 30 deg, the 40 x 40 section spans 20 (cos 30 deg + sin 30 deg) each side.
-    let half = 20.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let half = 20.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     assert!((x(&app) - half).abs() < 1e-6, "{} vs {half}", x(&app));
 }
 
@@ -3258,14 +3259,15 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     )
     .unwrap();
     let e = edit_dialog(&app, f, None).unwrap();
-    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: None }]);
+    let stop = app.session.doc.find_feature("Stop").unwrap().id;
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }]);
 
     // A saved point goes back as the feature saved it, not as the pick that shows it: the
     // origin of the design here, a fixed point a snap leaves behind.
     let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
     let mut e = edit_dialog(&app, f, None).unwrap();
     let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
-    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: None }, snap.clone())];
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }, snap.clone())];
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
 }
@@ -3364,7 +3366,7 @@ fn a_curved_edge_of_a_member_butts_it() {
 /// of the flange tips that butting the member gives.
 #[test]
 fn a_tube_trimmed_to_an_edge_in_an_i_beams_web_ends_on_the_web() {
-    let (c, s) = (50f64.to_radians().cos(), 50f64.to_radians().sin());
+    let (c, s) = (50f64.to_radians().det_cos(), 50f64.to_radians().det_sin());
     let mut app = app_with(&[
         ("sketch.create", json!({"plane": "XY", "name": "Beams"})),
         ("sketch.line", json!({"points": [[-100, 0], [900, 0]]})),

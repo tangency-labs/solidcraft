@@ -1,6 +1,7 @@
 //! `assembly.stability` against closed forms: a box chassis on its four bottom corners, the
 //! same with a payload that moves the centre of mass, and inputs it must refuse.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -38,7 +39,7 @@ fn a_box_on_its_four_corners() {
     assert_eq!(r["stable"], json!(true));
     assert!((num(&r["margin_mm"]) - 50.0).abs() < 1e-6, "{}", r["margin_mm"]);
     let tip = r["tip"].as_object().expect("a tilt");
-    assert!((num(&tip["angle_deg"]) - (50.0_f64 / 25.0).atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
+    assert!((num(&tip["angle_deg"]) - (50.0_f64 / 25.0).det_atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
     // The hull is the four corners, counter-clockwise from the lowest.
     assert_eq!(r["polygon"], json!([[-100.0, -50.0], [100.0, -50.0], [100.0, 50.0], [-100.0, 50.0]]), "{}", r["polygon"]);
     assert!(r["samples"].is_null(), "{}", r["samples"]);
@@ -60,7 +61,7 @@ fn a_payload_moves_the_centre_of_mass() {
     assert_eq!(r["stable"], json!(true));
     assert!((num(&r["margin_mm"]) - 30.0).abs() < 1e-6, "{}", r["margin_mm"]);
     let tip = r["tip"].as_object().expect("a tilt");
-    assert!((num(&tip["angle_deg"]) - (30.0_f64 / 32.5).atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
+    assert!((num(&tip["angle_deg"]) - (30.0_f64 / 32.5).det_atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
     // The edge it tips about is the near long side (y = 50).
     assert_eq!(tip["about"], json!([[100.0, 50.0], [-100.0, 50.0]]), "{}", tip["about"]);
 }
