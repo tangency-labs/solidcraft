@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 

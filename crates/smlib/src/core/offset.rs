@@ -25,14 +25,15 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
     }
     match error {
         Ops::WallsTouch => Error::WallsTouch,
-        Ops::WallFolds { largest } => Error::WallFolds { largest },
+        Ops::WallFolds { largest, at } => Error::WallFolds { largest, at },
         // what the kernel cannot handle, in its words, as the draft's refusals keep it (#22792)
         error @ Ops::Unsupported(_) => Error::Refused(error),
         error @ Ops::OffsetRefused {
             why:
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
-                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex,
+                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
         refusal => Error::RefusedWithDiagnostic { refusal, diagnostic },
@@ -56,6 +57,7 @@ pub(super) fn face_miss(m: Miss) -> Error {
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     if e.not_solid_test().is_some() && detail.is_none() {
@@ -65,6 +67,7 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Argument => Error::Argument,
         Ops::Empty => Error::Empty,
         Ops::NoRoom => Error::NoRoom,
+        Ops::WallLeavesNoRoom { wall, needs, deepest, unproved } => Error::WallLeavesNoRoom { wall, needs, deepest, unproved },
         Ops::NoEffect => Error::NoEffect,
         Ops::NotExact => Error::NotExact,
         Ops::NotSolid => Error::NotSolid,
@@ -115,17 +118,26 @@ fn working_copy(call: &'static str, body: &Body) -> Result<Body> {
 
 /// `smlib_shell`: the faces nearest `points` (each within `tolerance`) opened, the rest offset
 /// by `thickness` (negative: inward) into a wall; none gives a closed hollow body. An inward
-/// wall of a solid that leaves no cavity is [`Error::NoRoom`], refused before the shell.
+/// wall of a solid that leaves no cavity is [`Error::WallLeavesNoRoom`], refused before the
+/// shell.
 pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness: f64) -> Result<Body> {
     if !points_ok(points, true) || !tolerance_ok(tolerance) || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
+    let open = picked_faces("smlib_shell", body, points, tolerance)?;
+    shell_faces(body, &open, thickness)
+}
+
+/// Open faces identified in the operand's own order, carrying that order through the copy.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<Body> {
+    if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
     const CALL: &str = "smlib_shell";
-    let open = picked_faces(CALL, body, points, tolerance)?;
-    let w = working_copy(CALL, body)?;
-    let order = w.own_order();
+    require_finished(CALL, body)?;
+    let (w, order) = ops_as(CALL, &[("brep", body)], offset_error, || body.copy_with_order(&body.own_order()))?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with(&w, &order, &open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
     }) {
         Ok(()) => Ok(w),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
@@ -158,7 +170,11 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
     let picked = picked_faces(CALL, body, points, tolerance)?;
     let w = working_copy(CALL, body)?;
     let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_faces(&w, &order, &picked, distance))?;
+    // Closed: the input's orientation taken as given and the result tested by topology alone;
+    // SolidCraft checks the feature's body itself, so neither is proved here as well
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::offset_faces_with(&w, &order, &picked, distance, solidcore_ops::Contract::Closed)
+    })?;
     Ok(w)
 }
 
@@ -168,7 +184,9 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {
         let (w, order) = body.copy_with_order(&body.own_order())?;
-        let changed = solidcore_ops::offset::transform_face(&w, &order, face, translate, origin, axis, angle)?;
+        // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+        let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
+        let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
     })
 }
@@ -185,6 +203,18 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     Ok(w)
 }
 
+/// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
+/// faces' normals (negative: against them), or half each way when `symmetric`.
+pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_closed";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_closed(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
 /// `smlib_offset_sheet`: every face of a sheet moved onto its surface's offset by `distance`
 /// along its normal; faces that close into a solid (a sphere's one face, a block's six) give the
 /// offset solid (tangency-labs/smlib#17, which dropped the capi's refusal of a closed solid).
@@ -194,7 +224,8 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     }
     const CALL: &str = "smlib_offset_sheet";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet(&w, distance))?;
+    // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_with(&w, distance, solidcore_ops::Contract::Closed))?;
     Ok(w)
 }
 

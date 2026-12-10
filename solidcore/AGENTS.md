@@ -5,14 +5,13 @@ Apache-2.0) and has detached from it: the aim is the most correct result, by con
 SMLib's. SMLib and the SolidCraft fork of it are references to consult (test inputs, expected
 values, known constructions), never targets to match.
 Upstream is cloned (gitignored) at `upstream/`, pinned to v1.0.1, commit `3fd5b95`
-(`scripts/upstream-pin.env` is the single source of truth for scripts, CI and the site). Many
+(`scripts/upstream-pin.env` is the single source of truth for scripts and CI). Many
 agents work here at once: read this whole file before your first change. What solidcore builds is its own
 design wherever that is more correct than upstream's (§4b). People: [CONTRIBUTING.md](CONTRIBUTING.md) has the same principles in short.
 
 ```
-crates/solidcore       the kernel (pure Rust, no unsafe, wasm-ok)        owner: unit porters
-crates/goldens         every unit's cases, checked against expected/<unit>.jsonl (the goldens)
-plan/                  units/<id>.toml, findings/<slug>.md, upstream-issues/<slug>.md (one file each), STATUS.md, order.md
+crates/solidcore       the kernel (pure Rust, no unsafe, wasm-ok)
+crates/goldens         every unit's cases, run nightly against the night before's results
 ```
 
 ## 0. What to work on: read this before choosing anything
@@ -24,8 +23,8 @@ paths nobody reaches.
 
 **What to work on: what has been reported.** Take an open issue someone reported (a user, a
 maintainer, a failing rig case or sweep), in this order, and claim it before you start:
-1. **`urgent` issues.** A red goldens job on main comes first: every pull request's goldens
-   job stays red until main is green.
+1. **`urgent` issues.** A red nightly on main comes first (its issue, "SolidCore nightly:
+   results moved", names the rows and the day's pull requests).
 2. **`help wanted` issues**, oldest first among equals.
 3. **The rig's failures and unported operations** with an issue: the case names its operation
    and the result it expects (`cargo test -p solidcore-ops --test kernel_cases -- --ignored`).
@@ -47,8 +46,8 @@ request that names it. Check all three, and build on the existing work rather th
 
 ## 1. Hard rules
 
-**Read first.** Before changing an area, read its reference doc, then its records (the unit's
-`plan/units/<id>.toml`, its `plan/findings/` and `plan/upstream-issues/` entries):
+**Read first.** Before changing an area, read its reference doc, then the history of the code you
+change (`git log` of its files: a defect's commit message says what was wrong, its test pins it):
 - [docs/definitions-and-certificates.md](docs/definitions-and-certificates.md): a surface is its
   definition and its B-spline a certified approximation; the certificate; the exactness classes;
   the exact extension; the invariants every construction keeps. Read this one whatever the area.
@@ -113,7 +112,7 @@ anywhere (including dependencies; `deny.toml` bans copyleft crates).
   the collection as items are actually read.
 - No new panic-prone calls the lints miss (integer `/` `%`, `Vec::remove`/`insert`, `chunks`,
   `clamp`, `split_at`, `with_capacity`, ...): return a typed `SolidError` instead, or mark the
-  site `proven` with its reason in `plan/panic-sites.tsv` (`scripts/ci/check_panic_sites.py`;
+  site `proven` with its reason in `scripts/ci/panic-sites.tsv` (`scripts/ci/check_panic_sites.py`;
   calls a mechanical rule proves, such as a literal `windows(2)`, `clamp(-1.0, 1.0)` or a
   constant non-zero divisor, pass without a row; a variable divisor needs one).
 - Polymorphic readers that can nest (`Curve::read_from_db`, and the surface/topology
@@ -125,28 +124,25 @@ anywhere (including dependencies; `deny.toml` bans copyleft crates).
   depth parameter or counter and returns `SolidError` past a documented bound that is
   well above anything upstream fixtures reach. Converting to a loop with an explicit
   stack is allowed only if it visits in exactly the same order. Note each bound in the
-  file header's Deviations line. `audit.recursion` (last unit) sweeps the whole crate.
+  file header's Deviations line.
 
 **Correctness is proved directly.** A result is right because closed forms, geometric checks
 and invariants say so, not because it matches the C++ or a golden. Every fix comes with a
 regression test that fails without it.
 
-**The gate.** CI gates on fmt, clippy, the tests, the wasm build and the goldens. A pull
+**The gate.** CI gates on fmt, clippy, the tests, the kernel rig and the wasm build. A pull
 request is green when they pass.
 
-**Goldens.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each runner's
-seeded generator) run on solidcore in `crates/goldens`, and each output is checked against the
-unit's golden, `crates/goldens/expected/<unit>.jsonl`: what solidcore produced when the golden
-was blessed. A case fails when its output changed (integers, topology, status and deferrals
-exactly; floats within `1e-9` relative, `|a-b| <= 1e-9 * max(|a|,|b|)`, plus an absolute floor
-only where the unit documents one per key in `abs_floors()`), when it is added or missing, and
-when it breaks (a harness error or a panic). Check with
-`cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0` for every
-unit). A golden proves a result unchanged, not correct. When your change moves a result on
-purpose, bless the unit (`--unit <id> --bless`) and commit the golden with its justification:
-in the commit message and the pull request, the cases that changed with their old and new
-values, why the new ones are right, and pictures before and after for geometry. A golden
-change without that is not reviewed. Never loosen a tolerance or a floor to keep a golden.
+**The nightly results check.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`,
+each runner's seeded generator) run on solidcore in `crates/goldens` once a night on main, and
+each result is compared with the night before's (no outputs are committed;
+`crates/goldens/README.md`, "The nightly results check"). Pull requests do not run them. A case
+that breaks always fails, and so does a result body that turns unsound. A case that built and is
+refused now fails unless a PR body names it on a `New refusal: <unit>/<case>: <why>` line, and
+any other move fails unless a PR body says `Results change: yes` with the cases, why the new
+results are right, and pictures before and after for geometry. A speed-up or refactor moves
+nothing. A result is right because closed forms, geometric checks and invariants say so, never
+because it matches an earlier run. Never loosen a tolerance or a floor to hide a move.
 
 **The C++ is a reading reference.** `upstream/` is read for test inputs, expected values and
 known constructions (§4b). Nothing in this repository builds, links or runs it.
@@ -198,26 +194,28 @@ the draft and say where the WIP is.
 
 **Verify** (under `nice -n 10`): `cargo fmt --all --check`; `cargo clippy --workspace
 --all-targets -- -D warnings`; `cargo test -p solidcore`; `cargo check -p solidcore --target
-wasm32-unknown-unknown`; and, for kernel changes, the goldens of every unit you touched
-(`cargo run --profile goldens -p goldens -- --unit <id> --goldens`). Every case your change
-moves is fixed, or blessed with the justification §1 asks for.
+wasm32-unknown-unknown`; and, for kernel changes, every unit you touched against
+main's results (`crates/goldens/README.md`, "The nightly results check"). Every case your change
+moves is fixed, or declared with the justification §1 asks for.
 
 **Finish:** bring the branch up to date with the latest `origin/main` (merging `main` in or rebasing are both fine; merging costs less CI, see the root `CONTRIBUTING.md`; never force-push over someone else's history), re-verify, put the
-goldens summary lines in the description, and mark the PR ready. CI is the merge gate.
+results comparison's summary in the description, and mark the PR ready. CI is the merge gate.
 
-**Records are files, never appended.** Every finding and upstream issue is its own new file
-(`plan/findings/<slug>.md`, `plan/upstream-issues/<slug>.md`); a merged record is never edited,
-an update is an addendum file.
+**A defect is recorded where it is fixed.** The fix's commit message says what was wrong, where
+(the file and function, or the C++ symbol), what triggered it and how it was confirmed; its
+regression test pins the case. A defect too big for one change, or found and not fixed, is a
+GitHub issue with its reproduction. No record files: the port's (`WR-`, `UB-`, `HANG-`, `ND-`,
+`DOC-` ids and the findings code comments cite) are kept in git at the tag `port-history`.
 
 **No new document without the maintainers.** `docs/` holds the reference pages listed in §1 and
 what the maintainers have agreed to. Never add a file to `docs/` that hasn't been discussed with
 them first, on its issue. A pull request's evidence (validation runs, comparisons, measurements)
-goes in its description, or in a `plan/findings/` record when it must outlive the PR. A doc
-points to code, tests, records and the literature, never to a pull request or an issue (no
+goes in its description, or in the commit message when it must outlive the PR. A doc
+points to code, tests, commits and the literature, never to a pull request or an issue (no
 `#NNNN`), so it reads the same whatever happens to the tracker.
 
-**Porting and wiring units** (the work that remains of the port: `UNPORTED` stubs, back-edges,
-unit status): [docs/porting.md](docs/porting.md).
+**`UNPORTED` stubs** (`SolidError::Unported`) are the port's open calls. Wiring one is a fix like
+any other: it builds the code after the missing call too, with a test that reaches it.
 
 ## 4b. Fixing defects and building constructions
 
@@ -240,12 +238,13 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 - **Retire the existing flags.** The `UpstreamFixes` fields that exist are left from the port.
   Turning one on by default, deleting its off path and the solidcore-only `WR-` patches made to
   it, is welcome work: a few flags per PR, each with the cases whose results change. Each flag
-  is its own file, `crates/solidcore/src/kernel/fixes/<flag>.md` (its doc): retiring it deletes
+  is its own file, `crates/solidcore-kernel/src/kernel/fixes/<flag>.md` (its doc): retiring it deletes
   that file, so flag PRs share no line. SolidCraft runs every flag on: a broken fix is fixed or
   removed here, never held off in SolidCraft.
-- **Record upstream defects, don't hide them.** When solidcore is more correct than the C++ for
-  a case, record the C++ defect as a confirmed `plan/upstream-issues/` entry, and bless the
-  goldens your fix moves with their justification (§1). Never loosen a tolerance.
+- **Name upstream defects, don't hide them.** When solidcore is more correct than the C++ for
+  a case, the fix's commit message names the C++ defect (its symbol, trigger and how it was
+  confirmed), and the results the fix moves are declared with their justification (§1). Never
+  loosen a tolerance.
 - **Cases with images.** A pull request that makes a kernel case pass, or turns a known failure
   into a correct refusal, updates the case's entry (its expectation, and its `gallery_note` if the
   gallery needs to say more), its file in `kernel_cases_known_failing/` and its render beside it
@@ -257,8 +256,8 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 - **Crash, UB, hang and nondeterminism fixes are unconditional**, e.g. the fix for UB-87.
 - **Check that the issue is still open work before you claim it.** Many issues were
   fixed by a PR that did not close them (see #1206). Search merged PRs for the issue
-  number, the upstream symbol and the `WR-`/`UB-`/`HANG-` record id, and grep
-  `plan/upstream-issues/` and the `UpstreamFixes` docs. Constructions SMLib never had
+  number, the upstream symbol and the `WR-`/`UB-`/`HANG-` record id, and `git log --grep` the
+  id and the `UpstreamFixes` docs. Constructions SMLib never had
   (the screw sweep, procedural definitions, STEP import) are in scope like any other.
 - A fixing PR uses a closing keyword (`Fixes #n`) so the issue closes when it merges.
 
@@ -290,7 +289,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 ## 4c. Concurrency and parallelism
 
 - **The concurrency unit is the `Kernel`.** A `Kernel` is `Send` and holds no global state
-  (`crates/solidcore/src/kernel.rs`), so independent kernels run on separate threads or workers
+  (`crates/solidcore-kernel/src/kernel.rs`), so independent kernels run on separate threads or workers
   without interfering: one `Kernel` per thread. Upstream SMLib's unit is the process, because
   its default `SmContext` holds unlocked mutable state (the fork's
   `.agents/operations/concurrency.md`); keeping all state in `Kernel` is what removes that limit,
@@ -307,19 +306,10 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 
 ## 5. Where things go
 
-- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug.
+- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes on bodies, their curves and surfaces; ops decides and sequences, and never computes a geometric quantity of a body itself; an application's feature maths lives in its feature crates. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
 - `crates/solidcore/tests/kernel_cases/<area>/<case>.json`: a kernel-operation case (an entry, its operand records and exact expected values), one file per case; new ones come here, not to SolidCraft's rig (its README, "Adding a case").
-- `plan/units/<id>.toml`: one unit's plan entry (status, claims, notes). Edit only
-  your unit's file. Every tool reads them through `harness/plan/units.py` (Rust:
-  `crates/goldens/src/plan.rs`).
-- `plan/findings/<slug>.md`, one file per finding: upstream bugs, nondeterminism (e.g. upstream `srand(time(NULL))`), anything a later agent must
-  know. A reference to `plan/findings.md: <heading>` (older code comments): grep the
-  heading under `plan/findings/`.
-- `plan/upstream-issues/<slug>.md`, one file per issue: upstream C++ defects (problems
-  only, with location, trigger, how found and how it was confirmed). The
-  site reads them all. A `plan/upstream-issues.md` ID: grep it under that directory.
-- [Checklist](https://tangency-labs.github.io/solidcore/PROGRESS.md): generated on the site
-  by `harness/plan/progress.py` (local runs write the gitignored `plan/PROGRESS.md`).
-- `plan/STATUS.md`: overall progress summary and handoff notes.
+- The port's records (unit plans, findings, upstream issues): not in the tree. Git keeps them at
+  the tag `port-history` (`git show port-history:solidcore/plan/upstream-issues/`); a code comment
+  cites one by its id (`WR-86`) or a finding by its slug. None are added.
 - `bin/`: all build output (cargo `target-dir`). Gitignored. Never
   commit build output or anything under `upstream/`.

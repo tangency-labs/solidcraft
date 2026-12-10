@@ -462,7 +462,8 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Compare the complete authoring source, excluding saved Render settings and drawings.
+/// Compare the complete authoring source, excluding saved Render settings, drawings and review
+/// pictures.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -472,10 +473,11 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         return false;
     };
     // Exhaustive by design: adding a Document field must update this comparison.
-    // Match ergonomics bind references, including vectors and point-cloud data.
+    // Match ergonomics bind references, including vectors and point-cloud data. The names of
+    // deleted features only label error messages.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, drawings: _, view_frame: _, load_warnings: _, container_generator: _, $($field),* } = source.as_ref();
+            let solidcraft_engine::doc::Document { render: _, drawings: _, markup_images: _, view_frame: _, load_warnings: _, container_generator: _, kernel: _, deleted_feature_names: _, $($field),* } = source.as_ref();
             true $(&& $field == &app.session.doc.$field)*
         }};
     }
@@ -485,6 +487,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         text_params,
@@ -496,9 +499,11 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         next_component_color_index,
         occurrences,
         assembly,
+        cable_routes,
         sheet,
         plastic,
         parts,
+        gears,
         links,
         linked_bodies_left_out,
         configs,
@@ -511,6 +516,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         plugin_screens,
         collision_shapes,
         edgeless_bodies,
+        triangle_edge_bodies,
         user_materials,
         appearances,
         body_components,
@@ -519,13 +525,18 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         timeline_groups,
         browser_order,
         named_views,
+        named_selections,
         home_view,
         saved_sections,
         plane_extents,
         notes,
+        annotations,
         welds,
+        weld_execution_class,
+        bend_notes,
         visibility,
         plugin_data,
+        plugin_data_omissions,
     )
 }
 

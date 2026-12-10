@@ -1,5 +1,6 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -250,7 +251,7 @@ fn arc_slot_dimensions_survive_parameter_edits_and_reopening() {
 }
 
 /// Where point `id` of the active sketch is.
-fn point_at(s: &Session, id: &Value) -> solidcore_record::Vec2 {
+fn point_at(s: &Session, id: &Value) -> solidcraft_kernel::api::record::Vec2 {
     let sk = sketch(s);
     sk.point(sk.resolve_point(id.as_str().unwrap()).unwrap()).unwrap()
 }
@@ -273,7 +274,9 @@ fn halfway(s: &Session, out: &Value, r: f64, sweep: f64) {
     close(o.dist(a), r);
     close(o.dist(m), r);
     // Equal turns from each end, the two together the whole sweep.
-    let turn = |p: solidcore_record::Vec2, q: solidcore_record::Vec2| ((q - o).angle() - (p - o).angle()).rem_euclid(std::f64::consts::TAU);
+    let turn = |p: solidcraft_kernel::api::record::Vec2, q: solidcraft_kernel::api::record::Vec2| {
+        ((q - o).angle() - (p - o).angle()).rem_euclid(std::f64::consts::TAU)
+    };
     close(turn(a, b), sweep);
     close(turn(a, m), sweep / 2.0);
     close(turn(m, b), sweep / 2.0);
@@ -283,7 +286,7 @@ fn halfway(s: &Session, out: &Value, r: f64, sweep: f64) {
 /// middle takes no freedom away nor adds any (#7908).
 #[test]
 fn every_slot_keeps_a_middle_point_in_the_middle() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
     for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
         let mut s = session();
         let out = draw(
@@ -785,4 +788,31 @@ fn the_reply_sketch_counts_what_locate_placed() {
     );
     assert_eq!(out["located"], json!([]), "{out}");
     assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
+}
+
+/// #26227: an arc by centre, or through three points, takes a typed diameter as its size.
+#[test]
+fn an_arc_takes_a_typed_diameter_as_its_size() {
+    let is_diameter = |k: &ConstraintKind| matches!(k, ConstraintKind::Diameter { .. });
+    let mut s = session();
+    let out = draw(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,10]}), json!({"diameter":"24","sweep":"90 deg"}));
+    assert_eq!(out["dimensions"].as_object().unwrap().keys().collect::<Vec<_>>(), ["diameter", "sweep"]);
+    close(measure(&s, is_diameter), 24.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })));
+
+    let mut s = session();
+    let params = json!({"start":[0,50],"end":[50,0],"through":[50.0 - 50.0 * 0.5f64.sqrt(), 50.0 - 50.0 * 0.5f64.sqrt()]});
+    draw(&mut s, "sketch.arc.three_point", params, json!({"diameter":100}));
+    close(measure(&s, is_diameter), 100.0);
+
+    let mut s = session();
+    let both =
+        json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"radius":5,"diameter":10}});
+    assert!(s.execute("sketch.draw.dimensioned", &both).is_err(), "radius and diameter are one size");
+
+    let mut s = session();
+    let asked = json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"diameter":30},"as_drawn":true});
+    run(&mut s, "sketch.draw.dimensioned", asked);
+    close(measure(&s, is_diameter), 30.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
 }

@@ -7,8 +7,10 @@
 //! or right-click its empty space or a tab) shows or hides each tab, and has Customize Toolbar…
 //! (a window listing every command of the tab with a check box) and Reset Toolbar; Reset Toolbar
 //! restores the tab. The window also has Reset All Tabs, which asks first and then runs
-//! `view.toolbar_reset_all`. The buttons are kept with the preferences and exported or imported
-//! with the keyboard shortcuts; hidden tabs are kept in the `hidden_toolbar_tabs` preference.
+//! `view.toolbar_reset_all`. A button is large (icon and label) or a small icon cell of its
+//! panel's gallery; the command's menu and Customize Toolbar switch it. The buttons are kept with
+//! the preferences and exported or imported with the keyboard shortcuts; hidden tabs are kept in
+//! the `hidden_toolbar_tabs` preference.
 //!
 //! The quick-access command inventory (#10223) is kept here too. The application bar's saved
 //! item list owns their order, zones and visibility. The inventory is empty until a command is added.
@@ -29,8 +31,9 @@ pub struct ToolbarCustom {
     /// `"<workspace>/<tab>/<panel>"` → the panel's buttons, in order (only panels the user
     /// changed).
     pub panels: BTreeMap<String, Vec<String>>,
-    /// `"<workspace>/<tab>"` → gallery commands moved to full-size buttons.
-    pub gallery_buttons: BTreeMap<String, Vec<String>>,
+    /// `"<workspace>/<tab>/<command>"` → shown as a small gallery cell (true) or a large button
+    /// (false), only where the user changed the default.
+    pub small: BTreeMap<String, bool>,
     /// `"<workspace>/<tab>/<panel>"` → the order of the panel's drop-down, as the user dragged
     /// it (#5080; only menus the user changed).
     pub menus: BTreeMap<String, Vec<String>>,
@@ -70,17 +73,15 @@ fn id_lists(v: &Value) -> BTreeMap<String, Vec<String>> {
 pub const MAX_QUICK_ACCESS: usize = 24;
 
 impl ToolbarCustom {
-    /// Whether a command still uses a compact gallery cell in this panel. `pinned`: constraints
-    /// the user pinned join the default six (the `pinned_constraints_in_grid` preference).
-    pub fn in_gallery(&self, tab: &str, panel: &str, id: &str, pinned: bool) -> bool {
-        tab == "SKETCH"
-            && panel == "CONSTRAIN"
-            && (crate::workspace::CONSTRAINT_GALLERY.contains(&id) || (pinned && crate::workspace::constraint_cell(id)))
-            && !self.gallery_buttons.get(&format!("{WORKSPACE}/{tab}")).is_some_and(|ids| ids.iter().any(|c| c == id))
+    /// Whether a command's button on a panel is a small gallery cell: the user's choice, or the
+    /// default ([`small_by_default`]).
+    pub fn is_small(&self, tab: &str, panel: &str, id: &str, small_icons: bool, pinned: bool) -> bool {
+        self.small.get(&format!("{WORKSPACE}/{tab}/{id}")).copied().unwrap_or_else(|| small_by_default(tab, panel, id, small_icons, pinned))
     }
 
     pub fn prefs(&self) -> Value {
-        let mut value = json!({"version": 4, "panels": self.panels, "gallery_buttons": self.gallery_buttons, "quick_access": self.quick_access, "app_bar": self.app_bar.to_value()});
+        let mut value =
+            json!({"version": 4, "panels": self.panels, "small": self.small, "quick_access": self.quick_access, "app_bar": self.app_bar.to_value()});
         if !self.plugin_unpinned.is_empty() {
             value["plugin_unpinned"] = json!(self.plugin_unpinned);
         }
@@ -117,14 +118,27 @@ impl ToolbarCustom {
             .into_iter()
             .flatten()
             .filter(|(key, value)| {
-                !matches!(key.as_str(), "version" | "panels" | "gallery_buttons" | "quick_access" | "app_bar" | "menus" | "plugin_unpinned")
+                !matches!(key.as_str(), "version" | "panels" | "small" | "gallery_buttons" | "quick_access" | "app_bar" | "menus" | "plugin_unpinned")
                     && (current || !value.is_array())
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         let panels = if current { v.get("panels").unwrap_or(&Value::Null) } else { v };
         self.panels = id_lists(panels);
-        self.gallery_buttons = id_lists(v.get("gallery_buttons").unwrap_or(&Value::Null));
+        self.small = v
+            .get("small")
+            .and_then(Value::as_object)
+            .map(|o| o.iter().take(1000).filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect())
+            .unwrap_or_default();
+        // Settings saved before any button could be made small kept the commands dragged out of
+        // the constraint gallery (`"<workspace>/<tab>"` → ids): those are large.
+        if let Some(o) = v.get("gallery_buttons").and_then(Value::as_object) {
+            for (k, ids) in o.iter().take(500) {
+                for id in ids.as_array().into_iter().flatten().take(100).filter_map(Value::as_str) {
+                    self.small.entry(format!("{k}/{id}")).or_insert(false);
+                }
+            }
+        }
         self.menus = if current { id_lists(v.get("menus").unwrap_or(&Value::Null)) } else { BTreeMap::new() };
         // Saved ids are kept as they are, each once; one this version lacks is not drawn.
         self.quick_access.clear();
@@ -269,7 +283,16 @@ fn key(tab: &str, panel: &str) -> String {
     format!("{WORKSPACE}/{tab}/{panel}")
 }
 
-/// The buttons a panel shows: the user's list, or the first `promoted` commands of the panel.
+/// A command is a small gallery cell by default: in the panel's default gallery (the small-icon
+/// ribbon's, or the constraint gallery), or a constraint the user pinned to Constrain
+/// (`pinned`: the `pinned_constraints_in_grid` preference).
+pub fn small_by_default(tab: &str, panel: &str, id: &str, small_icons: bool, pinned: bool) -> bool {
+    crate::workspace::grid_index(tab, panel, id, small_icons).is_some()
+        || ((tab, panel) == ("SKETCH", "CONSTRAIN") && pinned && crate::workspace::constraint_cell(id))
+}
+
+/// The buttons a panel shows: the user's list, or the first `promoted` commands of the panel
+/// (and, in the small-icon ribbon, its gallery).
 pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandSpec], promoted: usize) -> Vec<&'static CommandSpec> {
     if tab == "DRAWING LAYOUT" && panel == "VIEWS" {
         let flat_pattern = "drawing.view.flat_pattern";
@@ -292,7 +315,43 @@ pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandS
     }
     match app.toolbar_custom.panels.get(&key(tab, panel)) {
         Some(ids) => ids.iter().filter_map(|id| solidcraft_engine::find_command(id)).collect(),
-        None => cmds.iter().take(promoted).copied().collect(),
+        None => {
+            let mut out: Vec<_> = cmds.iter().take(promoted).copied().collect();
+            if app.preferences.ribbon_small_icons {
+                for c in crate::workspace::grid(tab, panel, true).iter().filter_map(|id| solidcraft_engine::find_command(id)) {
+                    // Construction-line commands stay hidden while their preference is off, as in `cmds`.
+                    let hidden = !app.preferences.sketch_construction_lines && solidcraft_engine::cmd::construction_line_mode(c.id).is_some();
+                    if !hidden && !out.iter().any(|o| o.id == c.id) {
+                        out.push(c);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// A panel's small gallery cells, in order: the default gallery's commands in their fixed places,
+/// then the ones the user made small, in button order.
+pub fn gallery_cells(app: &SolveApp, tab: &str, panel: &str, shown: &[&'static CommandSpec]) -> Vec<&'static CommandSpec> {
+    let small_icons = app.preferences.ribbon_small_icons;
+    let mut cells: Vec<_> = shown.iter().copied().filter(|c| in_gallery(app, tab, panel, c.id)).collect();
+    let fixed = crate::workspace::grid(tab, panel, small_icons).len();
+    cells.sort_by_key(|c| crate::workspace::grid_index(tab, panel, c.id, small_icons).unwrap_or(fixed));
+    cells
+}
+
+/// Show a command's button small (a gallery cell) or large on a tab, against the default of the
+/// panel it is on now (its home panel when it is not on the toolbar).
+pub fn set_small(app: &mut SolveApp, tab: &str, id: &str, small: bool) {
+    let k = format!("{WORKSPACE}/{tab}/{id}");
+    let (small_icons, pinned) = (app.preferences.ribbon_small_icons, app.preferences.pinned_constraints_in_grid);
+    let panel = pinned_on(app, tab, id).or_else(|| home_panel(app, tab, id));
+    let default = panel.is_some_and(|panel| small_by_default(tab, panel, id, small_icons, pinned));
+    if small == default {
+        app.toolbar_custom.small.remove(&k);
+    } else {
+        app.toolbar_custom.small.insert(k, small);
     }
 }
 
@@ -304,18 +363,28 @@ pub type PanelLists = Vec<(&'static str, Vec<&'static CommandSpec>, usize)>;
 /// runs, so each tab's lists are worked out once: the toolbar asks for them every frame, and
 /// working them out matches every command against every section (about a millisecond a frame).
 pub fn panel_lists(tab: &str) -> PanelLists {
-    static LISTS: std::sync::Mutex<BTreeMap<String, PanelLists>> = std::sync::Mutex::new(BTreeMap::new());
-    let Ok(mut lists) = LISTS.lock() else { return panel_lists_of(tab) };
-    lists.entry(tab.to_string()).or_insert_with(|| panel_lists_of(tab)).clone()
+    shared_panel_lists(tab, false).as_ref().clone()
+}
+
+pub(crate) fn shared_panel_lists(tab: &str, legacy_surface: bool) -> std::sync::Arc<PanelLists> {
+    use std::sync::{Arc, LazyLock, Mutex};
+    if tab == "SURFACE" && legacy_surface {
+        static LEGACY: LazyLock<Arc<PanelLists>> = LazyLock::new(|| Arc::new(panel_lists_of_layout("SURFACE", true)));
+        return LEGACY.clone();
+    }
+    static LISTS: Mutex<BTreeMap<String, Arc<PanelLists>>> = Mutex::new(BTreeMap::new());
+    let Ok(mut lists) = LISTS.lock() else { return Arc::new(panel_lists_of(tab)) };
+    if let Some(panels) = lists.get(tab) {
+        return panels.clone();
+    }
+    let panels = Arc::new(panel_lists_of(tab));
+    lists.insert(tab.into(), panels.clone());
+    panels
 }
 
 /// The Surface layout is selectable without invalidating the other tabs' cached lists.
 pub(crate) fn panel_lists_for(app: &SolveApp, tab: &str) -> PanelLists {
-    if tab == "SURFACE" && app.preferences.legacy_surface_toolbar {
-        static LEGACY: std::sync::LazyLock<PanelLists> = std::sync::LazyLock::new(|| panel_lists_of_layout("SURFACE", true));
-        return LEGACY.clone();
-    }
-    panel_lists(tab)
+    shared_panel_lists(tab, app.preferences.legacy_surface_toolbar).as_ref().clone()
 }
 
 /// [`panel_lists`] worked out from the registry.
@@ -341,10 +410,11 @@ fn own(app: &mut SolveApp, tab: &str, panel: &str) -> Vec<String> {
     if let Some(v) = app.toolbar_custom.panels.get(&k) {
         return v.clone();
     }
-    let lists = panel_lists_for(app, tab);
-    let ids: Vec<String> =
-        lists.iter().find(|(p, ..)| *p == panel).map(|(_, cmds, n)| cmds.iter().take(*n).map(|c| c.id.to_string()).collect()).unwrap_or_default();
-    ids
+    panel_lists_for(app, tab)
+        .iter()
+        .find(|(p, ..)| *p == panel)
+        .map(|(p, cmds, n)| buttons(app, tab, p, cmds, *n).iter().map(|c| c.id.to_string()).collect())
+        .unwrap_or_default()
 }
 
 /// Where a command is a button on a tab now: its panel.
@@ -375,11 +445,8 @@ pub fn pin(app: &mut SolveApp, tab: &str, id: &str) -> Result<(), String> {
     }
     let panel = home_panel(app, tab, id).ok_or_else(|| format!("the {tab} tab has no panels"))?;
     // A fresh pin uses the compact constraint grid, even if an earlier drag made it full-size.
-    if tab == "SKETCH"
-        && crate::workspace::constraint_cell(id)
-        && let Some(ids) = app.toolbar_custom.gallery_buttons.get_mut(&format!("{WORKSPACE}/{tab}"))
-    {
-        ids.retain(|c| c != id);
+    if tab == "SKETCH" && crate::workspace::constraint_cell(id) {
+        app.toolbar_custom.small.remove(&format!("{WORKSPACE}/{tab}/{id}"));
     }
     let mut ids = own(app, tab, panel);
     ids.push(id.to_string());
@@ -395,9 +462,9 @@ pub fn remove(app: &mut SolveApp, tab: &str, id: &str) {
     app.toolbar_custom.panels.insert(key(tab, panel), ids);
 }
 
-/// [`ToolbarCustom::in_gallery`] with the user's preference.
+/// [`ToolbarCustom::is_small`] with the user's preferences.
 pub fn in_gallery(app: &SolveApp, tab: &str, panel: &str, id: &str) -> bool {
-    app.toolbar_custom.in_gallery(tab, panel, id, app.preferences.pinned_constraints_in_grid)
+    app.toolbar_custom.is_small(tab, panel, id, app.preferences.ribbon_small_icons, app.preferences.pinned_constraints_in_grid)
 }
 
 /// Move a button before another one (`before`: None puts it at the end of `panel`).
@@ -405,19 +472,10 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     if fixed(tab, panel, id) {
         return;
     }
-    // A gallery command dropped on a gallery cell goes (back) into the gallery; dropped anywhere
-    // else it becomes a full-size button.
-    if tab == "SKETCH"
-        && (crate::workspace::CONSTRAINT_GALLERY.contains(&id)
-            || (app.preferences.pinned_constraints_in_grid && crate::workspace::constraint_cell(id)))
-    {
-        let into_gallery = before.is_some_and(|b| in_gallery(app, tab, panel, b));
-        let ids = app.toolbar_custom.gallery_buttons.entry(format!("{WORKSPACE}/{tab}")).or_default();
-        ids.retain(|c| c != id);
-        if !into_gallery {
-            ids.push(id.to_string());
-        }
-    }
+    // A button dropped on a gallery cell becomes a small cell; a small cell dropped anywhere else
+    // becomes a full-size button.
+    let into_gallery = before.is_some_and(|b| in_gallery(app, tab, panel, b));
+    let from_gallery = pinned_on(app, tab, id).is_some_and(|from| in_gallery(app, tab, from, id));
     if let Some(from) = pinned_on(app, tab, id) {
         let mut ids = own(app, tab, from);
         ids.retain(|x| x != id);
@@ -428,6 +486,10 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     let at = before.and_then(|b| ids.iter().position(|x| x == b)).unwrap_or(ids.len());
     ids.insert(at, id.to_string());
     app.toolbar_custom.panels.insert(key(tab, panel), ids);
+    // After the move, so the size is measured against the panel it was dropped on.
+    if into_gallery || from_gallery {
+        set_small(app, tab, id, into_gallery);
+    }
 }
 
 /// The pin icon of a drop-down row: pin the command, or remove it when it is pinned.
@@ -465,7 +527,7 @@ pub fn quick_remove(app: &mut SolveApp, id: &str) {
 pub fn reset(app: &mut SolveApp, tab: &str) {
     let prefix = format!("{WORKSPACE}/{tab}/");
     app.toolbar_custom.panels.retain(|k, _| !k.starts_with(&prefix));
-    app.toolbar_custom.gallery_buttons.remove(&format!("{WORKSPACE}/{tab}"));
+    app.toolbar_custom.small.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.menus.retain(|k, _| !k.starts_with(&prefix));
     if tab == "MODEL" {
         app.toolbar_custom.plugin_unpinned.clear();
@@ -551,7 +613,7 @@ pub fn move_in_menu(app: &mut SolveApp, tab: &str, panel: &str, id: &str, before
 pub fn reset_all(app: &mut SolveApp) {
     let prefix = format!("{WORKSPACE}/");
     app.toolbar_custom.panels.retain(|k, _| !k.starts_with(&prefix));
-    app.toolbar_custom.gallery_buttons.retain(|k, _| !k.starts_with(&prefix));
+    app.toolbar_custom.small.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.menus.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.plugin_unpinned.clear();
 }
@@ -567,6 +629,11 @@ pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
     } else {
         Item::action("ui.toolbarPin", "Pin to Toolbar", "plus").with(json!({ "command": id }))
     });
+    if let Some(panel) = pinned_on(app, &tab, id) {
+        let small = in_gallery(app, &tab, panel, id);
+        let label = if small { "Show Large" } else { "Show Small" };
+        v.push(Item::action("ui.toolbarSize", label, "settings").with(json!({ "command": id, "small": !small })));
+    }
     v.push(
         Item::action("ui.shortcutPin", if fav { "Unpin from Shortcuts" } else { "Pin to Shortcuts" }, "status_pin").with(json!({ "command": id })),
     );
@@ -601,7 +668,8 @@ pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
         // Fold the ribbon to its tab row, or show it whole again (#10112).
         let on = app.preferences.ribbon_tabs_only;
         let item = crate::context_menu::cmd(app, "view.ribbon_tabs_only", "Ribbon Tabs Only").with(json!({ "on": !on }));
-        v.push(if on { item.key("current") } else { item });
+        let item = crate::context_menu::checked_choice(app, item, &json!(on));
+        v.push(if on { item.key("") } else { item });
         if !crate::workspace::visible_tabs(app).contains(&app.ui.tab.as_str()) {
             return v;
         }
@@ -623,6 +691,7 @@ pub fn run(app: &mut SolveApp, action: &str, p: &Value) {
             }
         }
         "ui.toolbarRemove" => remove(app, &tab, id),
+        "ui.toolbarSize" => set_small(app, &tab, id, p.get("small").and_then(Value::as_bool).unwrap_or(false)),
         "ui.toolbarReset" => reset(app, &tab),
         "ui.toolbarCustomize" => app.toolbar_custom.customizing = true,
         "ui.toolbarTab" => crate::workspace::set_tab_shown(app, &tab, p.get("shown").and_then(Value::as_bool).unwrap_or(true)),
@@ -705,6 +774,7 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let tab = app.ui.tab.clone();
     let mut changes: Vec<(&'static str, bool)> = Vec::new();
+    let mut sizes: Vec<(&'static str, bool)> = Vec::new();
     let mut reset_tab = false;
     let mut ask_all = false;
     let t = solidcraft_theme::Tokens::get();
@@ -736,11 +806,24 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                     let shown = buttons(app, &tab, panel, &cmds, n);
                                     for c in &cmds {
                                         let mut on = shown.iter().any(|b| b.id == c.id) || pinned_on(app, &tab, c.id).is_some();
-                                        let r = ui_kit::checkbox_icon(ui, app.tr_command(c.id, c.label), row_icon(app, c), &mut on);
-                                        crate::scenario::publish_handle(&format!("customize:{}", c.id), r.rect.center());
-                                        if r.changed() {
-                                            changes.push((c.id, on));
-                                        }
+                                        ui.horizontal(|ui| {
+                                            let r = ui_kit::checkbox_icon(ui, app.tr_command(c.id, c.label), row_icon(app, c), &mut on);
+                                            crate::scenario::publish_handle(&format!("customize:{}", c.id), r.rect.center());
+                                            if r.changed() {
+                                                changes.push((c.id, on));
+                                            }
+                                            // Small: an icon cell of the panel's gallery instead of a large button.
+                                            if on {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let mut small = in_gallery(app, &tab, panel, c.id);
+                                                    let r = ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Small"), &mut small);
+                                                    crate::scenario::publish_handle(&format!("customize:small:{}", c.id), r.rect.center());
+                                                    if r.changed() {
+                                                        sizes.push((c.id, small));
+                                                    }
+                                                });
+                                            }
+                                        });
                                     }
                                 });
                             }
@@ -763,6 +846,9 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             remove(app, &tab, id);
         }
+    }
+    for (id, small) in sizes {
+        set_small(app, &tab, id, small);
     }
     if reset_tab {
         reset(app, &tab);
@@ -815,7 +901,7 @@ mod row_icon_tests {
             h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
         }
         h.app.run("timeline.roll_to", json!({"position": 0})).unwrap();
-        let command = solidcraft_engine::find_command("timeline.play").unwrap();
+        let command = solidcraft_engine_app::find_command("timeline.play").unwrap();
         assert_eq!(row_icon(&h.app, command), "timeline_play");
         h.app.start(command.id);
         assert!(h.app.timeline_playback.is_some(), "History plays");
@@ -863,6 +949,7 @@ mod migration_tests {
 
     #[test]
     fn app_bar_migrates_old_quick_access_and_preserves_future_toolbar_keys() {
+        solidcraft_engine_app::install();
         let mut legacy = ToolbarCustom::default();
         legacy.load(&json!({"DESIGN/future/panel":["future.command"],"future_setting":{"keep":true}}));
         assert_eq!(legacy.prefs()["future_setting"], json!({"keep":true}));
@@ -917,6 +1004,7 @@ mod migration_tests {
     /// for every tab the ribbon has (and an unknown one).
     #[test]
     fn panel_lists_are_kept_and_match_the_registry() {
+        solidcraft_engine_app::install();
         let tabs: std::collections::BTreeSet<&str> = crate::workspace::SECTIONS.iter().map(|s| s.tab).chain(["NO SUCH TAB"]).collect();
         let ids = |l: &PanelLists| l.iter().map(|(p, cmds, n)| (*p, cmds.iter().map(|c| c.id).collect::<Vec<_>>(), *n)).collect::<Vec<_>>();
         for tab in tabs {
@@ -928,6 +1016,7 @@ mod migration_tests {
 
     #[test]
     fn legacy_pins_split_merge_and_preserve_removals_and_unknown_keys() {
+        solidcraft_engine_app::install();
         let mut custom = ToolbarCustom::default();
         custom.load(&json!({
             "DESIGN/SOLID/CREATE":["solid.hole","solid.revolve","solid.move"],
@@ -954,6 +1043,7 @@ mod migration_tests {
 
     #[test]
     fn empty_old_panels_keep_default_button_removals() {
+        solidcraft_engine_app::install();
         let mut custom = ToolbarCustom::default();
         custom.load(&json!({"DESIGN/SOLID/CREATE":[],"DESIGN/SKETCH/CONSTRAINTS":[],"DESIGN/PLASTIC/SETUP":[]}));
         assert!(!custom.panels["DESIGN/MODEL/SKETCH"].contains(&"sketch.create".into()));

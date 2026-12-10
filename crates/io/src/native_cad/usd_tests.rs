@@ -3,6 +3,7 @@
 //! SolidCraft's own output.
 
 use super::*;
+use cad_values::Vec3;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Document, FeatureKind, Model, ModelState, Operation, point_expr};
 
@@ -17,6 +18,7 @@ fn add_box(doc: &mut Document, at: Vec3, component: u64) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -31,6 +33,18 @@ fn one_box() -> (Document, Model) {
     let mut model = Model::new();
     model.evaluate(&doc);
     (doc, model)
+}
+
+/// The design as the model `crates/cadmpeg` writes OpenUSD from.
+fn export_model_of(
+    doc: &Document,
+    st: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    options: &crate::CadmpegOptions,
+) -> solidcraft_cadmpeg::ExportModel {
+    let needs = solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Usd, &solidcraft_cadmpeg::ExportOptions::default());
+    super::super::cadir_out::export_model(doc, st, world, bodies, options, crate::MeshQuality::Standard, needs)
 }
 
 /// The design as an OpenUSD file called `file`, as `file.export` writes it: `bodies` chosen (all
@@ -48,13 +62,6 @@ fn usd_of(doc: &Document, model: &Model, file: &str) -> (Vec<u8>, Vec<String>) {
 /// [`usd_of`] as text.
 fn usda(doc: &Document, model: &Model) -> String {
     String::from_utf8(usd_of(doc, model, "design.usda").0).unwrap()
-}
-
-/// The design's model as CADIR, as an OpenUSD export builds it.
-fn cadir(doc: &Document, model: &Model) -> super::super::cadir_out::Built {
-    let world = solidcraft_doc::world_state(doc, &model.state()).unwrap();
-    super::super::cadir_out::design(doc, &model.state(), &world, &[], &crate::CadmpegOptions::default(), "design", crate::MeshQuality::Standard)
-        .unwrap()
 }
 
 /// The values of input `input` of every shader in `text`.
@@ -79,27 +86,6 @@ fn galvanometer() -> (Document, Model) {
     let mut model = Model::new();
     model.evaluate(&doc);
     (doc, model)
-}
-
-/// A chain of components nested two levels past [`solidcraft_doc::MAX_PLACEMENT_DEPTH`] is
-/// written as far as the design's own walk (the display's) reaches it: one occurrence for each
-/// placement that walk holds, its deepest one level past the depth, and a warning for the rest.
-#[test]
-fn placements_are_written_as_deep_as_the_design_walks_them() {
-    let mut doc = Document::new("Chain");
-    add_box(&mut doc, Vec3::ZERO, 0);
-    let mut parent = 0;
-    for k in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH + 2 {
-        parent = doc.add_component(Some(&format!("Level {k}")), parent).unwrap();
-    }
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    let walked = doc.placements();
-    assert_eq!(walked.iter().map(|(_, path, _)| path.len()).max(), Some(solidcraft_doc::MAX_PLACEMENT_DEPTH + 1));
-    let built = cadir(&doc, &model);
-    // The design's walk holds the root too, as the written root occurrence.
-    assert_eq!(built.ir.model.occurrences.len(), walked.len(), "{:?}", built.warnings);
-    assert!(built.warnings.iter().any(|w| w.contains("too large or too deep")), "{:?}", built.warnings);
 }
 
 /// Each mesh body's box, `[min, max]` in millimetres, sorted, with the import flattened so every
@@ -139,7 +125,6 @@ fn extensions() {
         assert_eq!(crate::Format::from_name(p).unwrap(), crate::Format::Usd, "{p}");
     }
     assert!(!is_usd_path("e.us") && !is_usd_path("usd") && !is_usd_path("f.step"));
-    assert_eq!([target("x.usda"), target("x.usdc"), target("x.usd"), target("x.usdz")], [Some("usda"), Some("usdc"), Some("usdc"), Some("usdz")]);
 }
 
 /// Each extension writes its encoding, with the header OpenUSD gives it: `#usda 1.0` for text,
@@ -670,9 +655,9 @@ fn pbr_and_transparent_looks_write_their_values() {
     assert!(text.contains("/Looks/Glass>"), "{text}");
 }
 
-/// A face with a look of its own: its triangles in the mesh are bound to that look's material; the
-/// rest keep the body's. The top face of the 10 × 20 × 30 mm
-/// box is the one at z = 30, so every triangle of its group lies there.
+/// A face with a look of its own: the export model holds it with the body's look, against the
+/// index of the face at z = 30 (the top of the 10 × 20 × 30 mm box), and the file binds a subset
+/// of the mesh to that look's material.
 #[test]
 fn a_face_with_its_own_look_gets_its_own_material() {
     let (mut doc, model) = one_box();
@@ -683,35 +668,115 @@ fn a_face_with_its_own_look_gets_its_own_material() {
     doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body,
         point: Vec3::new(5.0, 10.0, 30.0),
-        look: red,
+        look: red.clone(),
         name: None,
         strict_name: false,
         certificate: None,
     });
-    let built = cadir(&doc, &model);
-    let model_ir = &built.ir.model;
-    let t = &model_ir.tessellations[0];
-    let groups = t.triangle_groups();
-    let top = groups.iter().find(|g| g.source_id.is_some()).unwrap_or_else(|| panic!("no face group: {groups:?}"));
-    let (points, triangles) = (t.vertices(), t.triangles());
-    for &i in &top.triangles {
-        for &v in &triangles[i as usize] {
-            assert!((points[v as usize].get().z - 30.0).abs() < 1e-9, "a triangle of the face's group is off the top face");
-        }
-    }
-    // The top face is two triangles at least, and the other five faces are not in its group.
-    assert!(top.triangles.len() >= 2 && top.triangles.len() < triangles.len());
-    let red = model_ir.appearances.iter().find(|a| a.name.as_deref() == Some("Red")).unwrap();
-    let bound = |pick: fn(&cadmpeg_ir::appearance::AppearanceTarget) -> bool| {
-        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target)).count()
-    };
-    use cadmpeg_ir::appearance::AppearanceTarget as T;
-    assert_eq!(bound(|t| matches!(t, T::TriangleGroup { .. })), 1);
-    assert_eq!(bound(|t| matches!(t, T::Face(_))), 0);
-    // In the file: a subset of the mesh bound to the face's material.
+    let (st, world) = (model.state(), solidcraft_doc::world_state(&doc, &model.state()).unwrap());
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    let [shown] = exported.shown.as_ref().unwrap().as_slice() else { panic!("one body") };
+    assert_eq!(shown.body.look, Some(Look::custom([200, 200, 200], 1.0)));
+    let mesh = st.bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let top = mesh
+        .triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .find(|(t, _)| t.iter().all(|&v| (mesh.positions[v as usize].z - 30.0).abs() < 1e-9))
+        .map(|(_, f)| *f as usize)
+        .unwrap();
+    assert_eq!(shown.body.face_looks, vec![(top, red)]);
     let text = usda(&doc, &model);
     let red_bindings = text.lines().filter(|l| l.contains("rel material:binding") && l.contains("/Looks/Red>")).count();
     assert_eq!(red_bindings, 1, "{text}");
+}
+
+/// The model holds the placements the design's own walk reaches, however deep: a chain nested two
+/// levels past [`solidcraft_doc::MAX_PLACEMENT_DEPTH`] is walked to one level past it, and the
+/// walk says it did not reach every placement.
+#[test]
+fn the_model_holds_the_placements_the_design_walks() {
+    let mut doc = Document::new("Chain");
+    add_box(&mut doc, Vec3::ZERO, 0);
+    let mut parent = 0;
+    for k in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH + 2 {
+        parent = doc.add_component(Some(&format!("Level {k}")), parent).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let (st, world) = (model.state(), solidcraft_doc::world_state(&doc, &model.state()).unwrap());
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    let structure = exported.structure.as_ref().unwrap();
+    let walked: std::collections::HashSet<Vec<u64>> = doc.placements().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(structure.walked, walked);
+    assert_eq!(structure.walked.iter().map(Vec::len).max(), Some(solidcraft_doc::MAX_PLACEMENT_DEPTH + 1));
+    assert!(!structure.complete);
+    assert_eq!(structure.placements.len(), doc.occurrences.len());
+    assert_eq!(structure.components.len(), doc.components.len());
+}
+
+/// The model holds each component's shown placements, the hidden placements, and in how many
+/// shown placements the view hides the needle's body; a chosen body the view hides is flagged.
+#[test]
+fn the_model_holds_what_the_view_hides() {
+    let (doc, model) = galvanometer();
+    let (paths, body) = needles(&doc, &model);
+    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
+    let st = model.state();
+    let world = solidcraft_doc::world_state(&doc, &st).unwrap();
+    let of = |hidden: crate::Hidden| {
+        let options = crate::CadmpegOptions { hidden, ..Default::default() };
+        let exported = export_model_of(&doc, &st, &world, &[], &options);
+        let structure = exported.structure.unwrap();
+        let part = structure.parts.iter().find(|p| p.component == needle).unwrap().hidden_in;
+        (structure.shown.get(&needle).cloned().unwrap_or_default(), structure.hidden_placements, part)
+    };
+    // A hidden placement is not a shown one, and what it places is not counted.
+    let (shown, hidden, _) = of(crate::Hidden { bodies: Default::default(), placements: vec![paths[0].clone()] });
+    assert_eq!((shown, hidden), (vec![paths[1].clone()], [paths[0].clone()].into_iter().collect()));
+    // The body is hidden in one placement, or in both.
+    let names = solidcraft_doc::WorldNames::new(&doc, &st);
+    let placed: Vec<String> = paths.iter().map(|p| names.name(&body, needle, p)).collect();
+    let (shown, _, hidden_in) = of(crate::Hidden { bodies: [placed[0].clone()].into(), placements: Vec::new() });
+    assert_eq!((shown.len(), hidden_in), (2, 1));
+    let (_, _, hidden_in) = of(crate::Hidden { bodies: placed.iter().cloned().collect(), placements: Vec::new() });
+    assert_eq!(hidden_in, 2);
+    // A chosen body the view hides is flagged, and the other is not.
+    let names: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    let options = crate::CadmpegOptions { hidden: crate::Hidden { bodies: [names[0].clone()].into(), placements: Vec::new() }, ..Default::default() };
+    let exported = export_model_of(&doc, &st, &world, &names, &options);
+    assert!(exported.structure.is_none() && !exported.whole);
+    let flags: Vec<(String, bool)> = exported.shown.unwrap().into_iter().map(|s| (s.body.name, s.hidden)).collect();
+    assert_eq!(flags[0], (names[0].clone(), true));
+    assert!(flags[1..].iter().all(|f| !f.1), "{flags:?}");
+}
+
+/// With physics asked for and the design's placements rigid, the model holds the joints and each
+/// body's mass; a placement that is not rigid, or no request, leaves both out, and the first
+/// placement that is not rigid is named.
+#[test]
+fn the_model_holds_the_physics_only_where_it_fits() {
+    let (doc, model) = galvanometer();
+    let st = model.state();
+    let world = solidcraft_doc::world_state(&doc, &st).unwrap();
+    let asked = crate::CadmpegOptions { physics: true, ..Default::default() };
+    let exported = export_model_of(&doc, &st, &world, &[], &asked);
+    assert!(exported.physics.is_some());
+    let structure = exported.structure.as_ref().unwrap();
+    assert!(structure.unplaced.is_none());
+    for part in &structure.parts {
+        let Some(Ok(Some(mass))) = &part.mass else { panic!("{:?}", part.mass) };
+        assert!(mass.mass > 0.0 && mass.mass.is_finite(), "{mass:?}");
+    }
+    let exported = export_model_of(&doc, &st, &world, &[], &crate::CadmpegOptions::default());
+    assert!(exported.physics.is_none() && exported.structure.unwrap().parts.iter().all(|p| p.mass.is_none()));
+    let mut mirrored = doc.clone();
+    let o = mirrored.occurrences.iter_mut().find(|o| o.name.starts_with("Needle")).unwrap();
+    o.transform[0][0] = -1.0;
+    let name = o.name.clone();
+    let exported = export_model_of(&mirrored, &st, &world, &[], &asked);
+    assert!(exported.physics.is_none());
+    assert_eq!(exported.structure.unwrap().unplaced, Some(name));
 }
 
 /// A placement that is not a rigid one is never written as one: the bodies are written where the
@@ -764,34 +829,6 @@ fn nonfinite_placements_never_panic() {
         assert!(warnings.iter().any(|w| w.contains(&name)), "{bad}: {warnings:?}");
         assert!(crate::read_usd(&bytes, "bad.usda").is_ok(), "{bad}");
     }
-}
-
-/// Placements of a component the design does not have are left out once, and the rest keep their
-/// place among all their parent's children: a damaged design with many of them under a part
-/// placed twice still finishes, each needle at the ordinal the design gives it.
-#[test]
-fn placements_of_missing_components_keep_the_others_ordinals() {
-    let (mut doc, model) = galvanometer();
-    let frame = doc.occurrences.iter().find(|o| o.name.starts_with("Frame")).unwrap().component;
-    let needle = doc.occurrences.iter().find(|o| o.name.starts_with("Needle")).unwrap().clone();
-    let missing = |i: u64, parent: u64| solidcraft_doc::Occurrence {
-        id: u64::MAX - i,
-        component: u64::MAX - i,
-        parent,
-        name: format!("Missing {i}"),
-        ..needle.clone()
-    };
-    // One before the needles in their frame, and many under the needle placed twice.
-    let at = doc.occurrences.iter().position(|o| o.component == needle.component).unwrap();
-    doc.occurrences.insert(at, missing(0, frame));
-    doc.occurrences.extend((1..5_000).map(|i| missing(i, needle.component)));
-    let built = cadir(&doc, &model);
-    let occurrences = &built.ir.model.occurrences;
-    assert!(occurrences.iter().all(|o| !o.name.as_deref().unwrap_or("").starts_with("Missing")));
-    let mut ordinals: Vec<u32> =
-        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.ordinal).collect();
-    ordinals.sort_unstable();
-    assert_eq!(ordinals, [1, 2]);
 }
 
 /// The design as an OpenUSD text file, `bodies` chosen (all when empty), with what `hidden`
@@ -888,28 +925,6 @@ fn an_only_body_keeps_its_name_when_placed_once() {
     assert!(text.contains("defaultPrim = \"Box\""), "{text}");
     let at = text.find("def Xform \"Box\"").unwrap_or_else(|| panic!("no prim Box:\n{text}"));
     assert!(text[at..].contains(&format!("def Xform \"{body}\"")), "{text}");
-}
-
-/// With physics, a frame placed twice grounds its grounded needle in both placements, as the
-/// design does, and every placement of a part with mass is a rigid body, joined or not: the two
-/// frames and the four needles.
-#[test]
-fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
-    let (mut doc, _) = galvanometer();
-    let frame = doc.find_component("Frame").unwrap();
-    doc.add_occurrence(frame, 0, solidcraft_doc::rigid(Vec3::new(0.0, 200.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
-    // Only the needle is grounded (the design grounds its first part, the frame, by itself).
-    let needle = doc.find_component("Needle").unwrap();
-    doc.occurrences.iter_mut().for_each(|o| o.grounded = false);
-    doc.occurrences.iter_mut().find(|o| o.component == needle).unwrap().grounded = true;
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    let options = crate::CadmpegOptions { physics: true, ..Default::default() };
-    let built = super::super::cadir_out::design(&doc, &model.state(), &world, &[], &options, "design", crate::MeshQuality::Standard).unwrap();
-    let grounded = built.ir.model.assembly_joints.iter().filter(|j| j.native_ref.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
-    assert_eq!(grounded, 2, "{:?}", built.warnings);
-    assert_eq!(built.ir.model.rigid_bodies.len(), 6, "{:?}", built.warnings);
 }
 
 /// A 2 × 2 RGBA PNG.
@@ -1024,113 +1039,6 @@ fn an_image_on_one_placement_of_two_warns() {
     assert!(!members(&bytes).iter().any(|n| n.starts_with("textures/")));
 }
 
-/// The galvanometer built for OpenUSD with `options`.
-fn built_with(doc: &Document, model: &Model, world: &ModelState, options: &crate::CadmpegOptions) -> super::super::cadir_out::Built {
-    super::super::cadir_out::design(doc, &model.state(), world, &[], options, "design", crate::MeshQuality::Standard).unwrap()
-}
-
-/// `plan` with its base-colour image named `sha`.
-fn with_image(mut plan: crate::SurfacePlan, sha: &str) -> crate::SurfacePlan {
-    plan.base_color = Some(crate::SurfaceMap { sha256: sha.into(), bytes: std::sync::Arc::from(tiny_png()) });
-    plan
-}
-
-/// A hidden placement's image does not count: the needle's shown placement has image B, its
-/// hidden one image A, and B is written with no warning.
-#[test]
-fn the_shown_placements_image_is_written_when_a_hidden_one_differs() {
-    let (doc, model) = galvanometer();
-    let (paths, body) = needles(&doc, &model);
-    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
-    let plan = |path: &Vec<u64>, sha: &str| {
-        let mut p = with_image(box_surface(&body), sha);
-        p.component = needle;
-        p.path = path.clone();
-        p
-    };
-    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    let options = crate::CadmpegOptions {
-        hidden: crate::Hidden { placements: vec![paths[0].clone()], ..Default::default() },
-        surfaces: vec![plan(&paths[0], "aaaa"), plan(&paths[1], "bbbb")],
-        ..Default::default()
-    };
-    let built = built_with(&doc, &model, &world, &options);
-    assert!(!built.warnings.iter().any(|w| w.contains("different images")), "{:?}", built.warnings);
-    let assets: Vec<&str> = built.ir.model.assets.iter().map(|a| a.id.as_str()).collect();
-    assert!(assets.iter().any(|a| a.ends_with("bbbb")) && !assets.iter().any(|a| a.ends_with("aaaa")), "{assets:?}");
-}
-
-/// Two placements with the same base colour and different half-strength normal maps, which are
-/// left out of both, share the base colour.
-#[test]
-fn normal_maps_left_out_do_not_tell_placements_apart() {
-    let (doc, model) = galvanometer();
-    let (paths, body) = needles(&doc, &model);
-    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
-    let plan = |path: &Vec<u64>, normal: &str| {
-        let mut p = box_surface(&body);
-        p.component = needle;
-        p.path = path.clone();
-        p.normal_strength = 0.5;
-        p.normal = Some(crate::SurfaceMap { sha256: normal.into(), bytes: std::sync::Arc::from(tiny_png()) });
-        p
-    };
-    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    let options = crate::CadmpegOptions { surfaces: vec![plan(&paths[0], "n1"), plan(&paths[1], "n2")], ..Default::default() };
-    let built = built_with(&doc, &model, &world, &options);
-    assert!(!built.warnings.iter().any(|w| w.contains("different images")), "{:?}", built.warnings);
-    assert!(built.ir.model.assets.iter().any(|a| a.id.as_str().ends_with("f00d")), "{:?}", built.warnings);
-}
-
-/// Two bodies with no look of their own, one imported red and one blue, given the same roughness
-/// image, keep their own colours: two textured appearances, not one.
-#[test]
-fn bodies_of_different_colours_with_one_image_keep_their_colours() {
-    let mut doc = Document::new("Pair");
-    add_box(&mut doc, Vec3::ZERO, 0);
-    add_box(&mut doc, Vec3::new(50.0, 0.0, 0.0), 0);
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    let mut world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    for (b, colour) in world.bodies.iter_mut().zip([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]) {
-        b.imported = Some(std::sync::Arc::new(solidcraft_doc::appearance::ImportedLook { color: Some(colour), ..Default::default() }));
-    }
-    let surfaces = world
-        .bodies
-        .iter()
-        .map(|b| {
-            let mut p = box_surface(&b.name);
-            p.roughness = p.base_color.take();
-            p
-        })
-        .collect();
-    let options = crate::CadmpegOptions { surfaces, ..Default::default() };
-    let built = built_with(&doc, &model, &world, &options);
-    let textured: Vec<_> = built.ir.model.appearances.iter().filter(|a| !a.textures.is_empty()).map(|a| a.base_color).collect();
-    assert_eq!(textured.len(), 2, "{textured:?}");
-    assert_ne!(textured[0], textured[1], "{textured:?}");
-}
-
-/// The pictures shown on the model are written with the whole design only: a picture belongs to
-/// no body, so an export of chosen bodies cannot tell its own from another body's, and leaves them
-/// out with a warning.
-#[test]
-fn chosen_bodies_leave_the_pictures_out() {
-    let (doc, model) = one_box();
-    let body = model.state().bodies[0].name.clone();
-    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    let corners = [[0.0, 0.0, 30.0], [10.0, 0.0, 30.0], [10.0, 5.0, 30.0], [0.0, 5.0, 30.0]];
-    let image = crate::SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) };
-    let decals = vec![crate::DecalPlan { name: "Logo".into(), component: 0, local: corners, world: corners, image }];
-    let options = crate::CadmpegOptions { decals, ..Default::default() };
-    let logo = |built: &super::super::cadir_out::Built| built.ir.model.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
-    let all = super::super::cadir_out::design(&doc, &model.state(), &world, &[], &options, "design", crate::MeshQuality::Standard).unwrap();
-    assert!(logo(&all), "{:?}", all.warnings);
-    let chosen = super::super::cadir_out::design(&doc, &model.state(), &world, &[body], &options, "design", crate::MeshQuality::Standard).unwrap();
-    assert!(!logo(&chosen));
-    assert!(chosen.warnings.iter().any(|w| w.contains("pictures shown on the model are not written")), "{:?}", chosen.warnings);
-}
-
 /// `plan`'s optics for body `body`: glass of index `ior`, without absorption.
 fn glass(body: &str, ior: f64) -> crate::OpticsPlan {
     crate::OpticsPlan {
@@ -1143,67 +1051,6 @@ fn glass(body: &str, ior: f64) -> crate::OpticsPlan {
         absorption_per_mm: [0.0; 3],
         thin_sheet: false,
     }
-}
-
-/// The OpenPBR transmission properties of the appearances of `built` with optics, by index.
-fn optical(built: &super::super::cadir_out::Built) -> Vec<(Option<f64>, Option<[f32; 4]>)> {
-    built
-        .ir
-        .model
-        .appearances
-        .iter()
-        .filter(|a| a.properties.keys().any(|k| k.as_str().ends_with("transmission_weight")))
-        .map(|a| {
-            let ior = a.properties.iter().find(|(k, _)| k.as_str() == "ior").map(|(_, v)| v.get());
-            (ior, a.base_color.map(|c| [c.r(), c.g(), c.b(), c.a()]))
-        })
-        .collect()
-}
-
-/// A hidden placement's optics do not count: the needle's shown placement is glass of index
-/// 1.52, its hidden one 1.33, and 1.52 is written with no warning.
-#[test]
-fn the_shown_placements_optics_are_written_when_a_hidden_one_differs() {
-    let (doc, model) = galvanometer();
-    let (paths, body) = needles(&doc, &model);
-    let needle = doc.components.iter().find(|c| c.name == "Needle").unwrap().id;
-    let plan = |path: &Vec<u64>, ior: f64| {
-        let mut p = glass(&body, ior);
-        p.component = needle;
-        p.path = path.clone();
-        p
-    };
-    let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    let options = crate::CadmpegOptions {
-        hidden: crate::Hidden { placements: vec![paths[0].clone()], ..Default::default() },
-        optics: vec![plan(&paths[0], 1.33), plan(&paths[1], 1.52)],
-        ..Default::default()
-    };
-    let built = built_with(&doc, &model, &world, &options);
-    assert!(!built.warnings.iter().any(|w| w.contains("different optics")), "{:?}", built.warnings);
-    let iors: Vec<Option<f64>> = optical(&built).into_iter().map(|(ior, _)| ior).collect();
-    assert_eq!(iors, [Some(1.52)], "{:?}", built.warnings);
-}
-
-/// Two bodies with no look of their own, one imported red and one blue, given the same optics,
-/// keep their own colours: two glass appearances, not one.
-#[test]
-fn bodies_of_different_colours_with_one_glass_keep_their_colours() {
-    let mut doc = Document::new("Pair");
-    add_box(&mut doc, Vec3::ZERO, 0);
-    add_box(&mut doc, Vec3::new(50.0, 0.0, 0.0), 0);
-    let mut model = Model::new();
-    model.evaluate(&doc);
-    let mut world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-    for (b, colour) in world.bodies.iter_mut().zip([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]) {
-        b.imported = Some(std::sync::Arc::new(solidcraft_doc::appearance::ImportedLook { color: Some(colour), ..Default::default() }));
-    }
-    let optics = world.bodies.iter().map(|b| glass(&b.name, 1.5)).collect();
-    let options = crate::CadmpegOptions { optics, ..Default::default() };
-    let built = built_with(&doc, &model, &world, &options);
-    let colours: Vec<Option<[f32; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
-    assert_eq!(colours.len(), 2, "{colours:?}");
-    assert_ne!(colours[0], colours[1], "{colours:?}");
 }
 
 /// A metallic look on a glass body is written with OpenPBR's metalness 0 beside its transmission

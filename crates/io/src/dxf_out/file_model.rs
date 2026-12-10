@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 use super::DxfLinetype;
 use crate::{IoError, Result};
@@ -794,7 +794,7 @@ mod tests {
 
     // Round trips exercise the real writer and layered reader, not group-code test parsers.
     use crate::DxfShape;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     fn read_written_file(file: &DxfFile<DxfShape>) -> DxfFile<DxfShape> {
         crate::read_dxf_file(&crate::write_dxf_file(file).unwrap()).unwrap()

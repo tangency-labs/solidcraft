@@ -1,0 +1,65 @@
+{
+  "ar": {
+    "ui.ai_visible_models_add_hint": "إضافة معرف نموذج…",
+    "ui.ai_visible_models_all": "جميع النماذج",
+    "ui.ai_visible_models_count": "{count} نماذج",
+    "ui.ai_visible_models_empty": "اتصل مرة واحدة أو أضف معرف نموذج أدناه",
+    "ui.ai_visible_models_tip": "اختر النماذج من هذا الوكيل التي تظهر في منتقي النماذج"
+  },
+  "de": {
+    "ui.ai_visible_models_add_hint": "Modell-ID hinzufügen…",
+    "ui.ai_visible_models_all": "Alle Modelle",
+    "ui.ai_visible_models_count": "{count} Modelle",
+    "ui.ai_visible_models_empty": "Einmal verbinden oder unten eine Modell-ID hinzufügen",
+    "ui.ai_visible_models_tip": "Auswählen, welche Modelle dieses Agenten in der Modellauswahl erscheinen"
+  },
+  "en": {
+    "ui.ai_visible_models_add_hint": "Add model ID…",
+    "ui.ai_visible_models_all": "All models",
+    "ui.ai_visible_models_count": "{count} models",
+    "ui.ai_visible_models_empty": "Connect once or add a model ID below",
+    "ui.ai_visible_models_tip": "Choose which models from this agent appear in the model picker"
+  },
+  "fr": {
+    "ui.ai_visible_models_add_hint": "Ajouter un ID de modèle…",
+    "ui.ai_visible_models_all": "Tous les modèles",
+    "ui.ai_visible_models_count": "{count} modèles",
+    "ui.ai_visible_models_empty": "Connectez l’agent ou ajoutez un ID de modèle ci-dessous",
+    "ui.ai_visible_models_tip": "Choisir les modèles de cet agent affichés dans le sélecteur"
+  },
+  "he": {
+    "ui.ai_visible_models_add_hint": "הוסף מזהה מודל…",
+    "ui.ai_visible_models_all": "כל המודלים",
+    "ui.ai_visible_models_count": "{count} מודלים",
+    "ui.ai_visible_models_empty": "התחבר פעם אחת או הוסף מזהה מודל למטה",
+    "ui.ai_visible_models_tip": "בחר אילו מודלים מסוכן זה יופיעו בבורר המודלים"
+  },
+  "ja": {
+    "ui.ai_visible_models_add_hint": "モデル ID を追加…",
+    "ui.ai_visible_models_all": "すべてのモデル",
+    "ui.ai_visible_models_count": "{count} モデル",
+    "ui.ai_visible_models_empty": "一度接続するか下にモデル ID を追加してください",
+    "ui.ai_visible_models_tip": "このエージェントからモデル選択に表示するモデルを選びます"
+  },
+  "ko": {
+    "ui.ai_visible_models_add_hint": "모델 ID 추가…",
+    "ui.ai_visible_models_all": "모든 모델",
+    "ui.ai_visible_models_count": "{count}개 모델",
+    "ui.ai_visible_models_empty": "한 번 연결하거나 아래에 모델 ID를 추가하세요",
+    "ui.ai_visible_models_tip": "이 에이전트에서 모델 선택기에 표시할 모델을 선택합니다"
+  },
+  "vi": {
+    "ui.ai_visible_models_add_hint": "Thêm ID mô hình…",
+    "ui.ai_visible_models_all": "Tất cả mô hình",
+    "ui.ai_visible_models_count": "{count} mô hình",
+    "ui.ai_visible_models_empty": "Kết nối một lần hoặc thêm ID mô hình bên dưới",
+    "ui.ai_visible_models_tip": "Chọn các mô hình của tác nhân này hiển thị trong bộ chọn mô hình"
+  },
+  "zh": {
+    "ui.ai_visible_models_add_hint": "添加模型 ID…",
+    "ui.ai_visible_models_all": "所有模型",
+    "ui.ai_visible_models_count": "{count} 个模型",
+    "ui.ai_visible_models_empty": "先连接一次或在下方添加模型 ID",
+    "ui.ai_visible_models_tip": "选择此智能体在模型选择器中显示的模型"
+  }
+}

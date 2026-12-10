@@ -11,3 +11,20 @@ pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<
     let pts: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
     solidcore::line_split::points_along_segment([a.x, a.y], [b.x, b.y], &pts, tol)
 }
+
+/// The projected endpoints and interior split parameters of an opposing segment on a support.
+#[must_use]
+pub fn opposed_segment_splits(
+    support: [Vec2; 2],
+    mate: [Vec2; 2],
+    existing: &[f64],
+    tol: f64,
+) -> Option<([Vec2; 2], [Option<f64>; 2])> {
+    let splits = solidcore::line_split::opposed_segment_splits(
+        support.map(|p| [p.x, p.y]),
+        mate.map(|p| [p.x, p.y]),
+        existing,
+        tol,
+    )?;
+    Some((splits.feet.map(|[x, y]| Vec2::new(x, y)), splits.cuts))
+}

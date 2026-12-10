@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Map, Value};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 
 use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, view_index};
@@ -29,6 +29,107 @@ enum Motion {
     Drive(BTreeSet<(u64, usize)>, Plan),
     /// An exploded view's moves coming apart, and back together when true.
     Explode(Vec<(u64, Mat, Vec3)>, bool),
+}
+
+fn prepare_motion(s: &Session, p: &Value, cmd: &str, allow_static: bool) -> Result<(usize, Motion)> {
+    let pose = match (p.get("view"), p.get("study").or(p.get("joint"))) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
+        (Some(_), None) => {
+            let back = match p.get("back") {
+                None => false,
+                Some(Value::Bool(back)) => *back,
+                _ => return Err(bad(cmd, "`back` must be true or false")),
+            };
+            let v = s.doc.assembly.exploded.get(view_index(s, p, cmd)?).ok_or_else(|| bad(cmd, "view"))?;
+            (if back { 81 } else { 41 }, Motion::Explode(explode_moves(s, v), back))
+        }
+        (None, driven) => {
+            if driven.is_none() {
+                if !allow_static {
+                    return Err(bad(cmd, "give a `study`, a `joint` with `from` and `to`, or an exploded `view`"));
+                }
+                if p.get("back").is_some() {
+                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
+                }
+                (61, Motion::None)
+            } else {
+                if p.get("back").is_some() {
+                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
+                }
+                let (default, given, plan) = motion_plan(s, p, cmd)?;
+                (default, Motion::Drive(given, plan))
+            }
+        }
+    };
+    Ok(pose)
+}
+
+type MotionStop = (usize, Option<Map<String, Value>>, Option<Map<String, Value>>);
+
+impl Session {
+    /// Evaluate a bounded range of native CAD motion poses on a scratch session.
+    ///
+    /// The motion selector reuses the saved study, one-joint drive, or exploded
+    /// view from the existing motion exporter. An empty object keeps the
+    /// assembly static. The caller owns an optional camera/light timeline.
+    /// No display renderer, export path, or source-document change is needed.
+    ///
+    /// Joint contact and loop solving are path dependent. Even when visiting
+    /// a later range the native evaluator starts from frame zero and visits
+    /// every previous solver step without exposing those frames to the caller.
+    /// Sequential playback should visit one range instead of calling this once
+    /// per frame. The interval is inclusive at the two motion endpoints, just
+    /// as in the older animation exporter. A looping caller may omit the last
+    /// frame from its output range.
+    ///
+    /// A callback receives the resolved frame as read-only Session; its actual
+    /// world placements can be extracted via `product_scene::extract`. The
+    /// return value reports the first joint contact/loop stop, if there was one.
+    pub fn visit_animation_poses(
+        &self,
+        selector: &Value,
+        frames: usize,
+        output: std::ops::Range<usize>,
+        mut cancelled: impl FnMut() -> bool,
+        mut visit: impl FnMut(usize, &Session) -> Result<()>,
+    ) -> Result<Option<Value>> {
+        let cmd = "animation poses";
+        const MAX_POSE_FRAMES: usize = 3601;
+        if !(2..=MAX_POSE_FRAMES).contains(&frames) || output.start >= output.end || output.end > frames {
+            return Err(bad(cmd, "frame range must be nonempty and within a 2…3601-frame pose sequence"));
+        }
+        let params = selector.as_object().ok_or_else(|| bad(cmd, "motion selector must be an object"))?;
+        let keys: &[&str] = if params.contains_key("view") {
+            &["view", "back"]
+        } else if params.contains_key("study") {
+            &["study"]
+        } else if params.contains_key("joint") {
+            &["joint", "index", "from", "to"]
+        } else {
+            &[]
+        };
+        if params.keys().any(|k| !keys.contains(&k.as_str())) {
+            return Err(bad(cmd, "choose one motion: a saved view, a study, or a joint with from and to"));
+        }
+        let (_, mut motion) = prepare_motion(self, selector, cmd, params.is_empty())?;
+        let mut staging = self.scratch();
+        staging.clear_pending_moves();
+        let mut stop = None;
+        for index in 0..output.end {
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled(cmd.into()));
+            }
+            advance_frame(&mut staging, &mut motion, index, frames, &mut stop)?;
+            if index >= output.start {
+                visit(index, &staging)?;
+            }
+        }
+        Ok(stop.map(|(index, by_loop, by_contact)| {
+            serde_json::json!({
+                "frame": index, "stopped_by_loop": by_loop, "stopped_by_contact": by_contact,
+            })
+        }))
+    }
 }
 
 /// RGBA budget for Pass 1 palette sampling (~64 MB raw pixels).
@@ -86,31 +187,7 @@ pub(super) fn export_with_budget(
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
     }
     let (palette, transparent) = animation_palette(background.as_ref());
-    let (default, motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
-        (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
-        (Some(_), None) => {
-            let back = flag("back", false)?;
-            let v = s.doc.assembly.exploded.get(view_index(s, p, cmd)?).ok_or_else(|| bad(cmd, "view"))?;
-            (if back { 81 } else { 41 }, Motion::Explode(explode_moves(s, v), back))
-        }
-        (None, driven) => {
-            if driven.is_none() {
-                if p.get("camera_keys").is_none() {
-                    return Err(bad(cmd, "give a `study`, a `joint` with `from` and `to`, or an exploded `view`"));
-                }
-                if p.get("back").is_some() {
-                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
-                }
-                (61, Motion::None)
-            } else {
-                if p.get("back").is_some() {
-                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
-                }
-                let (default, given, plan) = motion_plan(s, p, cmd)?;
-                (default, Motion::Drive(given, plan))
-            }
-        }
-    };
+    let (default, mut motion) = prepare_motion(s, p, cmd, p.get("camera_keys").is_some())?;
     let home = || match &motion {
         // Framing both ends: every frame lies between the parts assembled and exploded.
         Motion::Explode(moves, _) => {
@@ -161,8 +238,9 @@ pub(super) fn export_with_budget(
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
+    let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
-        section: &s.section,
+        section: &cuts,
         guides,
         palette: &palette,
         transparent,
@@ -173,11 +251,12 @@ pub(super) fn export_with_budget(
         height,
         cmd,
         active_seq: None,
-        seq_attempted: false,
+        seq_disabled: false,
+        seq_model: None,
     };
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
-    let mut stop: Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)> = None;
+    let mut stop: Option<MotionStop> = None;
     let frame_pixels = u64::from(width) * u64::from(height);
     let total_pixels = frame_pixels.saturating_mul(n as u64);
     let fps = match format {
@@ -192,7 +271,7 @@ pub(super) fn export_with_budget(
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
-                        advance_frame(&mut t1, &motion, k, n, &mut ignored_stop)?;
+                        advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop)?;
                         if sample {
                             let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                             let pic = ctx.render_frame(&t1, &frame_cam)?;
@@ -207,7 +286,7 @@ pub(super) fn export_with_budget(
                 let mut t2 = s.scratch();
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
-                    advance_frame(&mut t2, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t2, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -219,7 +298,7 @@ pub(super) fn export_with_budget(
                 let mut t = s.scratch();
                 t.clear_pending_moves();
                 for k in 0..n {
-                    advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -240,7 +319,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -256,7 +335,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for k in 0..n {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -404,6 +483,18 @@ fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotM
     out
 }
 
+type ModelStateKey = (Option<String>, Vec<(String, String)>);
+
+fn model_state_key(t: &Session) -> ModelStateKey {
+    (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+}
+
+fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
+    t.doc.configs.active == key.0
+        && t.doc.params.len() == key.1.len()
+        && t.doc.params.iter().zip(&key.1).all(|(p, (n, e))| p.name == *n && p.expr == *e)
+}
+
 struct RenderCtx<'a> {
     section: &'a [crate::SectionPlane],
     guides: crate::view::Guides,
@@ -416,7 +507,8 @@ struct RenderCtx<'a> {
     height: u32,
     cmd: &'a str,
     active_seq: Option<(Box<dyn Sequence>, Vec<TrackedOccurrence>)>,
-    seq_attempted: bool,
+    seq_disabled: bool,
+    seq_model: Option<ModelStateKey>,
 }
 
 impl RenderCtx<'_> {
@@ -429,11 +521,15 @@ impl RenderCtx<'_> {
     }
 
     fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+        if self.active_seq.is_some() && !self.seq_model.as_ref().is_some_and(|k| model_state_matches(t, k)) {
+            self.active_seq = None;
+            self.seq_model = None;
+        }
         if self.can_reuse_seq
-            && !self.seq_attempted
+            && self.active_seq.is_none()
+            && !self.seq_disabled
             && let Some(sr) = self.seq_renderer
         {
-            self.seq_attempted = true;
             let (mut base_scene, tracked) = crate::view::scene_with_motion_slots(t, cam, self.section, self.palette, self.guides)?;
             base_scene.transparent = self.transparent;
             if let Some(tracked) = tracked {
@@ -444,15 +540,24 @@ impl RenderCtx<'_> {
                                 unpremultiply_rgba(&mut pic.rgba);
                             }
                             self.active_seq = Some((seq, tracked));
+                            self.seq_model = Some(model_state_key(t));
                             return Ok(pic);
                         }
-                        Err(_) if self.renderer.is_some() => {}
+                        Err(_) if self.renderer.is_some() => {
+                            self.seq_disabled = true;
+                        }
                         Err(e) => return Err(bad(self.cmd, e)),
                     },
-                    Ok(None) => {}
-                    Err(_) if self.renderer.is_some() => {}
+                    Ok(None) => {
+                        self.seq_disabled = true;
+                    }
+                    Err(_) if self.renderer.is_some() => {
+                        self.seq_disabled = true;
+                    }
                     Err(e) => return Err(bad(self.cmd, e)),
                 }
+            } else {
+                self.seq_disabled = true;
             }
             return self.capture_scene(&mut base_scene, cam);
         }
@@ -467,6 +572,8 @@ impl RenderCtx<'_> {
                 }
                 Err(_) if self.renderer.is_some() => {
                     self.active_seq = None;
+                    self.seq_model = None;
+                    self.seq_disabled = true;
                 }
                 Err(e) => return Err(bad(self.cmd, e)),
             }
@@ -519,13 +626,7 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
     }
 }
 
-fn advance_frame(
-    t: &mut Session,
-    motion: &Motion,
-    k: usize,
-    n: usize,
-    stop: &mut Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)>,
-) -> Result<()> {
+fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
     match motion {

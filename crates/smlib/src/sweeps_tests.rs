@@ -1,5 +1,6 @@
 //! The sweeps against analytic volumes, each result a valid closed solid.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::*;
@@ -29,9 +30,36 @@ fn extrusions_straight_and_drafted() {
     let b = Brep::extrude(&rect, [0.0, 0.0, 1.0], 5.0, 0.0, DraftCorner::default(), true).unwrap();
     assert_close(solid_volume(&b, "prism"), 300.0, 1e-9, "prism");
     // A disc drafted 5 degrees in over 4 mm: a frustum of radii 5 and 5 - 4 tan 5.
-    let r2 = 5.0 - 4.0 * 5f64.to_radians().tan();
+    let r2 = 5.0 - 4.0 * 5f64.to_radians().det_tan();
     let b = Brep::extrude(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 1.0], 4.0, 5f64.to_radians(), DraftCorner::default(), true).unwrap();
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
+}
+
+/// #29629: a section from a drawing with two consecutive arcs of nearly one circle (centres
+/// 6.4e-6 apart, radii 0.5 and 0.5000059) and three lines, extruded 100. The arcs join into one
+/// that ends where the lines start, and the prism is a valid closed solid of the section's area
+/// (its lines' shoelace sum and each arc's segment, r² (θ - sin θ) / 2) times 100: 705.5612549.
+/// The joined arc ended 5.7e-6 from the line after it, and the check refused the body.
+#[test]
+fn an_extrusion_of_arcs_of_nearly_one_circle_is_valid() {
+    let arc = |c: [f64; 2], radius: f64, from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], -50.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: from.to_radians(),
+        end: to.to_radians(),
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], -50.0], end: [b[0], b[1], -50.0] };
+    let profile = [
+        arc([-5.930429996274423, -22.47064000154307], 0.4999999868724225, 314.9999998231548, 359.99999896937163),
+        arc([-5.930435892062919, -22.470642463827772], 0.5000058826669371, 0.00028112310683724997, 52.775691578052836),
+        line([-5.627963834513, -22.072501110659005], [-7.82419, -20.57688]),
+        line([-7.82419, -20.57688], [-10.573654433848, -23.326345566151]),
+        line([-10.573654433848, -23.326345566151], [-5.576876616055, -22.824193383945]),
+    ];
+    let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], 100.0, 0.0, DraftCorner::default(), true).unwrap();
+    assert_close(solid_volume(&b, "nearly one circle"), 705.5612549265004, 1e-6, "nearly one circle");
 }
 
 /// Two cubic pieces of a closed spline that run within 3e-7 mm of one straight line, from the
@@ -85,7 +113,7 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
     // for the cubics' area, the circles' closed forms for theirs).
     let nodes: Vec<(f64, f64)> = (1..=16)
         .map(|i| {
-            let mut x = (PI * (f64::from(i) - 0.25) / 16.5).cos();
+            let mut x = (PI * (f64::from(i) - 0.25) / 16.5).det_cos();
             let mut dp = 1.0;
             for _ in 0..100 {
                 let (mut p0, mut p1) = (1.0, x);
@@ -110,21 +138,103 @@ fn a_drafted_nearly_straight_spline_keeps_its_walls_on_their_corners() {
             let at = |c: &[f64; 4], i: usize| c.iter().zip(&p).map(|(c, q)| c * q[i]).sum::<f64>();
             let (x, y, dx, dy) = (at(&b, 0), at(&b, 1), at(&db, 0), at(&db, 1));
             area += w * 0.5 * (x * dy - y * dx);
-            length += w * dx.hypot(dy);
+            length += w * dx.det_hypot(dy);
         }
     }
     // The half circles about (cx, cy) from angle a over pi: 0.5 (r^2 pi + r (cx (sin b - sin a) - cy (cos b - cos a))).
     for (c, a) in [([end[0], end[1] - r], PI / 2.0), ([start[0], start[1] - r], 1.5 * PI)] {
         let b2 = a + PI;
-        area += 0.5 * (r * r * PI + r * (c[0] * (b2.sin() - a.sin()) - c[1] * (b2.cos() - a.cos())));
+        area += 0.5 * (r * r * PI + r * (c[0] * (b2.det_sin() - a.det_sin()) - c[1] * (b2.det_cos() - a.det_cos())));
         length += r * PI;
     }
     let (y0, x0, x1) = (end[1] - 2.0 * r, end[0], start[0]);
     area += 0.5 * (x0 * (start[1] - 2.0 * r) - y0 * x1);
-    length += (x1 - x0).hypot(start[1] - end[1]);
-    let t = taper.tan();
+    length += (x1 - x0).det_hypot(start[1] - end[1]);
+    let t = taper.det_tan();
     let want = z * area + length * t * z * z / 2.0 + PI * t * t * z * z * z / 3.0;
     assert_close(solid_volume(&b, "drafted stadium"), want, 1e-6, "drafted stadium");
+}
+
+/// #11394: a profile with a cubic 0.89 mm long and 4.3e-7 mm off its chord, extruded 10 mm. The
+/// kernel's sweep took the cubic for an arc of the circle through three of its points (radius
+/// 216 985 mm; 252 423 mm with the profile drawn the other way round) and made its wall that
+/// circle's cylinder, which the kernel did not take back from the cylinder's own NURBS form: the
+/// body read back from its record was refused ("a NURBS form that is not its analytic surface"),
+/// and the extrude with it. A polynomial curve is no arc. Its wall is the spline swept as it is,
+/// on the cubic's own control points, so the body is the prism under the profile whichever way
+/// round it is drawn, reads back, and joins with a box apart from it.
+///
+/// So do the issue's round-number profile and a symmetric one, whose cubics lie within 1e-12 mm
+/// of the circles through their points (radius 135 000 and 137 030 mm): no distance tells those
+/// from arcs.
+///
+/// Each expected volume is the profile's area times the height, worked out by hand in exact
+/// rationals from the control points and written here as that fraction. The area is Green's
+/// theorem, `1/2 ∮ (x dy - y dx)`: a straight side from a to b gives `(a × b) / 2`, and the Bézier
+/// `(6 p0×p1 + 3 p0×p2 + p0×p3 + 3 p1×p2 + 3 p1×p3 + 6 p2×p3) / 20` (`×` the 2D cross product).
+#[test]
+fn an_almost_straight_spline_extrudes_as_itself_and_its_body_reads_back() {
+    use solidcore_record::brep::Surface;
+    let height = 10.0;
+    let profiles: [(&str, [[f64; 2]; 4], [[f64; 2]; 2], f64); 3] = [
+        (
+            "the issue's",
+            [[-69.446366, 2.808157], [-69.743002617, 2.828967043], [-70.039639304, 2.849776091], [-70.336276, 2.870585]],
+            [[-70.336276, -5.0], [-69.446366, -5.0]],
+            5_581_067_920_105_950_431.0 / 80_000_000_000_000_000.0,
+        ),
+        ("round numbers", [[0.0, 0.0], [0.3, 1e-6], [0.6, 1e-6], [0.9, 0.0]], [[0.9, 5.0], [0.0, 5.0]], 89_999_991.0 / 2_000_000.0),
+        ("symmetric", [[20.0, 3.0], [20.3, 2.969999], [20.6, 2.939999], [20.9, 2.91]], [[20.9, -5.0], [20.0, -5.0]], 143_189_991.0 / 2_000_000.0),
+    ];
+    for (name, cubic, rest, want) in profiles {
+        // The loop as drawn, and the same loop the other way round.
+        let corners: Vec<[f64; 2]> = std::iter::once(cubic[3]).chain(rest).chain([cubic[0]]).collect();
+        let at = |q: [f64; 2]| [q[0], q[1], 0.0];
+        let spline = |p: &[[f64; 2]]| Curve::Nurbs {
+            degree: 3,
+            points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let forward: Vec<Curve> =
+            std::iter::once(spline(&cubic)).chain(corners.windows(2).map(|w| Curve::Line { start: at(w[0]), end: at(w[1]) })).collect();
+        let reversed: Vec<[f64; 2]> = cubic.iter().rev().copied().collect();
+        let backward: Vec<Curve> =
+            corners.windows(2).rev().map(|w| Curve::Line { start: at(w[1]), end: at(w[0]) }).chain([spline(&reversed)]).collect();
+        for (way, profile) in [("as drawn", forward), ("the other way round", backward)] {
+            let what = format!("{name} profile, {way}");
+            let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], height, 0.0, DraftCorner::default(), true).unwrap();
+            // A wall a curve and two caps; the cubic's wall is the one spline, on the cubic's control
+            // points at the profile's plane and `height` above it, and no face is a cylinder.
+            let record = b.to_native().unwrap();
+            assert_eq!(record.faces.len(), 6, "{what}");
+            let walls: Vec<&Vec<Vec<[f64; 3]>>> = record
+                .faces
+                .iter()
+                .filter_map(|f| match &f.surface {
+                    Surface::Spline { points, .. } => Some(points),
+                    Surface::Plane { .. } => None,
+                    other => panic!("{what}: a face on {other:?}"),
+                })
+                .collect();
+            let [net] = walls.as_slice() else { panic!("{what}: {} spline walls", walls.len()) };
+            let net: Vec<[f64; 3]> = net.iter().flatten().copied().collect();
+            assert_eq!(net.len(), 8, "{what}: {net:?}");
+            for q in cubic {
+                for z in [0.0, height] {
+                    assert!(net.contains(&[q[0], q[1], z]), "{what}: the wall's net lacks ({}, {}, {z}): {net:?}", q[0], q[1]);
+                }
+            }
+            assert_close(solid_volume(&b, &what), want, 1e-7, &what);
+            // As every later operation takes it: read back from its record.
+            let back = Brep::from_record(&record, true).unwrap_or_else(|e| panic!("{what}: read back: {e}"));
+            assert_close(solid_volume(&back, &what), want, 1e-7, &what);
+            // The issue's join: a unit box apart from the body.
+            let cube = Brep::make_box([100.0, 100.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            let joined = cube.boolean(&back, crate::BooleanOp::Union).unwrap_or_else(|e| panic!("{what}: join: {e}")).unwrap();
+            assert_eq!(joined.counts().unwrap()[0], 12, "{what}: the box's faces and the body's");
+            assert_close(solid_volume(&joined, &what), want + 1.0, 1e-7, &what);
+        }
+    }
 }
 
 #[test]
@@ -341,7 +451,7 @@ fn a_closed_rounded_sweep_inner_edge_8e_6_to_1_2e_5_inside_builds() {
 
 /// `x` turned by `a` about z, then lifted `z`.
 fn turn_up(a: f64, k: f64, z: f64) -> Affine {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     Affine { m: [[k * c, k * s, 0.0], [-k * s, k * c, 0.0], [0.0, 0.0, 1.0]], t: [0.0, 0.0, z] }
 }
 
@@ -370,6 +480,69 @@ fn sweeps_through_stations() {
     flat[4].m[0] = [0.0; 3];
     assert_eq!(Brep::sweep_stations(&sq, &flat, Ends::Capped).err(), Some(Error::Argument));
     assert_eq!(Brep::sweep_stations(&sq, &twist[..1], Ends::Capped).err(), Some(Error::Argument));
+}
+
+/// A D (an arc of radius 8 about z from -60 to 240 degrees and its chord) up 20 through a
+/// station a degree, turning `twist` and growing to `grow` times its size: the volume after the
+/// check passes and the faces on cylinders. With `hole` the D is a hole in a 40 square.
+fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
+    let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
+    let at = |a: f64| [8.0 * a.det_cos(), 8.0 * a.det_sin(), 0.0];
+    let reference = [a0.det_cos(), a0.det_sin(), 0.0];
+    let arc = Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, 1.0], reference, radius: 8.0, start: 0.0, end: a1 - a0 };
+    let d = vec![arc, Curve::Line { start: at(a1), end: at(a0) }];
+    let profile = if hole {
+        // the hole runs the other way: its arc clockwise about z
+        let back = Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, -1.0],
+            reference: [a1.det_cos(), a1.det_sin(), 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: a1 - a0,
+        };
+        let mut p = polygon(&[[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]]);
+        p.extend([Curve::Line { start: at(a0), end: at(a1) }, back]);
+        p
+    } else {
+        d
+    };
+    let n = 1 + (twist.abs().to_degrees().ceil() as usize).max(8);
+    let f = |i: usize| i as f64 / (n - 1) as f64;
+    let stations: Vec<Affine> = (0..n).map(|i| turn_up(twist * f(i), 1.0 + (grow - 1.0) * f(i), 20.0 * f(i))).collect();
+    let b = Brep::sweep_stations(&profile, &stations, Ends::Capped).unwrap();
+    let what = format!("D twist {twist} grow {grow} hole {hole}");
+    let volume = solid_volume(&b, &what);
+    let record = b.to_native().unwrap();
+    let cylinders = record.faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. })).count();
+    (volume, cylinders)
+}
+
+/// A sweep whose stations carry an arc about its axis onto one cylinder (turning about the arc's
+/// axis and moving along it: a twisted straight sweep's rim) makes that arc's wall the exact
+/// cylinder, facing out on a solid's rim and in on a hole's, with the volume the section's area
+/// times the height. A wall turning a whole turn or more, and a profile that grows (no longer
+/// on one cylinder), keep their B-spline walls.
+#[test]
+fn a_twisted_arc_about_the_axis_sweeps_its_cylinder() {
+    let (a0, a1) = ((-60f64).to_radians(), 240f64.to_radians());
+    let area = 32.0 * (a1 - a0) + 32.0 * (TAU - (a1 - a0)).det_sin();
+    for twist in [PI / 4.0, -PI / 4.0, 0.0] {
+        let (volume, cylinders) = d_through_stations(twist, 1.0, false);
+        assert_eq!(cylinders, 1, "twist {twist}");
+        assert_close(volume, 20.0 * area, 1e-7, &format!("twist {twist}"));
+        let (volume, cylinders) = d_through_stations(twist, 1.0, true);
+        assert_eq!(cylinders, 1, "hole, twist {twist}");
+        assert_close(volume, 20.0 * (1600.0 - area), 1e-7, &format!("hole, twist {twist}"));
+    }
+    // 300 degrees of arc turned 70 more: past a whole turn.
+    let (volume, cylinders) = d_through_stations(70f64.to_radians(), 1.0, false);
+    assert_eq!(cylinders, 0, "past a turn");
+    assert_close(volume, 20.0 * area, 1e-6, "past a turn");
+    // Grown to 1.2 times: the sections' arcs leave the first one's cylinder.
+    let (volume, cylinders) = d_through_stations(PI / 4.0, 1.2, false);
+    assert_eq!(cylinders, 0, "grown");
+    assert_close(volume, 20.0 * area * (1.0 + 0.2 + 0.04 / 3.0), 1e-6, "grown");
 }
 
 #[test]

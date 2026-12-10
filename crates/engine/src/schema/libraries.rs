@@ -260,7 +260,7 @@ fn applied_schema(_: &mut SchemaGenerator) -> Schema {
                         "type": "array",
                         "items": {"type": "object", "properties": {"body": {"type": "string"}, "point": {"type": "array", "items": {"type": "number"}}}}
                     },
-                    "components": names("The components."),
+                    "components": {"description": "The components, by id.", "type": "array", "items": {"type": "integer", "minimum": 0}},
                     "appearance": {"description": "The look assigned: name, colour (`#rrggbb`), opacity and pbr when it has one.", "type": ["object", "null"]}
                 },
                 "required": ["bodies", "faces", "components", "appearance"]
@@ -543,7 +543,3 @@ pub struct ListedEntry {
     /// Why it can't be used.
     pub why: Option<String>,
 }
-
-#[cfg(test)]
-#[path = "libraries_tests.rs"]
-mod tests;

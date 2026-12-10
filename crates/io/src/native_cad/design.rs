@@ -11,10 +11,11 @@
 //! draw) is an error naming it: the caller then imports the file's solids as before. The caller
 //! also compares the rebuilt bodies with the file's own solids ([`check_against`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
@@ -40,22 +41,10 @@ pub struct NativeDesign {
     pub warnings: Vec<String>,
 }
 
-/// The design arenas of a decoded model, in wire form.
-pub(super) struct Arenas {
-    features: Vec<Value>,
-    sketches: HashMap<String, Value>,
-    entities: Vec<Value>,
-    constraints: Vec<Value>,
-    parameters: HashMap<String, Value>,
-    /// Each FreeCAD object's placement (by object name), a row-major 4 × 4 matrix. A body's
-    /// features are placed in it; a feature's stored shape is placed by its own.
-    pub(super) placements: HashMap<String, Mat4>,
-    /// The origin axis (origin, direction) a LinearPattern's `Direction` or a PolarPattern's
-    /// `Axis` names, by pattern object name: cadmpeg (0.6.6 and still 0.6.7) takes such an axis's
-    /// direction from the third column of its placement, where a FreeCAD origin axis runs along
-    /// the first.
-    pub(super) pattern_axes: HashMap<String, (Vec3, Vec3)>,
-}
+pub(super) use solidcraft_cadmpeg::DesignHistory as Arenas;
+
+/// Where a fillet or chamfer edge is: a point on it, in model coordinates, by the edge's id.
+type EdgePoint<'a> = dyn Fn(&str) -> Option<Vec3> + 'a;
 
 /// A row-major 4 × 4 placement matrix.
 pub(super) type Mat4 = [[f64; 4]; 4];
@@ -69,29 +58,6 @@ fn rotate(m: &Mat4, d: Vec3) -> Vec3 {
     let row = |r: &[f64; 4]| r[0] * d.x + r[1] * d.y + r[2] * d.z;
     Vec3::new(row(&m[0]), row(&m[1]), row(&m[2]))
 }
-
-impl Arenas {
-    pub(super) fn of(model: &cadmpeg_ir::document::Model) -> Result<Arenas, String> {
-        let wire = |e: serde_json::Error| format!("could not read the design history: {e}");
-        let list = |v: Value| match v {
-            Value::Array(a) => a,
-            _ => Vec::new(),
-        };
-        let by_id = |v: Vec<Value>| v.into_iter().filter_map(|x| Some((x.get("id")?.as_str()?.to_string(), x))).collect::<HashMap<_, _>>();
-        Ok(Arenas {
-            features: list(serde_json::to_value(&model.features).map_err(wire)?),
-            sketches: by_id(list(serde_json::to_value(&model.sketches).map_err(wire)?)),
-            entities: list(serde_json::to_value(&model.sketch_entities).map_err(wire)?),
-            constraints: list(serde_json::to_value(&model.sketch_constraints).map_err(wire)?),
-            parameters: by_id(list(serde_json::to_value(&model.parameters).map_err(wire)?)),
-            placements: HashMap::new(),
-            pattern_axes: HashMap::new(),
-        })
-    }
-}
-
-/// Where a fillet or chamfer edge is: a point on it, in model coordinates.
-pub(super) type EdgePoint<'a> = dyn Fn(&str) -> Option<Vec3> + 'a;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.as_str()
@@ -136,8 +102,8 @@ fn operation(feature: &Value) -> Option<&Value> {
     if s(d, "definition") == Some("post_process") { d.get("operation") } else { Some(d) }
 }
 
-/// The design's history rebuilt as features. `edge_point` finds a point on a model edge.
-pub(super) fn rebuild(arenas: &Arenas, edge_point: &EdgePoint<'_>) -> Result<NativeDesign, String> {
+/// The design's history rebuilt as features.
+pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are rebuilt)", arenas.features.len()));
     }
@@ -154,7 +120,7 @@ pub(super) fn rebuild(arenas: &Arenas, edge_point: &EdgePoint<'_>) -> Result<Nat
     // object by its body's.
     let placed_edge = |edge: &str| -> Option<Vec3> {
         let object = edge.split_once('#')?.1.split(':').next()?;
-        let mut p = edge_point(edge)?;
+        let mut p = arenas.edge_points.get(edge).copied()?;
         if let Some(m) = arenas.placements.get(object) {
             p = apply(m, p);
         }
@@ -293,8 +259,12 @@ impl Builder {
 
     fn add(&mut self, kind: FeatureKind, name: &str) -> Result<u64, String> {
         // Two sketches (or planes) may not share a name; FreeCAD labels can repeat, so number it.
-        let free =
-            if self.doc.name_clash(&kind, name) { solidcraft_doc::copy_name(name, |n| self.doc.name_clash(&kind, n)) } else { name.to_string() };
+        // The copies of a file are numbered in the whole design, each in its own component.
+        let free = if self.doc.name_clash_anywhere(&kind, name) {
+            solidcraft_doc::copy_name(name, |n| self.doc.name_clash_anywhere(&kind, n))
+        } else {
+            name.to_string()
+        };
         self.doc.add_feature(kind, Some(&free)).map_err(|e| format!("{name}: {e}"))
     }
 
@@ -431,8 +401,10 @@ impl Builder {
                 one_sided_direction: None,
                 to_ref: None,
                 from_ref: None,
+                to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_next: false,
             },
             operation,
             targets,
@@ -469,6 +441,7 @@ impl Builder {
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
+                turn: None,
             },
             Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
                 base: corner,
@@ -485,6 +458,7 @@ impl Builder {
                 top_radius: mm(len("radius2")?),
                 height: mm(len("height")?),
                 operation: op,
+                references: Vec::new(),
             },
             Some("sphere") if whole("latitude1", -FRAC_PI_2) && whole("latitude2", FRAC_PI_2) && whole("longitude", TAU) => {
                 FeatureKind::Sphere { center: corner, radius: mm(len("radius")?), operation: op }
@@ -565,6 +539,10 @@ impl Builder {
                         dir2: None,
                         count2: None,
                         spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                         alignment: Default::default(),
                         alignment2: Default::default(),
                         reversed: false,
@@ -607,6 +585,8 @@ impl Builder {
                         reversed: false,
                         axis_ref: None,
                         axis_feature: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
                     },
                     bodies: Vec::new(),
                     placements: Vec::new(),
@@ -665,7 +645,9 @@ impl Builder {
             symmetric,
             convention: RevolveConvention::SketchNormal,
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
+            to_ref: None,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);
@@ -697,6 +679,7 @@ impl Builder {
                     return Err(format!("{name}: a variable radius fillet is not rebuilt yet"));
                 }
                 FeatureKind::Fillet {
+                    faces: Vec::new(),
                     edge_radii: Vec::new(),
                     edges,
                     radius: mm(f(r, "radius").ok_or_else(|| format!("{name}: no radius"))?),
@@ -820,6 +803,49 @@ impl Merge {
     }
 }
 
+/// Joins the curve ends closer than [`SAME_POINT`]. A grid of twice that cell size only picks the
+/// pairs to test (`dist` decides); a non-finite or huge coordinate tests every pair. A component's
+/// root is its lowest key whatever the order of the unions, so the pairs may come in any order.
+fn merge_ends(keys: &[(Locus, Vec2)], merge: &mut Merge) {
+    let ends: Vec<(usize, Vec2)> =
+        keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, (_, p))| (i, *p)).collect();
+    let gridded = ends.iter().all(|(_, p)| p.x.abs() < 1e9 && p.y.abs() < 1e9);
+    let cell = |p: Vec2| ((p.x / (2.0 * SAME_POINT)).floor() as i64, (p.y / (2.0 * SAME_POINT)).floor() as i64);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut near: Vec<usize> = Vec::new();
+    for (n, &(j, b)) in ends.iter().enumerate() {
+        near.clear();
+        if gridded {
+            let (cx, cy) = cell(b);
+            for c in (cx - 1..=cx + 1).flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y))) {
+                near.extend(grid.get(&c).into_iter().flatten());
+            }
+            grid.entry((cx, cy)).or_default().push(n);
+        } else {
+            near.extend(0..n);
+        }
+        for &m in &near {
+            #[cfg(test)]
+            PAIRS_TESTED.with(|c| c.set(c.get() + 1));
+            if let Some(&(i, a)) = ends.get(m)
+                && a.dist(b) < SAME_POINT
+            {
+                merge.union(i, j);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pairs of curve ends tested by [`merge_ends`] on this thread.
+    static PAIRS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "design_merge_ends_tests.rs"]
+mod merge_ends_tests;
+
 /// A FreeCAD sketch as ours: its geometry, with the constraints that keep it. Returns the sketch
 /// and how many of its constraints were kept out of how many.
 fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketch, usize, usize), String> {
@@ -855,8 +881,8 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
                 let r = f(g, "radius").ok_or("an arc without a radius")?;
                 let (a0, a1) = (f(g, "start_angle").ok_or("an arc without angles")?, f(g, "end_angle").ok_or("an arc without angles")?);
                 keys.push(((id.to_string(), Role::Center), c));
-                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.cos(), a0.sin()) * r));
-                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.cos(), a1.sin()) * r));
+                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.det_cos(), a0.det_sin()) * r));
+                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.det_cos(), a1.det_sin()) * r));
                 curves.push((id, g, construction));
             }
             // The sketch's own axes: constraints may name them.
@@ -869,16 +895,7 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
     let index: HashMap<Locus, usize> = keys.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
     let mut merge = Merge { parent: (0..keys.len()).collect() };
     // Curve ends at one place are one point (FreeCAD joins tangent ends without a coincidence).
-    let ends: Vec<usize> = keys.iter().enumerate().filter(|(_, ((_, r), _))| matches!(r, Role::Start | Role::End)).map(|(i, _)| i).collect();
-    for (n, &i) in ends.iter().enumerate() {
-        for &j in ends.iter().skip(n + 1) {
-            if let (Some((_, a)), Some((_, b))) = (keys.get(i), keys.get(j))
-                && a.dist(*b) < SAME_POINT
-            {
-                merge.union(i, j);
-            }
-        }
-    }
+    merge_ends(&keys, &mut merge);
     // Coincidences FreeCAD states.
     for c in &constraints {
         let def = c.get("definition").unwrap_or(&Value::Null);

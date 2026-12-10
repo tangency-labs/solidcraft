@@ -20,8 +20,7 @@
 //! (`SmCurve::Length`), the ray point solves and property solves that reach
 //! `SmCurve::LocalPropertyAnalysis`, and every curve/curve solve and intersection
 //! (`SmFindCCNormalENFO::Evaluate`, `SmCCIntersectENFO::Evaluate`). `CrvsFixGaps`
-//! cases that delete a duplicate curve (a use after free upstream, see
-//! `plan/findings.md`) are generated and record the port's result.
+//! cases that delete a duplicate curve (a use after free upstream) are generated and record the port's result.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1878,7 +1877,6 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let golden = crate::golden::read(&crate::golden::default_dir(), Runner.id()).unwrap();
         let k = Kernel::default();
         let mut counts: BTreeMap<Cert, usize> = BTreeMap::new();
         let mut deferred = 0;
@@ -1886,18 +1884,14 @@ mod tests {
             let Ok(OpIn::Normal { curves }) = case.parse::<OpIn>() else {
                 continue;
             };
-            let row = &golden[&case.name];
-            if !row["deferred"].is_null() {
+            // the run's own row: the certificate holds whatever the code computes now
+            let run = Runner.run_rust(case).unwrap();
+            if run.deferred.is_some() {
                 deferred += 1;
                 continue;
             }
-            let status = row["ints"]["status"][0].as_i64().unwrap();
-            let out: Vec<f64> = row["values"]["out"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap())
-                .collect();
+            let status = run.ints["status"][0];
+            let out: Vec<f64> = run.values["out"].clone();
             let answer = match status {
                 0 => Answer::Normal(Vec3::new(out[0], out[1], out[2])),
                 1007 => Answer::ZeroNormal,

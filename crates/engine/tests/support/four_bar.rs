@@ -1,13 +1,13 @@
 //! Public-safe 10/40/20/42 mm linkage, matching the reported one-degree-of-freedom sketch.
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::Session;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn session() -> Result<Session> {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane":"XZ"}))?;
     let x = -10.0 + (1600.0 - 400.0 + 52.0 * 52.0) / 104.0;
     let y = -(1600.0_f64 - (x + 10.0) * (x + 10.0)).sqrt();

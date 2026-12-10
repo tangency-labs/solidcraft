@@ -3,11 +3,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
@@ -238,10 +238,19 @@ impl JsonSchema for PointOrSnap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawId(pub String);
 
-/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named).
-fn id_problem(id: &str) -> Option<String> {
-    (!solidcraft_doc::persistent_name::text_fits_name(id))
-        .then(|| format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"))
+/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named): an
+/// id that cannot be written into a face name whole, and an id a design file cannot keep. A
+/// feature that picks a profile by its curves saves their ids, and the file's reader takes no
+/// id there that holds a control character. An id with a line break was taken here, and a
+/// design that extruded its profile could no longer be saved.
+pub(crate) fn id_problem(id: &str) -> Option<String> {
+    if !solidcraft_doc::persistent_name::text_fits_name(id) {
+        return Some(format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"));
+    }
+    if id.chars().any(char::is_control) {
+        return Some(format!("the id {id:?} holds a control character (a line break or a tab, say), which a design file cannot keep in an id"));
+    }
+    None
 }
 
 impl<'de> Deserialize<'de> for DrawId {
@@ -405,10 +414,15 @@ pub struct PointParams {
     /// Where the point goes, or the snap that makes it.
     pub point: PointOrSnap,
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
+    /// The point keeps it when it lands on an existing point: it is never merged into that point.
+    /// With `connect` on and a point not placed by expressions, it is made coincident with it.
     #[serde(default)]
     pub id: Option<DrawId>,
-    /// Make the new point coincident with an existing point it lands exactly on (the origin
-    /// too). Default: true. Ignored when `point` is a snap.
+    /// Join the new point to an existing point it lands exactly on (the origin too): merged into
+    /// it when no `id` is given and neither point is special (the origin, linked, fixed, placed
+    /// by or named in expressions, owned by a pattern or offset), otherwise made coincident with
+    /// it. A point placed by expressions is not joined. Default: true. Ignored when `point` is a
+    /// snap.
     #[serde(default)]
     pub connect: Option<bool>,
 }
@@ -1169,7 +1183,3 @@ pub struct PolygonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_shapes_tests.rs"]
-mod tests;

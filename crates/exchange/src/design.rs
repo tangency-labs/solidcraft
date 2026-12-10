@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{Document, Model, ModelBody, ModelState};
 
 use crate::convert::{self, Budget};
@@ -181,6 +181,7 @@ impl Design {
                             line: None,
                             curves: Vec::new(),
                             extend: true,
+                            whole_curves: false,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features
@@ -205,6 +206,7 @@ impl Design {
                         loops: false,
                         wires: Vec::new(),
                         direction: None,
+                        drawn_polylines: false,
                     };
                     let id = doc.add_feature(kind, Some(name)).map_err(|e| Error::Invalid(format!("split_face `{name}`: {e}")))?;
                     (vec![FeatureId(id)], vec![body.clone()])
@@ -218,13 +220,13 @@ impl Design {
 
 /// Whether `plane` cuts `b` in pieces: the kernel's split of the exact body (a mesh body is
 /// never cut).
-fn crosses(b: &ModelBody, plane: &solidcore_record::Plane) -> bool {
+fn crosses(b: &ModelBody, plane: &cad_values::Plane) -> bool {
     solidcraft_kernel::split_by_plane(&b.body, plane).is_ok_and(|pieces| pieces.len() > 1)
 }
 
 /// The kernel's plane for an edit's, refused when its point is not finite or the name is empty
 /// or too long.
-fn edit_plane(kind: &str, name: &str, plane: &Plane) -> Result<solidcore_record::Plane> {
+fn edit_plane(kind: &str, name: &str, plane: &Plane) -> Result<cad_values::Plane> {
     if name.trim().is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
         return Err(Error::Invalid(format!("{kind}: a name of 1 to {MAX_NAME_BYTES} bytes without control characters is needed")));
     }
@@ -233,7 +235,7 @@ fn edit_plane(kind: &str, name: &str, plane: &Plane) -> Result<solidcore_record:
     if [x, y, z].iter().any(|c| !c.is_finite() || c.abs() > MAX_VALUE) {
         return Err(Error::Invalid(format!("{kind} `{name}`: the plane's point must be finite")));
     }
-    <solidcore_record::Plane as solidcraft_geom::PlaneGeom>::from_normal(Vec3::new(x, y, z), Vec3::new(nx, ny, nz))
+    <cad_values::Plane as solidcraft_geom::PlaneGeom>::from_normal(Vec3::new(x, y, z), Vec3::new(nx, ny, nz))
         .ok_or_else(|| Error::Invalid(format!("{kind} `{name}`: the plane's normal has no direction")))
 }
 
