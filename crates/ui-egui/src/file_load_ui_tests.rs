@@ -1280,6 +1280,40 @@ fn an_opened_design_comes_up_at_its_own_home_view() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Home view set where Y is up, opened where Z is up, shows the picture it was set with: the
+/// same screen right, up and back, target and distance, in the opener's own up axis, which stays
+/// theirs. It is not turned to the iso view by the change of up axis (#28968).
+#[test]
+fn a_home_view_set_with_another_up_axis_opens_as_it_was_seen() {
+    use solidcraft_viewport::UpAxis;
+    let dir = scratch("home-other-up");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let fov = solidcraft_viewport::Camera::default().fov;
+    let camera = json!({"target": [3.0, 4.0, 5.0], "yaw": 0.7, "pitch": 0.25, "distance": 250.0, "fov": fov, "roll": 0.0, "up": "y"});
+    s.execute("view.set_home", &json!({"camera": camera})).unwrap();
+    let home = solidcraft_engine::view::home_view(&s).unwrap();
+    assert_eq!(home.up, UpAxis::Y);
+    let path = dir.join("y-up-home.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+
+    let mut w = Win::new();
+    assert_eq!(w.app.ui.up_axis, UpAxis::Z, "opened where Z is up");
+    w.app.open_path(&path);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    let cam = w.app.cam;
+    assert_eq!((cam.up, w.app.ui.up_axis), (UpAxis::Z, UpAxis::Z), "the opener's up axis stays theirs");
+    let ((right, up, back), (home_right, home_up, home_back)) = (cam.basis(), home.basis());
+    assert!(
+        (right - home_right).len() < 1e-9 && (up - home_up).len() < 1e-9 && (back - home_back).len() < 1e-9,
+        "seen as it was set: {cam:?} vs {home:?}"
+    );
+    assert!((cam.target - home.target).len() < 1e-9 && (cam.distance - home.distance).abs() < 1e-9, "{cam:?} vs {home:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design a newer SolidCraft saved opens in the window: the status line says so without a
 /// dialog, Messages names what wasn't read, and editing that feature says why it can't be edited.
 #[test]
