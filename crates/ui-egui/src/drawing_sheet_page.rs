@@ -339,7 +339,7 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
         app.ui.tab.clone(),
         app.session.model_focus,
         app.ui.ribbon_context.clone(),
-        app.ui.sketch_return_tab.clone(),
+        app.ui.mode_return_tab.clone(),
     );
     // Navigation is still a command, and its receiver prunes foreign drawing picks.
     // Only the actual focused view may change the authoritative selection.
@@ -360,7 +360,7 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
     app.session.model_focus = previous.3;
     app.ui.tab = previous.2;
     app.ui.ribbon_context = previous.4;
-    app.ui.sketch_return_tab = previous.5;
+    app.ui.mode_return_tab = previous.5;
     if let Some(selection) = focused_selection {
         app.session.selection = selection;
     }
