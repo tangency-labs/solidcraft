@@ -1658,14 +1658,23 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         _ => 0.0,
     };
     match b {
-        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => {
-            let d = s.p(*q) - s.p(*p);
+        // A line's length is the distance between its two ends.
+        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
+            let (p, q) = match **k {
+                ConstraintKind::Distance { p, q, .. } => (p, q),
+                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
+                    Some(CurveKind::Line { a, b }) => (*a, *b),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let d = s.p(q) - s.p(p);
             if d.len() > TOL {
                 return None;
             }
             // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
             let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(*q, direction) - point(*p, direction))
+            Some(point(q, direction) - point(p, direction))
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.

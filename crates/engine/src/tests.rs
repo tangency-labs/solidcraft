@@ -7449,6 +7449,33 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
+/// A cut that splits a body in two keeps a note on the feature, with the pieces' volumes, so
+/// someone who targets the body by name sees which piece kept it (#29302). It is information, not a
+/// warning; a cut that leaves one body says nothing.
+#[test]
+fn a_cut_that_splits_a_body_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+    );
+    assert_eq!(s.model.results.last().and_then(|r| r.warning.clone()), None, "a split is no warning");
+    let said = run(&mut s, "timeline.inspect", json!({"feature": "Slot"}))["note"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("the cut split `Bar` into 2 bodies"), "{said:?}");
+    assert!(said.contains("600 mm³") && said.contains("19000 mm³"), "{said:?}");
+    let mut t = Session::default();
+    run(&mut t, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+    run(
+        &mut t,
+        "solid.box",
+        json!({"corner": [45, -5, -5], "length": 2, "width": 10, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Hole"}),
+    );
+    let said = t.model.results.last().and_then(|r| r.cut_split_note());
+    assert_eq!(said, None, "a cut that leaves one body says nothing");
+}
+
 /// Undo with a sketch open for editing and nothing changed in it closes the editing and leaves the
 /// features alone (#29572): Edit Sketch adds no undo step of its own, so Undo used to go back to
 /// the step before it and take the last feature with it.
@@ -11907,6 +11934,25 @@ fn renaming_a_body_keeps_its_copies_consistent_with_rebuilding() {
     for (a, b) in fresh.model.state().bodies.iter().zip(&s.model.state().bodies) {
         assert_eq!(solidcraft_doc::naming::face_names(a), solidcraft_doc::naming::face_names(b));
     }
+}
+
+/// Renaming a feature that a later feature's warning names gives the warning the new name, as
+/// building the renamed design does: a mirror of a suppressed feature says it is not copied.
+#[test]
+fn renaming_a_feature_a_warning_names_renames_it_in_the_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [25, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Vent"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Bore", "Vent"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Twin"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Bore"], "suppressed": true}));
+    let warning = |s: &Session| s.model.results.iter().find(|r| r.name == "Twin").and_then(|r| r.warning.clone());
+    assert_eq!(warning(&s).as_deref(), Some("`Bore` suppressed and not copied"));
+    run(&mut s, "timeline.rename", json!({"feature": "Bore", "name": "Drill"}));
+    assert_eq!(warning(&s).as_deref(), Some("`Drill` suppressed and not copied"));
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert_eq!(warning(&fresh), warning(&s));
 }
 
 /// #3044: on a design with thousands of bodies the cheap commands stay cheap: showing, hiding,
