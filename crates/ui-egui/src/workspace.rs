@@ -131,7 +131,7 @@ pub(crate) fn tool_receives_input(app: &crate::SolveApp) -> bool {
 
 pub(crate) fn remember_view(app: &mut crate::SolveApp, view: u64) {
     if app.preferences.workspace_follows_view {
-        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
     }
 }
 
@@ -163,11 +163,11 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     }) {
         app.ui.tab = tab;
         app.ui.ribbon_context = context;
-        app.ui.sketch_return_tab = back;
+        app.ui.mode_return_tab = back;
     } else if current_workspace != home {
         app.ui.tab = home.into();
         app.ui.ribbon_context = None;
-        app.ui.sketch_return_tab = None;
+        app.ui.mode_return_tab = None;
     }
     crate::drawing_workspace::swap_selection(app);
     sync_history(app);
@@ -1604,12 +1604,12 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             .map(|entry| format!("sheet_sketch:{}:{}", entry.drawing, entry.sketch));
         if let Some(context) = context {
             if app.ui.ribbon_context.as_deref() != Some(context.as_str()) {
-                app.ui.sketch_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
+                app.ui.mode_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
                 app.ui.tab = "SKETCH".into();
                 app.ui.ribbon_context = Some(context);
             }
         } else if app.ui.ribbon_context.as_deref().is_some_and(|context| context.starts_with("sheet_sketch:")) {
-            app.ui.tab = app.ui.sketch_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
+            app.ui.tab = app.ui.mode_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
             app.ui.ribbon_context = None;
         }
         sync_history(app);
@@ -1630,11 +1630,11 @@ pub fn sync_context(app: &mut crate::SolveApp) {
         let was_mode = mode(app.ui.ribbon_context.as_deref());
         let back = if mode(context.as_deref()) {
             if !was_mode && !matches!(app.ui.tab.as_str(), "SKETCH" | ASSEMBLE_MODE_TAB) {
-                app.ui.sketch_return_tab = Some(app.ui.tab.clone());
+                app.ui.mode_return_tab = Some(app.ui.tab.clone());
             }
             None
         } else if was_mode {
-            app.ui.sketch_return_tab.take()
+            app.ui.mode_return_tab.take()
         } else {
             None
         };
