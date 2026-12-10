@@ -685,7 +685,7 @@ fn send_to_slicer_follows_the_views_intent_switch_after_the_dialog_opens() {
     plate_with_a_bridge(&mut h);
     h.app.intent_shown.set(true);
     h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
-    h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+    h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
     h.app.start("file.send_to_slicer");
     h.frames(4);
     {

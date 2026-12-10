@@ -401,6 +401,7 @@ mod tests {
             copy,
             single_instance: false,
             wait: Wait::No,
+            intent: Default::default(),
             design: true,
             wait_ms: 0,
         }
