@@ -1035,6 +1035,26 @@ impl BSplineSurface {
         let mut num_cir_ctrl_pts = 0usize;
         let mut knot_type = gen.knot_type;
 
+        // A generator control point on the revolution axis can still carry O(eps * max_radius)
+        // radial rounding (for example a semicircle of radius 10000 has |cos(270 deg)| * R ~=
+        // 1.84e-12 even when its south pole sits at the world origin). Scaling by only
+        // `pnt.max_dimension()` shrinks the on-axis threshold to 1e-12 there, turning the pole
+        // into an inverted micro-circle (#30032). Using the IEEE-754 construction/projection
+        // rounding bound `8 * eps * max_radius` (Higham 2002 §3.1, Theorem 3.1) rather than
+        // `EFF_ZERO * max_radius` keeps the threshold identical to upstream up to R ~= 562 and
+        // ~560x tighter above it, preserving genuine small off-axis rows in mixed-radius
+        // generators (e.g. r = 5e-5 alongside r = 1e8).
+        let max_radius = crv_ctrl_pts.iter().fold(0.0_f64, |acc, &p| {
+            let v = p - origin;
+            let radial = (v - v.dot(axis_dir) * axis_dir).length();
+            if radial.is_finite() {
+                acc.max(radial)
+            } else {
+                acc
+            }
+        });
+        let pole_round_tol = 8.0 * f64::EPSILON * max_radius;
+
         // when given an option SweepCurve
         if let Some(sweep) = opt_sweep_curve {
             // use it to specify the sweep curve parameters
@@ -1050,7 +1070,7 @@ impl BSplineSurface {
             // Rotate each control point about the axis to get a circle: find the first
             // non-degenerate one to size the circles' control points and knots
             for &pnt in crv_ctrl_pts {
-                let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+                let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
                 // Get sPnt/RotationAxis Distance
                 let mut x_vec = pnt - origin;
@@ -1113,7 +1133,7 @@ impl BSplineSurface {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
         for (j, &pnt) in crv_ctrl_pts.iter().enumerate() {
-            let scaled_zero = EFF_ZERO * (1.0 + pnt.max_dimension());
+            let scaled_zero = (EFF_ZERO * (1.0 + pnt.max_dimension())).max(pole_round_tol);
 
             // Calculate this sweep circles new controlPoint weights
             for ii in 0..num_cir_ctrl_pts {
@@ -2891,5 +2911,112 @@ mod tests {
         let p_start = full.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
         let p_end = full.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
         assert_eq!(p_start, p_end, "360 deg revolution must close exactly");
+    }
+
+    /// #30032: revolving a large semicircle whose south pole sits at the world origin (radius at
+    /// least 9900 mm) must collapse the south-pole control row cleanly to a zero-derivative pole
+    /// (`su = 0`, matching the same sphere centred at the origin), while a long thin rod
+    /// parallel to the axis (radius `1e-6` mm, length `100000` mm) must NOT be collapsed.
+    #[test]
+    fn revolved_surface_collapses_origin_pole_without_collapsing_thin_rod() {
+        let k = Kernel::default();
+        // Semicircle of radius 10000 centred at (0, 0, 10000) from -90 deg to +90 deg in XZ:
+        // its south pole sits at (~-1.84e-12, 0, 0), within O(eps * R) of the Z axis.
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            10000.0,
+            -90.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::new(0.0, 0.0, 10000.0),
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let surf = crate::surface::surface::Surface::from(rev);
+        let uv0 = surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.0, 0.0);
+        let sing = surf.is_singularity(&k, uv0, 1e-5, true).unwrap();
+        assert!(
+            sing.singular,
+            "south pole at origin must be singular: {sing:?}"
+        );
+
+        // Negative control: a 100 m tall vertical line at radial distance 1e-6 mm from Z must
+        // keep its cylinder radius (not collapse to the axis).
+        let thin_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1e-6, 0.0, 0.0),
+            Point3::new(1e-6, 0.0, 100_000.0),
+        )
+        .unwrap();
+        let tube = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &thin_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let tube_surf = crate::surface::surface::Surface::from(tube);
+        let uv_mid = tube_surf
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.25, 0.5);
+        let pt = tube_surf.evaluate_point(&k, uv_mid).unwrap();
+        let radial = (pt.x * pt.x + pt.y * pt.y).sqrt();
+        assert!(
+            (radial - 1e-6).abs() < 1e-11,
+            "thin rod radius must stay 1e-6 mm, got {radial:e}"
+        );
+
+        // Negative control (mixed-radius generator): a line from (5e-5, 0, 0) to (1e8, 0, 1)
+        // revolved about Z through the origin has max_radius = 1e8, yet the first row's
+        // genuine r = 5e-5 circle must be preserved (reaching (-5e-5, 0, 0) at half turn).
+        let funnel_line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(5e-5, 0.0, 0.0),
+            Point3::new(1e8, 0.0, 1.0),
+        )
+        .unwrap();
+        let funnel = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &funnel_line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let funnel_surf = crate::surface::surface::Surface::from(funnel);
+        let dom = funnel_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        // v = 0 is the (5e-5, 0, 0) row; u = 0.5 is half turn (180 deg).
+        let half_turn = funnel_surf
+            .evaluate_point(&k, dom.evaluate(0.5, 0.0))
+            .unwrap();
+        assert!(
+            (half_turn.x - (-5e-5)).abs() < 1e-9
+                && half_turn.y.abs() < 1e-9
+                && half_turn.z.abs() < 1e-9,
+            "mixed-radius generator's r = 5e-5 row must reach (-5e-5, 0, 0) at half turn, got {half_turn:?}"
+        );
     }
 }

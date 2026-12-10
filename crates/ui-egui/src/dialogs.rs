@@ -2945,11 +2945,11 @@ impl Dialog {
         (from_active || object_target(s, &reference, &sel)).then_some(sel)
     }
 
-    /// A Hole's To Object takes an origin or construction plane, or a construction point, as
-    /// Extrude's does, and the hole follows it (#8527). The command refuses a plane the hole runs
-    /// along.
+    /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
+    /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
+    /// hole runs along, or one that does not hold the revolve's axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
-        if !matches!(self.kind, Kind::Hole { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
+        if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
         }
         match h {
@@ -3142,7 +3142,10 @@ impl Dialog {
                 *at = None;
             }
         }
-        if let Some(key) = stored_input_reference_key(self, self.active) {
+        // A list keeps the saved reference of each row still picked (`saved_rows`).
+        if let Some(key) = stored_input_reference_key(self, self.active)
+            && !self.active_input().is_some_and(|i| i.multi)
+        {
             self.extra.remove(key);
         }
         // A plane picked again is a new pick: an older face plane no longer keeps its origin.
@@ -3246,7 +3249,9 @@ impl Dialog {
         if sels.is_empty() {
             return;
         }
-        if let Some(key) = stored_input_reference_key(self, self.active) {
+        if let Some(key) = stored_input_reference_key(self, self.active)
+            && !self.active_input().is_some_and(|i| i.multi)
+        {
             self.extra.remove(key);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
@@ -4306,7 +4311,7 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     let key = (body.to_string(), face);
     let known = FACE_PLANES.with(|c| {
         let c = c.borrow();
-        c.0.as_ref().filter(|k| std::sync::Arc::ptr_eq(k, &st)).and_then(|_| c.1.get(&key).copied())
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).copied() } else { None }
     });
     if let Some(found) = known {
         return found;
@@ -4314,8 +4319,8 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     let found = st.body(body).and_then(|b| face_plane(b, face));
     FACE_PLANES.with(|c| {
         let mut c = c.borrow_mut();
-        if !c.0.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &st)) {
-            *c = (Some(st.clone()), std::collections::HashMap::new());
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::HashMap::new());
         }
         c.1.insert(key, found);
     });
@@ -4362,7 +4367,7 @@ pub(crate) fn sketch_plane_face(s: &Session, body: &str, face: usize) -> Option<
     let key = (body.to_string(), face);
     let known = SKETCH_PLANES.with(|c| {
         let c = c.borrow();
-        c.0.as_ref().filter(|k| std::sync::Arc::ptr_eq(k, &st)).and_then(|_| c.1.get(&key).copied())
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).copied() } else { None }
     });
     if let Some(found) = known {
         return found;
@@ -4371,8 +4376,8 @@ pub(crate) fn sketch_plane_face(s: &Session, body: &str, face: usize) -> Option<
     let found = st.body(body).map_or(Some(None), |b| sketch_plane(b, face))?;
     SKETCH_PLANES.with(|c| {
         let mut c = c.borrow_mut();
-        if !c.0.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &st)) {
-            *c = (Some(st.clone()), std::collections::HashMap::new());
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::HashMap::new());
         }
         c.1.insert(key, found);
     });
@@ -4403,21 +4408,21 @@ pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
 }
 
 thread_local! {
-    /// The faces looked up in one model state, with that state (kept, so the pointer stays its
-    /// own). A B-spline face's flatness is a kernel query, and an open Section Analysis on a
-    /// face asks for its plane several times a frame.
+    /// The faces looked up in one model state, with that state (held weakly: its pointer stays
+    /// its own, and a closed design's model is freed). A B-spline face's flatness is a kernel
+    /// query, and an open Section Analysis on a face asks for its plane several times a frame.
     #[allow(clippy::type_complexity)]
     static FACE_PLANES: std::cell::RefCell<(
-        Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+        std::sync::Weak<solidcraft_engine::doc::ModelState>,
         std::collections::HashMap<(String, usize), Option<(Vec3, Vec3)>>,
-    )> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    )> = std::cell::RefCell::new((std::sync::Weak::new(), std::collections::HashMap::new()));
     /// [`sketch_plane_face`]'s faces, kept apart from [`FACE_PLANES`]: the two answer a blend or
     /// revolution differently.
     #[allow(clippy::type_complexity)]
     static SKETCH_PLANES: std::cell::RefCell<(
-        Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+        std::sync::Weak<solidcraft_engine::doc::ModelState>,
         std::collections::HashMap<(String, usize), Option<(Vec3, Vec3)>>,
-    )> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    )> = std::cell::RefCell::new((std::sync::Weak::new(), std::collections::HashMap::new()));
 }
 
 /// A plane input as a command parameter: an origin/construction plane name or a face plane.
@@ -5160,7 +5165,13 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
+            | "construct.point.vertex"
+            | "construct.point.two_edges"
+            | "construct.point.three_planes"
+            | "construct.point.center"
+            | "construct.point.edge_plane"
             | "construct.point.along_path"
+            | "construct.point.average"
             | "construct.axis.through_cylinder"
             | "construct.axis.normal_to_face"
             | "construct.axis.two_planes"
@@ -7830,6 +7841,18 @@ pub(crate) fn right_click(app: &mut SolveApp) {
     app.dialog = Some(d);
 }
 
+/// Where an edited list input keeps the rows its saved references (under `key`) were shown as.
+fn saved_rows_key(key: &str) -> String {
+    format!("{key}:shown")
+}
+
+/// An edited list input's saved references, each with the row it was shown as: a row still
+/// picked sends its own reference, so a fixed point or a component origin stays what it was.
+fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
+    let list = |k: &str| d.extra.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    list(&saved_rows_key(key)).into_iter().zip(list(key)).filter_map(|(shown, saved)| Some((serde_json::from_value(shown).ok()?, saved))).collect()
+}
+
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
@@ -8144,6 +8167,8 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
     match &r.0 {
         GeoRef::Plane { plane: PlaneRef::Origin { name } } => Some(Sel::Plane { name: name.clone(), feature: None }),
+        // A part's origin plane, by the key the view picks it by (`o:2/origin/XY`).
+        GeoRef::Plane { plane: PlaneRef::Datum { datum } } => Some(Sel::Plane { name: datum.key(), feature: None }),
         GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
             s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
         }
@@ -10255,7 +10280,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     if picked.len() < 2 {
                         return Err(format!("pick two or more {}", input.to_lowercase()));
                     }
-                    let refs = picked.iter().map(|sel| construct_ref(app, sel)).collect::<Result<Vec<_>, _>>()?;
+                    // An edited list's rows still picked keep their saved references.
+                    let mut saved = saved_rows(d, key);
+                    let refs = picked
+                        .iter()
+                        .map(|sel| match saved.iter().position(|(shown, _)| shown == sel) {
+                            Some(row) => Ok(saved.remove(row).1),
+                            None => construct_ref(app, sel),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     p.insert((*key).to_string(), Value::Array(refs));
                     continue;
                 }
@@ -12719,6 +12752,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             join_profile_arcs,
             join_profile_curves,
             to,
+            to_ref,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -12742,7 +12776,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(point) = to {
                 set_to_object(&mut d.inputs, &mut d.active, true);
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
-                    input.items = vec![Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) }];
+                    // A plane or construction point To Object shows as itself (#8527).
+                    let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
@@ -13967,6 +14004,54 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 let Ok(saved) = serde_json::to_value(reference) else { continue };
                 // The reference here is in the world already, so the lookups must not place it
                 // again (`stored_on` reads a refill's points as saved).
+                let pick = {
+                    let _world = WorldRefill::start();
+                    saved_pick(s, reference)
+                };
+                if let Some(pick) = pick {
+                    input.items = vec![pick];
+                }
+                d.extra.insert(key.into(), saved);
+            }
+            d
+        }
+        // The other points are made of picks too, and come back as the axes do. A point at the
+        // average of points keeps its whole saved list until its picks change.
+        FeatureKind::ConstructionPoint { .. } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def } = &world else { return None };
+            let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
+            let mut d = start(command)?;
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            let keys = match &d.kind {
+                Kind::Construct { keys, .. } => keys.clone(),
+                _ => return None,
+            };
+            for (key, reference) in refs {
+                let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
+                let Ok(saved) = serde_json::to_value(reference) else { continue };
+                if input.multi {
+                    // Each saved point shows as a row, a component's origin too, and keeps its
+                    // reference with it (`saved_rows`).
+                    let pick = {
+                        let _world = WorldRefill::start();
+                        point_pick(s, reference)
+                    };
+                    let Ok(shown) = serde_json::to_value(&pick) else { continue };
+                    input.items.push(pick);
+                    for (k, value) in [(key.to_string(), saved), (saved_rows_key(key), shown)] {
+                        match d.extra.get_mut(&k) {
+                            Some(Value::Array(list)) => list.push(value),
+                            _ => {
+                                d.extra.insert(k, Value::Array(vec![value]));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let pick = {
                     let _world = WorldRefill::start();
                     saved_pick(s, reference)

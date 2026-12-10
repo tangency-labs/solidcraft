@@ -769,6 +769,28 @@ version** opens its file as last saved, and **Discard** drops the copy. A copy o
 design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
 
+## Reference images (canvases)
+
+A canvas is a picture on a plane or face that you trace over in a sketch. On the **Insert** tab's
+Images panel choose **Canvas**, pick a PNG, JPEG or SVG file, then click a plane or face.
+
+**To make the image more or less see-through**, right-click it under **Canvases** in the Browser,
+choose **Edit Canvas** and drag the **Opacity** slider: 0 is invisible, 1 is solid. A new canvas
+starts at 0.5. The same window flips the image and, unless the canvas follows a sketch frame, sets
+its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
+and choose **Unlock**.
+
+**To see an image that is behind a body**, make the body see-through instead: right-click the body,
+open **Opacity** and choose a percentage.
+
+To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
+enter the real distance between them and click **Calibrate**.
+
+If **Calibrate** is greyed out in the menu, the canvas is locked or follows a sketch frame. Unlock a
+locked canvas first. A canvas that follows a frame takes its size from the sketch: in **Edit
+Canvas**, either click **Edit Sketch** and resize the frame, or untick **Follow a frame in the
+sketch** and then calibrate.
+
 ## Canvas to Sketch: selected regions and shared tolerance
 
 Open **Trace Region** from a canvas context menu. Click a shape to select its region.

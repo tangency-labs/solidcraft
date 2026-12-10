@@ -8711,6 +8711,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
+    /// Opening a design saved by another build with `read_only: true` keeps any differing saved
+    /// body as saved without marking the read-only session dirty, in both synchronous open and
+    /// windowed `settle_recheck`, so `document.close` succeeds; deliberate edits on a read-only
+    /// session still stay dirty (#30071).
+    #[test]
+    fn read_only_open_keeping_saved_model_stays_clean_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let as_saved = volumes(&other);
+        let mut differs = s.model.saved(&s.doc).unwrap();
+        differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        bump_result_numbers(&mut differs);
+        let path = with_stale_model(dir.path(), "differs_ro.sc", &s.doc, &differs);
+
+        // Synchronous open (`keep_saved_model`): kept as saved, clean, closable.
+        let mut sync_ro = Session::default();
+        let reply = sync_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert_eq!(reply["read_only"], json!(true));
+        assert!(sync_ro.read_only);
+        assert!(sync_ro.doc.find_feature("Block Saved Model").is_some(), "{reply}");
+        assert!((volumes(&sync_ro)[0].1 - as_saved[0].1).abs() < 1e-6);
+        assert!(!sync_ro.is_dirty(), "read-only open keeping saved model must stay clean");
+        sync_ro.execute("document.close", &json!({})).unwrap();
+
+        // Windowed open (`settle_recheck`): kept as saved after rebuild settles, clean, closable.
+        let mut win_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert!(win_ro.read_only && win_ro.rechecking() && !win_ro.is_dirty());
+        let said = win_ro.settle_recheck(true).join(" ");
+        assert!(said.contains("Block Saved Model"), "{said}");
+        assert!(!win_ro.is_dirty(), "read-only settle_recheck keeping saved model must stay clean");
+        win_ro.execute("document.close", &json!({})).unwrap();
+
+        // Deliberate edits on a read-only session stay dirty and refuse document.close with save_as guidance.
+        let mut edited_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        edited_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        edited_ro.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0]})).unwrap();
+        let _ = edited_ro.settle_recheck(true);
+        assert!(edited_ro.is_dirty(), "deliberate edit on read-only design must remain dirty");
+        let err = edited_ro.execute("document.close", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("file.save_as"), "{err}");
+    }
+
     #[test]
     fn save_uses_only_warm_meshes_and_open_preview_does_not_replace_evaluation() {
         let mut s = Session::default();
