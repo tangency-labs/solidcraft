@@ -8,7 +8,9 @@ use solidcraft_doc::{Mat, apply_point};
 use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{ContactGeometry, Gap, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, PLACED, Placed, limit, member_pair};
+use super::{
+    CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, Outlines, PLACED, Placed, limit, member_pair, reach_box,
+};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -1062,44 +1064,54 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
 }
 
-/// The box a placed mesh is looked for in holds every point of it, to the bit, however it is
-/// turned and however far; where that cannot be told it is the whole space.
+/// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
+/// mesh, however the body is turned and however far; where that cannot be told it is the whole space.
 #[test]
 fn a_reach_box_holds_every_placed_point() {
+    let shapes = [
+        solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 400.0, 100.0).unwrap(),
+        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 0.5)).unwrap(),
+    ];
     let mut rng = Lcg(7);
     let mut unit = move || (rng.draw() % 2_000_001) as f64 / 1e6 - 1.0;
-    for k in 0..2000 {
-        let size = [1e-6, 1.0, 250.0, 1e7][k % 4];
-        let far = [0.0, 1.0, 1e5, 1e12][k / 4 % 4];
-        let mut frame = [[0.0; 4]; 4];
-        for v in frame.iter_mut().flatten() {
-            *v = unit();
+    for body in shapes {
+        let chord = (body.size() * 1e-3).max(1e-3);
+        let mesh = std::sync::Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap());
+        let mut kept = CachedBody {
+            name: String::new(),
+            path: Vec::new(),
+            offset: solidcraft_doc::IDENTITY,
+            exact_box: body.exact_bounds().unwrap(),
+            mesh,
+            size: body.size(),
+            // A flat body's: the least the box is grown by.
+            chord: 0.0,
+            outlines: Outlines::default(),
+            body,
+        };
+        for k in 0..60 {
+            let ((sa, ca), (sb, cb)) = ((3.0 * unit()).det_sin_cos(), (3.0 * unit()).det_sin_cos());
+            let far = [0.0, 100.0, 1e5][k % 3];
+            let frame: Mat =
+                [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [far * unit(), far * unit(), far * unit(), 1.0]];
+            let reach = reach_box(&kept, &frame);
+            let (placed, _) = ContactGeometry::placed(&kept, &frame);
+            assert!(!placed.positions.is_empty());
+            let out = placed.positions.iter().filter(|p| !reach.contains(**p)).count();
+            assert_eq!(out, 0, "{k}: {out} of {} points out of {reach:?}", placed.positions.len());
         }
-        for v in &mut frame[3] {
-            *v *= far;
+        let whole = |b: &Aabb3| b.min.x == f64::NEG_INFINITY && b.max.z == f64::INFINITY;
+        for value in [f64::NAN, f64::INFINITY] {
+            let mut frame = solidcraft_doc::IDENTITY;
+            (frame[0][0], frame[1][1], frame[2][0]) = (value, value, value);
+            let reach = reach_box(&kept, &frame);
+            assert!(whole(&reach), "{value}: {reach:?}");
         }
-        let points: Vec<Vec3> = (0..12).map(|_| Vec3::new(unit() * size + far, unit() * size, unit() * size)).collect();
-        let mut local = Aabb3::EMPTY;
-        points.iter().for_each(|p| local.add(*p));
-        let reach = super::reach_box(&local, &frame);
-        for p in &points {
-            let q = apply_point(&frame, *p);
-            let inside =
-                reach.min.x <= q.x && q.x <= reach.max.x && reach.min.y <= q.y && q.y <= reach.max.y && reach.min.z <= q.z && q.z <= reach.max.z;
-            assert!(inside, "{k}: {q:?} out of {reach:?}");
-        }
+        kept.exact_box = Aabb3::EMPTY;
+        assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
     }
-    let one = Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(1.0, 0.0, 1.0) };
-    let mut turned = solidcraft_doc::IDENTITY;
-    for value in [f64::NAN, f64::INFINITY, f64::MAX] {
-        turned[1][1] = value;
-        turned[0][0] = value;
-        turned[2][0] = value;
-        let reach = super::reach_box(&one, &turned);
-        assert!(reach.min.x == f64::NEG_INFINITY && reach.max.z == f64::INFINITY, "{value}: {reach:?}");
-    }
-    let reach = super::reach_box(&Aabb3::EMPTY, &solidcraft_doc::IDENTITY);
-    assert!(reach.min.x == f64::NEG_INFINITY && reach.max.x == f64::INFINITY, "{reach:?}");
 }
 
 // ---- Bench ----

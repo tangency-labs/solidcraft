@@ -70,8 +70,6 @@ struct CachedBody {
     body: solidcraft_kernel::Body,
     exact_box: Aabb3,
     mesh: Arc<Mesh>,
-    /// The mesh's box in the body's own frame.
-    mesh_box: Aabb3,
     size: f64,
     /// How far its mesh may stray from its faces: 0 when every face is flat (the mesh is the
     /// shape), else the chord tolerance it was tessellated to.
@@ -259,7 +257,7 @@ struct Placed<'g> {
 
 impl<'g> Placed<'g> {
     fn new(bodies: &'g [CachedBody], frames: Vec<Mat>) -> Self {
-        let reach = bodies.iter().zip(&frames).map(|(body, frame)| reach_box(&body.mesh_box, frame)).collect();
+        let reach = bodies.iter().zip(&frames).map(|(body, frame)| reach_box(body, frame)).collect();
         Placed { bodies, reach, meshes: frames.iter().map(|_| OnceCell::new()).collect(), frames }
     }
 
@@ -274,28 +272,15 @@ impl<'g> Placed<'g> {
     }
 }
 
-/// A box that holds every point of `local` as [`apply_point`] places it by `frame`, rounding
-/// included: where two such boxes are apart, so are the boxes of the meshes placed. The whole space
-/// where that cannot be told (an empty box, a frame or a size that is not finite).
-fn reach_box(local: &Aabb3, frame: &Mat) -> Aabb3 {
-    let (lo, hi) = (local.min, local.max);
-    // One coordinate: its row of the frame, and the offset.
-    let axis = |x: f64, y: f64, z: f64, offset: f64| {
-        let (mut least, mut most, mut size) = (offset, offset, offset.abs());
-        for (m, l, h) in [(x, lo.x, hi.x), (y, lo.y, hi.y), (z, lo.z, hi.z)] {
-            let (p, q) = (m * l, m * h);
-            least += p.min(q);
-            most += p.max(q);
-            size += p.abs().max(q.abs());
-        }
-        // Each of the few sums rounds by at most 2^-53 of `size`: this is thousands of times that.
-        let slack = size * 1e-12 + f64::MIN_POSITIVE;
-        (least - slack, most + slack)
-    };
-    let [a, b, c, o] = frame;
-    let (x, y, z) = (axis(a[0], b[0], c[0], o[0]), axis(a[1], b[1], c[1], o[1]), axis(a[2], b[2], c[2], o[2]));
-    let reach = Aabb3 { min: Vec3::new(x.0, y.0, z.0), max: Vec3::new(x.1, y.1, z.1) };
-    if reach.min.is_finite() && reach.max.is_finite() {
+/// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
+/// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
+/// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
+/// to, as [`super::apart_by_exact_boxes`] does. Where two such boxes are apart, so are the meshes'.
+/// The whole space where that cannot be told (a box that is empty or not finite).
+fn reach_box(body: &CachedBody, frame: &Mat) -> Aabb3 {
+    let off = 2.0 * body.body.tolerance() + body.chord + 0.25 * 1e-4 * body.size.max(1.0);
+    let reach = placed_box(&body.exact_box, frame).inflated(off);
+    if !body.exact_box.is_empty() && reach.min.is_finite() && reach.max.is_finite() {
         reach
     } else {
         let all = f64::INFINITY;
@@ -396,7 +381,6 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
                 body: body.body.clone(),
                 exact_box: body.body.exact_bounds()?,
-                mesh_box: mesh.bounds(),
                 mesh,
                 size: body.body.size(),
                 chord,
@@ -1077,7 +1061,7 @@ impl ContactGeometry {
         let mut most = 0.0_f64;
         for body in &self.bodies {
             let (fa, fb) = (Self::frame_in(body, from)?, Self::frame_in(body, to)?);
-            let local = body.mesh_box;
+            let local = body.mesh.bounds();
             for c in 0..8 {
                 let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
                 let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
