@@ -454,7 +454,8 @@ fn collapsed_boundary_limit(
         return Ok(false);
     }
     if m_len < EFF_ZERO {
-        return Err(SolidError::surface(OP_EVAL, SurfaceFailure::NoNormal));
+        // No limit normal either (a higher-order degenerate pole): the existing path runs.
+        return Ok(false);
     }
     let n = c / m_len;
     put(out, 0, d(0, 0)? + offset_distance * n)?;
@@ -4359,6 +4360,21 @@ mod tests {
         let uv = Point2::new(0.0, 0.5);
         let m = off
             .evaluate_simple(k, uv, 3, 0, flags(false, false))
+            .unwrap();
+        assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
+    }
+
+    /// A pole whose first two rows coincide has no limit normal at order one either: the
+    /// request keeps the path it had instead of failing with `NoNormal` (#13610).
+    #[test]
+    fn issue_13610_a_pole_without_a_limit_normal_keeps_the_old_path() {
+        let k = &Kernel::default();
+        let mut rows = DOME_13610_ROWS;
+        rows[1] = rows[0];
+        let off = dome_13610_with(&rows, SS_UMIN);
+        let uv = Point2::new(0.0, 0.5);
+        let m = off
+            .evaluate_simple(k, uv, 1, 1, flags(false, false))
             .unwrap();
         assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
     }
