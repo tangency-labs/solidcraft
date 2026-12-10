@@ -99,7 +99,7 @@ fn loft(k: &mut Kernel, square: bool) -> Brep {
 /// TRUE, [top])`), under `fixes`.
 fn shell(fixes: UpstreamFixes, square: bool) -> (Kernel, ShellOutcome) {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let mut part = loft(&mut k, square);
     assert!(solidcore::topology::integrity::check(&part).is_ok());
     assert!(brep_is_manifold_solid(&part).unwrap());

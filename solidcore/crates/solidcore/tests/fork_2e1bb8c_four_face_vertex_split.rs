@@ -363,7 +363,7 @@ fn shell(
     t: f64,
 ) -> Result<Shelled, String> {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let mut part = make(&mut k);
     assert!(brep_is_manifold_solid(&part).unwrap());
     let open = planar_faces_at(&k, &part, 2, top);

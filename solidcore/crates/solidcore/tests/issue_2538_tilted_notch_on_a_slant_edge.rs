@@ -320,7 +320,7 @@ fn graded(k: &mut Kernel, brep: &mut Brep, what: &str) -> (f64, usize) {
 /// against the closed form.
 fn notch(tool: Tool, past: Past, mirror: bool, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let what = format!("{tool:?} past {} mirror {mirror}", past.0);
     let a = the_box(&mut k);
     let hs = the_half_space(&mut k, mirror);

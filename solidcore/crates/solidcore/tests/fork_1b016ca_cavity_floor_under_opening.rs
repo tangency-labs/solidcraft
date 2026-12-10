@@ -72,7 +72,7 @@ fn shell_options() -> ShellOptions {
 /// The part shelled 0.5 inward open at the rib's outer side, under `fixes`.
 fn shell(fixes: UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let mut part = ribbed(&mut k, inset);
     part.refresh_cached_topology();
     let open = planar_faces_at(&k, &part, 0, inset);

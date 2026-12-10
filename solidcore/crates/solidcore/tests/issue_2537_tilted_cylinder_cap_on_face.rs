@@ -162,7 +162,7 @@ fn the_tool(k: &mut Kernel, tool: Tool, offset: f64) -> Brep {
 /// Cuts the tool out of the box and returns the result's volume and face count.
 fn cut(tool: Tool, offset: f64, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let a = the_box(&mut k);
     let b = the_tool(&mut k, tool, offset);
     let mut brep = boolean_difference(&mut k, a, b)

@@ -63,7 +63,7 @@ fn shell_options() -> ShellOptions {
 /// `fixes`: the shell's result.
 fn shell_result(fixes: UpstreamFixes, ring_top: f64) -> (Kernel, solidcore::Result<Brep>) {
     let mut k = Kernel::default();
-    k.fixes = fixes;
+    k.fixes.clone_from(&fixes);
     let mut part = frame(&mut k, ring_top);
     part.refresh_cached_topology();
     let open = planar_faces_at(&k, &part, 0, 18.0);
