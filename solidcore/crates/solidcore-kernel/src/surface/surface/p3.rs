@@ -788,17 +788,10 @@ impl Surface {
         Ok(found)
     }
 
-    /// Representation-level exact-pole check for clamped natural NURBS boundaries (`#29999`).
-    ///
-    /// Evaluating a rational NURBS surface far from the origin divides `sum(N_i w_i P_i)` by
-    /// `sum(N_i w_i)`, which introduces `O(eps * |P|)` rounding across sample points even when
-    /// every control point on the clamped boundary represents the same point `P`. Checking the
-    /// boundary control points directly avoids evaluation-sum drift and applies zero
-    /// coordinate-scale allowance to non-rational surfaces (so a translated, genuinely separated
-    /// boundary remains approximate-only). On rational boundaries, storing `(fl(w_i P), w_i)`
-    /// and recovering `p0 = fl(H_0 / w_0)` satisfies `|H_i.a - w_i p0.a| <= w_i * 4u * |p0.a|`
-    /// per axis (`u = eps / 2`, Higham 2002 §3.1 Theorem 3.1; `8u = 4 * eps` after one rigid
-    /// transform or knot refinement).
+    /// The underlying NURBS net for surfaces backed by a clamped B-spline net (or an analytic
+    /// surface whose NURBS representation is built on demand), so [`Surface::find_singularities`]
+    /// can delegate clamped boundary collapse checks to
+    /// [`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`].
     fn clamped_boundary_is_exact_pole(
         &self,
         k: &Kernel,
@@ -806,7 +799,7 @@ impl Surface {
         const_uv: f64,
         exact_tol: f64,
     ) -> Result<bool> {
-        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        use crate::nurbs::srf_basic::NetSide;
 
         let bspline = match self.kind() {
             SurfaceKind::BSpline(s) => Some(s),
@@ -823,129 +816,18 @@ impl Surface {
             | SurfaceKind::SrfInVolume(_)
             | SurfaceKind::Step(_) => None,
         };
-        let Some(bspline) = bspline else {
+        let Some(nurb) = bspline.and_then(|s| s.gw_nurb()) else {
             return Ok(false);
         };
-        let Some(nurb) = bspline.gw_nurb() else {
-            return Ok(false);
+        let side = match side_idx {
+            0 => NetSide::UMin,
+            1 => NetSide::VMin,
+            2 => NetSide::UMax,
+            _ => NetSide::VMax,
         };
-
-        let is_clamped_start = |knots: &[f64], order: usize| -> bool {
-            let Some(head) = knots.get(..order) else {
-                return false;
-            };
-            let Some(&k0) = head.first() else {
-                return false;
-            };
-            (const_uv - k0).abs() <= EFF_ZERO && head.iter().all(|&t| t == k0)
-        };
-        let is_clamped_end = |knots: &[f64], order: usize| -> bool {
-            let Some(start) = knots.len().checked_sub(order) else {
-                return false;
-            };
-            let Some(tail) = knots.get(start..) else {
-                return false;
-            };
-            let Some(&kn) = tail.last() else {
-                return false;
-            };
-            (const_uv - kn).abs() <= EFF_ZERO && tail.iter().all(|&t| t == kn)
-        };
-
-        let cpts: Vec<CPoint> = match side_idx {
-            0 => {
-                if !is_clamped_start(nurb.u_knots(), nurb.p() + 1) {
-                    return Ok(false);
-                }
-                nurb.row(0)?.to_vec()
-            }
-            1 => {
-                if !is_clamped_start(nurb.v_knots(), nurb.q() + 1) {
-                    return Ok(false);
-                }
-                let mut col = Vec::new();
-                for row in nurb.rows() {
-                    let Some(&c) = row.first() else {
-                        return Ok(false);
-                    };
-                    col.push(c);
-                }
-                col
-            }
-            2 => {
-                if !is_clamped_end(nurb.u_knots(), nurb.p() + 1) {
-                    return Ok(false);
-                }
-                nurb.row(nurb.n())?.to_vec()
-            }
-            _ => {
-                if !is_clamped_end(nurb.v_knots(), nurb.q() + 1) {
-                    return Ok(false);
-                }
-                let m = nurb.m();
-                let mut col = Vec::new();
-                for row in nurb.rows() {
-                    let Some(&c) = row.get(m) else {
-                        return Ok(false);
-                    };
-                    col.push(c);
-                }
-                col
-            }
-        };
-
-        let Some(&first) = cpts.first() else {
-            return Ok(false);
-        };
-        if cpts.len() < 2 {
-            return Ok(false);
-        }
-        let rational = bspline.is_rational() || cpts.iter().any(|c| c.w != NOW);
-        if !rational {
-            if first.z == NOZ
-                || !first.x.is_finite()
-                || !first.y.is_finite()
-                || !first.z.is_finite()
-            {
-                return Ok(false);
-            }
-            let p0 = Vec3::new(first.x, first.y, first.z);
-            return Ok(cpts.iter().all(|c| {
-                c.z != NOZ
-                    && c.x.is_finite()
-                    && c.y.is_finite()
-                    && c.z.is_finite()
-                    && (Vec3::new(c.x, c.y, c.z) - p0).length() <= exact_tol
-            }));
-        }
-
-        let w0 = if first.w == NOW { 1.0 } else { first.w };
-        if first.z == NOZ || !w0.is_finite() || w0 <= 0.0 {
-            return Ok(false);
-        }
-        let p0 = Vec3::new(first.x / w0, first.y / w0, first.z / w0);
-        if !p0.x.is_finite() || !p0.y.is_finite() || !p0.z.is_finite() {
-            return Ok(false);
-        }
-        // Higham (2002) §3.1 Theorem 3.1: storing H_i = (fl(w_i P), w_i) and projecting
-        // p0 = fl(H_0 / w_0) bounds |H_i.a - w_i p0.a| <= w_i * 4u * |p0.a| (8u = 4 * eps
-        // after one rigid transform or knot refinement).
-        let rel_bound = 4.0 * f64::EPSILON;
-        let tol_x = exact_tol + rel_bound * p0.x.abs();
-        let tol_y = exact_tol + rel_bound * p0.y.abs();
-        let tol_z = exact_tol + rel_bound * p0.z.abs();
-        Ok(cpts.iter().all(|c| {
-            let w = if c.w == NOW { 1.0 } else { c.w };
-            c.z != NOZ
-                && w.is_finite()
-                && w > 0.0
-                && c.x.is_finite()
-                && c.y.is_finite()
-                && c.z.is_finite()
-                && (c.x - w * p0.x).abs() <= w * tol_x
-                && (c.y - w * p0.y).abs() <= w * tol_y
-                && (c.z - w * p0.z).abs() <= w * tol_z
-        }))
+        Ok(nurb
+            .clamped_collapsed_side(side, Some(const_uv), exact_tol)
+            .is_some())
     }
 
     /// `GetSingularities`: the search [`Surface::get_singularities`] describes, run in full.
