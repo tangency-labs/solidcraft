@@ -1,5 +1,6 @@
 //! In Assemble mode (#28099) Alt + left drag on a free part turns it about one steady axis (Shift
 //! too: the grabbed face's axis); the right button keeps the camera and the context menu.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::apply_point;
@@ -67,7 +68,7 @@ fn quarter(h: &mut Harness, centre: Vec3) -> Vec<egui::Pos2> {
     (0..=12)
         .map(|k| {
             let a = std::f64::consts::FRAC_PI_2 * f64::from(k) / 12.0;
-            screen(h, centre + Vec3::new(3.0 * a.cos(), 3.0 * a.sin(), 0.0))
+            screen(h, centre + Vec3::new(3.0 * a.det_cos(), 3.0 * a.det_sin(), 0.0))
         })
         .collect()
 }
@@ -203,7 +204,8 @@ fn finishing_assemble_mode_mid_turn_stops_the_turn() {
 #[test]
 fn alt_drag_on_a_part_that_cannot_turn_says_why() {
     let (mut h, base, free) = two_parts();
-    let path = quarter(&mut h, Vec3::new(0.0, 0.0, 5.0));
+    // Off the origin, whose axes a press on the base's centre lines picks first.
+    let path = quarter(&mut h, Vec3::new(0.0, -2.0, 5.0));
     alt_drag(&mut h, &path, egui::Modifiers::ALT);
     assert!(h.app.viewport.occurrence_turn.is_none());
     assert!(h.app.viewport.refused_press, "the press says why");
