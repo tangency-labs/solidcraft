@@ -268,10 +268,10 @@ fn thin_extrude_picked_by_curves_takes_a_parallel_plane_as_its_to_object() {
     let mut h = scene();
     h.step(&json!({"widget": "Thin Extrude"})).unwrap();
     h.frames(2);
-    let curves = apply_commands(&h.app, dialog(&h)).unwrap()[0].1["curves"].clone();
     let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
-    let picks: Vec<Sel> =
-        curves.as_array().unwrap().iter().map(|c| Sel::SketchCurve { id: c.as_str().unwrap().into(), sketch: Some(sketch) }).collect();
+    // The picked profile's curves (a profile alone now walls its outline as `profiles`, #29484).
+    let curves = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().profiles[0].curve_ids();
+    let picks: Vec<Sel> = curves.into_iter().map(|id| Sel::SketchCurve { id, sketch: Some(sketch) }).collect();
     assert_eq!(picks.len(), 4);
     h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
     h.frames(2);

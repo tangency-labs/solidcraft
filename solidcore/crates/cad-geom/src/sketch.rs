@@ -437,9 +437,85 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     }
 }
 
+/// The unit direction of a rectangle's first edge, from its first point to its second: the x
+/// axis where the two coincide and the edge has no direction yet.
+fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
+    crate::vec_geom::Vec2Geom::normalized(edge - first).unwrap_or(Vec2::X)
+}
+
+/// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
+fn sign(x: f64) -> f64 {
+    if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
+/// the cursor's foot on the line through the rectangle's first point `first` and its second
+/// point `edge`, kept at the cursor's place along the edge and moved `width` across the line on
+/// the cursor's side.
+pub fn corner_at_width(first: Vec2, edge: Vec2, cursor: Vec2, width: f64) -> Vec2 {
+    let u = edge_dir(first, edge);
+    let n = perp(u);
+    let across = crate::vec_geom::Vec2Geom::dot(n, cursor - first);
+    first + u * crate::vec_geom::Vec2Geom::dot(u, cursor - first) + n * (width * sign(across))
+}
+
+/// How far `p` reaches across the line through a three-point rectangle's first point `first`
+/// and its second point `edge` (#29733): the signed width its box shows while the third point
+/// is placed, positive on the side the edge's perpendicular points to.
+pub fn width_across(first: Vec2, edge: Vec2, p: Vec2) -> f64 {
+    let n = perp(edge_dir(first, edge));
+    crate::vec_geom::Vec2Geom::dot(n, p - first)
+}
+
+/// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
+/// runs; `None` where they coincide.
+pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
+    crate::vec_geom::Vec2Geom::normalized(b - a)
+}
+
+/// How far `v` reaches along the unit direction `d` (`v · d`): what moving a point along `d`
+/// changes a value whose gradient on the point is `v` by, per unit moved.
+pub fn along(v: Vec2, d: Vec2) -> f64 {
+    crate::vec_geom::Vec2Geom::dot(v, d)
+}
+
+/// `p` slid along the line from `a` to `b` by half the gap between them: a step on the scale of
+/// the line's own points, so that what reads a point's slide only to second order changes by a
+/// measurable amount. `None` where `a` and `b` coincide.
+pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
+    let d = line_direction(a, b)?;
+    Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
+    /// gradient across it (-0.8, 0.6) none. Two coinciding points give no direction.
+    #[test]
+    fn a_lines_direction_and_how_far_a_gradient_reaches_along_it() {
+        let d = line_direction(Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0)).unwrap();
+        assert!(
+            (d.x - 0.6).abs() < 1e-15 && (d.y - 0.8).abs() < 1e-15,
+            "{d:?}"
+        );
+        assert!((along(Vec2::new(5.0, 5.0), d) - 7.0).abs() < 1e-12);
+        assert!(along(Vec2::new(-0.8, 0.6), d).abs() < 1e-15);
+        assert!(line_direction(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0)).is_none());
+        // Half of the gap of 5 between (1, 2) and (4, 6), along (0.6, 0.8).
+        let to = slid_along(
+            Vec2::new(1.0, 2.0),
+            Vec2::new(4.0, 6.0),
+            Vec2::new(10.0, 0.0),
+        )
+        .unwrap();
+        assert!(
+            (to.x - 11.5).abs() < 1e-12 && (to.y - 2.0).abs() < 1e-12,
+            "{to:?}"
+        );
+        assert!(slid_along(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0), Vec2::ZERO).is_none());
+    }
 
     /// Every point `seg_point_at` computes, at 0…1 in 1/1000 steps, lies in `segs_reach` grown by
     /// 0, for each kind of segment, a partial arc of a huge start angle and coordinates near 1e12;
@@ -560,5 +636,29 @@ mod tests {
             plane_to_world(&t, Vec2::new(0.0, 1.0)),
             Vec3::new(0.0, -1.0, 0.0)
         );
+    }
+
+    /// A typed width of 5 on an edge along the x axis lifts the cursor's foot at x = 4 to
+    /// y = 5 above the edge and to y = -5 below it; a coinciding edge falls back to the x
+    /// axis, so the cursor at (5, 4) seen from (2, 2) corners at (5, 7). The width reads the
+    /// same signed distance across: 4 above an edge along the x axis, -3 right of one running
+    /// up from (1, 2) to (1, 6).
+    #[test]
+    fn a_typed_width_corners_and_reads_across_the_first_edge() {
+        let v = Vec2::new;
+        assert_eq!(
+            corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, 3.0), 5.0),
+            v(4.0, 5.0)
+        );
+        assert_eq!(
+            corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, -3.0), 5.0),
+            v(4.0, -5.0)
+        );
+        assert_eq!(
+            corner_at_width(v(2.0, 2.0), v(2.0, 2.0), v(5.0, 4.0), 5.0),
+            v(5.0, 7.0)
+        );
+        assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
+        assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
     }
 }
