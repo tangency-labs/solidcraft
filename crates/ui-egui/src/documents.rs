@@ -127,11 +127,24 @@ impl DocSlot {
 }
 
 /// Free a left design's kernel forms on a thread of their own: those of a large import take half
-/// a second to free. Where no thread starts (the browser has none) they are freed here, at once.
+/// a second to free. The thread rests for as long as it frees, so that the window, which shares
+/// the memory allocator with it, is not held up when the design is gone back to at once. Where no
+/// thread starts (the browser has none) they are freed here, at once.
 fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
-    if !forms.is_empty() {
-        let _ = solidcraft_kernel::kernel_thread("left design").spawn(move || drop(forms));
+    if forms.is_empty() {
+        return;
     }
+    let _ = solidcraft_kernel::kernel_thread("left design").spawn(move || {
+        let mut began = web_time::Instant::now();
+        for form in forms {
+            drop(form);
+            let freeing = began.elapsed();
+            if freeing >= std::time::Duration::from_millis(1) {
+                std::thread::sleep(freeing);
+                began = web_time::Instant::now();
+            }
+        }
+    });
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
