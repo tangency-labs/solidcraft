@@ -219,6 +219,18 @@ fn a_countersink_under_its_head_clearance_is_reported() {
     );
     let bored = at(&run(&mut s, "inspect.holes", json!({})), 15.0, 20.0);
     assert!(bored.get("countersink").is_none(), "{bored}");
+    // A stepped pocket: a 10 mm, 1 mm deep counterbore over an 8 mm countersink's 2 mm head
+    // clearance. The countersink's surface carried on would reach the wider step's floor too, at
+    // 10 mm; it is reported where it starts, 8 mm across.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 8, "head_clearance": 2, "name": "Stepped"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 1, "base": [30, 20, 9], "operation": "cut", "targets": ["Plate"]}));
+    let stepped = at(&run(&mut s, "inspect.holes", json!({})), 30.0, 20.0);
+    assert!(close(&stepped["countersink"]["diameter"], 8.0) && close(&stepped["countersink"]["angle_deg"], 90.0), "{stepped}");
+    assert!(close(&stepped["counterbore"]["diameter"], 10.0) && close(&stepped["counterbore"]["depth"], 1.0), "{stepped}");
 }
 
 #[test]

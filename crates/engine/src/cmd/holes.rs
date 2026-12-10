@@ -402,16 +402,20 @@ fn one_hole(
     let through = !closed_lo && !closed_hi;
     // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
     // countersink, the first end otherwise.
-    let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r).is_some();
+    let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r, false).is_some();
     let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
     let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
-    let bored = segments.iter().filter(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
+    let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
+    let bored = segments.iter().filter(wider).filter(|s| run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
     let counterbore = bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
     // A countersink with head clearance opens out of the floor of its pocket, which reads as a
-    // counterbore as wide as the countersink's rim: it is looked for there too.
-    let countersink = countersink_at(b, faces, entry, into, entry_r)
-        .or_else(|| bored.and_then(|s| countersink_at(b, faces, entry + into * run(s)[1], into, dmin * 0.5)))
+    // counterbore as wide as the countersink's rim: it is looked for at the floors of the wider
+    // parts of the hole too, the nearest the entry first, starting right at that floor.
+    let mut floors: Vec<f64> = segments.iter().filter(wider).map(|s| run(s)[1]).collect();
+    floors.sort_by(f64::total_cmp);
+    let countersink = countersink_at(b, faces, entry, into, entry_r, false)
+        .or_else(|| floors.iter().find_map(|&floor| countersink_at(b, faces, entry + into * floor, into, dmin * 0.5, true)))
         .map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
     // The face the hole starts on reaches out to the widest part at the entry.
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
@@ -528,8 +532,10 @@ fn point_key(p: Vec3) -> [u64; 3] {
 /// The countersink or chamfer a hole entered at `entry` (going `into` the material, `radius` the
 /// wall's) opens out of, as its diameter at the entry and its included angle in degrees. It is a
 /// cone on the hole's axis whose apex lies in the material and which is wider than the wall at the
-/// entry; the face is confirmed by a point on the cone's surface half way down it.
-fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<(f64, f64)> {
+/// entry; the face is confirmed by a point on the cone's surface half way down it, and with
+/// `from_rim` by one just below its rim too: the cone starts at `entry`, not deeper down past
+/// another step of the hole that its surface, carried on, would also reach.
+fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64, from_rim: bool) -> Option<(f64, f64)> {
     for c in &faces.cones {
         if cosine(c.axis, into).abs() < PARALLEL || off_line(entry, into, c.apex) > COAXIAL_MM {
             continue;
@@ -544,8 +550,11 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
             continue;
         }
         let length = (wide - radius) / slope;
-        let probe = entry + into * (length * 0.5) + into.any_perp() * ((wide + radius) * 0.5);
-        if b.body.face_and_dist_at(probe, ON_FACE_MM).is_some_and(|(_, face)| face == c.face) {
+        let on_cone = |t: f64| {
+            let probe = entry + into * (length * t) + into.any_perp() * (wide - (wide - radius) * t);
+            b.body.face_and_dist_at(probe, ON_FACE_MM).is_some_and(|(_, face)| face == c.face)
+        };
+        if on_cone(0.5) && (!from_rim || on_cone(0.02)) {
             return Some((wide * 2.0, c.half.to_degrees() * 2.0));
         }
     }
