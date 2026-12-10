@@ -2263,9 +2263,11 @@ impl GnSectionFsg {
                         let q = 2 * f + c;
                         // (on the line's spans the feet's other parameter is in at either station)
                         let other = q ^ 1;
-                        let kinks = turns
-                            && (knot_line_turns(nf, c, dk, param(a, other, 0, 0))
-                                || knot_line_turns(nf, c, dk, param(b, other, 0, 0)));
+                        let turns_at = |station| {
+                            k.work_counters.add_blend_knot_line_check();
+                            knot_line_turns(nf, c, dk, param(station, other, 0, 0))
+                        };
+                        let kinks = turns && (turns_at(a) || turns_at(b));
                         let xa = param(a, q, 0, 0);
                         let xb = param(b, q, 0, 0);
                         if !crosses_knot(xa, xb, dk) {
@@ -3240,14 +3242,44 @@ mod tests {
             .unwrap();
     }
 
-    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
-    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
-    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    /// The fillet foot stays at z = 2 on the cylinder. Its knot at z = 5 is never crossed.
+    #[test]
+    fn a_fillet_foot_skips_the_turn_test_for_a_knot_line_it_never_crosses() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let tol = 1e-3;
+                let (built, section) =
+                    round_at_cylinder_root(&k, 4, tol, 1.0, GN_HALVING_BUDGET, &[0.0, 0.5, 1.0]);
+                assert!(built.unwrap().procedural_blend().is_some());
+                assert!(section.certified_bound <= 0.1 * tol);
+                assert_eq!(k.work_counters.blend_knot_line_checks(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn budget_round(
         knots: usize,
         tol: f64,
         scale: f64,
         budget: usize,
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root(&Kernel::default(), knots, tol, scale, budget, &[0.0, 1.0])
+    }
+
+    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
+    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
+    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    fn round_at_cylinder_root(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -3270,17 +3302,20 @@ mod tests {
             })
             .unwrap()
         };
-        let surface = |du: usize, dv: usize, cps: &[Point3], weights: Option<&[f64]>| {
+        let surface = |du: usize, v_knots: &[f64], cps: &[Point3], weights: Option<&[f64]>| {
+            let mut v_multiplicities = vec![1; v_knots.len()];
+            v_multiplicities[0] = 2;
+            *v_multiplicities.last_mut().unwrap() = 2;
             Surface::from(
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: du,
-                    v_degree: dv,
+                    v_degree: 1,
                     control_points: cps,
                     form: BSplineSurfaceForm::Unspecified,
                     u_multiplicities: &[du + 1, du + 1],
-                    v_multiplicities: &[dv + 1, dv + 1],
+                    v_multiplicities: &v_multiplicities,
                     u_knots: &[0.0, 1.0],
-                    v_knots: &[0.0, 1.0],
+                    v_knots,
                     knot_type: KnotType::Unspecified,
                     weights,
                     uv_domain: None,
@@ -3293,7 +3328,7 @@ mod tests {
         let w = 20.0 * c;
         let plate = surface(
             1,
-            1,
+            &[0.0, 1.0],
             &[
                 Point3::new(-w, -w, 0.0),
                 Point3::new(-w, w, 0.0),
@@ -3308,13 +3343,12 @@ mod tests {
             .into_iter()
             .zip([1.0, h, 1.0])
         {
-            for z in [0.0, 10.0] {
-                cps.push(Point3::new(c * p.0, c * p.1, c * z));
+            for &v in wall_knots {
+                cps.push(Point3::new(c * p.0, c * p.1, c * (10.0 * v)));
                 ws.push(wi);
             }
         }
-        let cylinder = surface(2, 1, &cps, Some(&ws));
-        let k = Kernel::default();
+        let cylinder = surface(2, wall_knots, &cps, Some(&ws));
         let id = [1.0, 0.0];
         let mut center = quarter(3, rc * c, 2.0 * c, id, id);
         let inner: Vec<f64> = (1..knots).map(|i| i as f64 / knots as f64).collect();
@@ -3335,7 +3369,7 @@ mod tests {
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
         let built = g.build_with_radius(
-            &k,
+            k,
             &center,
             [&mut rail1, &mut rail2],
             tol * c,

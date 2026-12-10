@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 73;
+const COUNTERS: usize = 74;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -343,6 +343,7 @@ pub struct WorkCounters {
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
+    blend_knot_line_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -897,6 +898,13 @@ impl WorkCounters {
         self.volume_sign_decisions.get()
     }
 
+    /// Calls that test whether a support's knot line turns while placing a blend's
+    /// crossing stations.
+    #[must_use]
+    pub fn blend_knot_line_checks(&self) -> u64 {
+        self.blend_knot_line_checks.get()
+    }
+
     /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
     /// (`topology::edgeuse::p3::cover_moved_trims`, through `query::curve_surface_gap`),
     /// so a far-origin boolean test can catch regressions back to `MAX_PIECES` pole-trim
@@ -1025,6 +1033,7 @@ impl WorkCounters {
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
+        self.blend_knot_line_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1114,6 +1123,12 @@ impl WorkCounters {
     pub(crate) fn add_volume_sign_decision(&self) {
         self.volume_sign_decisions
             .set(self.volume_sign_decisions.get().saturating_add(1));
+    }
+
+    /// Counts one support knot-line check in the blend's crossing-station walk.
+    pub(crate) fn add_blend_knot_line_check(&self) {
+        self.blend_knot_line_checks
+            .set(self.blend_knot_line_checks.get().saturating_add(1));
     }
 
     /// Counts one UV trim curve built.
@@ -1369,6 +1384,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            blend_knot_line_checks,
         } = self;
         [
             face_pairs,
@@ -1444,6 +1460,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            blend_knot_line_checks,
         ]
     }
 
