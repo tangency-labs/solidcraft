@@ -302,19 +302,47 @@ pub fn end_at_smooth_vertex(
     Ok(!found.is_empty())
 }
 
+/// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnifeOverhang {
+    /// The corner is a knife overhang with no transverse end face and its adjacent folded-back
+    /// face clears the blend: close it with a planar cap at `vertex` ([`super::BlendEnd::Capped`]).
+    Capped,
+    /// Measured geometry shows this is not a knife-overhang End (for example, an open sheet
+    /// with no material region, a transverse end face such as a square or bevelled edge, or a
+    /// folded-back face on the blend's own side).
+    NotApplicable,
+    /// A candidate matched the topological checks, but a surface binormal or directional
+    /// curvature evaluation failed so clearance could not be proved; kept distinct from
+    /// [`Self::NotApplicable`] so callers decide explicitly whether to fall back.
+    Unmeasurable,
+}
+
 /// Whether a 1-blend End at `vertex` has no transverse end face because the blended edge
 /// `fil_eu` continues tangentially along one of its faces into an edge of the opposite
 /// convexity while its other side edge at `vertex` is a knife edge whose adjacent face folds
 /// back away from the blend (for example, a tab overhanging a rounded edge, #29842).
 ///
-/// In that geometry neither the continuing edge's other face nor the knife edge's other face
-/// crosses the blend's rail above the knife edge, so an End on an extended end face cannot
-/// close the blend; capping on the plane through `vertex` ([`super::BlendEnd::Capped`]) closes
-/// it cleanly along the knife edge.
+/// Design basis (planar end-cap termination following Vida, Martin & Varady 1994, "A survey of
+/// blending methods that use parametric surfaces", CAD 26(5), and `MakeEndAtSmoothVertex` for
+/// corners lacking a transverse end face): when `fil_eu` continues collinearly into an
+/// opposite-convexity edge on `f_cont`, the face across `cont_eu` is tangent to `fil_eu` at
+/// `vertex`, and when `knife_eu` on `f_knife` is a 0-degree knife edge (antiparallel face
+/// normals `n_knife · n_across ≈ -1`), the face `f_across` is also tangent to `f_knife` at
+/// `vertex`. Neither non-blend face rises across the blend's rail above `f_knife`, so an End on
+/// an extended end face cannot intersect that rail. Comparing second-order normal curvatures
+/// along the faces' inward binormals (`delta = κ_across - κ_knife`, both projected onto
+/// `f_knife`'s inward material normal `n_knife`) proves which side of `f_knife` `f_across`
+/// separates toward: `delta < 0` is a 0-degree air wedge (cleared by a convex blend that
+/// removes material on `+n_knife`), and `delta > 0` is a 0-degree solid wedge (cleared by a
+/// concave blend that adds material on `-n_knife`). In either cleared case, a planar cap
+/// through `vertex` ([`super::BlendEnd::Capped`]) closes the blend cleanly along `knife_eu`.
 ///
 /// # Errors
-/// `SM_ERR_NULL_POINTER` for missing edge/face topology; those of convexity and surface
-/// curvature evaluations (cancellations and `Unported` propagate).
+/// `SM_ERR_NULL_POINTER` for missing edge/face topology; cancellations, fuel exhaustion and
+/// `Unported` errors propagate. Non-fatal evaluation failures during the curvature probe return
+/// `Ok(KnifeOverhang::Unmeasurable)` rather than collapsing into `NotApplicable`.
+#[allow(clippy::too_many_lines)]
 pub fn end_at_knife_overhang(
     k: &Kernel,
     target: &mut Brep,
@@ -323,39 +351,55 @@ pub fn end_at_knife_overhang(
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
-) -> Result<bool> {
+) -> Result<KnifeOverhang> {
     use crate::topology::edgeuse::p3 as eu3;
 
     let total = all_eus.len();
     if total < 3 {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     }
     let Some(idx) = all_eus.iter().position(|&eu| eu == fil_eu) else {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     };
     let prev_idx = if idx == 0 { total - 1 } else { idx - 1 };
     let next_idx = if idx + 1 == total { 0 } else { idx + 1 };
     let (Some(&prev_eu), Some(&next_eu)) = (all_eus.get(prev_idx), all_eus.get(next_idx)) else {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     };
     let sides = [prev_eu, next_eu];
     if sides[0] == sides[1] {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     }
     let fil_edge = edge_of(target, fil_eu)?;
     if edge::is_closed(target, fil_edge)? || !edge::is_manifold(target, fil_edge)? {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
+    }
+    // Open sheets have no non-void material region; only solid edges can bound a material/air
+    // knife wedge.
+    let mut fil_has_material = false;
+    for eu in edge::edgeuses(target, fil_edge, None, None)? {
+        if let Some(shell) = eu1::shell(target, eu)? {
+            if let Some(region) = eu1::shell_region(target, shell)? {
+                if target.region(region)?.is_void() == 0 {
+                    fil_has_material = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !fil_has_material {
+        return Ok(KnifeOverhang::NotApplicable);
     }
     let tan_tol_rad = tan_tol_deg * (PI / 180.0);
     if crate::blend::fillet_solver::p5::is_knife_edge(k, target, fil_edge, tan_tol_rad)? {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     }
     let Some(leave_fil) = leaving_vertex(k, target, fil_edge, vertex)? else {
-        return Ok(false);
+        return Ok(KnifeOverhang::NotApplicable);
     };
     let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
     let cos_tol = det::cos(tan_tol_rad);
-    let fillet_concave = is_concave_edge(k, target, fil_edge)?;
+    let mut unmeasurable = false;
 
     for (cont_eu, knife_eu) in [(sides[0], sides[1]), (sides[1], sides[0])] {
         let cont_edge = edge_of(target, cont_eu)?;
@@ -444,12 +488,18 @@ pub fn end_at_knife_overhang(
         let ev_knife = match eu3::evaluate_binormal_uv(k, target, eu_knife, t, false, &opts) {
             Ok(ev) => ev,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => continue,
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
         };
         let ev_across = match eu3::evaluate_binormal_uv(k, target, eu_across, t, false, &opts) {
             Ok(ev) => ev,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => continue,
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
         };
         let n_knife = ev_knife.eval.face_normal;
         let n_across = ev_across.eval.face_normal;
@@ -461,6 +511,7 @@ pub fn end_at_knife_overhang(
         // (`delta < 0` in `n_knife`); for a concave blend (adding material on the `-n_knife`
         // side), `f_across` must fold into solid (`delta > 0`).
         let (Some(uv_dir_k), Some(uv_dir_a)) = (ev_knife.uv_vector, ev_across.uv_vector) else {
+            unmeasurable = true;
             continue;
         };
         let f_across = face_of(target, eu_across)?;
@@ -468,6 +519,7 @@ pub fn end_at_knife_overhang(
             target.face(f_knife)?.surface.as_ref(),
             target.face(f_across)?.surface.as_ref(),
         ) else {
+            unmeasurable = true;
             continue;
         };
         let dk =
@@ -475,7 +527,10 @@ pub fn end_at_knife_overhang(
             {
                 Ok(d) => d,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => continue,
+                Err(_) => {
+                    unmeasurable = true;
+                    continue;
+                }
             };
         let da = match s_across.evaluate_directional_derivs(
             k,
@@ -487,17 +542,23 @@ pub fn end_at_knife_overhang(
         ) {
             Ok(d) => d,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => continue,
+            Err(_) => {
+                unmeasurable = true;
+                continue;
+            }
         };
         let (Some(dk1), Some(dk2), Some(da1), Some(da2)) =
             (dk.get(1), dk.get(2), da.get(1), da.get(2))
         else {
+            unmeasurable = true;
             continue;
         };
         let (sk, sa) = (dk1.dot(*dk1), da1.dot(*da1));
         if sk < EFF_ZERO || sa < EFF_ZERO {
+            unmeasurable = true;
             continue;
         }
+        let fillet_concave = is_concave_edge(k, target, fil_edge)?;
         let kappa_knife = n_knife.dot(*dk2) / sk;
         let kappa_across = n_knife.dot(*da2) / sa;
         let delta = kappa_across - kappa_knife;
@@ -508,10 +569,14 @@ pub fn end_at_knife_overhang(
             delta < -tol_kappa
         };
         if clears_blend {
-            return Ok(true);
+            return Ok(KnifeOverhang::Capped);
         }
     }
-    Ok(false)
+    Ok(if unmeasurable {
+        KnifeOverhang::Unmeasurable
+    } else {
+        KnifeOverhang::NotApplicable
+    })
 }
 
 /// The edges of `all_eus` (edge uses of the edges round `vertex`) that the edge of `fil_eu`
