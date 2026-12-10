@@ -10,6 +10,7 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -642,9 +643,9 @@ impl HeightFrom {
     /// `radius` and `thickness`: the smallest height that fits (a flange with no leg).
     pub fn before_leg(self, angle: f64, radius: f64, thickness: f64) -> f64 {
         match self {
-            Self::Outer => (radius + thickness) * (angle / 2.0).tan(),
-            Self::Inner => radius * (angle / 2.0).tan(),
-            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).tan(),
+            Self::Outer => (radius + thickness) * (angle / 2.0).det_tan(),
+            Self::Inner => radius * (angle / 2.0).det_tan(),
+            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).det_tan(),
             Self::Tangent => radius + thickness,
         }
     }

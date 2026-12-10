@@ -1,5 +1,6 @@
 //! Helical sweeps (coils, springs) and lofts to a point (pyramids, cones).
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
@@ -12,7 +13,7 @@ pub const MAX_HELIX_TURNS: f64 = solidcore_ops::sweep::SCREW_MAX_TURNS;
 
 /// Rotate `v` about the unit axis `k` by `ang` (Rodrigues).
 fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
-    v * ang.cos() + k.cross(v) * ang.sin() + k * (k.dot(v) * (1.0 - ang.cos()))
+    v * ang.det_cos() + k.cross(v) * ang.det_sin() + k * (k.dot(v) * (1.0 - ang.det_cos()))
 }
 
 /// Whether a screw motion sweeps `region` on `plane` without folding over itself: about `axis`
@@ -146,7 +147,7 @@ fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitc
         .flat_map(|s| (0..8).map(move |i| s.point_at(i as f64 / 8.0)))
         .map(|q| {
             let (v, h) = radial(q);
-            h - pitch * v.dot(k.cross(e)).atan2(v.dot(e)) / std::f64::consts::TAU
+            h - pitch * v.dot(k.cross(e)).det_atan2(v.dot(e)) / std::f64::consts::TAU
         })
         .collect();
     let extent = along.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - along.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -154,7 +155,7 @@ fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitc
         // A section exactly one pitch wide makes neighbouring turns share a face, which a single solid cannot hold yet.
         if pitch.abs() > 0.0 && (pitch.abs() - extent).abs() <= 1e-6 * extent {
             // Enough decimals that the example stays below the pitch when rounded (0.04 mm gives 0.03960, not 0.040).
-            let places = (3.0 - extent.log10().floor()).clamp(3.0, 12.0) as usize;
+            let places = (3.0 - extent.det_log10().floor()).clamp(3.0, 12.0) as usize;
             return Err(KernelError::Invalid(format!(
                 "the coil runs into itself: neighbouring turns touch because the pitch equals the section ({extent:.places$} mm); make the section slightly smaller than the pitch, for example {:.places$} mm",
                 extent * 0.99
@@ -260,6 +261,7 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Seg2;
 
     /// A plane across the axis (a circle on XY, axis Z): the speed across the plane is the rise
@@ -306,7 +308,7 @@ mod tests {
         // volume = 2π · 20 · union area.
         let overlapping = sweep_helix(&pl, &region, Vec3::ZERO, Vec3::Z, 3.0, 3.0).unwrap();
         let disc = 4.0 * std::f64::consts::PI;
-        let union_area = disc + 2.0 * (disc - (8.0 * 0.75f64.acos() - 1.5 * 7f64.sqrt()));
+        let union_area = disc + 2.0 * (disc - (8.0 * 0.75f64.det_acos() - 1.5 * 7f64.sqrt()));
         let want = std::f64::consts::TAU * 20.0 * union_area;
         let v = crate::measure(&overlapping).unwrap().volume;
         assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
@@ -387,7 +389,7 @@ mod tests {
         let b = sweep_helix(&pl, &region, Vec3::new(-1.0, 0.0, 0.0), Vec3::X, pitch, turns).unwrap();
         assert_eq!(b.face_count(), 3 * 404 + 2, "three walls in 404 half turns, two caps");
         let want = 0.5 * 1.3 * TAU * (7.2 + 8.5 + 8.5) / 3.0 * turns;
-        let bound = pitch * 1e-4 * (1.0 + 2.0 * 0.5f64.hypot(1.3)) * (TAU * 8.5).hypot(pitch) * turns;
+        let bound = pitch * 1e-4 * (1.0 + 2.0 * 0.5f64.det_hypot(1.3)) * (TAU * 8.5).det_hypot(pitch) * turns;
         let got = crate::measure(&b).unwrap().volume;
         assert!((got - want).abs() <= bound, "{got} vs {want} within {bound}");
     }
@@ -405,7 +407,7 @@ mod tests {
         let b = sweep_helix(&pl, &region, Vec3::new(-1.0, 0.0, 0.0), Vec3::X, pitch, turns).unwrap();
         assert_eq!(b.face_count(), 3 * 562 + 2, "three walls in 562 half turns, two caps");
         let want = 0.5 * 1.2 * 1.3 * TAU * (7.2 + 8.5 + 8.5) / 3.0 * turns;
-        let bound = pitch * 1e-4 * (1.2 + 2.0 * 0.6f64.hypot(1.3)) * (TAU * 8.5).hypot(pitch) * turns;
+        let bound = pitch * 1e-4 * (1.2 + 2.0 * 0.6f64.det_hypot(1.3)) * (TAU * 8.5).det_hypot(pitch) * turns;
         let got = crate::measure(&b).unwrap().volume;
         assert!((got - want).abs() <= bound, "{got} vs {want} within {bound}");
     }
