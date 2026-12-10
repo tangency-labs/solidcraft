@@ -1032,9 +1032,6 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
-    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
-    /// only that gesture moves its value or applies it on release.
-    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1423,7 +1420,6 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
-            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
