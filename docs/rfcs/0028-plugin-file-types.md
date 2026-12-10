@@ -115,9 +115,11 @@ for scripts under the person's account.
 
 Windows now uses SolidCraft.<ext>, including DefaultIcon, and only adds
 OpenWithProgids values. Existing shared-ProgID journal entries remain readable
-for removal. There is currently no safe SHChangeNotify wrapper in this tree.
-We do not add unsafe shell calls to the engine: Explorer may need restarting
-before a changed Open with list is visible.
+for removal. After adding or removing association values, we ask Explorer to
+refresh its file-association cache by launching System32\ie4uinit.exe -show
+through the console-free process helper, without waiting for it. A launch failure
+is returned in the command warnings; registration still succeeds. A change that
+leaves the registered values unchanged does not request a refresh.
 
 macOS already handles application:openURLs: in
 apps/solidcraft/src/open_documents.rs, queues requests before window creation,

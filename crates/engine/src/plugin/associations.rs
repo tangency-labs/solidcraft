@@ -85,6 +85,7 @@ impl Record {
         // Write-ahead journal: retain removed entries until their restoration succeeds.
         save(&next)?;
         *self = next;
+        let mut changed = false;
         for (key, change) in self.changes.clone() {
             let current = backend.read(&key)?;
             if let Some(value) = wanted.get(&key) {
@@ -93,7 +94,10 @@ impl Record {
                     || current == change.pending
                     || current.as_ref().is_some_and(|v| change.previous.contains(v))
                 {
-                    backend.write(&key, Some(value))?;
+                    if current.as_ref() != Some(value) {
+                        backend.write(&key, Some(value))?;
+                        changed = true;
+                    }
                     if let Some(stored) = self.changes.get_mut(&key) {
                         stored.ours.clone_from(value);
                         stored.pending = None;
@@ -102,14 +106,17 @@ impl Record {
                     }
                 }
             } else {
-                if current.as_deref() == Some(&change.ours) || current.as_ref().is_some_and(|v| change.previous.contains(v)) {
+                if (current.as_deref() == Some(&change.ours) || current.as_ref().is_some_and(|v| change.previous.contains(v)))
+                    && current != change.prior
+                {
                     backend.write(&key, change.prior.as_deref())?;
+                    changed = true;
                 }
                 self.changes.remove(&key);
             }
         }
         save(self)?;
-        Ok(backend.refresh())
+        Ok(if changed { backend.refresh() } else { vec![] })
     }
 }
 pub fn supported() -> bool {
@@ -235,6 +242,7 @@ mod tests {
         values: BTreeMap<String, String>,
         writes: Vec<String>,
         fail: bool,
+        refreshes: usize,
     }
     impl Backend for Fake {
         fn read(&mut self, key: &str) -> Result<Option<String>> {
@@ -256,6 +264,7 @@ mod tests {
             Ok(extensions.iter().map(|e| (format!("HKCU/Software/Classes/.{e}/OpenWithProgids/SolidCraft.PluginFile"), "ours".into())).collect())
         }
         fn refresh(&mut self) -> Vec<String> {
+            self.refreshes += 1;
             vec!["refresh warning".into()]
         }
     }
@@ -279,6 +288,29 @@ mod tests {
         record.apply(&mut fake, "a", BTreeSet::new(), |_| Ok(())).unwrap();
         assert_eq!(fake.values[&key], "user edited");
         assert!(fake.writes.iter().all(|k| k.contains("OpenWithProgids")));
+    }
+    #[test]
+    fn associations_refresh_once_per_change_and_report_failure_as_warning() {
+        let mut fake = Fake::default();
+        let mut record = Record::default();
+        assert!(record.apply(&mut fake, "a", BTreeSet::new(), |_| Ok(())).unwrap().is_empty());
+        assert_eq!(fake.refreshes, 0);
+
+        // The fake refresh fails, but registration succeeds and returns the warning.
+        assert_eq!(record.apply(&mut fake, "a", exts(), |_| Ok(())).unwrap(), ["refresh warning"]);
+        assert_eq!(fake.refreshes, 1);
+        let writes = fake.writes.len();
+        assert!(record.apply(&mut fake, "a", exts(), |_| Ok(())).unwrap().is_empty());
+        assert!(record.apply(&mut fake, "b", exts(), |_| Ok(())).unwrap().is_empty());
+        assert!(record.apply(&mut fake, "a", BTreeSet::new(), |_| Ok(())).unwrap().is_empty());
+        assert_eq!(fake.refreshes, 1);
+        assert_eq!(fake.writes.len(), writes);
+
+        assert_eq!(record.apply(&mut fake, "b", BTreeSet::new(), |_| Ok(())).unwrap(), ["refresh warning"]);
+        assert_eq!(fake.refreshes, 2);
+        assert!(fake.values.is_empty());
+        assert!(record.apply(&mut fake, "b", BTreeSet::new(), |_| Ok(())).unwrap().is_empty());
+        assert_eq!(fake.refreshes, 2);
     }
     #[test]
     fn associations_journal_precedes_writes_and_replays_interrupted_add() {

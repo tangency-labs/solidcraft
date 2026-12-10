@@ -256,7 +256,25 @@ impl Backend for Native {
     }
     fn refresh(&mut self) -> Vec<String> {
         if cfg!(windows) {
-            return vec![];
+            // Use the system executable, never a program found through PATH. Spawning
+            // is deliberately asynchronous; a launch failure must not undo registration.
+            let refresh_shell = || -> Result<()> {
+                let root = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| error("Windows system directory is unavailable"))?;
+                let program = root.join("System32/ie4uinit.exe");
+                let program = program.to_str().ok_or_else(|| error("Windows system directory is not valid Unicode"))?;
+                solidcraft_io::process::command(program)
+                    .arg("-show")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| error(format!("ie4uinit.exe: {e}")))?;
+                Ok(())
+            };
+            return refresh_shell().err().map(|e| format!("Could not refresh Explorer file associations: {e}")).into_iter().collect();
         }
         [("update-mime-database", self.data.join("mime")), ("update-desktop-database", self.data.join("applications"))]
             .into_iter()
