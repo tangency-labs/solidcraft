@@ -2188,11 +2188,13 @@ impl Dialog {
     /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
-    /// either, so the Face pick stays active.
+    /// either, so the Face pick stays active. A Joint side's snap between two faces is optional
+    /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || matches!(self.inputs[index].label.as_str(), "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
