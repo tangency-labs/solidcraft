@@ -3841,7 +3841,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     Some(e) => plastic_size("boss", "hole_depth", len(e)?)?,
                     None => h,
                 };
-                if !(rh > 0.0 && rh < r_top && depth > 0.0) {
+                // The post's radius at the hole's bottom: a flared post (a negative draft) is
+                // narrowest there, not at its top.
+                let bottom = r0 + (r_top - r0) * (h - depth).max(0.0) / h;
+                if !(rh > 0.0 && rh < r_top && rh < bottom && depth > 0.0) {
                     return Err(DocError::Invalid("the boss hole must fit inside the boss".into()));
                 }
                 let hp = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("hole frame".into()))?;
