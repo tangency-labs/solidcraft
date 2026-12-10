@@ -85,6 +85,17 @@ const PICKED_AXES: [&str; 5] = [
     "construct.axis.edge",
 ];
 
+/// The construction points made of picks alone (`cmd::picked_point`): an Edit Feature of such a
+/// point maps its references as a whole, as the picked planes and axes do.
+const PICKED_POINTS: [&str; 6] = [
+    "construct.point.vertex",
+    "construct.point.two_edges",
+    "construct.point.three_planes",
+    "construct.point.center",
+    "construct.point.edge_plane",
+    "construct.point.average",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -124,7 +135,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.hole" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
-        "solid.scale" => &[("origin", Make), ("bodies", Body)],
+        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
+        "solid.scale" => &[("origin", Moved), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
@@ -1606,6 +1618,23 @@ fn map_local_with_input(
         }
         return Some(out);
     }
+    if PICKED_POINTS.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis.
+        let def = crate::cmd::picked_point(s, id, params).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
+        let mut out = params.clone();
+        if let solidcraft_doc::construct::PointDef::Average { points } = def {
+            // The one parameter that is a list.
+            out["points"] = serde_json::to_value(points).ok()?;
+        } else {
+            for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
+                out[key] = serde_json::to_value(reference).ok()?;
+            }
+        }
+        return Some(out);
+    }
     let keys = table(id);
     if keys.is_empty() {
         return None;
@@ -1639,7 +1668,7 @@ fn map_local_with_input(
         Some(*frame)
     } else {
         saved_copies.and_then(|copies| copies.first()).map(|m| solidcraft_doc::mat_mul(&command_frames.active, m)).or_else(|| {
-            (id == "solid.move")
+            matches!(id, "solid.move" | "solid.scale")
                 .then(|| obj.get("bodies").and_then(Value::as_array)?.first()?.as_str())
                 .flatten()
                 .and_then(|b| command_frames.bodies(s).iter().find(|(world, own, _)| world == b || own == b).map(|(.., m)| *m))
