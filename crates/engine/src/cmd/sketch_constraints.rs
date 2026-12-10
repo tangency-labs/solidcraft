@@ -660,9 +660,9 @@ fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
             let e = if solidcraft_doc::expr::references(&e).is_empty() {
                 doc.design_length(value).1
             } else if diameter {
-                format!("2 * ({e})")
+                format!("2 * ({})", solidcraft_doc::expr::without_formula_marker(&e))
             } else {
-                format!("({e}) / 2")
+                format!("({}) / 2", solidcraft_doc::expr::without_formula_marker(&e))
             };
             doc.set_param(name, &e, None, None).map_err(|e| bad(cmd, e.to_string()))?;
         }

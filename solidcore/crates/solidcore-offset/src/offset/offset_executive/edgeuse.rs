@@ -35,7 +35,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::offset::offset_geometry_creation::{
-    EdgeuseOffset, OffsetBrep, OffsetExecutive as CreatorExecutive, OffsetGeometryCreation,
+    EdgeuseOffset, MateSsiAhead, OffsetBrep, OffsetExecutive as CreatorExecutive,
+    OffsetGeometryCreation,
 };
 use crate::query::edge::ClosestPoint;
 use crate::surface::surface::Surface;
@@ -1482,6 +1483,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn take_mate_ssi_ahead(&mut self, surface1: Handle, surface2: Handle) -> Option<MateSsiAhead> {
+        match (surface1.object, surface2.object) {
+            (Object::FaceSurface(Arena::Offset, f1), Object::FaceSurface(Arena::Offset, f2)) => {
+                self.inner.mate_ssis_ahead.remove(&(f1, f2))
+            }
+            _ => None,
+        }
+    }
+
     /// The face's recorded margin, as its extension's (the derived reach, at least the
     /// body's tolerance in a local operation; the reach and the offset otherwise): not
     /// upstream's five offset distances, which in a local operation (whose offset distance
@@ -1618,6 +1628,148 @@ pub(super) fn build(
         mark_type,
     )?;
     backend.take_output(made)
+}
+
+/// A mate [`work_out_mates_ahead`] works out: the two offset faces, in mate order, and
+/// for each its own surface, its margin and its extension if the executive has made it.
+struct MateAhead<'a> {
+    faces: [FaceId; 2],
+    surfaces: [&'a Surface; 2],
+    margins: [f64; 2],
+    extensions: [Option<&'a Surface>; 2],
+}
+
+/// Not upstream: the intersections of the mates of `pairs` (each an original edge use and
+/// the one across its edge it is mated with, in the order they are mated) worked out
+/// ahead on the kept workers ([`solidcore_kernel::work_out_beside`]) and kept in the
+/// executive by their offset faces ([`MateSsiAhead`]), for `MateEdges` to take where its
+/// inputs read as they did here. Nothing else is written: an extension the executive has
+/// not made yet is made on the worker for its mate only ([`super::p1::extension_of`]), and
+/// the faces' surfaces are only read. Pairs of one face, faces whose extension is their
+/// own surface (whose mate solves on the face's own cache), faces met again and a
+/// thread's offsets are left to their mates. `offset_key_of` names
+/// the offset faces as the mates' executive does.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(super) fn work_out_mates_ahead(
+    kernel: &Kernel,
+    executive: &mut OffsetExecutive,
+    original: &Brep,
+    pairs: &[(EdgeuseId, EdgeuseId)],
+    offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
+) -> Result<()> {
+    executive.mate_ssis_ahead.clear();
+    // (a thread's supports are extended and marched otherwise: left to their mates)
+    if !executive.extend_convex_edges()
+        || executive.has_thread_reach()
+        || solidcore_kernel::works_alone(kernel)
+    {
+        return Ok(());
+    }
+    let tangency = executive.geometry_creator().tangency_tol_radians();
+    let tol = original.tolerance();
+    let made = {
+        let exec: &OffsetExecutive = executive;
+        let offset = exec.required_offset_brep()?;
+        let mut seen = BTreeSet::new();
+        let mut mates = Vec::new();
+        for &(edgeuse, radial) in pairs {
+            let (Some(off1), Some(off2)) =
+                (exec.offset_edgeuse(edgeuse), exec.offset_edgeuse(radial))
+            else {
+                continue;
+            };
+            let (Some(f1), Some(f2)) = (eu::face(offset, off1)?, eu::face(offset, off2)?) else {
+                continue;
+            };
+            if f1 == f2 || !seen.insert((f1, f2)) {
+                continue;
+            }
+            let mut surfaces = Vec::new();
+            let mut margins = Vec::new();
+            let mut extensions = Vec::new();
+            for f in [f1, f2] {
+                let Some(surface) = offset.face(f)?.surface.as_ref() else {
+                    break;
+                };
+                let margin = exec.offset_extension_margin(f);
+                let extension = exec.extended_surface(offset_key_of(EntityRef::Face(f)).key.0);
+                // (an extension by no margin is the face's own surface, solved on its
+                // face's cache)
+                if extension.is_none() && margin == 0.0 {
+                    break;
+                }
+                surfaces.push(surface);
+                margins.push(margin);
+                extensions.push(extension);
+            }
+            if let ([s1, s2], [m1, m2], [e1, e2]) = (&surfaces[..], &margins[..], &extensions[..]) {
+                mates.push(MateAhead {
+                    faces: [f1, f2],
+                    surfaces: [s1, s2],
+                    margins: [*m1, *m2],
+                    extensions: [*e1, *e2],
+                });
+            }
+        }
+        if mates.len() < 2 {
+            return Ok(());
+        }
+        let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
+            let mate = mates.get(i)?;
+            // the extensions as the mate holds them: copies of the executive's, each with
+            // its domain taken on the copy
+            let mut copies = Vec::new();
+            for ((extension, surface), margin) in mate
+                .extensions
+                .into_iter()
+                .zip(mate.surfaces)
+                .zip(mate.margins)
+            {
+                let copy = match extension {
+                    Some(made) => made.clone(),
+                    None => super::p1::extension_of(wk, surface, margin).ok()?.clone(),
+                };
+                if copy.face().ok()?.is_some() {
+                    return None;
+                }
+                let domain = copy.natural_uv_domain_with_nurb(wk).ok()?;
+                copies.push((copy, domain));
+            }
+            let [(c1, d1), (c2, d2)] = &copies[..] else {
+                return None;
+            };
+            MateSsiAhead::work_out(
+                wk,
+                [
+                    Some(Handle::new(Object::NewSurface(0))),
+                    Some(Handle::new(Object::NewSurface(1))),
+                ],
+                [Some(c1), Some(c2)],
+                [d1, d2],
+                [
+                    (mate.surfaces[0], mate.margins[0]),
+                    (mate.surfaces[1], mate.margins[1]),
+                ],
+                tol,
+                tangency,
+            )
+            .ok()
+        }) else {
+            return Ok(());
+        };
+        mates
+            .iter()
+            .zip(made)
+            .filter_map(|(mate, made)| made.uncounted().map(|m| (mate.faces, m)))
+            .collect::<Vec<_>>()
+    };
+    for ([f1, f2], ahead) in made {
+        executive.mate_ssis_ahead.insert((f1, f2), ahead);
+    }
+    Ok(())
 }
 
 /// Not upstream (WR-346): `MateEdges(ctx, this, pEdgeuse, pAcross, pOffsetEU,

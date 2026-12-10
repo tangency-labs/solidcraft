@@ -400,6 +400,28 @@ fn default_radii_shrink_to_fit_thick_sections() {
     );
 }
 
+#[test]
+fn default_radii_too_small_to_round_leave_sharp_corners() {
+    // Each leaves under 0.01 mm of room for a default radius: that radius is a sharp corner, as a
+    // rect tube's default inner radius is, not a radius the profile then refuses.
+    for (j, sharp) in [
+        (serde_json::json!({"kind": "i_beam", "height": 40, "width": 50, "web": 6, "flange": 19.995}), "root"),
+        (serde_json::json!({"kind": "channel", "height": 100, "width": 10, "web": 9.995, "flange": 10}), "root"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 2.505, "thickness": 2.5}), "root and toe"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 10.005, "thickness": 10, "root_radius": 0}), "toe"),
+    ] {
+        let p = profile(j.clone());
+        let s = p.region().map(|r| section(&r)).unwrap_or_else(|e| panic!("{j}: {e}"));
+        assert!(s.area > 0.0, "{j}");
+        let radii = match p.filled() {
+            Profile::IBeam { root_radius, .. } | Profile::Channel { root_radius, .. } => vec![root_radius],
+            Profile::Angle { root_radius, toe_radius, .. } => vec![root_radius, toe_radius],
+            other => panic!("{other:?}"),
+        };
+        assert!(radii.iter().all(|r| *r == Some(0.0)), "{j}: the {sharp} is sharp, {radii:?}");
+    }
+}
+
 /// The 600 × 400 rectangle `a b c d` (corner points `p0`… from the origin round), a line `e`
 /// standing on `a`'s middle (a T, no corner) and a free point `m` on `d`'s middle, as an
 /// evaluated design: (its state, the sketch's id).

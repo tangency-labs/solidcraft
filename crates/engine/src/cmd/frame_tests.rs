@@ -5952,6 +5952,48 @@ fn multi_trim_replaces_and_removes() {
     assert_eq!(frame_entries(&s), 1);
 }
 
+/// A corner's gap set by Multi-Trim is an input of the frame, as when the frame is made with
+/// it: it has a parameter name, so it can be changed by name, and the design opens as it was
+/// saved. Taken away again, the name goes with it.
+#[test]
+fn multi_trim_names_the_gap_it_sets() {
+    let (mut s, bottom, left) = named_bar_rectangle("auto", json!({}));
+    let frame = |s: &Session| s.doc.features.iter().find(|f| f.name == "Rect").unwrap().clone();
+    let reopens = |s: &Session| {
+        let saved = s.doc.to_json();
+        assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved, "the design opens as it was saved");
+    };
+    let before = frame(&s).param_names;
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "kind": "mitre", "gap": "2 mm"}));
+    let names = frame(&s).param_names;
+    assert_eq!(names.len(), frame(&s).kind.inputs().len(), "{names:?}");
+    assert_eq!(names.len(), before.len() + 1, "the gap has a name: {names:?}");
+    assert_eq!(names[..before.len()], before[..], "the frame's other names stay");
+    reopens(&s);
+    // Gap 4: B's centre line set back 2·√2 at the mitred corner (see `multi_trim_sets_a_corner`).
+    run(&mut s, "parameters.change", json!({"name": names[before.len()], "expression": "4 mm"}));
+    let want = 2025.0 * (600.0 + 22.5 - 2.0 * 2f64.sqrt());
+    let got = blrt(&mut s)[0];
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+    // A second corner's gap gets its own name; taking the first corner away leaves the second's
+    // name on the second's gap.
+    let (top, right) = (line_at_y(&s, "Frame", 400.0), line_at_x(&s, "Frame", 600.0));
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "kind": "mitre", "gap": "3 mm"}));
+    let both = frame(&s).param_names;
+    assert_eq!(both.len(), before.len() + 2, "{both:?}");
+    let second = both[before.len() + 1].clone();
+    assert_ne!(second, names[before.len()]);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "remove": true}));
+    let kept = frame(&s);
+    assert_eq!(kept.param_names, [before.clone(), vec![second.clone()]].concat(), "the second corner keeps its name");
+    let gap = kept.kind.inputs().into_iter().zip(&kept.param_names).find(|(_, n)| **n == second).map(|((_, e, _), _)| e);
+    assert_eq!(gap.as_deref(), Some("3 mm"), "the name is on the second corner's gap");
+    reopens(&s);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "remove": true}));
+    assert_eq!(frame(&s).param_names, before);
+    reopens(&s);
+}
+
 #[test]
 fn multi_trim_flips_from_todays_order() {
     // Today's rules run the longer l1 through; Flip runs l2 through, saved as the order l2, l1.

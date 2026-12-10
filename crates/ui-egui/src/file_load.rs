@@ -3851,6 +3851,38 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file no installed importer plugin claims, given at launch or handed over by another
+    /// launch, gets the "can't open" message that names importer plugins, with or without
+    /// `--read-only`; a path with nothing at it is said to be not found.
+    #[test]
+    fn a_launch_file_no_importer_claims_says_what_could_open_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-launch-unclaimed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = dir.join("part.zzcad").to_string_lossy().into_owned();
+        std::fs::write(&there, b"not a design").unwrap();
+        let missing = dir.join("gone.zzcad").to_string_lossy().into_owned();
+        let ctx = crate::fonts::test_context();
+        for (path, read_only, said) in [(&there, false, "importer plugin"), (&there, true, "importer plugin"), (&missing, false, "not found")] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.plugin_state.plugins_dir = Some(dir.join("no-plugins"));
+            if read_only {
+                app.open_chosen_file_read_only(path);
+            } else {
+                app.open_chosen_file(path);
+            }
+            for _ in 0..5000 {
+                if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                    break;
+                }
+                tick(&mut app, &ctx);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains(said)), "{path} read_only={read_only}: {:?}", app.status);
+            assert!(app.session.path.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_only_open_does_not_ask_about_a_design_open_elsewhere() {
         use solidcraft_engine::io::design_lock::{self, Lock};
@@ -4911,6 +4943,24 @@ M30
         let status = status_line(&h.app);
         assert_eq!(status, format!("Gespeichert: {path}"));
         assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    #[test]
+    fn plugin_data_load_warning_is_shown_even_when_no_file_was_read() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let _language = solidcraft_ui_text::scope("en");
+        for i in 0..2048 {
+            app.session.doc_mut().plugin_data.read_file(&format!("tool/broken-{i:04}.bin"), || Err("unreadable fixture".into()));
+        }
+        app.messages.clear();
+        app.say_plugin_data();
+        let status = &app.status.as_ref().expect("omitted plugin data must set a warning").0;
+        assert_eq!(app.messages.iter().len(), 1, "omissions must not flood the message log");
+        assert!(status.contains("2048 plugin files") && status.contains("tool/broken-0000.bin"), "{status}");
+        assert!(status.contains("Use Save As") && !status.contains("Saving would lose plugin data"), "{status}");
+        let message = app.messages.iter().next().unwrap();
+        assert_eq!(&message.text, status);
+        assert_eq!(message.count, 1, "the warning is recorded once");
     }
 
     /// `recovered` names the path it brought back. A blank design has nothing for

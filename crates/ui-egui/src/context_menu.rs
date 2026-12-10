@@ -90,6 +90,9 @@ pub enum Target {
     VisualStyle,
     /// Restore Named View started from the toolbar: the views to choose from (#28025).
     RestoreView,
+    /// Set View Orientation started from the command search or a shortcut: Set as Front or Top,
+    /// or Reset (#29855).
+    SetViewOrientation,
     /// View › Navigation tool: Orbit, Pan, Zoom; the latched one marked (#8868).
     ViewTool,
     /// Selection filter: Faces, Bodies, Components; the current one marked (#11505).
@@ -507,14 +510,14 @@ fn selected_viewport_bodies(app: &SolveApp) -> Vec<String> {
 ///
 /// When every selected body maps to a placed component occurrence, isolate those occurrences
 /// so all bodies of each selected component stay visible. Otherwise isolate the bodies directly.
-fn viewport_isolate_item(app: &SolveApp, bodies: &[String]) -> Option<Item> {
+fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::PlacementPaths) -> Option<Item> {
     if bodies.is_empty() {
         return None;
     }
     let mut paths: Vec<Vec<u64>> = Vec::new();
     let mut all_occurrences = true;
     for body in bodies {
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body) {
+        if let Some(path) = placements.occurrence_path_of_body(body) {
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -535,17 +538,19 @@ fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     let bodies = selected_viewport_bodies(app);
     let all_hidden = !bodies.is_empty() && bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let mut out = vec![act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": bodies }))];
-    if let Some(isolate) = viewport_isolate_item(app, &bodies) {
+    // One table of placements for both.
+    let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+    if let Some(isolate) = viewport_isolate_item(&bodies, &mut placements) {
         out.push(isolate);
     }
-    out.extend(enable_item(app, &viewport_selected_paths(app)));
+    out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
     out
 }
 
 /// The placements the viewport's selection stands for: the placements selected, and the placement
 /// a click on each selected body, face, edge or vertex picks ([`crate::dialogs::occurrence_path_of_body`]).
 /// Bodies of the design itself have none.
-fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
+fn viewport_selected_paths(app: &SolveApp, placements: &mut crate::dialogs::PlacementPaths) -> Vec<Vec<u64>> {
     let mut paths = sel_occurrence_paths(app);
     for s in &app.session.selection {
         let body = match s {
@@ -553,7 +558,7 @@ fn viewport_selected_paths(app: &SolveApp) -> Vec<Vec<u64>> {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
             _ => continue,
         };
-        if let Some(path) = crate::dialogs::occurrence_path_of_body(&app.session, body)
+        if let Some(path) = placements.occurrence_path_of_body(body)
             && !paths.contains(&path)
         {
             paths.push(path);
@@ -775,6 +780,13 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                         _ => {}
                     }
                 }
+                // Remove takes every selected body that is not locked, as Delete leaves the locked
+                // ones (#29449).
+                let unlocked: Vec<&String> = selected.iter().filter(|b| !app.session.visibility.locked_bodies.contains(*b)).collect();
+                if let Some(item) = v.iter_mut().find(|i| i.id == "solid.remove") {
+                    item.enabled = !unlocked.is_empty();
+                    item.params = Some(json!({ "bodies": unlocked }));
+                }
                 // Remove N Tubes, when the selection is all members of this Frame Member.
                 // With a locked one among them, the row keeps Remove Tube for its own tube.
                 if let Some(item) = v.iter_mut().find(|i| i.id == "frame.remove_member")
@@ -783,6 +795,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     item.label = all.label;
                     item.params = all.params;
                 }
+            }
+            if selected.contains(name) {
+                delete_selected(app, &mut v);
             }
             v
         }
@@ -891,6 +906,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
             .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
+        Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
             .enumerate()
@@ -1200,6 +1216,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if drawing.balloons.by_id(*one).is_some_and(|b| b.tip.is_some()) {
+            let mut item = cmd(app, "drawing.balloon.edit", tr!(app, "ui.drawing_balloon.reset_arrow_tip"))
+                .with(json!({"balloon": encode(*one), "set": {"tip": null}}));
+            item.icon = "restore".into();
+            v.push(item);
         }
     }
     if !chosen.is_empty() {
@@ -1402,7 +1423,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let mut items = body_items(app, &sel_bodies(app), false);
         let all_bodies = selected_viewport_bodies(app);
         let all_hidden = !all_bodies.is_empty() && all_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-        let mut isolate = viewport_isolate_item(app, &all_bodies);
+        let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
+        let mut isolate = viewport_isolate_item(&all_bodies, &mut placements);
         for item in &mut items {
             match item.id.as_str() {
                 "ui.hide" | "ui.show" => {
@@ -1418,7 +1440,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             }
         }
         // Enable/Disable beside Isolate, as on a face or an edge.
-        if let Some(enable) = enable_item(app, &viewport_selected_paths(app)) {
+        if let Some(enable) = enable_item(app, &viewport_selected_paths(app, &mut placements)) {
             let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
             items.insert(at, enable);
         }
@@ -1527,6 +1549,20 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
                 )
         })
         .map(|f| f.id)
+}
+
+/// Delete on a Browser row that is part of a selection of more than one acts on the selection,
+/// with the parameters the Del key sends (#29449): locked bodies left out, a whole-body
+/// selection as its scope, picked components as their placements.
+fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
+    let several = app.session.all_bodies_selected() || app.session.selection.len() + app.tree.picked_components.len() > 1;
+    if !several {
+        return;
+    }
+    if let Some(item) = menu.iter_mut().find(|i| i.id == "ui.delete") {
+        item.params = Some(crate::delete::selection_params(app));
+        item.enabled = !crate::delete::nothing_to_delete(app);
+    }
 }
 
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
@@ -1966,6 +2002,9 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         _ => {}
     });
+    if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
+        delete_selected(app, &mut entries);
+    }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
@@ -2007,6 +2046,13 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
 /// view that face for this design; then the navigator's own items (its type, Axes or Custom, and
 /// Home).
 fn view_gizmo_items(app: &SolveApp) -> Vec<Item> {
+    let mut items = vec![set_as_item(app), Item::sep()];
+    items.extend(crate::view_gizmo::menu_items(app));
+    items
+}
+
+/// The Set as ▸ Front / Top entry, for the view as it is now.
+fn set_as_item(app: &SolveApp) -> Item {
     // Midway between two faces, a Set as is refused, so its item is off too.
     let set = |face: &str, label: &str| {
         let which = if face == "front" { solidcraft_viewport::FrameFace::Front } else { solidcraft_viewport::FrameFace::Top };
@@ -2015,9 +2061,7 @@ fn view_gizmo_items(app: &SolveApp) -> Vec<Item> {
     };
     let mut set_as = act("ui.setAs", tr!(app, "ui.set_as"), "camera");
     set_as.children = vec![set("front", "Front"), set("top", "Top")];
-    let mut items = vec![set_as, Item::sep()];
-    items.extend(crate::view_gizmo::menu_items(app));
-    items
+    set_as
 }
 
 /// Visit every entry of a menu, each flyout's entries before the row that opens it, so a visit
@@ -2242,6 +2286,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     // the selection, and added an empty group to this component instead (#27732).
     let picked = &app.tree.picked_components;
     let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    if id != 0 && picked.contains(&id) {
+        delete_selected(app, &mut v);
+    }
     let mut organize = Vec::new();
     if !several {
         organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
@@ -3671,6 +3718,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::EditSketch
         | Target::VisualStyle
         | Target::RestoreView
+        | Target::SetViewOrientation
         | Target::ViewTool
         | Target::SelectionFilter
         | Target::SelectionMode
@@ -4433,6 +4481,23 @@ mod tests {
         // The view turns there: the end of the animation, or the camera itself without one.
         let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
         assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
+    }
+
+    /// Set View Orientation started on its own sent `view.frame` with no options and showed its
+    /// refusal (#29855): it offers Set as and Reset instead.
+    #[test]
+    fn set_view_orientation_start_offers_its_choices_not_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.status = None;
+        h.call("ui.start", json!({"command":"view.frame"}));
+        let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert_eq!(h.app.menu.target, Target::SetViewOrientation);
+        let rows = items(&h.app, &Target::SetViewOrientation);
+        assert_eq!(rows.len(), 2);
+        run_item(&mut h.app, &rows[1], Pos2::ZERO);
+        assert!(!error(&h), "{:?}", h.app.status);
     }
 
     #[test]
