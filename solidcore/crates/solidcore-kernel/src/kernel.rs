@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 73;
+const COUNTERS: usize = 74;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -343,6 +343,7 @@ pub struct WorkCounters {
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
+    geometry_owner_visits: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -950,6 +951,15 @@ impl WorkCounters {
         self.ball_sections.get()
     }
 
+    /// Edges, edge uses and faces asked whether an edit bound their geometry under its
+    /// kernel identities, at its end (`topology::brep::p3::kernel_named_edit`): those
+    /// written since the B-rep's last such rebind, or all of a B-rep without that log, so a
+    /// stitch's glues each ask what they wrote, not the whole body (#13844). Not the fork's.
+    #[must_use]
+    pub fn geometry_owner_visits(&self) -> u64 {
+        self.geometry_owner_visits.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1025,6 +1035,7 @@ impl WorkCounters {
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
+        self.geometry_owner_visits.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1262,6 +1273,12 @@ impl WorkCounters {
             .set(self.proto_vertex_point_solves.get().saturating_add(1));
     }
 
+    /// Counts `visits` entities an edit's geometry owner rebind asked.
+    pub(crate) fn add_geometry_owner_visits(&self, visits: u64) {
+        self.geometry_owner_visits
+            .set(self.geometry_owner_visits.get().saturating_add(visits));
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1369,6 +1386,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
         } = self;
         [
             face_pairs,
@@ -1444,6 +1462,7 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
         ]
     }
 

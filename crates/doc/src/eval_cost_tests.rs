@@ -16462,6 +16462,79 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }
 
+thread_local! {
+    static OFFSETS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The body offsets written out on this thread for a placement digest.
+pub(super) fn count_offsets_written() {
+    OFFSETS_WRITTEN.with(|c| c.set(c.get() + 1));
+}
+
+/// The body offsets `f` writes out on this thread.
+fn offsets_written(f: impl FnOnce()) -> usize {
+    OFFSETS_WRITTEN.with(|c| c.set(0));
+    f();
+    OFFSETS_WRITTEN.with(Cell::get)
+}
+
+/// Sketches of a placed part projecting a sketch of the design each hash every body offset in
+/// their digest. Written out for each of them, an evaluation from the cache cost the offsets times
+/// the sketches (#28850); a walk writes them once, and each digest keeps its bits.
+#[test]
+fn a_walk_writes_the_body_offsets_once_however_many_sketches_read_placements() {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    let design = |sketches: usize| {
+        let mut doc = Document::new("offsets");
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        place(&mut doc, part, rigid(Vec3::new(30.0, -5.0, 2.0), Vec3::ZERO, Vec3::Z, 0.3));
+        blocks_with_cuts(&mut doc, part, 6, 0);
+        let source = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(6.0, 4.0)), Some("Source")).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        for (k, b) in model.state().bodies.iter().enumerate() {
+            doc.body_offsets.insert(b.name.clone(), rigid(Vec3::new(k as f64, 1.0, 0.0), Vec3::ZERO, Vec3::Z, 0.1 * k as f64));
+        }
+        let curve = doc.sketch(source).unwrap().curves[0].id.clone();
+        let link = LinkSource::SketchCurve { sketch: source, curve };
+        let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &model.state(), &Plane::XY, LinkKind::Project, &link).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..sketches {
+            let mut sk = Sketch::new();
+            sk.add_link(LinkKind::Project, link.clone(), &resolved.geom).unwrap();
+            let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+            doc.feature_mut(id).unwrap().component = part;
+            ids.push(id);
+        }
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        (doc, model, ids)
+    };
+    let written = |sketches: usize| {
+        let (doc, mut model, _) = design(sketches);
+        let n = offsets_written(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0);
+        n
+    };
+    let (few, many) = (written(2), written(12));
+    assert!(few >= 1, "no sketch read the body offsets");
+    assert_eq!(few, many, "the offsets were written {few} times for 2 sketches, {many} for 12");
+
+    // A walk gives each sketch the digest the offsets written out for it gave: those of a walk
+    // over another document, which writes them for each feature, as every walk did before.
+    let (doc, model, ids) = design(12);
+    let copy = doc.clone();
+    let digests = |components: &super::FeatureComponents| -> Vec<u64> {
+        ids.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), components)).collect()
+    };
+    let (mut shared, mut each) = (Vec::new(), Vec::new());
+    let once = offsets_written(|| shared = digests(&super::FeatureComponents::new(&doc)));
+    let per_feature = offsets_written(|| each = digests(&super::FeatureComponents::new(&copy)));
+    assert!(shared.iter().all(|&d| d != 0));
+    assert_eq!(shared, each);
+    assert_eq!((once, per_feature), (1, ids.len()));
+}
+
 /// #29636: an Import feature's warning names every refused solid first and never cuts one off;
 /// the other warnings follow, three of them and how many more.
 #[test]
