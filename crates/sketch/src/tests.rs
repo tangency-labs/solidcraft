@@ -600,6 +600,137 @@ fn a_tangent_to_an_ellipse_or_a_conic_touches_and_never_crosses() {
     }
 }
 
+/// The unit tangent of free-form curve `c` where its exact pieces pass nearest `q`, and the gap
+/// to it.
+fn tangent_nearest(sk: &Sketch, c: usize, q: Vec2) -> (Vec2, f64) {
+    let mut best = (Vec2::X, f64::INFINITY);
+    for seg in sk.exact_segs(c).unwrap() {
+        let t = seg.closest_param(q);
+        let gap = q.dist(seg.point_at(t));
+        if gap < best.1 {
+            best = (seg.derivative(t).normalized().unwrap(), gap);
+        }
+    }
+    best
+}
+
+/// The unit tangent of the rational cubic Bézier `ctrl` (weights `w`) where it passes nearest `q`,
+/// and the gap to it: sampled from its definition, the tangent by a central difference.
+fn rational_bezier_tangent_nearest(ctrl: [Vec2; 4], w: [f64; 4], q: Vec2) -> (Vec2, f64) {
+    let at = |t: f64| {
+        let u = 1.0 - t;
+        let b = [u * u * u, 3.0 * t * u * u, 3.0 * t * t * u, t * t * t];
+        let den: f64 = (0..4).map(|i| b[i] * w[i]).sum();
+        (0..4).fold(Vec2::ZERO, |sum, i| sum + ctrl[i] * (b[i] * w[i] / den))
+    };
+    let gap = |t: f64| q.dist(at(t));
+    let n = 10_000;
+    let i = (0..=n).min_by(|i, j| gap(*i as f64 / n as f64).total_cmp(&gap(*j as f64 / n as f64))).unwrap();
+    // Narrow the nearest sample down by thirds.
+    let (mut lo, mut hi) = ((i as f64 - 1.0) / n as f64, (i as f64 + 1.0) / n as f64);
+    for _ in 0..100 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if gap(m1) < gap(m2) { hi = m2 } else { lo = m1 }
+    }
+    let t = 0.5 * (lo + hi);
+    ((at(t + 1e-6) - at(t - 1e-6)).normalized().unwrap(), gap(t))
+}
+
+/// A fixed spline (fit, control, closed control or weighted), conic or ellipse, a line whose end is
+/// held on it partway along, as the end-tangent command leaves them: a Tangent then turns the line
+/// along the curve at that end. An open spline was read at its first point instead, a closed
+/// control spline and a conic not at all, and an ellipse along a chord of its display polyline
+/// (0.9° off here), so the line stayed across the curve and the solve said it was tangent.
+#[test]
+fn a_line_end_held_on_a_spline_conic_or_ellipse_is_tangent_there() {
+    use ConstraintKind::*;
+    for kind in ["fit spline", "control spline", "closed control spline", "weighted spline", "conic", "ellipse"] {
+        let mut sk = Sketch::new();
+        let points = |sk: &mut Sketch, at: &[Vec2]| at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect::<Vec<_>>();
+        let c = match kind {
+            "conic" => {
+                let [a, apex, b] = points(&mut sk, &[v(0.0, 0.0), v(10.0, 20.0), v(20.0, 0.0)])[..] else { panic!("three points") };
+                sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap()
+            }
+            "ellipse" => {
+                let [c, m] = points(&mut sk, &[v(10.0, 0.0), v(22.0, 0.0)])[..] else { panic!("two points") };
+                sk.add_curve(CurveKind::Ellipse { c, m, r: 10.0 }, None).unwrap()
+            }
+            _ => {
+                let (control, periodic) = (kind != "fit spline", kind == "closed control spline");
+                let at: &[Vec2] = match kind {
+                    "fit spline" => &[v(0.0, 0.0), v(10.0, 10.0), v(20.0, 0.0)],
+                    "control spline" | "weighted spline" => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0)],
+                    _ => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0), v(10.0, -8.0)],
+                };
+                let pts = points(&mut sk, at);
+                // Unequal weights on a cubic: a rational curve with no exact Bézier or conic pieces.
+                let nurbs = (kind == "weighted spline")
+                    .then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 1.0, 1.0] });
+                sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs, handles: Vec::new() }, None).unwrap()
+            }
+        };
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let l = sk.add_line(v(-5.0, 25.0), v(8.0, 9.5), None, None, None).unwrap();
+        let (_, end) = sk.curves[l].kind.ends().unwrap();
+        sk.add_constraint(PointOnCurve { p: end, c }, None).unwrap();
+        let on = solve(&mut sk);
+        assert!(on.ok(), "{kind}: {on:?}");
+        sk.add_constraint(Tangent { a: l, b: c }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{kind}: {rep:?}");
+        assert_eq!(rep.dof + 1, on.dof, "{kind}: the tangent takes one freedom");
+        let (a, b) = line_pts(&sk, l);
+        let (along, gap) = if kind == "weighted spline" {
+            let CurveKind::Spline { ref pts, .. } = sk.curves[c].kind else { panic!("a spline") };
+            let ctrl = [0, 1, 2, 3].map(|i| sk.points[pts[i]].pos);
+            rational_bezier_tangent_nearest(ctrl, [1.0, 2.0, 1.0, 1.0], b)
+        } else {
+            tangent_nearest(&sk, c, b)
+        };
+        let sine = (b - a).normalized().unwrap().cross(along);
+        assert!(gap < 1e-6, "{kind}: the end is {gap} off the curve");
+        assert!(sine.abs() < 1e-6, "{kind}: the line crosses the curve at its end (sine {sine})");
+    }
+}
+
+/// Two fit splines whose ends are joined by Coincident (not one shared point), the second drawn
+/// from its far end: a Tangent lines them up at the joint. It compared the first spline's end
+/// with the second's start, a whole spline away.
+#[test]
+fn splines_joined_by_coincident_ends_are_tangent_at_the_joint() {
+    use ConstraintKind::*;
+    for reversed in [false, true] {
+        let mut sk = Sketch::new();
+        let spline = |sk: &mut Sketch, at: &[Vec2]| {
+            let pts: Vec<usize> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            let ends = (pts[0], pts[pts.len() - 1]);
+            (
+                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap(),
+                ends,
+            )
+        };
+        let (a, (_, a_end)) = spline(&mut sk, &[v(0.0, 0.0), v(10.0, 8.0), v(20.0, 0.0)]);
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let mut second = vec![v(20.5, 0.5), v(30.0, 10.0), v(40.0, -5.0)];
+        if reversed {
+            second.reverse();
+        }
+        let (b, (b_start, b_end)) = spline(&mut sk, &second);
+        sk.add_constraint(Coincident { p: a_end, q: if reversed { b_end } else { b_start } }, None).unwrap();
+        sk.add_constraint(Tangent { a, b }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "reversed {reversed}: {rep:?}");
+        let joint = sk.points[a_end].pos;
+        let sine = tangent_nearest(&sk, a, joint).0.cross(tangent_nearest(&sk, b, joint).0);
+        assert!(sine.abs() < 1e-6, "reversed {reversed}: the splines meet at an angle (sine {sine})");
+    }
+}
+
 #[test]
 fn line_tangent_to_circle_and_angles() {
     let mut sk = Sketch::new();
@@ -6573,4 +6704,114 @@ fn a_read_slide_stays_a_freedom_in_a_component_too_large_to_step() {
     }
     let rep = crate::solve(&mut sk);
     assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (205, 1, 204), "{rep:?}");
+}
+
+/// #28864: `sketch.line` added each segment with `Sketch::add_line`, which searched the whole
+/// sketch for an id four to six times, so a long polyline took time in proportion to the square
+/// of its length. A batch's `add_line` searches none and makes the same points, curves, ids and
+/// refusals as the old code (kept here as the reference).
+mod line_batch {
+    use super::*;
+    use std::cell::Cell;
+
+    type Added = std::result::Result<usize, SketchError>;
+
+    /// `Sketch::add_line` before #28864.
+    fn add_line_before(sk: &mut Sketch, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Added {
+        Sketch::check_pos(p0)?;
+        Sketch::check_pos(p1)?;
+        let id = sk.curve_id(id, "l", None)?;
+        let own = |sk: &mut Sketch, role: &str, p: Vec2| {
+            let own = format!("{id}.{role}");
+            if sk.id_taken(&own) { sk.add_point(p, None) } else { sk.add_point(p, Some(&own)) }
+        };
+        let a = match a {
+            Some(i) if i < sk.points.len() => i,
+            _ => own(sk, "start", p0)?,
+        };
+        let b = match b {
+            Some(i) if i < sk.points.len() && i != a => i,
+            _ => own(sk, "end", p1)?,
+        };
+        sk.add_line_pts(a, b, Some(&id))
+    }
+
+    fn pick(rng: &mut Lcg, n: u32) -> u32 {
+        (rng.next() * f64::from(n)) as u32
+    }
+
+    fn scans() -> usize {
+        ID_SCANS.with(Cell::get)
+    }
+
+    /// Random calls on a sketch already holding ids a line would take: grid positions (so ends
+    /// meet), now and then out of range; reused points in and out of range, or equal; ids free,
+    /// taken, empty, or forcing an end point to a fallback `p` id.
+    #[test]
+    fn a_batch_adds_lines_as_the_old_code_did_without_searching_for_ids() {
+        const IDS: [&str; 8] = ["l1", "l3", "p2", "p7", "l2.start", "l4.end", "x", ""];
+        let mut base = Sketch::new();
+        base.add_point(v(0.0, 0.0), Some("p2")).unwrap();
+        base.add_point(v(1.0, 0.0), Some("l2.start")).unwrap();
+        let (mut before, mut one_by_one, mut batched) = (base.clone(), base.clone(), base);
+        let mut batch = batched.batch();
+        let mut rng = Lcg(28864);
+        let (mut scans_before, mut ok, mut refused) = (0, 0, 0);
+        for _ in 0..600 {
+            let pos = |rng: &mut Lcg| match pick(rng, 40) {
+                0 => v(f64::NAN, 0.0),
+                1 => v(0.0, 1e300),
+                k => v(f64::from(k % 6), f64::from(k / 6)),
+            };
+            let (p0, p1) = (pos(&mut rng), pos(&mut rng));
+            let n = u32::try_from(before.points.len()).unwrap() + 2;
+            let end = |rng: &mut Lcg| (rng.next() < 0.5).then(|| pick(rng, n) as usize);
+            let (a, b) = (end(&mut rng), end(&mut rng));
+            let id = (rng.next() < 0.3).then(|| IDS[pick(&mut rng, 8) as usize]);
+            let start = scans();
+            let want = add_line_before(&mut before, p0, p1, a, b, id);
+            scans_before += scans() - start;
+            let start = scans();
+            let got = batch.add_line(p0, p1, a, b, id);
+            assert_eq!(scans(), start, "id searches of the whole sketch in a batch");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{p0:?} {p1:?} {a:?} {b:?} {id:?}");
+            assert_eq!(format!("{:?}", one_by_one.add_line(p0, p1, a, b, id)), format!("{want:?}"));
+            if want.is_ok() { ok += 1 } else { refused += 1 }
+        }
+        assert!(ok > 300 && refused > 50, "{ok} added, {refused} refused");
+        assert!(scans_before >= 2 * ok, "{scans_before} searches before for {ok} lines");
+        assert_eq!(batch.sketch(), &before);
+        assert_eq!(one_by_one, before);
+        assert_eq!(batched.fresh("l").unwrap(), before.fresh("l").unwrap(), "the counters carry on alike");
+    }
+
+    /// The size limits refuse at the same call and step: a point past the limit after the line's
+    /// first point was added, a curve past it before any point.
+    #[test]
+    fn a_batch_refuses_lines_past_the_limits_as_the_old_code_did() {
+        let max = crate::limits::max_points();
+        let mut full_points = Sketch::new();
+        let mut batch = full_points.batch();
+        while batch.sketch().points.len() < max - 3 {
+            batch.add_point(v(0.0, 0.0), None).unwrap();
+        }
+        let mut full_curves = Sketch::new();
+        let mut batch = full_curves.batch();
+        let (a, b) = (batch.add_point(v(0.0, 0.0), None).unwrap(), batch.add_point(v(1.0, 0.0), None).unwrap());
+        while batch.sketch().curves.len() < max - 1 {
+            batch.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        for base in [full_points, full_curves] {
+            let (mut before, mut batched) = (base.clone(), base);
+            let mut batch = batched.batch();
+            let mut last = String::new();
+            for k in 0..3 {
+                let (p0, p1) = (v(5.0, f64::from(k)), v(6.0, f64::from(k)));
+                last = format!("{:?}", add_line_before(&mut before, p0, p1, None, None, None));
+                assert_eq!(format!("{:?}", batch.add_line(p0, p1, None, None, None)), last);
+            }
+            assert_eq!(last, "Err(TooLarge)");
+            assert_eq!(batch.sketch(), &before);
+        }
+    }
 }

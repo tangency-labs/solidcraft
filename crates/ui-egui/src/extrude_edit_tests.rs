@@ -190,6 +190,94 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+// A design another build saved opens with that build's model and is rebuilt beside the window,
+// which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
+// Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
+// waits for the editor to close, and is taken after it, on the design as OK or Cancel left it.
+#[test]
+fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
+    use std::io::{Read as _, Write as _};
+    let built = make(json!({}));
+    let s = &built.app.session;
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    // Another day's build: another source digest, commit and version in its model's manifest.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut file);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    let file = file.into_inner();
+    for ok in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("another-build.sc");
+        std::fs::write(&path, &file).unwrap();
+        h.app.open_path_async(&path.to_string_lossy());
+        // A pointer moving over the window keeps it from being idle until the editor opens, so
+        // the rebuild cannot start before, however long the open takes.
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(641.0, 400.0))]);
+        assert!(h.app.session.recheck_waiting(), "opened as that build saved it, rebuilt beside the window once idle");
+        open(&mut h);
+        assert!(h.app.session.recheck_waiting(), "the rebuild has not started before the editor opened");
+        assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
+        // The rebuild ends while the editor is open, and the window stays idle for longer than
+        // the rebuild waits: 4 s on the harness clock, past the 1.5 s the last pointer move counts
+        // as input and the 1.5 s of idle after it.
+        let (ended, end) = std::sync::mpsc::channel();
+        h.app.session.on_recheck_end(std::sync::Arc::new(move || {
+            let _ = ended.send(());
+        }));
+        h.app.session.begin_recheck();
+        end.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
+        h.frames(240);
+        if ok {
+            h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":"15 mm"})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"OK"})).unwrap();
+        } else {
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+        }
+        assert!(h.app.dialog.is_none() && h.app.editing_state.is_none(), "ok={ok}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.marker, None, "ok={ok}: the marker is back at the end");
+        assert_eq!(extent(&h).distance, if ok { "15 mm" } else { "10 mm" });
+        assert!(h.app.session.rechecking(), "the rebuild waited for the editor");
+        // Once the window is idle again the rebuild is taken: an edited design is rebuilt again
+        // first, as it is now.
+        let began = std::time::Instant::now();
+        while h.app.session.rechecking() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
+        assert_eq!(top, if ok { 15.0 } else { 10.0 });
+        assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
+    }
+}
+
 #[test]
 fn deleting_the_edited_feature_closes_its_editor_and_undo_restores_the_design() {
     let mut h = make(json!({}));
@@ -2396,6 +2484,56 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     h.frames(2);
     assert!(shows(&h));
     assert_eq!(sent(&h).as_deref(), Some("Slab"));
+}
+
+/// #29393: a Cut's window offers Keep Removed Material; ticked, Body Name names the kept body,
+/// and OK keeps the material the cut takes as that body. The 10 mm square, 10 deep, takes
+/// 5 × 5 × 10 = 250 mm³ off the corner of a block at (5, 5). Join sends neither, and the window
+/// reopens with the box ticked.
+#[test]
+fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
+    use crate::dialogs::{Kind, apply_commands};
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.cut_keep_removed");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let sent = |h: &Harness| {
+        let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).ok().and_then(|cmds| cmds.into_iter().next()).unwrap();
+        let params = if cmd == "timeline.redefine" { params["params"].clone() } else { params };
+        (params.get("keep_removed").cloned(), params.get("body_name").and_then(Value::as_str).map(str::to_string))
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [5, 5, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let mut h = make_in(h, json!({"operation": "cut", "targets": ["Block"]}));
+    open(&mut h);
+    assert!(checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Slug"));
+    h.frames(2);
+    assert_eq!(sent(&h), (Some(json!(true)), Some("Slug".into())));
+    // Join neither keeps what it removes nor names a body.
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 1;
+    }
+    h.frames(2);
+    assert!(!checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let state = h.app.session.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Block", "Slug"]);
+    let volume = |name: &str| state.body(name).unwrap().measure().unwrap().volume;
+    assert!((volume("Slug") - 250.0).abs() < 1e-6 && (volume("Block") - 3_750.0).abs() < 1e-6, "{} {}", volume("Slug"), volume("Block"));
+    assert!(h.app.session.doc.find_feature("Depth").unwrap().keep_removed);
+    open(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Slug")));
 }
 
 /// An extrude to a construction plane or point reopens with that reference as its To Object, and

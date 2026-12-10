@@ -2540,6 +2540,39 @@ fn inward_bulging_arc_pairs_keep_the_gap_dimension() {
     );
 }
 
+/// A two-point fit spline between projected endpoints has no independent end directions until
+/// the user adds tangent handles. The failed constraint should point to that command (#29299).
+#[test]
+fn tangent_on_a_two_point_spline_between_projections_explains_how_to_bend_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reference"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [10, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Reference", "curve": "l1"}, {"sketch": "Reference", "curve": "l2"}]}));
+    let fit = run(&mut s, "sketch.spline.fit_point", json!({"points": ["l1.end", "l2.start"]}));
+    let spline = fit["curves"][0].as_str().unwrap();
+
+    let before = s.doc.to_json();
+    for (a, b) in [(spline, "l1"), ("l2", spline)] {
+        let err = s.execute("sketch.constraint.tangent", &json!({"a": a, "b": b})).unwrap_err().to_string();
+        assert!(err.contains("sketch.spline.handles") && err.contains(&format!("`{spline}`")), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    // Fixing the whole spline also fixes its direction. The ordinary refusal still applies.
+    run(&mut s, "sketch.constraint.fix", json!({"entity": spline}));
+    let err = s.execute("sketch.constraint.tangent", &json!({"a": spline, "b": "l1"})).unwrap_err().to_string();
+    assert!(err.contains("fixed") && !err.contains("sketch.spline.handles"), "{err}");
+    run(&mut s, "sketch.constraint.fix", json!({"entity": spline}));
+
+    run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    for (a, b) in [(spline, "l1"), ("l2", spline)] {
+        let result = run(&mut s, "sketch.constraint.tangent", json!({"a": a, "b": b}));
+        assert_eq!(result["sketch"]["solved"], true);
+    }
+}
+
 /// #9735: the over-constrain conflict list named the refused dimension's own id — the trial
 /// sketch already holds the new constraint under the id it would get, and the next constraint
 /// added takes that id. The list names only constraints the sketch already has.

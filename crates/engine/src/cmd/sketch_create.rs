@@ -466,7 +466,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
             text_value(doc, v, cmd, "`height`", "`height` must be a length in mm, or an expression", solidcraft_doc::expr::Kind::Length)?;
     }
     if !(height > 1e-6 && height < 1e5) {
-        return Err(bad(cmd, "`height` must be positive"));
+        return Err(bad(cmd, if height >= 1e5 { "`height` must be less than 100000 mm" } else { "`height` must be positive" }));
     }
     if let Some(v) = p.get("angle").filter(|v| !v.is_null()) {
         (angle, exprs.angle) =
@@ -1251,7 +1251,7 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
 fn conic(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.conic";
     let on_sheet = s.sheet_sketching();
-    let rho = num(p, "rho").unwrap_or(0.5);
+    let rho = super::sketch::number_or(p, "rho", 0.5, cmd)?;
     if !(rho > 1e-6 && rho < 1.0 - 1e-6) {
         return Err(bad(cmd, "`rho` must be between 0 and 1"));
     }

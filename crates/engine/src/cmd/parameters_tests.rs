@@ -424,6 +424,30 @@ fn favorites_comments_and_completion() {
     assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "atan2("), "{c}");
 }
 
+/// #29737: a text parameter's suggestion shows its words, quoted, beside the expression it was
+/// typed as (`x038-007 = 'x038-007'`, `'SN-' + number(k, 0) = 'SN-3'`), not "error" for a number it
+/// has none of; a number parameter still shows its value and unit.
+#[test]
+fn a_text_parameter_completes_with_its_words() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"}));
+    run(&mut s, "parameters.add", json!({"name": "p_Label", "unit": "text", "expression": "'SN-' + number(k, 0)"}));
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "p_"}));
+    let detail = |name: &str| c["suggestions"].as_array().unwrap().iter().find(|x| x["text"] == name).map(|x| x["detail"].clone());
+    assert_eq!(detail("p_SerialNo"), Some(json!("x038-007 = 'x038-007'")), "{c}");
+    assert_eq!(detail("p_Label"), Some(json!("'SN-' + number(k, 0) = 'SN-3'")), "{c}");
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "k"}));
+    assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "k" && x["detail"] == "3 mm = 3.0000 mm"), "{c}");
+    // One that can't be worked out says so, not its expression in quotes as if those were its
+    // words (#29737 review).
+    let rows = s.doc.param_completion_rows_with(None);
+    let mut broken = rows.iter().find(|r| r.name == "p_Label").cloned().unwrap();
+    broken.error = Some("too long".into());
+    let c = super::completions(&[broken], "p_L");
+    assert_eq!(c.suggestions[0].detail, "'SN-' + number(k, 0) = error");
+}
+
 /// #2757: a parameter is suggested for a word anywhere in its name, not only at its start;
 /// names that start with the word come first. Functions still match from the start.
 #[test]
@@ -805,6 +829,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
         let mut t = Session::default();
         run(&mut t, "parameters.import", json!({"text": text}));
         assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
+/// A long text with many apostrophes and a space at its end, typed inside double quotes, is
+/// exported inside double quotes too. Exported inside single quotes, each apostrophe would be
+/// doubled, and the import would refuse the export as longer than 4096 bytes.
+#[test]
+fn a_long_text_full_of_apostrophes_exports_no_longer_than_it_was_typed() {
+    let mut s = Session::default();
+    let text = "it's ".repeat(818);
+    let typed = format!("\"{text}\"");
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": typed, "unit": "text"}));
+    assert_eq!(s.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()));
+    for format in ["csv", "json"] {
+        let exported = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        let reply = t.execute("parameters.import", &json!({"text": exported}));
+        assert!(reply.is_ok(), "{format}: {reply:?}");
+        assert_eq!(t.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()), "{format}");
     }
 }
 
@@ -1789,6 +1832,30 @@ fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     // The Default row still activates and the line is untouched.
     run(&mut s, "config.activate", json!({"row": "Default"}));
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
+}
+
+/// #29573: two fillets side by side whose radius is a parameter. At half the width they would
+/// make a full round, which the Fillet tool makes by removing the line between them; a value
+/// change cannot remove a curve, so it squeezes that line to a point and is refused. The
+/// refusal says so and names the full round's radius, so the user knows what to do instead.
+#[test]
+fn a_parameter_fillet_radius_at_a_full_round_is_refused_with_its_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l3.start", "l3.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Just under half the width the line between the arcs is short but still there.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2 - 0.01"}));
+    let e = err(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2"}));
+    assert!(e.contains("shrink l3 to a point") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains("full round") && e.contains("10 mm") && e.contains("Fillet"), "{e}");
+    // The refused value was not stored, and the sketch still follows other values.
+    let r = run(&mut s, "parameters.change", json!({"name": "r", "expression": "5"}));
+    assert_eq!(r["value"].as_f64(), Some(5.0), "{r}");
 }
 
 /// #10747: `value` means millimetres (and degrees) in every reply — add, change and list —

@@ -660,6 +660,11 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
         ),
         (
             "solidcraft-checking",
+            "reference/check-loop.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
+        ),
+        (
+            "solidcraft-checking",
             "reference/porting.md",
             include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
         ),
@@ -745,7 +750,7 @@ fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
         assert!(text.contains("Available files: SKILL.md, reference.md"), "{text}");
     }
     for (skill, files) in [
-        ("solidcraft-checking", "SKILL.md, reference/porting.md"),
+        ("solidcraft-checking", "SKILL.md, reference/check-loop.md, reference/porting.md"),
         ("solidcraft-editing", "SKILL.md"),
         ("solidcraft-reporting", "SKILL.md, reference/report-template.md"),
     ] {
@@ -4186,6 +4191,7 @@ fn skills_name_only_real_tools_and_commands() {
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
@@ -7047,9 +7053,9 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let skills = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "skill", "solidcraft-m");
     assert_eq!(skills, ["solidcraft-mechanisms", "solidcraft-modeling"]);
     let all_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "file", "");
-    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/porting.md", "reference/report-template.md"]);
+    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]);
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
-    assert_eq!(scoped_files, ["reference/porting.md"]);
+    assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
@@ -8433,6 +8439,81 @@ fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
     server_thread.join().unwrap();
 }
 
+/// At the operating system's thread limit a read sent while another call is in flight has no
+/// thread to be answered on: it takes its turn behind that call instead of ending the session, and a
+/// session with no thread to read on is an error, not a panic (#26214).
+#[test]
+fn a_side_call_the_system_gives_no_thread_takes_its_turn() {
+    solidcraft_engine_app::install();
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, _) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::clone(&refuse);
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.refuse_threads = refusing;
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    let open = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "part.solidcraft", "new_tab": true}}});
+    writeln!(to_server, "{open}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+    refuse.store(true, Ordering::SeqCst);
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "document.list", "params": {}}}});
+    writeln!(to_server, "{list}").unwrap();
+    // Time for a side call to be answered, had it a thread.
+    std::thread::sleep(Duration::from_millis(300));
+    release_open.store(true, Ordering::SeqCst);
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(first["id"], 1, "with no thread the read waits its turn: {first}");
+    line.clear();
+    replies.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(second["id"], 2, "{second}");
+    assert!(second["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("doc-1"), "{second}");
+    drop(to_server);
+    server_thread.join().unwrap();
+
+    // No thread at all: serving fails with the reason.
+    let mut s = Server::new(Box::new(Headless::default()));
+    s.refuse_threads = Arc::new(AtomicBool::new(true));
+    let served = s.serve(std::io::Cursor::new(Vec::new()), Vec::new());
+    assert_eq!(served.map_err(|e| e.kind()), Err(std::io::ErrorKind::WouldBlock));
+}
+
 /// A read-only call answered while another is in flight has its arguments checked as ever. One
 /// its tool's schema refuses is not answered on the side: it takes its turn and gets the refusal
 /// it gets when nothing is in flight. Answered on the side it ran with the argument dropped, so
@@ -8671,6 +8752,14 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
         let line = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}}).to_string();
         assert!(crate::server::side_call(&line).is_some(), "tool {tool} must be allowed as side_call");
     }
+    // A request id that is not a string or an integer is not answered apart: it takes its turn
+    // and is refused there, as it is when nothing is in flight.
+    for id in [json!(null), json!(1.5), json!(true), json!({"n": 1})] {
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "measure", "arguments": {}}}).to_string();
+        assert!(crate::server::side_call(&line).is_none(), "id {id} must not be answered as a side_call");
+    }
+    let line = json!({"jsonrpc": "2.0", "id": "m-1", "method": "tools/call", "params": {"name": "measure", "arguments": {}}}).to_string();
+    assert!(crate::server::side_call(&line).is_some(), "a string id is a side_call");
 
     for mutating in ["component.link_mode", "solid.box", "doc.open", "parameters.change", "edit.checkpoint", "plugin.run"] {
         let line =

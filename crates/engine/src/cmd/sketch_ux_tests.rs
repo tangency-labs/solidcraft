@@ -3289,3 +3289,89 @@ fn a_suppressed_hold_is_not_listed_among_a_snap_s_holds() {
     sk.constraints.iter_mut().find(|c| c.id == hold).unwrap().suppressed = true;
     assert!(super::snap_holds(&sk, &corner).is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// A long line through a batch (#28864)
+
+/// Without `infer`, `sketch.line` adds its segments through a batch of the sketch's ids; with
+/// it, one by one as before. On a closed polyline where `infer` finds nothing to add, both make
+/// the same reply and the same sketch, with ids taken before the call and a reused point, and
+/// the same refusal for an id already taken.
+#[test]
+fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
+    let mut points = vec![json!("l3.end")];
+    points.extend((0..400).map(|i| {
+        let t = f64::from(i) * 0.015 + 0.003;
+        let r = 50.0 + 9.0 * (7.0 * t).det_sin();
+        json!([r * t.det_cos(), r * t.det_sin()])
+    }));
+    let draw = |infer: bool, ids: &[&str]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-100, -100], [-90, -100]], "ids": ["l3"]}));
+        let reply = s.execute("sketch.line", &json!({"points": points, "closed": true, "infer": infer, "ids": ids}));
+        (reply.map_err(|e| e.to_string()), sketch(&s))
+    };
+    for ids in [&["l5", "p9"][..], &["l2", "l3"]] {
+        let batched = draw(false, ids);
+        assert_eq!(batched, draw(true, ids), "{ids:?}");
+        assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
+    }
+}
+
+/// A polygon's sides or angle, an arc's sweep, a conic's rho or a sketch plane's offset given as no number (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out. Before, `sides: 1e10` drew a
+/// hexagon, `angle: true` turned it to the default 90° and `rho: true` drew the default 0.5 conic.
+/// Left out, each still takes its default, and nothing is drawn on a refusal.
+#[test]
+fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
+    let mut s = new_sketch();
+    let cases: [(&str, Value, &[&str]); 4] = [
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8}), &["sides", "angle"]),
+        ("sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": 8}), &["angle"]),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [0, 8]}), &["sweep"]),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 10], "connect": false}), &["rho"]),
+    ];
+    let before = sketch(&s).curves.len();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number")),
+                (json!([]), format!("`{key}` must be a number")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                let want = if *key == "sides" { "sides must be an integer from 3 to 200".to_string() } else { want };
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: drawn")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    assert_eq!(sketch(&s).curves.len(), before);
+    // Left out, or null: a hexagon at the default angle, and the default conic.
+    let hexagon = curve_ids(&run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8, "sides": null, "angle": null})));
+    assert_eq!(hexagon.len(), 6, "{hexagon:?}");
+    run(&mut s, "sketch.conic", json!({"start": [0, 30], "end": [20, 30], "apex": [10, 40], "connect": false}));
+    // A sketch plane's offset as well: never the plane with no offset.
+    for (given, want) in
+        [(json!(1e10), "`offset` must be a number between -1e9 and 1e9"), (json!(true), "`offset` must be a number or an expression")]
+    {
+        let mut s = Session::default();
+        let e = s.execute("sketch.create", &json!({"plane": "XY", "offset": given})).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(want), "{given}: {e}");
+        assert!(s.doc.features.is_empty(), "{given}");
+    }
+    run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
+}

@@ -454,6 +454,41 @@ fn an_aligned_point_distance_edited_through_zero_keeps_its_side() {
     }
 }
 
+/// A line's length dimension edited to zero and back: the ends part again at the new length,
+/// for a free line and a horizontal one. A length has no slope where the ends meet, and only a
+/// point-to-point distance was given a direction to open in, so the edit back was refused as a
+/// conflict and the line stayed a point.
+#[test]
+fn a_line_length_edited_to_zero_and_back_parts_its_ends() {
+    for horizontal in [false, true] {
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let l = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(-6.0, 3.0), Some(o), None, None).unwrap();
+        let CurveKind::Line { b: end, .. } = sk.curves[l].kind else { panic!("a line") };
+        sk.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+        if horizontal {
+            sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+        }
+        let id = sk.add_constraint(ConstraintKind::Length { l, value: 5.0 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let c = sk.constraints.iter().position(|c| c.id == id).unwrap();
+        for value in [0.0, 5.0, 7.0] {
+            let old = sk.driving_values();
+            sk.constraints[c].kind.set_value(value);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[end].pos;
+            assert!(rep.ok(), "horizontal {horizontal}, length {value}: {rep:?}");
+            assert!((at.len() - value).abs() < 1e-6, "horizontal {horizontal}, length {value}: the end is at {at:?}");
+            assert!(!horizontal || at.y.abs() < 1e-6, "length {value}: the line left the horizontal ({at:?})");
+        }
+        // A plain solve from ends that meet opens them too.
+        sk.points[end].pos = Vec2::new(0.0, 0.0);
+        sk.constraints[c].kind.set_value(4.0);
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && (sk.points[end].pos.len() - 4.0).abs() < 1e-6, "horizontal {horizontal}: {:?} {rep:?}", sk.points[end].pos);
+    }
+}
+
 /// Two hexagons, each on a construction circle centred on an end of a horizontal construction
 /// line whose midpoint is the origin: the line made four times as long in one edit (100 to 400)
 /// moves each hexagon out with its end. The seed put each circle's centre on its new end and
