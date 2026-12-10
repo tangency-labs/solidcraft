@@ -122,7 +122,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
     assert_eq!((&reply["format"], &reply["welds"], &reply["rows"]), (&json!("csv"), &json!(2), &json!(3)), "{reply}");
     let text = reply["text"].as_str().unwrap();
     let header = "id,number,label,side,side_count,weld_type,size_a_mm,size_z_mm,size_z1_mm,size_z2_mm,size_h_mm,size_s_mm,size_d_mm,\
-                  size_w_mm,size_t_mm,size_l_mm,size_e_mm,size_c_mm,size_n,spans_count,spans_length_mm,spans_pitch_mm,joint_length_mm,\
+                  size_w_mm,size_t_mm,size_l_mm,size_e_mm,size_c_mm,size_n,size_h2_mm,spans_count,spans_length_mm,spans_pitch_mm,joint_length_mm,\
                   deposited_length_mm,passes,layer_count,pass_total,process,position,wps,execution_class,quality,ndt_vt_percent,\
                   ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason";
     let rows = records(text);

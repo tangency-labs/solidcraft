@@ -22,7 +22,7 @@ const FORMAT: &str = "solidcraft.weld_qa";
 /// Goes up when a key or column is taken away, renamed or changes its meaning; a new one leaves it.
 const VERSION: u32 = 1;
 /// The sizes a CSV row has a column for, in column order: lengths in millimetres, then the count.
-const SIZE_COLUMNS: [&str; 13] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"];
+const SIZE_COLUMNS: [&str; 14] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n", "h2"];
 
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
