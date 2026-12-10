@@ -15,6 +15,11 @@
 //! - **Exports** (`file.export`, `file.save_mesh`) change nothing in the design: they run on a
 //!   copy of it as it was when they were asked for, and their reply comes from there. Nothing
 //!   waits behind them.
+//! - **Long reads** (`inspect.*`, `cam.list`, `cam.toolpath`, `cam.post`, `cam.simulate`,
+//!   `cam.engagement`) change nothing either, and rebuilding every operation's toolpath — for an
+//!   engagement-driven clearing, measuring each pass against the material still there — can take
+//!   tens of seconds. They run on a copy too, whatever the preference
+//!   ([`READ_ON_A_COPY`]).
 //!
 //! Meanwhile the window goes on drawing the design as it was, `ui.*` requests and inspection are
 //! answered, and a chip says which agent command is computing, with a Stop button. A person's
@@ -92,6 +97,14 @@ pub(crate) fn warm_plugin_display(
 
 /// Areas whose commands only compute the design (no files written, nothing started outside the
 /// app), so evaluating them ahead on a copy has no effect but a warm cache.
+///
+/// `cam` is deliberately not here. Evaluating a command ahead keeps the model results it computed
+/// ([`KeptResults`]), not the command's own work: a CAM operation's cost is its toolpath, which the
+/// real run would plan again on the window thread — twice the work, and the same freeze. The CAM
+/// reads run on a copy instead ([`READ_ON_A_COPY`]), and creating or editing an engagement-driven
+/// clearing is cheap by construction (it stores the parameters without planning). An expensive CAM
+/// design change would need to be computed on a copy and committed
+/// ([`solidcraft_engine::Session::accept_computed`]), which is a follow-up.
 const AHEAD_AREAS: &[&str] = &[
     "appearance",
     "assembly",
@@ -142,7 +155,17 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
 /// assembly, #20484): they run on a copy too, whatever the preference, since an answer from the
 /// design as it was when asked has no order to keep.
+///
+/// The CAM reads rebuild every operation's toolpath, and an engagement-driven clearing measures
+/// each pass against the material still there (tens of seconds on a part-sized pocket), so asking
+/// for a listing, a toolpath, a program, a simulation or an engagement report must leave the
+/// window thread as well.
 const READ_ON_A_COPY: &[&str] = &[
+    "cam.engagement",
+    "cam.list",
+    "cam.post",
+    "cam.simulate",
+    "cam.toolpath",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
@@ -3364,5 +3387,56 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+}
+
+#[cfg(test)]
+mod cam_read_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Every CAM command that rebuilds the setup's toolpaths, and can therefore take long, is
+    /// answered from a copy instead of the window thread — but only the ones that change nothing.
+    #[test]
+    fn the_long_cam_reads_are_answered_on_a_copy() {
+        for id in ["cam.list", "cam.toolpath", "cam.post", "cam.simulate", "cam.engagement"] {
+            let (req, _rx) = ControlRequest::new("engine.execute", json!({"command": id, "params": {}}));
+            assert_eq!(reading(&req).map(|(id, _)| id), Some(id), "{id} is not answered on a copy");
+        }
+        // A CAM command that changes the design is not answered from a copy: the change would be
+        // lost with the copy.
+        for id in ["cam.op.pocket", "cam.op.face", "cam.op.edit", "cam.op.remove", "cam.setup.create", "cam.tool.define"] {
+            let (req, _rx) = ControlRequest::new("engine.execute", json!({"command": id, "params": {}}));
+            assert!(reading(&req).is_none(), "{id} must not be answered on a copy");
+        }
+    }
+
+    /// A CAM command that changes the design stays on the window thread: evaluating it ahead would
+    /// keep model results, not the toolpath it computes, and the real run would plan again there.
+    #[test]
+    fn cam_changes_are_neither_answered_on_a_copy_nor_run_ahead() {
+        for id in [
+            "cam.op.face",
+            "cam.op.contour",
+            "cam.op.pocket",
+            "cam.op.drill",
+            "cam.op.edit",
+            "cam.op.move",
+            "cam.op.remove",
+            "cam.setup.create",
+            "cam.setup.edit",
+            "cam.setup.remove",
+            "cam.tool.define",
+            "cam.tool.update",
+            "cam.tool.remove",
+        ] {
+            assert!(!computes_ahead(id, &json!({})), "{id} must not be evaluated ahead");
+        }
+        // Should `cam` ever be added to the areas, the file and library exclusions must keep these
+        // on the window thread: they write a file or the machine's tool library.
+        for id in ["cam.library.define", "cam.library.list", "cam.library.export", "cam.library.import", "cam.tool.export", "cam.tool.import"] {
+            assert!(!computes_ahead(id, &json!({})), "{id} must stay on the window thread");
+        }
     }
 }
