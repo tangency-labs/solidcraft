@@ -6,10 +6,14 @@
 //!
 //! Every function keeps the arithmetic of the kernel code it came from, operation for operation
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
+//!
+//! It also thins a triangle mesh for drawing ([`simplify`], display levels of detail), which an
+//! application with no kernel needs as much as one with a kernel.
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
 pub mod affine;
+pub mod arc_fit;
 pub mod bezier;
 pub mod box2;
 pub mod chain;
@@ -21,6 +25,7 @@ pub mod eigen;
 pub mod exact;
 pub mod forms;
 pub mod frame;
+pub mod hash;
 pub mod interval;
 pub mod mass;
 pub mod mesh_qualification;
@@ -34,6 +39,7 @@ pub mod retained_triangle;
 pub mod rigid;
 pub mod ring;
 pub mod run;
+pub mod simplify;
 pub mod sketch;
 pub mod surf;
 pub mod values;

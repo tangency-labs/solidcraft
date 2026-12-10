@@ -8,7 +8,7 @@
 //! same as the `browser.find` command's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use egui::{Pos2, vec2};
 use serde_json::json;
@@ -94,10 +94,11 @@ pub(crate) struct Hits {
     kinds: BTreeSet<Kind>,
     pattern: Option<Pattern>,
     /// What it looked through, as the browser's model keeps them (`browser_model`): the document,
-    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held,
-    /// so a change makes new ones; showing or hiding something changes none of them.
-    doc: Arc<Document>,
-    state: Arc<ModelState>,
+    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held
+    /// weakly: a change makes new ones, and a closed design's are freed. Showing or hiding
+    /// something changes none of them.
+    doc: Weak<Document>,
+    state: Weak<ModelState>,
     sketch: Option<u64>,
     pub(crate) search: Search,
     /// The matching rows of each placement (the design itself at the empty path): their keys
@@ -131,8 +132,8 @@ impl Hits {
             text,
             kinds,
             pattern,
-            doc: app.session.doc.clone(),
-            state: app.session.model.state(),
+            doc: Arc::downgrade(&app.session.doc),
+            state: Arc::downgrade(&app.session.model.state()),
             sketch: app.session.active_sketch,
             search: Search::default(),
             rows: HashMap::new(),
@@ -175,7 +176,7 @@ impl Hits {
                 }
                 Kind::Group => {
                     if let Ok(id) = f.key.parse::<u64>()
-                        && let Some(group) = hits.doc.browser_group(id)
+                        && let Some(group) = app.session.doc.browser_group(id)
                     {
                         hits.holds.insert(f.path.clone());
                         if let Some(ids) = hits.groups.entry(f.path.clone()).or_default().get_mut(folder_index(&group.folder)) {
@@ -201,8 +202,8 @@ impl Hits {
         self.text == text
             && self.kinds == *kinds
             && self.sketch == app.session.active_sketch
-            && Arc::ptr_eq(&self.doc, &app.session.doc)
-            && Arc::ptr_eq(&self.state, &app.session.model.state())
+            && self.doc.ptr_eq(&Arc::downgrade(&app.session.doc))
+            && self.state.ptr_eq(&Arc::downgrade(&app.session.model.state()))
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -268,13 +269,14 @@ impl Hits {
     /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
     /// group holding at least one body.
     fn shows_bodies(&self) -> bool {
+        let (Some(doc), Some(state)) = (self.doc.upgrade(), self.state.upgrade()) else { return false };
         self.search.found.iter().any(|f| {
             matches!(f.kind, Kind::Body | Kind::Component)
                 || (f.kind == Kind::Group
                     && f.key.parse::<u64>().ok().is_some_and(|id| {
-                        self.doc.browser_groups.iter().any(|g| {
-                            g.folder == "bodies" && self.doc.group_within(g.id, id) && g.item_keys().any(|name| self.state.body(name).is_some())
-                        })
+                        doc.browser_groups
+                            .iter()
+                            .any(|g| g.folder == "bodies" && doc.group_within(g.id, id) && g.item_keys().any(|name| state.body(name).is_some()))
                     }))
         })
     }
@@ -580,7 +582,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                 }
             }
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
-            Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
+            Some(Sel::Plane { name, .. }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
             None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
@@ -603,7 +605,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
                                 }
                             } else if feat.kind.is_construction() {
                                 let sel = browser_find::construction_sel(feat);
-                                if !matches!(&sel, Sel::Plane { name } if !planes.insert(name.clone())) && !items.contains(&sel) {
+                                if !matches!(&sel, Sel::Plane { name, .. } if !planes.insert(name.clone())) && !items.contains(&sel) {
                                     items.push(sel);
                                 }
                             }

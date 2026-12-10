@@ -39,18 +39,29 @@ pub(super) enum Tool {
     Datum(Option<u64>),
     PartsList(Option<u64>),
     Export,
-    Detail,
+    /// The Detail View tool, or the card of a placed detail view.
+    Detail(Option<u64>),
     Break,
 }
 
 impl Tool {
+    /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
+    /// tool moved to a card is listed here.
+    pub(super) fn carded(self) -> bool {
+        matches!(self, Self::Detail(_))
+    }
+
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::Export | Self::Detail | Self::Break => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
-                object
-            }
+            Self::Base | Self::Projected | Self::Export | Self::Break => None,
+            Self::Edit(object)
+            | Self::Dimension(object)
+            | Self::Note(object)
+            | Self::Gdt(object)
+            | Self::Datum(object)
+            | Self::PartsList(object)
+            | Self::Detail(object) => object,
         }
     }
 
@@ -65,7 +76,7 @@ impl Tool {
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.export" => Some(Self::Export),
-            "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
+            "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
             "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
@@ -82,7 +93,8 @@ impl Tool {
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Export => tr!("ui.drawing_export.title"),
-            Self::Detail => tr!("ui.drawing_detail.title"),
+            Self::Detail(None) => tr!("ui.drawing_detail.title"),
+            Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
             Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
@@ -153,7 +165,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail | Tool::Break => {}
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
         Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
     None
@@ -820,7 +832,8 @@ pub(super) struct AddSheet {
     title_block: usize,
 }
 
-const SIZES: &[PaperSize] = &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter, PaperSize::AnsiB];
+const SIZES: &[PaperSize] =
+    &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
 static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::default_block);
 static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::compact_block);
 
@@ -833,6 +846,7 @@ fn size_name(size: PaperSize) -> String {
         PaperSize::AnsiB => tr!("ui.drawing_first.tabloid").to_owned(),
         PaperSize::Letter => tr!("ui.drawing_panel.letter").to_owned(),
         PaperSize::Legal => tr!("ui.drawing_panel.legal").to_owned(),
+        other if PaperSize::GOST_EXTENDED.contains(&other) => format!("{other:?}").replace('x', " × "),
         other => format!("{other:?}"),
     }
 }
@@ -958,7 +972,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
 
 #[derive(Clone)]
 pub(super) struct PaperChoice {
-    size: usize,
+    size: Option<PaperSize>,
     orientation: usize,
     short: String,
     long: String,
@@ -969,15 +983,15 @@ impl PaperChoice {
         let (size, short, long) = match paper.size {
             SheetSize::Standard(size) => {
                 let (short, long) = size.sides_mm();
-                (SIZES.iter().position(|&candidate| candidate == size).unwrap_or(SIZES.len()), short, long)
+                (Some(size), short, long)
             }
-            SheetSize::Custom { sides_mm: [a, b] } => (SIZES.len(), a.min(b), a.max(b)),
+            SheetSize::Custom { sides_mm: [a, b] } => (None, a.min(b), a.max(b)),
         };
         Self { size, orientation: usize::from(paper.orientation == Orientation::Portrait), short: short.to_string(), long: long.to_string() }
     }
 
     pub(super) fn selected(&self) -> Option<Paper> {
-        let size = if let Some(&size) = SIZES.get(self.size) {
+        let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
             SheetSize::Custom { sides_mm: [self.short.trim().parse().ok()?, self.long.trim().parse().ok()?] }
@@ -1012,12 +1026,23 @@ impl PaperChoice {
                     captions.push(tr!("ui.drawing_first.any_size").to_owned());
                     1.0
                 };
-                ui_kit::AspectTile { id, label, aspect, selected: self.size == index }
+                ui_kit::AspectTile { id, label, aspect, selected: self.size == SIZES.get(index).copied() }
             })
             .collect::<Vec<_>>();
-        if let Some(index) = ui_kit::aspect_grid_with_captions(ui, &tiles, &captions, 4) {
-            self.size = index;
+        if let Some(index) = ui_kit::aspect_grid_with_captions(ui, &tiles, &captions, 3) {
+            self.size = SIZES.get(index).copied();
         }
+        let extended = tr!("ui.drawing_panel.gost_extended");
+        let current = self.size.filter(|size| !SIZES.contains(size)).map(size_caption).unwrap_or_else(|| extended.to_owned());
+        ui.add_space(Tokens::get().space_8);
+        let picker = ui_kit::dropdown_menu(ui, "drawing_gost_extended", &current, |ui| {
+            for &size in PaperSize::GOST_EXTENDED {
+                if paper_option(ui, "drawing:paper-size", size, self.size == Some(size)) {
+                    self.size = Some(size);
+                }
+            }
+        });
+        crate::scenario::publish_target("drawing:paper-size:extended", picker.rect);
         ui.add_space(Tokens::get().space_16);
         ui_kit::section_heading(ui, tr!("ui.orientation"));
         ui_kit::segmented(
@@ -1030,11 +1055,22 @@ impl PaperChoice {
                 ..Default::default()
             },
         );
-        if self.size == SIZES.len() {
+        if self.size.is_none() {
             ui_kit::text_row(ui, tr!("ui.drawing_first.short_side"), &mut self.short, "");
             ui_kit::text_row(ui, tr!("ui.drawing_first.long_side"), &mut self.long, "");
         }
     }
+}
+
+fn paper_option(ui: &mut egui::Ui, target: &str, size: PaperSize, selected: bool) -> bool {
+    let caption = size_caption(size);
+    let option = ui_kit::list_picker(ui, &caption, &caption, selected);
+    crate::scenario::publish_target(&format!("{target}:{size:?}"), option.rect);
+    if option.clicked() {
+        ui.close();
+        return true;
+    }
+    false
 }
 
 pub(super) fn sheet_columns(ui: &mut egui::Ui, choice: &mut PaperChoice, fields: impl FnOnce(&mut egui::Ui, Option<Paper>)) {
@@ -1288,12 +1324,11 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let picker = ui_kit::row(ui, tr!("ui.drawing_panel.size"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_size", &selected, |ui| {
             for size in PaperSize::ALL {
-                let caption = size_caption(size);
-                let option = ui_kit::list_picker(ui, &caption, &caption, sheet.sheet.size == SheetSize::Standard(size));
-                crate::scenario::publish_target(&format!("drawing:settings:paper:{size:?}"), option.rect);
-                if option.clicked() {
+                if PaperSize::GOST_EXTENDED.first() == Some(&size) {
+                    ui_kit::section_heading(ui, tr!("ui.drawing_panel.gost_extended"));
+                }
+                if paper_option(ui, "drawing:settings:paper", size, sheet.sheet.size == SheetSize::Standard(size)) {
                     new_size = Some(size);
-                    ui.close();
                 }
             }
         })

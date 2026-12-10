@@ -25,7 +25,7 @@ fn block(s: &mut Session, component: &str, body: &str, x: f64) {
 
 /// Cubes `BA` (x 0 to 10, grounded: the first part) and `BB` (x 20 to 30), in components A and B.
 fn two_blocks() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s, "A", "BA", 0.0);
     block(&mut s, "B", "BB", 20.0);
     s
