@@ -516,7 +516,7 @@ impl FaceChains {
         let q = size * WELD;
         let mut ids: HashMap<[i64; 3], u32> = HashMap::new();
         let mut points: Vec<P3> = Vec::new();
-        let mut remap: Vec<u32> = Vec::with_capacity(raw.len());
+        let mut remap: Vec<u32> = Vec::new();
         for p in &raw {
             let key = [
                 (p[0] / q).round() as i64,
@@ -655,8 +655,8 @@ impl FaceChains {
             return None;
         }
         let tol = tolerance.max(self.size * 1e-9);
-        let mut dps: Vec<Vec<u32>> = Vec::with_capacity(self.chains.len());
-        let mut devs: Vec<f64> = Vec::with_capacity(self.chains.len());
+        let mut dps: Vec<Vec<u32>> = Vec::new();
+        let mut devs: Vec<f64> = Vec::new();
         for c in &self.chains {
             let pts: Vec<P3> = c
                 .seq
@@ -1029,7 +1029,7 @@ impl FaceChains {
                 let split = turned
                     .iter()
                     .position(|v| row.get(v).copied() != Some(first))?;
-                let (top, rest) = turned.split_at(split);
+                let (top, rest) = (turned.get(..split)?, turned.get(split..)?);
                 if top.len() < 2
                     || rest.len() < 2
                     || rest.iter().any(|v| row.get(v).copied() == Some(first))
