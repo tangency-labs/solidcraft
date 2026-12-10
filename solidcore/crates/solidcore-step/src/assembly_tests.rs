@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use super::*;
 use solidcore::math::det;
-use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface};
+use solidcore_record::Vec3;
 
 /// The box's corner `c`: bit 0 is x (10 mm), bit 1 y (20 mm), bit 2 z (30 mm).
 fn corner(c: usize) -> [f64; 3] {
@@ -609,8 +609,8 @@ fn an_edge_a_rounding_from_the_seam_starts_at_the_seam() {
         let p = eval.point(t).unwrap();
         assert!(p.dist(Vec3::new(want[0], want[1], want[2])) < 1e-9, "at {t}: {p:?}");
     } // An edge all the way round whose end the producer wrote a rounding past the range's end (a
-    // closed spline from its start to its end, as one of the Prusa Core One's is): the curve as it
-    // is, not a restart at its start, which no spline can be restarted at.
+      // closed spline from its start to its end, as one of the Prusa Core One's is): the curve as it
+      // is, not a restart at its start, which no spline can be restarted at.
     let curve = spline_curve(1, vec![-0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5], &square, None).unwrap();
     let (c, [t0, t1]) = periodic_edge(curve.clone(), [0.0, 0.4 + 1e-16]).unwrap();
     assert_eq!(c, curve, "not restarted");
@@ -781,16 +781,16 @@ fn a_patch_continuation_keeps_its_shape_on_an_unclamped_start_and_its_limits_on_
     let longer = extend::extended(&s, [[0.0, 1.04], [0.0, 1.0]], 1e-6).expect("continued");
     assert!(knot_range(&longer)[0][1] >= 1.04, "{:?}", knot_range(&longer));
     same_over(&s, &longer, [[0.0, 1.0], [0.0, 1.0]]);
-    // A single span [0, 1]: each end may be continued by 5% of it as given, both together; a
+    // A single span [0, 1]: each end may be continued by 10% of it as given, both together; a
     // low end past that is refused whether or not the high end is continued first.
     let flat = BSurface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
         points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
     };
-    assert!(extend::extended(&flat, [[-0.049, 1.049], [0.0, 1.0]], 1e-6).is_some());
-    assert!(extend::extended(&flat, [[-0.052, 1.0], [0.0, 1.0]], 1e-6).is_none());
-    assert!(extend::extended(&flat, [[-0.052, 1.049], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.099, 1.099], [0.0, 1.0]], 1e-6).is_some());
+    assert!(extend::extended(&flat, [[-0.102, 1.0], [0.0, 1.0]], 1e-6).is_none());
+    assert!(extend::extended(&flat, [[-0.102, 1.099], [0.0, 1.0]], 1e-6).is_none());
 }
 
 #[test]
@@ -1547,7 +1547,11 @@ fn a_wall_no_wider_than_the_tolerance_is_left_out() {
             let (i, j) = (corners[k], corners[(k + 1) % 4]);
             let key = (i.min(j), i.max(j));
             let e = if key == (1, 5) {
-                if f == 2 { side_y } else { side_x }
+                if f == 2 {
+                    side_y
+                } else {
+                    side_x
+                }
             } else if let Some(e) = edges.get(&key) {
                 *e
             } else {

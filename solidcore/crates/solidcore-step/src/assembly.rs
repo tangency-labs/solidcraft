@@ -1210,7 +1210,27 @@ impl<'t> Assembly<'t> {
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         for fi in 0..self.faces.len() {
-            match self.face_pcurves(fi) {
+            let mut read = self.face_pcurves(fi);
+            // A spline face refused while its edges run past its patch is read on the patch
+            // continued to them; where that is refused too, it stays as it was.
+            if read.is_err()
+                && let Some(longer) = self.patch_to_edges(fi)
+                && let Some(face) = self.faces.get_mut(fi)
+            {
+                let given = std::mem::replace(&mut face.surface, longer);
+                match self.face_pcurves(fi) {
+                    Ok(made) => {
+                        self.patches_extended += 1;
+                        read = Ok(made);
+                    }
+                    Err(_) => {
+                        if let Some(face) = self.faces.get_mut(fi) {
+                            face.surface = given;
+                        }
+                    }
+                }
+            }
+            match read {
                 Ok((pc, domain, flipped, form)) => {
                     face_forms.push(form);
                     if flipped && let Some(t) = turned.get_mut(fi) {
@@ -2600,6 +2620,50 @@ impl<'t> Assembly<'t> {
         }
         let domain = face_domain(&surface, &pcs)?;
         Ok((pcs, domain, flip, if wound { None } else { form }))
+    }
+
+    /// Face `fi`'s spline patch continued ([`extend`]) just far enough to hold the edges that
+    /// run off it. A producer may write a face bigger than its patch, its edges on the patch's
+    /// polynomial continuation. `None` for another surface, where every edge is on the patch, or
+    /// where one lies off the continued patch too.
+    fn patch_to_edges(&self, fi: usize) -> Option<BSurface> {
+        let face = self.faces.get(fi)?;
+        let wide = extend::widest(&face.surface, self.tol)?;
+        let (on, longer) = (SurfaceEval::new(&face.surface).ok()?, SurfaceEval::new(&wide).ok()?);
+        let (starts, longer_starts) = (crate::kernel::Starts::default(), crate::kernel::Starts::default());
+        let mut need = natural_box(&face.surface)?;
+        let mut off = false;
+        for l in &face.loops {
+            let Bound::Edges(es) = l else { continue };
+            for &(e, _) in es {
+                let edge = self.edges.get(e as usize)?;
+                let (curve, interval) = match &edge.form {
+                    Some((c, i)) => (c, *i),
+                    None => (&edge.curve, edge.interval),
+                };
+                let eval = CurveEval::new(curve).ok()?;
+                let reach = edge.tolerance.max(self.tol).max(crate::topology::DEFAULT_TOLERANCE);
+                for t in gap_samples(curve, interval, false) {
+                    let p = eval.point(t)?;
+                    let near = on.project_with(&starts, p, None, f64::INFINITY).and_then(|q| on.point(q));
+                    if near.is_some_and(|s| s.dist(p) <= reach) {
+                        continue;
+                    }
+                    let q = longer.project_with(&longer_starts, p, None, f64::INFINITY)?;
+                    if !(longer.point(q)?.dist(p) <= reach) {
+                        return None;
+                    }
+                    off = true;
+                    for (range, x) in need.iter_mut().zip(q) {
+                        *range = [range[0].min(x), range[1].max(x)];
+                    }
+                }
+            }
+        }
+        if !off {
+            return None;
+        }
+        extend::extended(&face.surface, need, self.tol)
     }
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it

@@ -89,7 +89,7 @@ pub fn measure(b: &Body) -> Result<BodyMeasure> {
         shells: b.shell_count(),
         merged: merged_topology(b)?,
         measured_by: m.measured_by,
-        notes: m.notes,
+        notes: b.import_note.iter().map(|n| n.to_string()).chain(m.notes).collect(),
     })
 }
 
