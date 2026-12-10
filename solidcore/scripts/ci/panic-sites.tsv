@@ -130,7 +130,6 @@ crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	i
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	int-div	2	proven	jj / srf.dv	srf.dv > 0: the function returns above when it is 0
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	tensor_u	split_at	1	open	split_at_mut(k)	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	build_setback_fill	int-rem	1	open	(m + ee) % n	
-crates/solidcore-blend/src/blend/blend_corner/setback.rs	build_setback_fill	with_capacity	1	open	Vec::with_capacity(n)	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	int-rem	1	open	(i + n - 1) % n	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	1	open	Vec::with_capacity(n)	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	2	open	Vec::with_capacity(n)	
@@ -570,6 +569,13 @@ crates/solidcore-forms/src/form_pipe/sweep.rs	add_cap	with_capacity	1	proven	Vec
 crates/solidcore-forms/src/form_pipe/sweep.rs	frames	with_capacity	1	proven	Vec::with_capacity(points.len())	Private frames is only called by tube after input.len() is checked in 2..=4096; removing a closed endpoint only reduces len, so capacity<=4096 Vec3 or three-Vec3 Frame entries
 crates/solidcore-forms/src/form_pipe/sweep.rs	frames	with_capacity	2	proven	Vec::with_capacity(points.len())	Private frames is only called by tube after input.len() is checked in 2..=4096; removing a closed endpoint only reduces len, so capacity<=4096 Vec3 or three-Vec3 Frame entries
 crates/solidcore-forms/src/form_subdivision.rs	step_points	with_capacity	1	proven	Vec::with_capacity(size)	size is the checked sum of three existing bounded input collections and is rejected above MAX_STEP_POINTS (600000) before allocation
+crates/solidcore-meshfit/src/mesh_reconstruction/cap.rs	slits	int-rem	1	proven	n % 2	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/geometry.rs	distance_to_segment	f64::clamp	1	proven	clamp(0., 1.)	constant bounds, min <= max
+crates/solidcore-meshfit/src/mesh_reconstruction/geometry.rs	nest_regions	int-rem	1	proven	owners % 2	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	certify_nesting	f64::clamp	1	proven	clamp(1e-9, 1.)	constant bounds, min <= max
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	fit_loop	int-div	1	proven	points.len() / 3	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	fit_loop	int-div	2	proven	2 * points.len() / 3	constant non-zero divisor
+crates/solidcore-meshfit/src/mesh_reconstruction/mod.rs	restore_closing_needles	rotate	1	proven	rotate_left(first)	first is an index enumerate() gives over the needle, a [u32; 3], so it is below its length
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	add_sorted	Vec::insert	1	proven	insert(found_idx, value)	found_idx is position() or len() of sorted_values; indices insertion guarded by found_idx < indices.len()
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	add_sorted	Vec::insert	2	proven	insert(found_idx, idx)	found_idx is position() or len() of sorted_values; indices insertion guarded by found_idx < indices.len()
 crates/solidcore-kernel/src/geom/geom_utility/p1.rs	segment_point_distance	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
@@ -1286,7 +1292,7 @@ crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	i
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	2	proven	found_index % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(idx + 1, new_curve)	idx is position() in self.curves, so idx + 1 <= len()
 crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(idx + 1, o)	returns Err when idx + 1 > self.orients.len()
-crates/solidcore-kernel/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
+crates/solidcore-local/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
 crates/solidcore-step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
 crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)
 crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	2	proven	chunks(v_count)	v_count is net.v_count.max(1)

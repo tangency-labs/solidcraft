@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -610,6 +611,19 @@ fn a_spheres_label_is_sr_or_s_diameter() {
     assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
 }
 
+/// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
+/// that reads zero at its decimals reads 0, never -0: -0, and a hair below zero, in millimetres and
+/// in inches.
+#[test]
+fn a_length_that_reads_zero_has_no_sign() {
+    assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "-20.00");
+    assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "-0.01", "rounds away from zero");
+    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.004, "mm", 2, "0.00"), (-0.4, "mm", 0, "0"), (-1e-6, "in", 2, "0.00")] {
+        assert_eq!(reading_label(LabelKind::Length, value, units, decimals), zero, "{value} {units}");
+    }
+    assert_eq!(reading_label(LabelKind::Length, 0.004, "mm", 2), "0.00");
+}
+
 /// A dimension between two cylinders' silhouettes saves each one's face and side, and its
 /// direction; each face keeps a reference's rules, a side is near or far, and it reads as the view
 /// shows it (no `reading`).
@@ -860,7 +874,7 @@ fn lost_leads_list_the_blend_then_its_edges_then_the_makers_faces() {
 
 /// Quarter arcs of radius `r` round `c` in the plane z = 0, from `from` degrees, as a tessellated edge.
 fn arc_at(c: [f64; 2], r: f64, from: f64) -> (usize, Vec<Vec3>) {
-    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().cos(), c[1] + r * (from + d).to_radians().sin(), 0.0);
+    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().det_cos(), c[1] + r * (from + d).to_radians().det_sin(), 0.0);
     (0, (0..=9).map(|i| at(f64::from(i) * 10.0)).collect())
 }
 
