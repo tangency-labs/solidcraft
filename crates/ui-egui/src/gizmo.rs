@@ -978,7 +978,7 @@ mod tests {
                 let deg = ring_grip(&proj, &triad, axis).expect("visible ring grip");
                 let (e1, e2) = triad.basis(axis);
                 let th = deg.to_radians();
-                let ring_pt = proj.to_screen(triad.center + (e1 * th.cos() + e2 * th.sin()) * (RING * l)).unwrap();
+                let ring_pt = proj.to_screen(triad.center + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)).unwrap();
                 assert_eq!(hit(&sh, ring_pt), Some(Handle::Ring(axis)));
                 let _ = run_triad_frame(&ring_ctx, rect, &proj, ring_id, &triad, vec![]);
                 let ring_clipped = run_triad_frame(&ring_ctx, rect, &proj, ring_id, &triad, vec![egui::Event::PointerMoved(ring_pt)]);
