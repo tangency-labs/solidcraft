@@ -1,7 +1,8 @@
 //! The 2D arithmetic of a sketch's arc snaps, on plain `[f64; 2]` points and directions: the
 //! circle through three points, the arc a typed radius or sweep gives, the tangent arc, the
 //! perpendicular bisector's centre and the direction a curve leaves a point in, the side of a
-//! sketch curve a profile lies on, and the circle a curve drawn as short lines lies on. The
+//! sketch curve a profile lies on, the circle a curve drawn as short lines lies on, and the
+//! shorter piece of a circle another circle crosses. The
 //! numbers are the kernel's (`solidcore::math`, `*_2d`); ops passes them on, so an application
 //! computes none.
 
@@ -41,6 +42,21 @@ pub fn left_side_inside_circle(
     tol: f64,
 ) -> Option<bool> {
     math::left_side_inside_circle_2d(centre, radius, sweep, c, r, tol)
+}
+
+/// The middle of the shorter piece the circle about `c` of radius `r` is cut into by a crossing `x`
+/// and its mirror image across the line from `c` towards `toward`: the piece that faces `toward`
+/// when the crossings lie within a right angle of it, else the one facing away. Where two circles
+/// cross, the piece of one inside the other faces the other's centre. `None` where `toward` is on
+/// `c`.
+#[must_use]
+pub fn shorter_piece_middle(
+    c: [f64; 2],
+    r: f64,
+    toward: [f64; 2],
+    x: [f64; 2],
+) -> Option<[f64; 2]> {
+    math::shorter_piece_middle_2d(c, r, toward, x)
 }
 
 /// The unit direction from `from` to `to`; `None` where they coincide or are not finite.

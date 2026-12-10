@@ -25,9 +25,16 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
-/// The build that wrote a cache (recorded; earlier builds read only their own caches).
+/// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
+/// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
+/// own for each run, so it never takes the import caches of another build.
 fn build() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_SOURCE_COMMIT"), std::env::consts::ARCH, std::env::consts::OS)
+    static UNSET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::hash::BuildHasher as _;
+        format!("unset-{:016x}", std::collections::hash_map::RandomState::new().hash_one(0_u8))
+    });
+    let commit = crate::source_commit_set().unwrap_or(UNSET.as_str());
+    format!("{commit}/{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// What computed a cache: the same evaluation source (build.rs), compiled for the same platform,
@@ -750,7 +757,14 @@ impl Encoded {
             bodies: table,
             build: build(),
             document: digest(document),
-            evaluation: evaluation(),
+            // A model saved while its checks still ran ([`SavedModel::is_unchecked`]) is written
+            // as another build's: no build takes it as the design's model, and a window shows it
+            // at once while it rebuilds the design.
+            evaluation: if records.get("unchecked").and_then(Value::as_bool) == Some(true) {
+                format!("{}/unchecked", evaluation())
+            } else {
+                evaluation()
+            },
             format: FORMAT,
             kernel,
             model: records,
@@ -873,18 +887,31 @@ pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut Package
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
 fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
-    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
-    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
-        return Err(invalid("container version"));
-    }
-    let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
-    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
         VALIDATED.with(|n| n.set(n.get() + 1));
         Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
     }
+    Ok((decode_geometry(reader, manifest)?, standing))
+}
+
+/// The model cache's manifest and how it stands for `document`, its bodies not read yet
+/// ([`decode_geometry`]).
+pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(Value, CacheStanding)> {
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
+    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+        return Err(invalid("container version"));
+    }
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest())?).map_err(invalid)?;
+    let standing = standing(&manifest, document).ok_or_else(|| invalid("model cache key"))?;
+    Ok((manifest, standing))
+}
+
+/// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
+/// payload.
+pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
     let data = reader.limited_part(PAYLOAD, max_design())?;
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
@@ -938,7 +965,7 @@ fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8],
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    Ok((SavedModel { records, bodies }, standing))
+    Ok(SavedModel { records, bodies })
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.

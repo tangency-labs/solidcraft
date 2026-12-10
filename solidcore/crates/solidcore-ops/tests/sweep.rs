@@ -4286,3 +4286,37 @@ fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygo
     let (folded, _) = tube(3.0, 1.0, 0.0);
     assert!(folded.is_err(), "a radius past the tightest bend folds");
 }
+
+/// Regression for #30032: revolving a half-disc of radius 15000 mm whose straight side runs along
+/// Z from Z = 0 to Z = 30000 (lowest point at the origin) must build a valid closed solid matching
+/// `4/3 pi r^3`, just as `solid.sphere` does.
+#[test]
+fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
+    rig_fixes();
+    let r = 15000.0;
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 2.0 * r],
+            end: [0.0, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, r],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: r,
+            start: 0.0,
+            end: PI,
+        },
+    ];
+    let body = revolve(&profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .expect("revolving r=15000 half-disc with south pole at origin must succeed");
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "check failed: {}", report.text);
+    assert!(body.is_manifold_solid().unwrap(), "must be manifold solid");
+    let vol = body.volume(1e-9).unwrap();
+    let want = (4.0 / 3.0) * PI * r * r * r;
+    assert!(
+        (vol - want).abs() <= 1e-8 * want,
+        "volume {vol} != expected {want}"
+    );
+}

@@ -290,7 +290,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if s.active_sketch.is_some() {
         return Err(EngineError::Other("finish the active sketch before starting a Form".into()));
     }
-    let parameters = crate::geom::subdivision::primitives::Parameters {
+    let parameters = solidcraft_feature_forms::primitives::Parameters {
         kind: p.primitive,
         dimensions: p.dimensions.unwrap_or([p.size; 3]),
         segments: p.segments.unwrap_or([p.spans; 3]),
@@ -365,7 +365,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         matching: None,
         placement: Default::default(),
         cage,
-        parameters: crate::geom::subdivision::primitives::Parameters {
+        parameters: solidcraft_feature_forms::primitives::Parameters {
             kind: "face".into(),
             segments: [args.segments[0], args.segments[1], 1],
             ..Default::default()
@@ -437,7 +437,7 @@ fn matching_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Valu
         (None, Some(edges)) => crate::doc::forms::SupportRef::wire(body, &edges)?,
         _ => return Err(EngineError::Other("select exactly one support face or closed edge wire".into())),
     };
-    let mut tolerances = crate::geom::subdivision::matching::Tolerances::default();
+    let mut tolerances = solidcraft_feature_forms::matching::Tolerances::default();
     if let Some(v) = args.position_mm {
         tolerances.position_mm = v;
     }
@@ -605,7 +605,7 @@ fn extrude_drag(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn project(s: &mut Session, p: &Value) -> Result<Value> {
-    use crate::geom::subdivision::projection::{Projection, project};
+    use solidcraft_feature_forms::projection::{Projection, project};
     let args: params::Project = parse(p)?;
     let tolerance = crate::forms_prototype::derived_edit_tolerance(s)?;
     let form = form(s)?;
@@ -1084,10 +1084,10 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let mode = match args.fill_mode {
-                params::FillMode::Automatic => crate::geom::subdivision::topology_tools::FillMode::Automatic,
-                params::FillMode::Single => crate::geom::subdivision::topology_tools::FillMode::Single,
-                params::FillMode::Minimal => crate::geom::subdivision::topology_tools::FillMode::Minimal,
-                params::FillMode::ReducedStar => crate::geom::subdivision::topology_tools::FillMode::Star,
+                params::FillMode::Automatic => solidcraft_feature_forms::topology_tools::FillMode::Automatic,
+                params::FillMode::Single => solidcraft_feature_forms::topology_tools::FillMode::Single,
+                params::FillMode::Minimal => solidcraft_feature_forms::topology_tools::FillMode::Minimal,
+                params::FillMode::ReducedStar => solidcraft_feature_forms::topology_tools::FillMode::Star,
                 params::FillMode::NewCap => return Err(EngineError::Other("New cap requires a refined Form".into())),
             };
             c.fill_boundaries(&edges, mode)
@@ -1338,6 +1338,7 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn cancelled_form_command_restores_source_and_edit_history() {
@@ -1359,6 +1360,21 @@ mod tests {
         let recovered = session.forms_prototype.as_ref().unwrap().inspect();
         assert_eq!(recovered["points"], before["points"]);
         assert_eq!(recovered["undo"], before["undo"]);
+    }
+
+    /// Every key a Form reply carries is one its output schema names, and the reply matches it:
+    /// `repair` (the retained support that needs reattaching, null when there is none) was in
+    /// every reply and not in the schema.
+    #[test]
+    fn a_form_reply_has_every_key_in_its_output_schema() {
+        let mut s = Session::default();
+        let reply = s.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        let schema = output_schema_for::<params::Reply>();
+        let schema = schema.as_value();
+        let described: Vec<&String> = schema["properties"].as_object().map(|p| p.keys().collect()).unwrap_or_default();
+        let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
+        assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
+        assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
     }
 
     #[test]
@@ -1805,7 +1821,7 @@ mod tests {
     }
     #[test]
     fn blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame() {
-        use crate::geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         use solidcraft_kernel::api::Vec3;
         let folder = std::env::temp_dir().join(format!(
             "solidcraft-blend-{}-{}",
@@ -2997,7 +3013,7 @@ mod tests {
         assert_eq!(form.hierarchy.as_ref().unwrap().leaves, h.leaves);
         assert_eq!(form.hierarchy.as_ref().unwrap().controls, h.controls);
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
-        let ring = crate::geom::subdivision::matching::opening(&form.cage, edge).unwrap();
+        let ring = solidcraft_feature_forms::matching::opening(&form.cage, edge).unwrap();
         assert!(ring.iter().all(|&v| (form.surface.vertices[v].z - 0.125).abs() < 0.002));
     }
     /// Match's `order` and Surface's `continuity` take the continuity words every other command
@@ -3050,14 +3066,14 @@ mod tests {
         s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":edge,"order":1})).unwrap();
         let before = s.forms_prototype.as_ref().unwrap().definition();
         let matched = before.matching.as_ref().unwrap();
-        let old_ring = crate::geom::subdivision::matching::opening(&before.cage, matched.config.edge).unwrap();
+        let old_ring = solidcraft_feature_forms::matching::opening(&before.cage, matched.config.edge).unwrap();
         let count = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
         let reply = s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
         assert_eq!(reply["undo"].as_u64(), Some(count + 1));
         assert!(reply["match_report"]["position_mm"].as_f64().unwrap() <= 0.001);
         let refined = s.forms_prototype.as_ref().unwrap().definition();
         let rebound = refined.matching.as_ref().unwrap();
-        let new_ring = crate::geom::subdivision::matching::opening(&refined.cage, rebound.config.edge).unwrap();
+        let new_ring = solidcraft_feature_forms::matching::opening(&refined.cage, rebound.config.edge).unwrap();
         assert_eq!(new_ring.len(), old_ring.len() * 2);
         assert_eq!(rebound.crease_ancestors.len(), 1);
         for (&id, coordinate) in old_ring.iter().zip(&matched.coordinates) {
@@ -3082,11 +3098,11 @@ mod tests {
             let mut s = Session::default();
             s.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":1})).unwrap();
             let mut definition = s.forms_prototype.as_ref().unwrap().definition();
-            definition.cage = crate::geom::subdivision::Cage {
+            definition.cage = solidcraft_feature_forms::Cage {
                 points: (0..sides)
                     .map(|i| {
                         let angle = std::f64::consts::TAU * i as f64 / sides as f64;
-                        solidcraft_kernel::api::Vec3::new(4.0 * angle.cos(), 4.0 * angle.sin(), 0.0)
+                        solidcraft_kernel::api::Vec3::new(4.0 * angle.det_cos(), 4.0 * angle.det_sin(), 0.0)
                     })
                     .collect(),
                 faces: vec![(0..sides).collect()],
@@ -3261,7 +3277,7 @@ mod tests {
             .map(|cell| cell.as_u64().unwrap() as usize)
             .collect();
         let displacement = Vec3::Z * 0.5;
-        let replay = solidcraft_geom::subdivision::stable_extrusion::faces(&before.cage, &cells, displacement).unwrap();
+        let replay = solidcraft_feature_forms::stable_extrusion::faces(&before.cage, &cells, displacement).unwrap();
         assert_eq!(replay.cage.faces, after.cage.faces);
         assert!(replay.cap.iter().any(|(source, cap)| source != cap), "the fixture must have new cap controls");
         for (&source, &cap) in &replay.cap {
@@ -3357,7 +3373,7 @@ mod tests {
         let rings = crate::doc::forms::match_openings(&original.cage, Some(h)).unwrap();
         assert_eq!(rings.len(), 1);
         let edge = [rings[0][0], rings[0][1]];
-        assert!(crate::geom::subdivision::matching::opening(&original.cage, edge).is_err(), "the selected edge is an evaluator interior");
+        assert!(solidcraft_feature_forms::matching::opening(&original.cage, edge).is_err(), "the selected edge is an evaluator interior");
         for order in [0, 2] {
             let reply = s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":edge,"order":order})).unwrap();
             assert!(reply["match_report"]["position_mm"].as_f64().unwrap() <= 0.001);
@@ -3447,11 +3463,11 @@ mod tests {
         assert!(form.surface.mesh.positions.iter().all(|p| (p.z - 10.0).abs() < 0.002));
         assert!(form.surface.mesh.positions.iter().all(|p| p.x >= 77.998 && p.x <= 82.002 && p.y >= 16.998 && p.y <= 23.002));
     }
-    fn opening(cage: &crate::geom::subdivision::Cage) -> [usize; 2] {
+    fn opening(cage: &solidcraft_feature_forms::Cage) -> [usize; 2] {
         let ring = cage.boundary_loops().unwrap().remove(0);
         [ring[0], ring[1]]
     }
-    fn seam(cage: &crate::geom::subdivision::Cage) -> Vec<[usize; 2]> {
+    fn seam(cage: &solidcraft_feature_forms::Cage) -> Vec<[usize; 2]> {
         let f = &cage.faces[0];
         f.iter().copied().zip(f.iter().copied().cycle().skip(1)).take(f.len()).map(|(a, b)| [a, b]).collect()
     }
@@ -3529,7 +3545,7 @@ mod tests {
     fn refined_unweld_previews_two_exact_skins_and_finishes_one_independent_split() {
         use crate::doc::forms::{Definition, Placement};
         use crate::doc::{Document, FeatureKind};
-        use crate::geom::subdivision::{Cage, hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy, primitives::Parameters};
         use solidcraft_kernel::api::Vec3;
         let mut points = Vec::new();
         for z in [-5.0, 0.0, 5.0] {
@@ -3660,7 +3676,7 @@ mod tests {
     }
     fn refined_weld_fixture(offset: f64) -> (Session, [u64; 2]) {
         use crate::doc::forms::{Definition, Placement};
-        use crate::geom::subdivision::{Cage, hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy, primitives::Parameters};
         use solidcraft_kernel::api::Vec3;
         let mut s = Session::new(crate::doc::Document::new("Refined Weld"));
         let ids = [true, false].map(|lower| {
@@ -4238,7 +4254,7 @@ mod tests {
     }
     #[test]
     fn bridge_materializes_local_details_and_undo_restores_the_hierarchy() {
-        use crate::geom::subdivision::{hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
         let parameters = Parameters { kind: "face".into(), segments: [1; 3], dimensions: [10.0; 3], ..Default::default() };
         let mut cage = parameters.build().unwrap();
         for f in &mut cage.faces {
@@ -4606,7 +4622,7 @@ mod tests {
 
     #[test]
     fn a_hierarchical_crease_preserves_the_exact_ridge_in_cad_and_undo() {
-        use crate::geom::subdivision::{hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
         use std::collections::BTreeSet;
 
         let parameters = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [1; 3], ..Default::default() };
@@ -4919,7 +4935,7 @@ mod tests {
 
     #[test]
     fn hierarchical_loop_target_budget_and_insert_point_public_record_limit_are_atomic() {
-        use solidcraft_geom::subdivision::{Cage, hierarchy::Hierarchy};
+        use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy};
         use solidcraft_kernel::api::Vec3;
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
@@ -5004,7 +5020,7 @@ mod tests {
     }
 
     fn symmetric_loop_fixture(axis: usize, nested: bool) -> Session {
-        use crate::geom::subdivision::hierarchy::Hierarchy;
+        use solidcraft_feature_forms::hierarchy::Hierarchy;
         use solidcraft_kernel::api::Vec3;
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"face","size":10,"segments":[1,1,1],"levels":0})).unwrap();
@@ -5138,7 +5154,7 @@ mod tests {
             if primitive == "box" {
                 s.execute("form.prototype.create", &json!({"primitive":"box","size":10,"segments":[1,1,1],"levels":0})).unwrap();
                 let mut definition = s.forms_prototype.as_ref().unwrap().definition();
-                definition.hierarchy = Some(crate::geom::subdivision::hierarchy::Hierarchy::new(definition.cage.clone()).unwrap());
+                definition.hierarchy = Some(solidcraft_feature_forms::hierarchy::Hierarchy::new(definition.cage.clone()).unwrap());
                 s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
                 s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
             }
@@ -5187,8 +5203,8 @@ mod tests {
         for p in &mut definition.cage.points {
             *p = Vec3::new(p.x - p.y, p.x + p.y, 0.0);
         }
-        definition.symmetry = Some(crate::geom::subdivision::symmetry::Symmetry::new(&definition.cage, 0).unwrap());
-        definition.hierarchy = Some(crate::geom::subdivision::hierarchy::Hierarchy::new(definition.cage.clone()).unwrap());
+        definition.symmetry = Some(solidcraft_feature_forms::symmetry::Symmetry::new(&definition.cage, 0).unwrap());
+        definition.hierarchy = Some(solidcraft_feature_forms::hierarchy::Hierarchy::new(definition.cage.clone()).unwrap());
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
         let f = s.forms_prototype.as_ref().unwrap();
         let face = &f.logical.faces[0];
@@ -5270,7 +5286,7 @@ mod tests {
 
     #[test]
     fn hierarchical_loop_mirror_union_budget_counts_both_strips_without_partial_refinement() {
-        use crate::geom::subdivision::{Cage, hierarchy::Hierarchy};
+        use solidcraft_feature_forms::{Cage, hierarchy::Hierarchy};
         use solidcraft_kernel::api::Vec3;
         let mut s = symmetric_loop_fixture(0, false);
         let mut definition = s.forms_prototype.as_ref().unwrap().definition();
@@ -5279,7 +5295,7 @@ mod tests {
             faces: (0..128).flat_map(|y| (0..2).map(move |x| vec![3 * y + x, 3 * y + x + 1, 3 * (y + 1) + x + 1, 3 * (y + 1) + x])).collect(),
             ..Default::default()
         };
-        definition.symmetry = Some(crate::geom::subdivision::symmetry::Symmetry::new(&cage, 0).unwrap());
+        definition.symmetry = Some(solidcraft_feature_forms::symmetry::Symmetry::new(&cage, 0).unwrap());
         definition.hierarchy = Some(Hierarchy::new(cage.clone()).unwrap());
         definition.cage = cage;
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
@@ -5437,7 +5453,7 @@ mod tests {
         }
     }
 
-    fn aligned_match_seam_band(cage: &solidcraft_geom::subdivision::Cage, rim: &[usize], rows: usize) -> std::collections::BTreeSet<usize> {
+    fn aligned_match_seam_band(cage: &solidcraft_feature_forms::Cage, rim: &[usize], rows: usize) -> std::collections::BTreeSet<usize> {
         let edges = cage.edges().unwrap();
         let mut band: std::collections::BTreeSet<_> = rim.iter().copied().collect();
         for _ in 0..rows {
@@ -5573,15 +5589,12 @@ mod tests {
             let old_curves = crate::doc::forms::edge_curves(&before, 0.01, &old_edges).unwrap();
             let anchors = f.surface.vertices.clone();
             let undo = f.inspect()["undo"].as_u64().unwrap();
-            let expected = if order == 2 {
-                solidcraft_geom::subdivision::matching::refine_g2(&before.cage, 1).unwrap()
-            } else {
-                before.cage.refined(1).unwrap()
-            };
+            let expected =
+                if order == 2 { solidcraft_feature_forms::matching::refine_g2(&before.cage, 1).unwrap() } else { before.cage.refined(1).unwrap() };
             if order == 2 {
                 let ordinary = before.cage.refined(1).unwrap();
                 assert_eq!(
-                    solidcraft_geom::subdivision::matching::quadratic_extension(&before.cage).unwrap(),
+                    solidcraft_feature_forms::matching::quadratic_extension(&before.cage).unwrap(),
                     before.cage,
                     "a rectangular native rim exercises pinned-corner G2, not a ghost ring"
                 );
@@ -5666,7 +5679,7 @@ mod tests {
     }
 
     fn smooth_circular_aligned_match_fixture(order: usize) -> (Session, [usize; 2]) {
-        use solidcraft_geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius":1,"height":1,"body_name":"RoundSupport"})).unwrap();
         let body = s.model.state().body("RoundSupport").unwrap().body.clone();
@@ -5694,7 +5707,7 @@ mod tests {
         if order == 2 {
             let f = s.forms_prototype.as_ref().unwrap();
             assert!(
-                solidcraft_geom::subdivision::matching::quadratic_extension(&f.cage).unwrap().points.len() > f.cage.points.len(),
+                solidcraft_feature_forms::matching::quadratic_extension(&f.cage).unwrap().points.len() > f.cage.points.len(),
                 "the circular opening must really use ghost continuation"
             );
         }
@@ -5718,11 +5731,8 @@ mod tests {
             let plan = old.aligned_loop(seed, 0.25).unwrap();
             let proposed = old.split_at(&plan.cuts).unwrap();
             assert_eq!((old.depth, proposed.depth), (1, 2));
-            let expected = if order == 2 {
-                solidcraft_geom::subdivision::matching::refine_g2(&before.cage, 1).unwrap()
-            } else {
-                before.cage.refined(1).unwrap()
-            };
+            let expected =
+                if order == 2 { solidcraft_feature_forms::matching::refine_g2(&before.cage, 1).unwrap() } else { before.cage.refined(1).unwrap() };
             if order == 2 {
                 assert!(expected.points.iter().zip(before.cage.refined(1).unwrap().points).any(|(a, b)| a.dist(b) > 1e-10));
             }
@@ -5834,7 +5844,7 @@ mod tests {
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before);
     }
     fn insert_records(form: &crate::forms_prototype::Form, face: usize) -> (Value, usize, usize) {
-        let h = form.hierarchy.clone().unwrap_or_else(|| solidcraft_geom::subdivision::hierarchy::Hierarchy::new(form.cage.clone()).unwrap());
+        let h = form.hierarchy.clone().unwrap_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(form.cage.clone()).unwrap());
         let f = &form.logical.faces[face];
         let edges: Vec<_> = f.iter().zip(f.iter().cycle().skip(1)).take(f.len()).map(|(&a, &b)| [a, b]).collect();
         for &first in &edges {
@@ -6849,7 +6859,7 @@ mod tests {
             .iter()
             .map(|&p| {
                 let q = p - center;
-                let (sn, cs) = 30_f64.to_radians().sin_cos();
+                let (sn, cs) = 30_f64.to_radians().det_sin_cos();
                 let p = center + solidcraft_kernel::api::Vec3::new(q.x * cs - q.y * sn, q.x * sn + q.y * cs, q.z);
                 [p.x, p.y, p.z]
             })
@@ -7050,5 +7060,64 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
         assert_eq!(s.revision, rev);
         assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn a_finished_form_moved_into_a_component_shells_under_its_own_names() {
+        // #24961, as a new design runs it: "Certify geometry" off. A long box has straight seams.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[160,40,40],"segments":[4,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            let form = s.doc.features.iter().find(|f| matches!(f.kind, crate::doc::FeatureKind::Form { .. })).unwrap().id;
+            s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,300],"axis":[0,0.6,0.8],"angle":30})).unwrap();
+            s.execute("component.from_bodies", &json!({"bodies":["Body1"]})).unwrap();
+            let names = |s: &Session| {
+                let body = &s.model.state().bodies[0];
+                assert!((0..body.body.face_count()).all(|face| crate::doc::naming::face_name_exact(body, face)));
+                crate::doc::naming::face_names(body).as_ref().clone()
+            };
+            let made = |s: &Session| s.model.result(form).unwrap().state.bodies[0].body.clone();
+            let (form_names, before) = (names(&s), made(&s));
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+            assert!(made(&s).same(&before), "the Form builds the same with a Shell after it");
+            assert!(form_names.iter().all(|n| names(&s).contains(n)), "{form_names:?} {:?}", names(&s));
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The 18 patches and their offsets, each inner seam one edge.
+            assert_eq!(wall, json!({"faces": 36, "edges": 72, "vertices": 40, "shells": 2}));
+            let unchecked: usize = s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum();
+            assert!(unchecked > 0, "built with the setting off, not again certified");
+        });
+    }
+
+    #[test]
+    fn a_finished_form_with_a_hole_shells_as_it_is() {
+        // #24961: its patches' offsets part at each star point, and an edge spans the gap there.
+        // "Certify geometry" off, as a new design has it.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius":3,"height":60,"base":[0,0,-30],"operation":"cut","targets":["Body1"]})).unwrap();
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.1,"body":"Body1"})).unwrap();
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The six patches and the hole, and their offsets.
+            assert_eq!(wall, json!({"faces": 14, "edges": 30, "vertices": 20, "shells": 2}));
+        });
+    }
+
+    #[test]
+    fn a_finished_open_box_thickens_into_a_closed_wall() {
+        // #24961
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies":["Body1"],"thickness":-0.8})).unwrap();
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
+        // Five patches, their offsets and the four strips round the rim.
+        assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
     }
 }

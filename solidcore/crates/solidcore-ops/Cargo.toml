@@ -57,9 +57,11 @@ solidcore-convert = { path = "../solidcore-convert" }
 # The placement maths (affine maps, points) ops answers with: the same code applications run without a kernel.
 cad-geom = { path = "../cad-geom" }
 # Plain spline maths moved out of the kernel: ops keeps its public paths as re-exports.
-cad-nurbs = { path = "../cad-nurbs" }
+solidcore-nurbs = { path = "../solidcore-nurbs" }
 # The typed refusals applications name without a kernel (a datum construction's), defined once.
 cad-refusals = { path = "../cad-refusals" }
+# A failure's plain data: the remedy and the size that builds (`Error::remedy`), named by record index.
+solidcore-failure = { path = "../solidcore-failure" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
 

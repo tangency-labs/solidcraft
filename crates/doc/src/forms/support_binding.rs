@@ -66,7 +66,7 @@ impl IntrinsicCurve {
         if !first.is_finite() || !last.is_finite() || last <= first {
             return Err(invalid("invalid intrinsic knot interval"));
         }
-        let source = body.body.record().edges.get(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
+        let source = body.body.edge_exact(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
         let value = serde_json::to_value(source.parameters()).map_err(|e| invalid(e.to_string()))?;
         let kind = value.get("kind").and_then(serde_json::Value::as_str).ok_or_else(|| invalid("missing intrinsic source curve kind"))?.to_owned();
         let (points, weights) = crate::kernel::form_curves::rational_controls_in_frame(controls, &inverse)
@@ -199,19 +199,19 @@ impl BoundaryBinding {
     pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
         // Existing topological names are the same contract ordinary named edge references use.
         // Curve positions never choose which source edge a persisted binding follows.
-        let record = body.body.record();
-        if record.vertices.len() > 100_000 || record.edges.len() > 100_000 {
+        let topology = body.body.topology();
+        if topology.vertex_count() > 100_000 || topology.edge_count() > 100_000 {
             return Err(invalid("support edge identity budget exceeded"));
         }
         let names = crate::naming::edge_names(body);
-        if names.len() != record.edges.len() {
+        if names.len() != topology.edge_count() {
             return Err(invalid("support names disagree with exact edge identities"));
         }
         // Keep indices while visiting the body: cloning long names into every
         // incident vertex would multiply untrusted record storage before validation.
-        let mut vertices: Vec<Vec<usize>> = vec![Vec::new(); record.vertices.len()];
-        for (index, edge) in record.edges.iter().enumerate() {
-            for &vertex in &edge.vertices {
+        let mut vertices: Vec<Vec<usize>> = vec![Vec::new(); topology.vertex_count()];
+        for index in 0..topology.edge_count() {
+            for vertex in topology.edge_vertices(index).ok_or_else(|| invalid("support edge has no endpoint"))? {
                 let key = vertices.get_mut(vertex as usize).ok_or_else(|| invalid("support edge has no endpoint"))?;
                 if !key.contains(&index) {
                     if key.len() >= 64 {
@@ -242,16 +242,17 @@ impl BoundaryBinding {
             .iter()
             .zip(&support.curves)
             .map(|(&index, curve)| {
-                let edge = record.edges.get(index).ok_or_else(|| invalid("missing exact bound edge"))?;
-                let forward = if curve.range == edge.interval {
+                let interval = body.body.edge_exact(index).ok_or_else(|| invalid("missing exact bound edge"))?.interval;
+                let ends = topology.edge_vertices(index).ok_or_else(|| invalid("missing exact bound edge"))?;
+                let forward = if curve.range == interval {
                     true
-                } else if curve.range == [edge.interval[1], edge.interval[0]] {
+                } else if curve.range == [interval[1], interval[0]] {
                     false
                 } else {
                     return Err(invalid("support curve interval lost its edge orientation"));
                 };
-                let start = edge.vertices[usize::from(!forward)];
-                let end = edge.vertices[usize::from(forward)];
+                let start = ends[usize::from(!forward)];
+                let end = ends[usize::from(forward)];
                 let start_key = endpoint_key(start)?;
                 let end_key = endpoint_key(end)?;
                 let intrinsic = (start == end).then(|| IntrinsicCurve::capture(body, curve, index)).transpose()?;
