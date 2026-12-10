@@ -34,7 +34,7 @@ fn round_default(value: f64) -> f64 {
     if !(value > 0.0) || !value.is_finite() {
         return value;
     }
-    let decade = 10f64.powf(value.log10().floor());
+    let decade = 10f64.det_powf(value.det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
