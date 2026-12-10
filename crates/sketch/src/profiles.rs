@@ -4275,8 +4275,16 @@ mod tests {
     }
 
     fn text_into(sk: &mut Sketch, text: &str, at: Vec2, height: f64) {
-        let source =
-            crate::LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, style: Default::default(), exprs: Default::default() };
+        let source = crate::LinkSource::Text {
+            text: text.into(),
+            at,
+            height,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
         sk.add_link(crate::LinkKind::Text, source, &crate::text_geometry(text, at, height, 0.0).unwrap()).unwrap();
     }
 
@@ -5413,6 +5421,7 @@ mod tests {
             height: 10.0,
             angle: 0.0,
             font: None,
+            color: None,
             style: Default::default(),
             exprs: Default::default(),
         };

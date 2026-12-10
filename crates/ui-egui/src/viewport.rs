@@ -10,7 +10,7 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
-    GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_in_own_color, sketch_lines_with_sampler,
+    GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_in_own_color_and_text, sketch_lines_with_sampler,
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
@@ -4942,25 +4942,43 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // The sketch's own colour (#18115) is read from the design: the solved copy may hold an
         // older one, as a colour rebuilds nothing. None while the sketch is edited, in any view.
         let own = app.session.doc.sketch_color(sid).filter(|_| app.session.active_sketch != Some(sid));
-        let lines = sketch_lines_in_own_color(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, |_, index, plane| {
-            let parts = if here {
-                typed_curves.remove(&index).unwrap_or_default()
-            } else {
-                crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
-            };
-            owners.extend(std::iter::repeat_n(index, parts.len()));
-            parts
-        });
+        let text_colors = ss
+            .sketch
+            .curves
+            .iter()
+            .enumerate()
+            .map(|(index, curve)| {
+                if !ss.sketch.is_text_curve(index) {
+                    return None;
+                }
+                curve.link.as_deref().and_then(|id| ss.sketch.link(id)).and_then(|link| match &link.source {
+                    solidcraft_sketch::LinkSource::Text { color, .. } => *color,
+                    _ => None,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let lines =
+            sketch_lines_in_own_color_and_text(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, |_, index, plane| {
+                let parts = if here {
+                    typed_curves.remove(&index).unwrap_or_default()
+                } else {
+                    crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
+                };
+                owners.extend(std::iter::repeat_n(index, parts.len()));
+                parts
+            });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
             let (mode, phase) = owners
                 .get(k)
                 .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
+            let ink = sketch_color(&tk, col);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED)
-                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(sketch_color(&tk, col), body)));
-            let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
+                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(ink, body)));
+            let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));

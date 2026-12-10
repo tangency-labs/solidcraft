@@ -450,6 +450,13 @@ pub enum Accessory<'a> {
         rgb: &'a mut [u8; 3],
         activated: &'a mut bool,
     },
+    ColorWheelToggle {
+        label: &'a str,
+        caption: &'a str,
+        rgb: &'a mut [u8; 3],
+        automatic: &'a mut bool,
+        activated: &'a mut bool,
+    },
     Paint {
         rgb: &'a mut [u8; 3],
         alpha: Option<&'a mut f64>,

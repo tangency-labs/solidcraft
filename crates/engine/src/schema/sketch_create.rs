@@ -1560,6 +1560,19 @@ fn text_font<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
     })
 }
 
+/// A text's RGB colour; null restores the theme colour.
+fn text_color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<[u8; 3]>>, D::Error> {
+    Option::<[u8; 3]>::deserialize(d).map(Some)
+}
+
+fn text_color_schema(generator: &mut SchemaGenerator) -> Schema {
+    let color = generator.subschema_for::<[u8; 3]>();
+    json_schema!({
+        "description": "The text's RGB colour (0–255); null restores the theme colour. When editing, left out keeps the current colour.",
+        "anyOf": [color, {"type": "null"}]
+    })
+}
+
 macro_rules! text_flag {
     ($name:ident, $key:literal) => {
         fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -1678,6 +1691,11 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_font", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub font: Option<String>,
+    /// The text's RGB colour (0–255); `null` restores the theme colour.
+    /// When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_color", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_color_schema")]
+    pub color: Option<Option<[u8; 3]>>,
     /// An installed family's bold face. Default: false. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_bold", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]

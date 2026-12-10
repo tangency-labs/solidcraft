@@ -876,7 +876,7 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, &[], sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
@@ -890,7 +890,20 @@ pub fn sketch_lines_in_own_color(
     own: Option<[u8; 3]>,
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, own, &[], sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_in_own_color`] with individual colours for text curves.
+pub fn sketch_lines_in_own_color_and_text(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, text_colors, sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
@@ -904,6 +917,7 @@ fn sketch_lines_in(
     active: bool,
     determined: &[bool],
     own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
@@ -944,6 +958,13 @@ fn sketch_lines_in(
             p.sketch_fixed
         } else {
             p.sketch
+        };
+        // Custom text colours apply only to finished, ordinary text curves.
+        // While editing, sketch state colours retain priority.
+        let col = if !active && sk.is_text_curve(i) && !c.fixed && !c.centerline && !c.construction {
+            text_colors.get(i).copied().flatten().map_or(col, |[r, g, b]| Rgb(r, g, b))
+        } else {
+            col
         };
         for part in sampler(sk, i, plane) {
             out.push((part, col, c.construction || c.centerline));
@@ -1554,7 +1575,22 @@ fn build_scene(
             tracked_ok = false;
         }
         let own = s.doc.sketch_color(ss.feature);
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
+        let text_colors = ss
+            .sketch
+            .curves
+            .iter()
+            .enumerate()
+            .map(|(index, curve)| {
+                if !ss.sketch.is_text_curve(index) {
+                    return None;
+                }
+                curve.link.as_deref().and_then(|id| ss.sketch.link(id)).and_then(|link| match &link.source {
+                    solidcraft_sketch::LinkSource::Text { color, .. } => *color,
+                    _ => None,
+                })
+            })
+            .collect::<Vec<_>>();
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
