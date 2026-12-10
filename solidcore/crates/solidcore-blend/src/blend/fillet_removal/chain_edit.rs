@@ -289,16 +289,6 @@ pub(super) fn include_trim(k: &Kernel, b: &mut Brep, f: FaceId, domain: Extent2d
         .surface
         .as_mut()
         .ok_or_else(|| no_surface(f))?;
-    extend_support(k, f, surface, domain)
-}
-
-/// Open the support over a UV window, keeping the existing trim parameters.
-pub(super) fn extend_support(
-    k: &Kernel,
-    f: FaceId,
-    surface: &mut crate::surface::surface::Surface,
-    domain: Extent2d,
-) -> Result<()> {
     match surface.kind_mut() {
         SurfaceKind::Plane(plane) => {
             let basis = plane.natural_uv_domain();

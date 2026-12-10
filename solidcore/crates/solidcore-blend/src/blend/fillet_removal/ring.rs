@@ -66,6 +66,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::extend::Continuity;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::SurfaceKind;
@@ -131,6 +132,10 @@ pub struct RingFilletRemoval {
     new_edge_curve: Option<Curve>,
     /// Not upstream: the UV domain of each tangent face's surface that takes in the sharp edge.
     tan_domains: [Option<Extent2d>; 2],
+    /// A continued cylinder to install with its existing UV parameters.
+    continued_cylinder: Option<(FaceId, Box<Surface>)>,
+    /// A plane and cylinder whose search windows had to be opened for the sharp circle.
+    opened_chamfer_supports: bool,
     /// `m_bNotExact`.
     not_exact: bool,
     /// Not upstream: the rails the removal takes ([`RingRails`]).
@@ -255,43 +260,61 @@ fn apex_point(axis: Axis, [r, z]: [f64; 2], at: Point3) -> Point3 {
     axis.origin + axis.dir * z + radial * r
 }
 
-/// A ring chamfer's sharp circle can lie past the natural domain of a STEP support.
-/// The profile intersection gives both the plane's search box and the height on a cone.
-fn apex_domain(
+/// Continue a cylindrical support to a height in its own STEP frame. The extended
+/// net keeps its existing UV parameters, including the two sides of the seam.
+fn continue_cylinder(
     k: &Kernel,
     support: &Surface,
-    center: Point3,
-    radius: f64,
+    height: f64,
     tol: f64,
-) -> Result<Extent2d> {
-    let mut domain = support.natural_uv_domain_with_nurb(k)?;
-    match support.kind() {
-        SurfaceKind::Plane(plane) => {
-            let uv = plane.project_point_to_uv_domain(center);
-            let scale = plane.uv_scale();
-            let u = (radius + tol) / scale.x.abs();
-            let v = (radius + tol) / scale.y.abs();
-            domain.add_point(Point2::new(uv.x - u, uv.y - v));
-            domain.add_point(Point2::new(uv.x + u, uv.y + v));
-        }
-        SurfaceKind::Cone(cone) => {
-            let origin = cone.canonical().origin;
-            let height = (center - origin.origin()).dot(origin.z_axis());
-            let step = support.step_uv_domain_with_nurb(k)?;
-            // Leave room for the solver on the far side of the intersection.
-            let end = if height < step.min().y {
-                height - tol
-            } else if height > step.max().y {
-                height + tol
-            } else {
-                return Ok(domain);
-            };
-            domain
-                .add_point(cone.convert_uv_from_step_to_nurbs(k, Point2::new(step.mid().x, end))?);
-        }
-        _ => return Err(defect("a ring chamfer apex has plane or cone supports")),
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(cylinder) = support.kind() else {
+        return Err(defect(
+            "the ring's cylindrical support was classified before extension",
+        ));
+    };
+    let step = support.step_uv_domain_with_nurb(k)?;
+    let span = step.v_interval();
+    if span.contains_value(height, 0.0) {
+        return Ok(None);
     }
-    Ok(domain)
+    let reach = (height - span.min()).min(span.max() - height).abs() + tol;
+    let u = cylinder.canonical().swap_uv;
+    let on_step_min = height < span.min();
+    let step_end = if on_step_min { span.min() } else { span.max() };
+    let uv = cylinder.convert_uv_from_step_to_nurbs(k, Point2::new(step.mid().x, step_end))?;
+    let natural = support.natural_uv_domain_with_nurb(k)?;
+    let low = if u {
+        uv.x < natural.mid().x
+    } else {
+        uv.y < natural.mid().y
+    };
+    let side = match (u, low) {
+        (true, true) => BoxSide::UMin,
+        (true, false) => BoxSide::UMax,
+        (false, true) => BoxSide::VMin,
+        (false, false) => BoxSide::VMax,
+    };
+    k.check_cancelled(OP)?;
+    let analytic = own(
+        AnalyticSupport::of(support),
+        "a cylinder has an analytic label",
+    )?;
+    let grown =
+        support.extended_sides_keeping_parameters(k, &[side], Continuity::Natural, reach)?;
+    if !(grown.source + grown.extension <= tol) {
+        return Err(stopped(RemovalStop::ExtensionDeviates));
+    }
+    let SurfaceKind::BSpline(form) = grown.surface.kind() else {
+        return Err(stopped(RemovalStop::GrownSurfaceNotBSpline));
+    };
+    k.check_cancelled(OP)?;
+    let continued = analytic.build(k, form.clone())?;
+    let continued_span = continued.step_uv_domain_with_nurb(k)?.v_interval();
+    if !continued_span.contains_value(height, 0.0) {
+        return Err(refused(R::TangentSurfacesDoNotMeet));
+    }
+    Ok(Some(continued))
 }
 
 fn profile_point(axis: &Axis, p: Point3) -> [f64; 2] {
@@ -698,6 +721,8 @@ impl RingFilletRemoval {
             new_vertex: Point3::UNDEF,
             new_edge_curve: None,
             tan_domains: [None; 2],
+            continued_cylinder: None,
+            opened_chamfer_supports: false,
             not_exact: false,
             kind: RingRails::Tangent(TANGENCY_TOL_DEG),
             axis: None,
@@ -809,16 +834,52 @@ impl RingFilletRemoval {
             face_surface(b, faces[0])?.clone(),
             face_surface(b, faces[1])?.clone(),
         ];
-        if let (Some(axis), Some([radius, height])) = (self.axis, self.apex) {
-            let center = axis.origin + axis.dir * height;
-            for (face, support) in faces.into_iter().zip(&mut supports) {
-                let domain = apex_domain(k, support, center, radius, self.tol_3d)?;
-                super::chain_edit::extend_support(k, face, support, domain)?;
-            }
-        }
+        self.open_chamfer_supports(k, faces, &mut supports)?;
         self.intersect_tangent_surfaces(k, b, &supports)?;
         for (ii, support) in supports.iter().enumerate() {
             self.find_side_edge_extension(k, b, ii, support)?;
+        }
+        Ok(())
+    }
+
+    fn open_chamfer_supports(
+        &mut self,
+        k: &Kernel,
+        [first, second]: [FaceId; 2],
+        [a, b]: &mut [Surface; 2],
+    ) -> Result<()> {
+        let (Some(axis), Some([radius, height])) = (self.axis, self.apex) else {
+            return Ok(());
+        };
+        let is_cylinder =
+            |s: &Surface| matches!(s.kind(), SurfaceKind::Cone(c) if c.is_cylinder_class());
+        let (plane, cylinder, face) = match (a.kind(), b.kind()) {
+            (SurfaceKind::Plane(_), _) if is_cylinder(b) => (a, b, second),
+            (_, SurfaceKind::Plane(_)) if is_cylinder(a) => (b, a, first),
+            _ => return Ok(()),
+        };
+        let SurfaceKind::Plane(plane) = plane.kind_mut() else {
+            return Err(defect("the ring's plane was classified before extension"));
+        };
+        let uv = plane.project_point_to_uv_domain(axis.origin);
+        let scale = plane.uv_scale();
+        let r = radius + self.tol_3d;
+        let du = r / scale.x.abs();
+        let dv = r / scale.y.abs();
+        let bounds = [uv.x - du, uv.y - dv, uv.x + du, uv.y + dv];
+        if !bounds.into_iter().all(f64::is_finite) || !height.is_finite() {
+            return Err(refused(R::TangentSurfacesDoNotMeet));
+        }
+        let domain = Extent2d::from_bounds(bounds[0], bounds[1], bounds[2], bounds[3]);
+        let old = plane.natural_uv_domain();
+        if !domain.is_contained_by(&old, 0.0) {
+            plane.update_analytical_domain(&old.union(&domain));
+            self.opened_chamfer_supports = true;
+        }
+        if let Some(continued) = continue_cylinder(k, cylinder, height, self.tol_3d)? {
+            self.continued_cylinder = Some((face, Box::new(continued.clone())));
+            *cylinder = continued;
+            self.opened_chamfer_supports = true;
         }
         Ok(())
     }
@@ -1503,6 +1564,16 @@ impl RingFilletRemoval {
         } else {
             None
         };
+        let prove_span = if seam_ivl.is_none() && self.opened_chamfer_supports {
+            let old = edge::interval(b, side)?;
+            Some(if at_high {
+                Extent1d::from_raw(old.min(), new_t)
+            } else {
+                Extent1d::from_raw(new_t, old.max())
+            })
+        } else {
+            seam_ivl
+        };
 
         let uses = b.edge(side)?.edgeuses.clone();
         let mut pair = 0usize;
@@ -1538,14 +1609,15 @@ impl RingFilletRemoval {
             if at.distance(self.new_vertex) > tol {
                 return Err(refused(R::SeamTrimMissesNewVertex));
             }
-            if let Some(span) = seam_ivl {
+            if let Some(span) = prove_span {
                 // Both sides of the seam must lift to the same 3D edge over its entire trim.
-                let arc = own(
-                    self.side_curves.get(which_side).and_then(Option::as_ref),
-                    "a seam's span is kept only with the arc it was found on",
-                )?;
+                let curve = match self.side_curves.get(which_side).and_then(Option::as_ref) {
+                    Some(curve) => curve,
+                    None => edge_curve(b, side)?,
+                };
                 let seam_tol = tol.min(edge::tolerance(b, side)?);
-                certified_lift(k, surf, &extended, arc, span, seam_tol)?;
+                k.check_cancelled(OP)?;
+                certified_lift(k, surf, &extended, curve, span, seam_tol)?;
             }
             let slot = self
                 .side_uvs
@@ -1598,6 +1670,9 @@ impl RingFilletRemoval {
             )
         })?;
         self.seam = None;
+        if let Some((face, cylinder)) = self.continued_cylinder.take() {
+            install_extended_surface(k, b, face, *cylinder)?;
+        }
 
         // The tangent faces' seams run on to the new vertex.
         for ii in 0..2 {
@@ -1719,6 +1794,17 @@ impl RingFilletRemoval {
             let Some(uv) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Err(uv_trim_not_made(eu));
             };
+            if self.opened_chamfer_supports {
+                k.check_cancelled(OP)?;
+                certified_lift(
+                    k,
+                    face_surface(b, face)?,
+                    uv,
+                    edge_curve(b, survive_edge)?,
+                    edge::interval(b, survive_edge)?,
+                    rail_tol.min(self.tol_3d),
+                )?;
+            }
             let bounds = uv
                 .certified_bounding_box(k, &uv.natural_interval())?
                 .ok_or_else(|| stopped(RemovalStop::NoCertifiedBox))?;
@@ -2046,14 +2132,20 @@ mod tests {
 
         let (mut k, mut b, chamfer) = boss_with_a_chamfer_past_its_top();
         crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, chamfer, None).unwrap();
+        let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
         assert_eq!(
             (
                 b.face_list().len(),
                 b.edge_list().len(),
-                b.vertex_list().len()
+                b.vertex_list().len(),
+                shells.len(),
             ),
-            (3, 3, 2)
+            (3, 3, 2, 1)
         );
+        let cylinders = b.face_list().iter().filter(|&&face| {
+            matches!(face_surface(&b, face).unwrap().kind(), SurfaceKind::Cone(c) if c.is_cylinder_class())
+        });
+        assert_eq!(cylinders.count(), 1);
         let attrs = PropertyAttributes {
             store: &AttributeStore::default(),
             key_of: &|_| ObjectKey(0),
