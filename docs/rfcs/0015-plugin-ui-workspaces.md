@@ -862,7 +862,7 @@ fn sc_value(i: u32) -> f32  // the plugin's i-th declared value; 0 for any other
 
 | | |
 |---|---|
-| Values | Up to 8 named numbers per plugin, declared in its manifest, all starting at 0. Only that plugin's own shaders read them, in declared order. |
+| Values | Up to 16 named numbers per plugin, declared in its manifest, all starting at 0. Only that plugin's own shaders read them, in declared order. |
 | Setting one | An entry of `"kind": "value"` needs no runtime: `"set"` puts `by` in the value, `"add"` adds `by`, and `"time"` puts the current `sc.time` in it (so a shader can tell how long ago it happened). A plugin with a runtime may also call `shaders.set-value(id, x)` from any entry. Only finite numbers are kept, clamped to plus or minus a million. |
 | As commands | These are ordinary plugin entries: placed in slots like any other, with their icon, a ribbon button and a Plugins menu item, and callable over MCP. |
 | What they never touch | The design and undo: setting a value is not an edit, never marks the design changed and is never saved in it. Values last for the session and go back to 0 when the app restarts or the plugin is turned off or removed. |
@@ -895,7 +895,8 @@ Each on the desktop renderer, with test overlays:
 8. **The idle turn is capped.** `idle_turn()` returning 1000 turns at 30 degrees per second, and
    the turn stops after 720 degrees.
 9. **Values.** `set`, `add` and `time` entries change `sc_value` as described, with no runtime; a
-   non-finite value from `shaders.set-value` is refused; another plugin's shader reads 0.
+   non-finite value from `shaders.set-value` is refused; another plugin's shader reads 0; a manifest
+   declaring 17 values is refused.
 10. **Values stay out of the design.** After setting values, the undo history, the design's
     changed state and a saved file are byte-equal to before; values read 0 after a restart and
     after the plugin is turned off and on.
