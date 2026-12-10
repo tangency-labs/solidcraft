@@ -2537,8 +2537,9 @@ mod tests {
 
     #[test]
     fn cylinder_section_bounds_enclose_the_height_of_a_tilted_plane() {
+        const OFFSET: f64 = 1_099_511_627_776.0; // 2^40
         let k = Kernel::default();
-        let origin = Point3::new(2.0_f64.powi(40), -2.0_f64.powi(40), 2.0_f64.powi(40));
+        let origin = Point3::new(OFFSET, -OFFSET, OFFSET);
         let radius = 1e6;
         let cylinder =
             Cone::new_cylinder_unbounded(&k, origin, Vec3::X, Vec3::Y, radius, false, true)
