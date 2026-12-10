@@ -12502,15 +12502,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // (while the view is orbited or panned the value stays: the pointer then moves the
         // camera, not the value; a trackpad pan or zoom moves the camera with neither a
         // navigation mode nor a pointer motion, so a camera that changed since the drag's last
-        // frame also holds the value, and the drag carries on from the new view)
-        let camera_moved = VALUE_DRAG_CAMERA.with(|c| c.replace(Some(app.cam))).is_some_and(|before| before != app.cam);
+        // step also holds the value, and the drag carries on from the new view; only the view the
+        // drag started in takes it)
         if dimension_tool
+            && crate::dim_view::value_drag_in(proj.rect)
             && primary_nav.is_none()
             && mode.is_none()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
         {
-            if camera_moved {
+            if crate::dim_view::drag_view_moved(app.cam) {
                 crate::dim_view::rebase_drag(q);
             } else {
                 crate::dim_view::drag_to(app, q);
@@ -12519,7 +12520,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The release ends the drag whatever tool is on by then: a tool picked by key during the
         // drag must not leave it held, to move the value again on a later drag.
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-            VALUE_DRAG_CAMERA.with(|c| c.set(None));
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;
@@ -28234,10 +28234,4 @@ mod feature_highlight_tests {
             assert!(!base_parts.contains(f), "base does not light subsequent fillet face: {f:?}");
         }
     }
-}
-
-thread_local! {
-    /// The camera at the last frame of the value drag under way (#29994), to tell a view that
-    /// moved under it.
-    static VALUE_DRAG_CAMERA: std::cell::Cell<Option<Camera>> = const { std::cell::Cell::new(None) };
 }

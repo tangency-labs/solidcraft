@@ -289,6 +289,15 @@ pub fn encode_text(f: &DimFrame, at: Vec2) -> Vec2 {
     }
 }
 
+/// The text centre a stored text position `stored` stands for: the inverse of [`encode_text`].
+pub fn decode_text(f: &DimFrame, stored: Vec2) -> Vec2 {
+    match *f {
+        DimFrame::Linear { p0, p1, dir } => (p0 + p1) * 0.5 + dir * stored.x + dir.perp() * stored.y,
+        DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center + stored,
+        DimFrame::Angular { vertex, .. } => vertex + stored,
+    }
+}
+
 /// The linear frame a [`DimFrame::HalfAxis`] is drawn as for the stored text `t`: to the end
 /// on the text's side, with `t` re-expressed for that frame.
 fn half_axis_side(center: Vec2, dir: Vec2, len: f64, t: Vec2) -> (DimFrame, Vec2) {

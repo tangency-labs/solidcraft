@@ -33,6 +33,9 @@ pub(super) struct Scene<'a> {
     /// The usable canvas: a value box outside it would not be seen, so no spot puts it there
     /// (the pointer's own spot stays when none is left).
     pub canvas: Rect,
+    /// What covers the canvas (floating panels, the ribbon's overlays, cards): a value box under
+    /// one would not be seen either.
+    pub covered: &'a [Rect],
 }
 
 /// How far the first dimension line stands from what it measures, in text heights: clearly
@@ -112,15 +115,6 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
     out
 }
 
-/// The sketch point whose stored form is `stored` (the inverse of `dims::encode_text`).
-pub(super) fn decode(frame: &DimFrame, stored: Vec2) -> Vec2 {
-    match *frame {
-        DimFrame::Linear { p0, p1, dir } => (p0 + p1) * 0.5 + dir * stored.x + dir.perp() * stored.y,
-        DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center + stored,
-        DimFrame::Angular { vertex, .. } => vertex + stored,
-    }
-}
-
 /// The best spot of [`candidates`] for the dimension, in stored form, or None when every one
 /// breaks a hard rule (the pointer's spot then stays). `same_frame` says whether a spot keeps
 /// the dimension measuring what it measures (a spot pulled past an end can turn an aligned
@@ -165,7 +159,7 @@ pub(super) fn choose(
 fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, scene: &Scene) -> Option<f64> {
     let screen = |line: &Vec<Vec2>| line.iter().map(|p| to(*p)).collect::<Option<Vec<Pos2>>>();
     let text = Rect::from_center_size(to(lay.text)?, size);
-    if !scene.canvas.contains_rect(text) {
+    if !scene.canvas.contains_rect(text) || scene.covered.iter().any(|r| r.intersects(text)) {
         return None;
     }
     let clear = text.expand(size.y * 0.25);
@@ -251,7 +245,7 @@ mod tests {
     /// the pointer's side, centred on its line, whichever side the pointer is on.
     #[test]
     fn a_free_dimension_takes_the_usual_spot_on_the_pointers_side() {
-        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(30.0, 40.0)), Some(Vec2::new(0.0, 25.0)));
         assert_eq!(pick(&scene, Vec2::new(-30.0, -40.0)), Some(Vec2::new(0.0, -25.0)));
     }
@@ -261,7 +255,7 @@ mod tests {
     #[test]
     fn a_taken_spot_moves_the_value_one_row_out() {
         let taken = [Rect::from_center_size(Pos2::new(50.0, 25.0), egui::vec2(20.0, 10.0))];
-        let scene = Scene { texts: &taken, lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &taken, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
         assert!((spot.y - (25.0 + 20.0)).abs() < 1e-9, "one row of two text heights further out, same side: {spot:?}");
     }
@@ -271,7 +265,7 @@ mod tests {
     #[test]
     fn another_dimensions_line_sends_the_value_to_the_free_side() {
         let blocking = [([Pos2::new(-50.0, 10.0), Pos2::new(150.0, 10.0)], false)];
-        let scene = Scene { texts: &[], lines: &blocking, curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &blocking, curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
         assert!(spot.y < 0.0, "the free side: {spot:?}");
     }
@@ -281,7 +275,7 @@ mod tests {
     #[test]
     fn a_curve_under_the_usual_spot_moves_the_value_clear_of_it() {
         let curve = vec![vec![Pos2::new(0.0, 25.0), Pos2::new(100.0, 25.0)]];
-        let scene = Scene { texts: &[], lines: &[], curves: &curve, canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &[], curves: &curve, canvas: Rect::EVERYTHING, covered: &[] };
         let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
         assert!((spot.y - 25.0).abs() > 5.0, "clear of the curve: {spot:?}");
     }
@@ -293,11 +287,27 @@ mod tests {
     #[test]
     fn a_spot_off_the_canvas_is_not_taken() {
         let below = Rect::from_min_max(Pos2::new(-1000.0, -1000.0), Pos2::new(1000.0, 15.0));
-        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: below };
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: below, covered: &[] };
         let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
         assert!(spot.y <= 0.0 && Rect::from_center_size(Pos2::new(50.0, spot.y as f32), egui::vec2(20.0, 10.0)).max.y <= 15.0, "{spot:?}");
         let tiny = Rect::from_min_max(Pos2::new(500.0, 500.0), Pos2::new(501.0, 501.0));
-        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: tiny };
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: tiny, covered: &[] };
+        assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), None);
+    }
+
+    /// A spot under a panel that covers the canvas is not taken: the value goes to the next
+    /// visible spot, and with every spot covered nothing is chosen (the pointer's spot stays).
+    #[test]
+    fn a_spot_under_a_covering_panel_is_not_taken() {
+        let open = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
+        let usual = pick(&open, Vec2::new(0.0, 30.0)).unwrap();
+        assert!(usual.y > 0.0, "{usual:?}");
+        let panel = [Rect::from_min_max(Pos2::new(-1000.0, 15.0), Pos2::new(1000.0, 1000.0))];
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &panel };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!(spot.y <= 0.0, "a spot under the panel was taken: {spot:?}");
+        let all = [Rect::EVERYTHING];
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &all };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), None);
     }
 
@@ -305,14 +315,14 @@ mod tests {
     #[test]
     fn with_every_spot_taken_nothing_is_chosen() {
         let everywhere = [Rect::from_center_size(Pos2::new(50.0, 0.0), egui::vec2(1000.0, 1000.0))];
-        let scene = Scene { texts: &everywhere, lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &everywhere, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), None);
     }
 
     /// A spot that would change what the dimension measures is never taken.
     #[test]
     fn a_spot_that_changes_the_measurement_is_skipped() {
-        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         let to = |p: Vec2| Some(Pos2::new(p.x as f32, p.y as f32));
         let above_only = |s: Vec2| s.y < 0.0;
         let spot =
@@ -325,7 +335,7 @@ mod tests {
     #[test]
     fn another_extension_line_may_cross_the_new_ones() {
         let crossing = [([Pos2::new(-50.0, 10.0), Pos2::new(150.0, 10.0)], true)];
-        let scene = Scene { texts: &[], lines: &crossing, curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &crossing, curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 25.0)));
     }
 
@@ -334,11 +344,11 @@ mod tests {
     #[test]
     fn inside_is_the_last_resort() {
         let taken = [Rect::from_center_size(Pos2::new(50.0, 25.0), egui::vec2(20.0, 10.0))];
-        let scene = Scene { texts: &taken, lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &taken, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_ne!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
         // Dimension lines above and below every outside row leave only inside.
         let walls = [([Pos2::new(-50.0, 12.0), Pos2::new(150.0, 12.0)], false), ([Pos2::new(-50.0, -12.0), Pos2::new(150.0, -12.0)], false)];
-        let scene = Scene { texts: &[], lines: &walls, curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &walls, curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
     }
 
@@ -354,7 +364,7 @@ mod tests {
                 [vec![Pos2::new(x, 8.0), Pos2::new(x, 200.0)], vec![Pos2::new(x, -8.0), Pos2::new(x, -200.0)]]
             })
             .collect();
-        let scene = Scene { texts: &[], lines: &[], curves: &hatch, canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &[], lines: &[], curves: &hatch, canvas: Rect::EVERYTHING, covered: &[] };
         let spot = pick(&scene, Vec2::new(0.0, 30.0));
         assert!(spot.is_some_and(|s| s.y.abs() > 1.0), "outside, not inside: {spot:?}");
     }
@@ -366,7 +376,7 @@ mod tests {
     #[test]
     fn a_dimension_line_never_runs_through_another_value() {
         let value = [Rect::from_center_size(Pos2::new(10.0, 25.0), egui::vec2(8.0, 8.0))];
-        let scene = Scene { texts: &value, lines: &[], curves: &[], canvas: Rect::EVERYTHING };
+        let scene = Scene { texts: &value, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 45.0)));
     }
 
@@ -376,6 +386,6 @@ mod tests {
         let f = DimFrame::Linear { p0: Vec2::new(10.0, 5.0), p1: Vec2::new(10.0, 45.0), dir: Vec2::new(0.0, 1.0) };
         let at = Vec2::new(-7.0, 31.0);
         let stored = solidcraft_engine::sketch::encode_text(&f, at);
-        assert!((decode(&f, stored) - at).len() < 1e-9);
+        assert!((solidcraft_engine::sketch::decode_text(&f, stored) - at).len() < 1e-9);
     }
 }

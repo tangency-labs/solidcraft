@@ -1598,7 +1598,13 @@ struct Drag {
     items: Vec<(Dragged, Vec2)>,
     depth: usize,
     press: Vec2,
+    /// How far a drawing's objects have moved (`drawing.object.move` goes by steps).
     moved: Vec2,
+    /// How far the pointer has moved what is dragged, all kinds: where a rebase carries on from.
+    applied: Vec2,
+    /// The view the drag started in (its canvas) and its camera at the drag's last step: a
+    /// camera that differs at the next step moved the view, not the value.
+    view: Option<(Rect, solidcraft_viewport::Camera)>,
 }
 
 /// Whether the Dimension tool `tool` lets a press on an existing dimension edit or move it: only
@@ -1626,8 +1632,9 @@ pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
 
-/// See `AUTO_SPOT`.
-type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>);
+/// See `AUTO_SPOT`: the parameter, the spot in its stored form, the dimension, the measurement
+/// it showed, and the spot as a sketch point in the preview's frame.
+type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>, Vec2);
 
 /// The frame `kind` has in the active sketch as the design holds it now, before the dimension
 /// being added is solved: the one `sketch.dimension` reads `text_at` against.
@@ -1645,13 +1652,12 @@ fn unsolved_frame(app: &SolveApp, kind: &ConstraintKind) -> Option<DimFrame> {
 /// The spot is kept relative to the dimension (its stored form) and turned into a sketch point
 /// against `frame_now`, the frame before the solve: the command stores the point against that
 /// frame, so a solve that moves the geometry (a typed length) moves the value with it and it
-/// lands where the solved preview showed it.
+/// lands where the solved preview showed it. A dimension whose frame the design does not hold
+/// yet (one to a midpoint, whose point the command adds) takes the spot as the preview showed it.
 fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn(&ConstraintKind) -> Option<DimFrame>) {
     AUTO_SPOT.with(|s| {
-        if let Some((_, stored, kind, measured)) = s.borrow().as_ref().filter(|(k, ..)| k == key)
-            && let Some(frame) = frame_now(kind)
-        {
-            let at = auto_place::decode(&frame, *stored);
+        if let Some((_, stored, kind, measured, shown)) = s.borrow().as_ref().filter(|(k, ..)| k == key) {
+            let at = frame_now(kind).map_or(*shown, |frame| solidcraft_engine::sketch::decode_text(&frame, *stored));
             params["text_at"] = json!([at.x, at.y]);
             if let Some(orientation) = measured.filter(|_| params.get("orientation").is_none() && params.get("type").is_none()) {
                 params["orientation"] = json!(orientation);
@@ -1686,7 +1692,30 @@ pub fn drag_start(app: &SolveApp, canvas: Rect, press: Pos2, press_sketch: Vec2,
         return false;
     };
     begin_drag(app, Dragged::Sketch(d.id), d.at, press_sketch);
+    DRAG.with(|g| {
+        if let Some(drag) = g.borrow_mut().as_mut() {
+            drag.view = Some((canvas, app.cam));
+        }
+    });
     true
+}
+
+/// Whether the value drag under way is this view's (`canvas`): another tile, painted with its
+/// own camera, must not move it or take its camera for the drag's.
+pub(crate) fn value_drag_in(canvas: Rect) -> bool {
+    DRAG.with(|g| g.borrow().as_ref().is_some_and(|d| d.view.is_none_or(|(owner, _)| owner == canvas)))
+}
+
+/// Whether the drag's view has a camera other than `cam`'s since its last step (a pan, an
+/// orbit or a zoom moved it), and from now on `cam` is the camera of its last step. Called only
+/// at a step of the drag, so a navigation between steps shows at the first step after it.
+pub(crate) fn drag_view_moved(cam: solidcraft_viewport::Camera) -> bool {
+    DRAG.with(|g| {
+        g.borrow_mut().as_mut().is_some_and(|d| match d.view.as_mut() {
+            Some((_, before)) => std::mem::replace(before, cam) != cam,
+            None => false,
+        })
+    })
 }
 
 /// Start dragging `dragged`'s text, which is at `text` now, from the pointer at `press` (both in
@@ -1701,7 +1730,7 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None }));
 }
 
 /// The view moved under a value drag (a trackpad pan or zoom, which leaves the pointer and the
@@ -1710,7 +1739,7 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
 pub(crate) fn rebase_drag(at: Vec2) {
     DRAG.with(|g| {
         if let Some(d) = g.borrow_mut().as_mut() {
-            d.press = at - d.moved;
+            d.press = at - d.applied;
         }
     });
 }
@@ -1765,6 +1794,11 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
             }
         });
     }
+    DRAG.with(|g| {
+        if let Some(going) = g.borrow_mut().as_mut() {
+            going.applied = by;
+        }
+    });
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
     app.session.undo.truncate(drag.depth + 1);
 }
@@ -2084,7 +2118,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         if is_draft && auto_place(app) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
-            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect };
+            let covering = crate::shell::covered_rects(app);
+            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect, covered: &covering };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
             let same = |s: Vec2| shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame);
             let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
@@ -2093,7 +2128,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             }
             let key = draft.as_ref().map(|(param, _)| param.clone());
             let measured = linear_orientation(&c.kind);
-            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured)));
+            AUTO_SPOT.with(|s| {
+                *s.borrow_mut() =
+                    key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot)))
+            });
         }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
@@ -3083,7 +3121,7 @@ mod tests {
     #[test]
     fn an_automatic_spot_carries_the_shown_measurement() {
         let kind = ConstraintKind::Length { l: 0, value: 40.0 };
-        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"))));
+        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0))));
         let unsolved = |_: &ConstraintKind| Some(DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(20.0, 0.0), dir: Vec2::new(1.0, 0.0) });
         let mut p = json!({"entities": ["l1"], "driven": true});
         apply_auto_spot("d1", &mut p, unsolved);
@@ -3096,6 +3134,46 @@ mod tests {
         apply_auto_spot("d2", &mut other, unsolved);
         assert!(other.get("text_at").is_none(), "another dimension's spot is not used");
         AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// A dimension to a midpoint has no frame in the design before the command adds its point:
+    /// the value still goes where the preview showed it, not to the default spot.
+    #[test]
+    fn an_automatic_spot_without_a_frame_yet_keeps_the_preview_spot() {
+        let kind = ConstraintKind::Length { l: 0, value: 40.0 };
+        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("horizontal"), Vec2::new(20.0, 25.0))));
+        let mut p = json!({"entities": ["l1"]});
+        apply_auto_spot("d1", &mut p, |_| None);
+        assert_eq!(p["text_at"], json!([20.0, 25.0]));
+        assert_eq!(p["orientation"], json!("horizontal"));
+        AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// A view change mid-drag rebases from where the pointer has already moved a sketch value
+    /// (`applied`), so the value neither jumps back nor by the navigation; and only the drag's
+    /// own view counts, with its camera noted only at the drag's steps.
+    #[test]
+    fn a_rebased_value_drag_keeps_the_distance_already_moved() {
+        let h = crate::scenario::Harness::new();
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        begin_drag(&h.app, Dragged::Sketch("c7".into()), Vec2::ZERO, Vec2::ZERO);
+        DRAG.with(|g| {
+            let mut g = g.borrow_mut();
+            let d = g.as_mut().unwrap();
+            d.view = Some((canvas, h.app.cam));
+            d.applied = Vec2::new(10.0, 0.0);
+        });
+        rebase_drag(Vec2::new(50.0, 5.0));
+        assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().press), Vec2::new(40.0, 5.0), "the next step goes on from +10, not from 0");
+        assert!(value_drag_in(canvas));
+        assert!(!value_drag_in(canvas.translate(egui::vec2(900.0, 0.0))), "another tile is not the drag's");
+        assert!(!drag_view_moved(h.app.cam));
+        let mut panned = h.app.cam;
+        panned.target.x += 5.0;
+        assert!(drag_view_moved(panned), "a navigation between steps shows at the next step");
+        assert!(!drag_view_moved(panned), "and once only");
+        drag_end();
+        assert!(!drag_view_moved(h.app.cam), "a new drag does not compare with an ended one");
     }
 
     use super::*;
