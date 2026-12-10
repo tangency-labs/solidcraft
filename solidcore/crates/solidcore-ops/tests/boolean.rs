@@ -10779,3 +10779,125 @@ fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
         }
     }
 }
+
+/// A straight-to-arc NURBS wall whose vertical seam at `(10, -5)` meets a tongue's top
+/// face edge within tolerance along `y = -5 + dy` splits two vertex images inside the seam
+/// proto vertex's absorbed ball. Keeping the closed-loop partner's live vertex definition and
+/// combining the two vertex images inside `absorbed_reach` keeps both operands valid across
+/// `Union`, `Subtract`, and `Intersect` in either order.
+#[test]
+fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
+    all_fixes();
+    let r = 4.75_f64;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let cy = -5.0 + r;
+    let nurbs_arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [10.0, -5.0, 0.0, 1.0],
+            [10.0 + r, -5.0, 0.0, w],
+            [10.0 + r, cy, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let make_wall = || {
+        let profile = vec![
+            Curve::Line {
+                start: [-5.0, -5.0, 0.0],
+                end: [10.0, -5.0, 0.0],
+            },
+            nurbs_arc.clone(),
+            Curve::Line {
+                start: [10.0 + r, cy, 0.0],
+                end: [10.0 + r, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [10.0 + r, 5.0, 0.0],
+                end: [-5.0, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [-5.0, 5.0, 0.0],
+                end: [-5.0, -5.0, 0.0],
+            },
+        ];
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    for dy in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9] {
+        let ys = -5.0 + dy;
+        let make_tongue = || {
+            let profile = vec![
+                Curve::Line {
+                    start: [6.0, ys, 0.5],
+                    end: [12.4, ys, 0.5],
+                },
+                Curve::Line {
+                    start: [12.4, ys, 0.5],
+                    end: [10.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [10.0, ys, 2.4],
+                    end: [6.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [6.0, ys, 2.4],
+                    end: [6.0, ys, 0.5],
+                },
+            ];
+            extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                3.0,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+
+        let va = volume(&make_wall());
+        let vb = volume(&make_tongue());
+
+        let check_valid = |label: &str, res: Option<Body>| -> f64 {
+            let body = res.unwrap_or_else(|| panic!("dy={dy:e} {label}: unexpected empty"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "dy={dy:e} {label}: {}", chk.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "dy={dy:e} {label}");
+            volume(&body)
+        };
+
+        let vu_ab = check_valid(
+            "Union(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Union).unwrap(),
+        );
+        let vu_ba = check_valid(
+            "Union(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Union).unwrap(),
+        );
+        let vs_ab = check_valid(
+            "Subtract(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Subtract).unwrap(),
+        );
+        let vs_ba = check_valid(
+            "Subtract(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Subtract).unwrap(),
+        );
+        let vi = check_valid(
+            "Intersect(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Intersect).unwrap(),
+        );
+
+        assert!(near(vu_ab, vu_ba), "dy={dy:e}: {vu_ab} vs {vu_ba}");
+        assert!(near(vu_ab + vi, va + vb), "dy={dy:e}: union conservation");
+        assert!(near(vs_ab, va - vi), "dy={dy:e}: sub A-B conservation");
+        assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
+    }
+}
