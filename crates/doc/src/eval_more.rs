@@ -3283,7 +3283,7 @@ pub(super) fn cut_letters(st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Re
     if cut.operation != Operation::Cut || cut.text.is_empty() || cut.text.len() > MAX_TEXT_CURVES {
         return None;
     }
-    let letters: Vec<Region2> = cut.regions.iter().filter(|r| sheet::loop_lies_on(&r.outer, &cut.text)).take(MAX_LABELS).cloned().collect();
+    let letters = sheet::letters_among(&cut.regions, &cut.text, MAX_LABELS);
     (!letters.is_empty()).then_some((cut.plane, letters))
 }
 
