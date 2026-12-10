@@ -10708,17 +10708,7 @@ fn apply_traced_with(
                     split.push(mb);
                     continue;
                 };
-                let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
-                if region_count <= had {
-                    split.push(mb);
-                    continue;
-                }
-                let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
-                if pieces.len() <= had {
-                    split.push(mb);
-                    continue;
-                }
-                split.extend(named_pieces_of(&mb, pieces, &mut taken, f.id, &f.body_names, &mut extra));
+                split.extend(newly_separated_pieces(&mb, had, &mut taken, f, &mut extra)?);
             }
             state.bodies = split;
         }
@@ -11174,6 +11164,25 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
         })
     };
     Some(groups.iter().map(|g| g.iter().any(|&k| holds(k))).collect())
+}
+
+/// Cuts and shells separate newly disconnected material using the same body policy.
+/// `lumps` groups inner void shells with their containing material region in solidcore.
+fn newly_separated_pieces(
+    mb: &ModelBody,
+    had: usize,
+    taken: &mut std::collections::BTreeSet<String>,
+    f: &Feature,
+    extra: &mut usize,
+) -> Result<Vec<ModelBody>> {
+    if mb.body.is_mesh() || mb.body.material_region_count() <= had {
+        return Ok(vec![mb.clone()]);
+    }
+    let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
+    if pieces.len() <= had {
+        return Ok(vec![mb.clone()]);
+    }
+    Ok(named_pieces_of(mb, pieces, taken, f.id, &f.body_names, extra))
 }
 
 /// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
@@ -23482,22 +23491,11 @@ fn eval_feature_kind(
             {
                 return Err(DocError::Invalid(format!("the shell made walls that can't be used afterwards ({e})")));
             }
-            // As with a cut, only separate bodies when the shell creates more material
-            // regions. A join's deliberately disconnected pieces otherwise stay together.
             let had = mb.body.material_region_count().max(1);
             let remade = mb.remade(nb);
-            if !remade.body.is_mesh() && remade.body.material_region_count() > had {
-                let pieces = remade.body.lumps()?;
-                if pieces.len() > had {
-                    let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
-                    let bodies = named_pieces_of(&remade, pieces, &mut taken, f.id, &f.body_names, &mut 0);
-                    st.bodies.splice(i..i + 1, bodies);
-                    return Ok(());
-                }
-            }
-            if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = remade;
-            }
+            let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
+            let bodies = newly_separated_pieces(&remade, had, &mut taken, f, &mut 0)?;
+            st.bodies.splice(i..i + 1, bodies);
             Ok(())
         }
         FeatureKind::Dome { face, height, shape, reverse, body } => {

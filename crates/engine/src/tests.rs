@@ -6987,6 +6987,42 @@ fn revolve_two_sides_130_and_40_builds_like_40_and_130() {
 }
 
 /// Shell Inside, Outside and Both, and a tangent chain of open faces.
+/// Opening the bottom disconnects the blind pocket's liner from the block (#24814).
+/// The block is 100² × 50 less its 96² × 48 cavity. The liner has a
+/// 20..22 radius wall 30 high and a radius 22 cap 2 thick.
+#[test]
+fn shell_separates_a_free_standing_pocket_liner() {
+    let steps = json!([
+        {"command": "solid.box", "params": {"length": 100, "width": 100, "height": 50, "corner": [-50, -50, 0], "operation": "new", "body_name": "Part"}},
+        {"command": "solid.cylinder", "params": {"radius": 20, "height": 31, "base": [0, 0, -1], "operation": "cut", "targets": ["Part"]}},
+        {"command": "solid.shell", "params": {"faces": [[40, 0, 0]], "thickness": 2, "direction": "inside", "body": "Part"}}
+    ]);
+    let mut s = Session::default();
+    for step in steps.as_array().unwrap() {
+        run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+    let check = |s: &Session| {
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Part", "Part (1)"]);
+        for b in bodies {
+            assert!(b.body.validity().is_empty(), "{} must be closed", b.name);
+            assert_eq!(b.body.material_region_count(), 1);
+        }
+        let volumes: Vec<_> = bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        let outer = 100.0 * 100.0 * 50.0 - 96.0 * 96.0 * 48.0;
+        let liner = PI * ((22.0_f64.powi(2) - 20.0_f64.powi(2)) * 30.0 + 22.0_f64.powi(2) * 2.0);
+        assert!((volumes[0] - outer).abs() < outer * 1e-9, "{volumes:?}");
+        assert!((volumes[1] - liner).abs() < liner * 1e-9, "{volumes:?}");
+        assert!((volumes.iter().sum::<f64>() - outer - liner).abs() < (outer + liner) * 1e-9);
+    };
+    check(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s);
+}
+
 #[test]
 fn shell_directions_and_tangent_chain() {
     let shell = |extra: Value| {

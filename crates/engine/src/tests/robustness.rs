@@ -525,29 +525,3 @@ fn a_closed_hollow_of_a_tiny_lens_builds_and_measures() {
         assert!((m.volume - want).abs() < 1e-9 * want, "{wall}: {} mm3, the lens less its offset {want}", m.volume);
     }
 }
-
-/// Opening the bottom disconnects the blind pocket's liner from the block (#24814).
-/// The block is 100² × 50 less its 96² × 48 cavity. The liner has a
-/// 20..22 radius wall 30 high and a radius 22 cap 2 thick.
-#[test]
-fn shell_separates_a_free_standing_pocket_liner() {
-    let mut s = script(json!([
-        {"command": "solid.box", "params": {"length": 100, "width": 100, "height": 50, "corner": [-50, -50, 0], "operation": "new", "body_name": "Part"}},
-        {"command": "solid.cylinder", "params": {"radius": 20, "height": 31, "base": [0, 0, -1], "operation": "cut", "targets": ["Part"]}},
-        {"command": "solid.shell", "params": {"faces": [[40, 0, 0]], "thickness": 2, "direction": "inside", "body": "Part"}}
-    ]));
-    let check = |s: &Session| {
-        let bodies = &s.model.state().bodies;
-        assert_eq!(bodies.len(), 2);
-        assert_eq!(bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Part", "Part (1)"]);
-        let mut volumes: Vec<_> = bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
-        volumes.sort_by(f64::total_cmp);
-        assert!((volumes[0] - PI * ((22.0_f64.powi(2) - 20.0_f64.powi(2)) * 30.0 + 22.0_f64.powi(2) * 2.0)).abs() < 1e-4);
-        assert!((volumes[1] - (100.0 * 100.0 * 50.0 - 96.0 * 96.0 * 48.0)).abs() < 1e-4);
-    };
-    check(&s);
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.model.state().bodies.len(), 1);
-    s.execute("edit.redo", &json!({})).unwrap();
-    check(&s);
-}
