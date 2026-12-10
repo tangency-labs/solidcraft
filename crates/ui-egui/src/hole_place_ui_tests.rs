@@ -1045,6 +1045,32 @@ fn a_hole_to_a_construction_point_ends_at_its_depth() {
     assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 7.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 3.0)), "the hole ends at z 6");
 }
 
+/// To Object takes a part's origin plane, as the view names it (`o:<ids>/origin/XY`) (#8527): the
+/// hole ends where the part puts the plane, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_parts_origin_plane_ends_on_it_and_shows_it_again() {
+    let mut h = block_as_installed();
+    let created = h.app.run("component.create", json!({"name": "Gauge", "grounded": false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 8]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    let key = solidcraft_engine::origins::key(&[occurrence], "XY");
+    let plane = Sel::Plane { name: key.clone(), feature: None };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: key.clone(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: None });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": key}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
 /// `face_sel_on` measures the triangles only of bodies whose box lies within reach of the point,
 /// and picks what measuring them all picks (a hole at a point finds its face this way, for every
 /// hole of a folder, at each frame).

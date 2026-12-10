@@ -480,6 +480,7 @@ impl StepNames {
 fn generic_name(n: &str) -> bool {
     let n = n.trim();
     n.is_empty()
+        || translator_name(n)
         || n.starts_with('(')
         || n.eq_ignore_ascii_case("import")
         || n.eq_ignore_ascii_case("unnamed")
@@ -488,6 +489,14 @@ fn generic_name(n: &str) -> bool {
                 && n.get(prefix.len()..)
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
         })
+}
+
+/// A name an exporting program makes up for something it has no name for: Open CASCADE's
+/// `Open CASCADE STEP translator 7.8 1`, or a label of its own tree (`=>[0:1:1:2]`).
+pub fn translator_name(n: &str) -> bool {
+    let n = n.trim();
+    let lower = n.to_ascii_lowercase();
+    lower.contains("step translator") || lower.contains("step processor") || n.starts_with("=>[")
 }
 
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
@@ -520,11 +529,7 @@ pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: Ste
 /// translator 7.5 2.1.1` for each sub-shape), or a bare number (a library model's id).
 fn placeholder_name(n: &str) -> bool {
     let n = n.trim();
-    let lower = n.to_ascii_lowercase();
-    generic_name(n)
-        || lower.contains("step translator")
-        || lower.contains("step processor")
-        || n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
+    generic_name(n) || n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
 /// The names of a STEP file's bodies brought in flat (`file.insert_step`'s `flatten`), where no
@@ -789,7 +794,15 @@ pub fn step_import_feature_selection(
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    // Automatic names never keep a translator's: with no named product, the file's name.
+    let body_names: Vec<String> = imp
+        .bodies
+        .iter()
+        .map(|b| {
+            let n = body_name(b, names);
+            if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
+        })
+        .collect();
     // A FreeCAD body's hidden intermediate shapes are not built (unless nothing else is).
     let hidden = native_cad::hidden_items(file, bytes, &text);
     let skip: Vec<u64> = imp.bodies.iter().zip(0u64..).filter(|(b, _)| hidden.contains(&b.source_item)).map(|(_, i)| i).collect();
@@ -1305,8 +1318,12 @@ pub(crate) fn display_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality)
 /// of the first such side, so a mesh a slicer would refuse or repair is never written silently.
 /// `as_f32`: the file stores its coordinates as `f32` (STL, plain 3MF), so vertices that round
 /// to the same point are one, as a reader sees them. `None` when every side is used twice.
-/// Open surfaces are not asked (their edges are meant to be used once).
 pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    mesh_topology_note(positions, triangles, as_f32, true)
+}
+
+/// Check incidence at the file's precision. A sheet can have edges used once along its boundary.
+fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> Option<String> {
     use std::collections::HashMap;
     // The vertex each index is in the file: itself, or the first with the same f32 point.
     let canon: Vec<u32> = if as_f32 {
@@ -1335,7 +1352,7 @@ pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: 
     }
     let (mut over, mut once, mut first) = (0usize, 0usize, None::<(u32, u32)>);
     for (&side, &n) in &uses {
-        if n == 2 {
+        if n == 2 || (n == 1 && !require_closed) {
             continue;
         }
         if n > 2 {
@@ -1359,8 +1376,9 @@ pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: 
     if over > 0 {
         what.push(format!("{} used by more than two triangles (non-manifold: a defect, or parts touching along an edge)", sides(over)));
     }
+    let problem = if require_closed { "is not a clean closed surface" } else { "has non-manifold edges" };
     Some(format!(
-        "the mesh written is not a clean closed surface: {}; a vertex of the first is at ({}, {}, {}). Slicers will report or repair it",
+        "the mesh written {problem}: {}; a vertex of the first is at ({}, {}, {}). Slicers will report or repair it",
         what.join("; "),
         um(p.x),
         um(p.y),
@@ -2274,21 +2292,23 @@ pub fn tagged_mesh_with_edges(body: &solidcraft_kernel::Body, tolerance: f64) ->
 /// Keep each triangle's source index through welding so its face and colour follow it.
 type TaggedTriangles = (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>);
 
-/// A finely sampled solid can have separate edges closer than the usual weld distance. If the
-/// weld breaks closure, try smaller distances on the same triangles, checking at file precision.
+/// A finely sampled solid or single face can have separate edges closer than the usual weld
+/// distance. If welding breaks topology, try smaller distances on the same triangles.
 fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &mut Vec<String>) -> Result<TaggedTriangles> {
     let n = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
     let source: Vec<u32> = (0..n).collect();
     let eps = weld_eps(&b.body);
     let weld = |distance| threemf::weld_tagged(&m.positions, &m.triangles, &source, distance);
     let original = weld(eps);
-    if !b.body.is_surface()
-        && !b.body.is_mesh()
-        && let Some(note) = unsealed_note(&original.0, &original.1, !tagged)
+    let surface = b.body.is_surface();
+    let check = |vertices: &[Vec3], triangles: &[[u32; 3]]| mesh_topology_note(vertices, triangles, !tagged, !surface);
+    if !b.body.is_mesh()
+        && (!surface || b.body.face_count() == 1)
+        && let Some(note) = check(&original.0, &original.1)
     {
         for fraction in [0.1, 0.01, 0.001, 0.0001] {
             let candidate = weld(eps * fraction);
-            if !candidate.1.is_empty() && unsealed_note(&candidate.0, &candidate.1, !tagged).is_none() {
+            if !candidate.1.is_empty() && check(&candidate.0, &candidate.1).is_none() {
                 return Ok(candidate);
             }
         }
@@ -3096,6 +3116,40 @@ mod tests {
                 assert!(unsealed_note(&v, &t, !tagged).is_none());
                 assert_eq!(from, (0..8).collect::<Vec<_>>());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_3mf_weld_keeps_disjoint_edges_on_a_single_face() -> Result<()> {
+        use solidcraft_kernel::api::record::{Plane, Seg2, Vec2};
+        use solidcraft_kernel::extrude_sheet;
+
+        let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) };
+        let sheet = extrude_sheet(&Plane::XY, &[vec![line]], -2.0, 2.0)?;
+        let body = solidcraft_doc::ModelBody::new("Sheet".into(), sheet, 1);
+        assert!(body.body.is_surface() && body.body.face_count() == 1);
+
+        // Each ridge has two triangles. Only the central edges lie within the usual weld
+        // distance, so welding them together creates an edge with four incident triangles.
+        let eps = weld_eps(&body.body);
+        let gap = 0.5 * eps;
+        let mesh = Mesh {
+            positions: [[0., 0., 0.], [1., 0., 0.], [0.5, 0., 1.], [0.5, 0., -1.], [0., gap, 0.], [1., gap, 0.], [0.5, gap, 2.], [0.5, gap, -2.]]
+                .map(|[x, y, z]| Vec3::new(x, y, z))
+                .to_vec(),
+            triangles: vec![[0, 1, 2], [1, 0, 3], [4, 5, 6], [5, 4, 7]],
+            ..Mesh::default()
+        };
+        let (positions, triangles) = threemf::weld(&mesh.positions, &mesh.triangles, eps);
+        assert!(unsealed_note(&positions, &triangles, false).unwrap().contains("1 side used by more than two triangles"));
+        for tagged in [false, true] {
+            let mut notes = Vec::new();
+            let (positions, triangles, from) = weld_for_3mf(&body, &mesh, tagged, &mut notes)?;
+            assert_eq!(positions, mesh.positions, "tagged={tagged}");
+            assert_eq!(triangles, mesh.triangles, "tagged={tagged}");
+            assert_eq!(from, [0, 1, 2, 3], "tagged={tagged}");
+            assert!(notes.is_empty(), "{notes:?}");
         }
         Ok(())
     }

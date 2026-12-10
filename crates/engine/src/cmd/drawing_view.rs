@@ -382,10 +382,10 @@ fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let border = DrawingBorderProfile::iso().layout(&sheet).map_err(|e| bad(CMD, e.to_string()))?.drawing_border;
 
     let source = request.source.as_ref().map(|chosen| chosen.occurrences.as_slice());
-    check_paths(s, source, &request.hide, CMD)?;
+    check_paths(s, source, &request.hide, &[], CMD)?;
     let hide_bodies: Vec<HiddenBody> = request.hide_bodies.iter().map(HiddenBody::from).collect();
     let all = crate::drawing_view::shown(s);
-    check_bodies(&all, &hide_bodies, CMD)?;
+    check_bodies(&all, &hide_bodies, &[], CMD)?;
     // With `shows: "design"`, what the browser hides is left out too (#22107).
     let design = (request.shows.0 == Shows::Design).then(|| s.design_hidden());
     let own = Filter::new(source, &request.hide, &hide_bodies);
@@ -488,12 +488,13 @@ const MAX_MEASUREMENTS: usize = 100;
 const DEFAULT_DECIMALS: u8 = 2;
 
 /// `source` and `hide` checked as `cmd` asks for them: the record's rule
-/// ([`check_occurrence_paths`]), and each a path `occurrence_placement` takes.
-fn check_paths(s: &Session, source: Option<&[Vec<u64>]>, hide: &[Vec<u64>], cmd: &str) -> Result<()> {
+/// ([`check_occurrence_paths`]), and each a path `occurrence_placement` takes. A `hide` path in `kept`
+/// is not checked against the design, because a component delete leaves it saved (#30331).
+fn check_paths(s: &Session, source: Option<&[Vec<u64>]>, hide: &[Vec<u64>], kept: &[Vec<u64>], cmd: &str) -> Result<()> {
     let source = source.unwrap_or_default();
     check_occurrence_paths(source, hide).map_err(|e| bad(cmd, e.to_string()))?;
     for (name, paths) in [("source.occurrences", source), ("hide", hide)] {
-        for path in paths.iter().filter(|path| !path.is_empty()) {
+        for path in paths.iter().filter(|path| !path.is_empty() && !(name == "hide" && kept.contains(path))) {
             s.occurrence_placement(path).map_err(|e| bad(cmd, format!("{name} path {path:?}: {e}")))?;
         }
     }
@@ -502,10 +503,11 @@ fn check_paths(s: &Session, source: Option<&[Vec<u64>]>, hide: &[Vec<u64>], cmd:
 
 /// `hide_bodies` checked as `cmd` asks for them: the record's rule ([`check_hidden_bodies`]), and
 /// each a body that `all`, every body the view's session places, has at its path. The first that
-/// isn't is refused by name.
-fn check_bodies(all: &std::result::Result<ShownSet, Unmeasured>, hide_bodies: &[HiddenBody], cmd: &str) -> Result<()> {
+/// isn't is refused by name. An entry in `kept` is not checked, because a body rename leaves it saved (#30331).
+fn check_bodies(all: &std::result::Result<ShownSet, Unmeasured>, hide_bodies: &[HiddenBody], kept: &[HiddenBody], cmd: &str) -> Result<()> {
     check_hidden_bodies(hide_bodies).map_err(|e| bad(cmd, e.to_string()))?;
-    match crate::drawing_view::unmatched(all, hide_bodies).first() {
+    let unmatched = crate::drawing_view::unmatched(all, hide_bodies);
+    match unmatched.into_iter().find(|missing| !kept.contains(missing)) {
         Some(missing) if missing.path.is_empty() => Err(bad(cmd, format!("hide_bodies: no body `{}` among the design's own bodies", missing.body))),
         Some(missing) => Err(bad(cmd, format!("hide_bodies: no body `{}` at occurrence path {:?}", missing.body, missing.path))),
         None => Ok(()),
@@ -866,14 +868,18 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if request.set.source.is_some() || request.set.hide.is_some() || request.set.hide_bodies.is_some() {
         let source = request.set.source.as_ref().and_then(Option::as_ref).map(|chosen| chosen.occurrences.as_slice());
-        check_paths(s, source, request.set.hide.as_ref().and_then(Option::as_deref).unwrap_or_default(), EDIT)?;
+        // What the view leaves out before this edit stays saved even when the design no longer has it (#30331).
+        let before = s.drawing(EDIT)?.resolve_view(id).ok();
+        let kept_hide: Vec<Vec<u64>> = before.as_ref().and_then(|v| v.hide.value.as_deref()).unwrap_or_default().to_vec();
+        let kept_bodies: Vec<HiddenBody> = before.as_ref().and_then(|v| v.hide_bodies.value.as_deref()).unwrap_or_default().to_vec();
+        check_paths(s, source, request.set.hide.as_ref().and_then(Option::as_deref).unwrap_or_default(), &kept_hide, EDIT)?;
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, &request.set, &Found::default())?;
         let resolved = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?;
         let all = crate::drawing_view::shown_by(&mut ViewSessions::new(s), &resolved);
         // The bodies it names now, in the session the view draws from: a configuration row's own.
         if let Some(Some(bodies)) = &request.set.hide_bodies {
-            check_bodies(&all, &hidden_bodies(bodies), EDIT)?;
+            check_bodies(&all, &hidden_bodies(bodies), &kept_bodies, EDIT)?;
         }
         check_shows_bodies(&all, &resolved, EDIT)?;
     }
@@ -1284,13 +1290,16 @@ fn configuration_of(s: &Session, chosen: &ConfigurationParam, cmd: &str) -> Resu
 }
 
 /// `chosen` as a view saves it, for `cmd`: assembled, or an exploded view of the design found by its
-/// id or name, as `explode.show` finds one.
+/// id or name, as `explode.show` finds one: a name several views share is refused with their ids.
 fn exploded_of(s: &Session, chosen: &ExplodedParam, cmd: &str) -> Result<Exploded> {
     let views = &s.doc.assembly.exploded;
     let found = match chosen {
         ExplodedParam::Assembled => return Ok(Exploded::Assembled),
         ExplodedParam::Id(id) => views.iter().find(|v| v.id == *id).ok_or_else(|| id.to_string()),
-        ExplodedParam::Name(name) => views.iter().find(|v| v.name == *name || v.id.to_string() == *name).ok_or_else(|| name.clone()),
+        ExplodedParam::Name(name) => {
+            let named = views.iter().filter(|v| v.name == *name || v.id.to_string() == *name).map(|v| (v.id, v));
+            crate::params::unique_reference(cmd, "exploded view", name, named)?.ok_or_else(|| name.clone())
+        }
     };
     found.map(|v| Exploded::View(v.id)).map_err(|key| bad(cmd, format!("no exploded view `{key}` in the design")))
 }
@@ -1696,7 +1705,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         record.own_source().or_else(|| record.sources.first().map(|source| source.id)).ok_or_else(|| bad(BASE, "the drawing draws no design"))?;
     s.drawn(&record, source).map_err(|why| bad(BASE, why.to_string()))?;
     let chosen = request.source.as_ref().map(|chosen| chosen.occurrences.as_slice());
-    check_paths(s, chosen, request.hide.as_deref().unwrap_or_default(), BASE)?;
+    check_paths(s, chosen, request.hide.as_deref().unwrap_or_default(), &[], BASE)?;
     let direction = request.view.unwrap_or_default().0;
     let position = request.position_mm.map_or(middle, |p| p.0);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(BASE, e.to_string()))?;
@@ -1735,7 +1744,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let resolved = staged.resolve_view(id).map_err(|e| bad(BASE, e.to_string()))?;
     let mut sessions = ViewSessions::new(s);
     let shown = crate::drawing_view::shown_by(&mut sessions, &resolved);
-    check_bodies(&shown, view.settings.hide_bodies.as_deref().unwrap_or_default(), BASE)?;
+    check_bodies(&shown, view.settings.hide_bodies.as_deref().unwrap_or_default(), &[], BASE)?;
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
     if view.settings.scale.is_none() {
