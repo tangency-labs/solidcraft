@@ -215,6 +215,17 @@ pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     TRIM_REMOVED.with(|r| *r.borrow_mut() = removed);
 }
 
+/// The Trim drag is let go at `pos`: the path takes it as its last point even when it is
+/// closer than a step to the one before, once the path has left the press (a press that never
+/// moved a step away stays a click).
+pub fn trim_drag_release_at(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
+    let left_press = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim" && t.pts.len() >= 2);
+    if left_press && TRIM_LAST.with(Cell::get) != Some(pos) {
+        TRIM_LAST.with(|c| c.set(None));
+    }
+    trim_drag_to(app, proj, pos);
+}
+
 /// Most points a Trim drag's path keeps (the command's limit).
 const TRIM_PATH_MAX: usize = 2_000;
 
