@@ -9,7 +9,7 @@
 
 ## 1. Summary
 
-A plugin importer already claims file extensions, and inside SolidCraft **File › Open** and drag-and-drop send such a file to the importer that claims it. Outside SolidCraft nothing does: the installers associate only SolidCraft's own design files, so double-clicking a file in the file manager, **Open with › SolidCraft**, or `solidcraft part.ext` on a command line does not reach the plugin.
+A plugin importer already claims file extensions, and inside SolidCraft **File › Open** and drag-and-drop send such a file to the importer that claims it. Outside SolidCraft nothing does: the installers associate SolidCraft's own design files and the formats SolidCraft reads natively (STEP, IGES, STL, 3MF), never a plugin's formats, so double-clicking a file in the file manager, **Open with › SolidCraft**, or `solidcraft part.ext` on a command line does not reach the plugin.
 
 This RFC proposes:
 
@@ -30,7 +30,7 @@ Today's open request from outside is meant for SolidCraft's own design files. It
 - A path on the command line, in an operating-system open event (macOS) or forwarded to a running window by the single-instance hand-off is opened with the same function **File › Open** uses. A design file opens as before; a file a native reader reads (STEP, IGES, STL, 3MF and the rest) opens as before; a file an enabled plugin importer claims goes to that importer, with its options dialog if it has `file_first` or remembered options, exactly as from File › Open.
 - Plugins are loaded before the request is handled. A request that arrives while they load waits for them.
 - A file nobody claims gets File › Open's message. If a plugin is installed but turned off and claims the extension, the message names it and offers to turn it on.
-- Two importers claiming the same extension: the one the person last chose for it in File › Open, else the existing choice dialog.
+- Two enabled importers claiming the same extension: today File › Open refuses with an ambiguity error. Instead, File › Open and an open request from outside both show a small chooser listing the importers that claim it, each by its plugin and label, with **Always use this for .ext**. The choice is kept in the user's preferences (`plugin_importer_choice`, extension to `plugin_id.entry`) and shown, with a way to clear it, in Preferences › Plugins. Scripts, CLI and MCP keep needing `format` and never read this choice.
 - A path that does not exist, or that can't be read, gets the existing error, and the window still opens.
 
 This part is a fix, not an API change, and can land on its own before the rest.
@@ -44,7 +44,7 @@ When a plugin whose importers claim extensions is installed or turned on in a wi
 > Open .ext1, .ext2 … files with SolidCraft? SolidCraft is added to the Open with list for these file types. It does not become their default program.
 > **Add to Open with** · **Not now**
 
-The offer lists each extension with a check box. An extension that many unrelated programs use for their own files (`.asm` is an assembler source file as well as a CAD assembly; `.prt` is used by several CAD programs) starts unticked, so SolidCraft does not appear in **Open with** for files it can't read; the host keeps that short list, not the plugin. **Not now** changes nothing. Either answer is remembered for that plugin; the offer is not repeated, also after updates. An update that claims a new extension offers only the new one. A headless install (CLI, MCP, scripts) never offers and never changes the operating system.
+The offer lists each extension with a check box. An extension that many unrelated programs use for their own files (`.asm` is an assembler source file as well as a CAD assembly; `.prt` is used by several CAD programs) starts unticked, so SolidCraft does not appear in **Open with** for files it can't read; the host keeps that short list, not the plugin. **Not now** changes nothing. On macOS the check boxes don't apply (section 6): the offer there only says which listed types SolidCraft opens. Either answer is remembered for that plugin; the offer is not repeated, also after updates. An update that claims a new extension offers only the new one. A headless install (CLI, MCP, scripts) never offers and never changes the operating system.
 
 **Preferences › Plugins** shows, on each plugin with importers, **Open with SolidCraft** with the same per-extension check boxes. Changing one adds or removes that association at once.
 
@@ -57,13 +57,15 @@ All of it is per user, needs no administrator rights, and is recorded in SolidCr
 | Platform | What SolidCraft adds | What it never does |
 |---|---|---|
 | Windows | Under `HKCU\Software\Classes`: one ProgId `SolidCraft.PluginFile` with an open verb that starts SolidCraft with the file, and for each extension a value in `.<ext>\OpenWithProgids`. SolidCraft then appears in **Open with**; the person can make it the default there. | Change `.<ext>`'s default value, or any `HKLM` key. |
-| Linux, FreeBSD | A per-user MIME package in `~/.local/share/mime/packages/` naming each extension's type (reusing a type the system already knows when there is one), and a per-user copy of SolidCraft's desktop entry in `~/.local/share/applications/` whose `MimeType=` adds those types; then `update-mime-database` and `update-desktop-database` on those folders. | Write `mimeapps.list` (the default program) or any system folder. |
+| Linux, FreeBSD | A per-user MIME package in `~/.local/share/mime/packages/` naming each extension's type (reusing a type the system already knows when there is one), and a per-user copy of SolidCraft's desktop entry in `~/.local/share/applications/` whose `MimeType=` adds those types; then `update-mime-database` and `update-desktop-database` on those folders. A per-user entry can become the most preferred handler when no default is recorded for a type, so before adding a type SolidCraft asks the system for its current default (`xdg-mime query default`). If there is one and the user's `mimeapps.list` doesn't name it, SolidCraft writes that same program as the type's default there, and records doing so. The default is therefore the same before and after. | Name itself as any type's default, or write any system folder. Removing deletes only the lines it recorded writing. |
 | macOS | Nothing at run time: a bundle's document types are fixed when it is built. The app bundle declares the extensions of importers known at build time (section 6) with the **Alternate** handler rank, so SolidCraft is offered in **Open With** but never claims to own them. An open event for such a file goes through section 3; with no plugin claiming it, the person gets the message. | Use the **Owner** rank, or change the default program. |
 | Flatpak | The sandbox cannot write the host's MIME database. The manifest's exported desktop entry can list types at build time, as macOS does; Preferences says per plugin that associations are not available here, and File › Open works as always. | |
 | Snap | As Flatpak. | |
 | Web | Not available. File › Open and drag-and-drop work. | |
 
 ### 4.3 Removing
+
+On macOS there is nothing to remove at run time (section 6): the build-time types stay in **Open With**, and with the plugin off or removed an open request for one of them gets the message from section 3.
 
 Turning the switch off, turning the plugin off, or removing it deletes exactly the values, files and entries SolidCraft recorded adding for that plugin, and refreshes the databases. An extension another enabled plugin still claims, and has been added for, stays. If the person made SolidCraft the default for a type in the operating system, that choice is theirs: SolidCraft removes its own entries and the operating system falls back as it does for any removed program.
 
@@ -72,7 +74,9 @@ Turning the switch off, turning the plugin off, or removing it deletes exactly t
 Nothing new in the manifest: importers already declare `extensions`. What is new is a capability a host advertises, `associations@0.1`, so a plugin can tell whether the host may offer associations (a plugin needs no change to benefit). Two commands, for scripts and tests, that never show the offer:
 
 - `plugin.associations` `{plugin}`: the extensions the plugin's importers claim, whether each is added, and whether this platform supports adding them.
-- `plugin.set_associations` `{plugin, extensions: [..]}`: the extensions to have added (an empty list removes all), what the check boxes do. Like every command, it runs without a dialog. It is refused in a headless session that has no user settings to record into.
+- `plugin.set_associations` `{plugin, extensions: [..]}`: the extensions to have added (an empty list removes all), what the check boxes do.
+
+Both are host-only commands: no plugin can call them. A manifest that lists either in `commands` is refused when it is loaded, as other host-only commands are, and no command group grants them. Only the person changes associations: by the offer, by Preferences, or by a script, the CLI or MCP running under their own account. Like every command, it runs without a dialog. It is refused in a headless session that has no user settings to record into.
 
 ## 6. macOS and the build-time list
 
@@ -85,11 +89,13 @@ macOS can't add types at run time, so the macOS bundle lists, at build time, the
 3. A request that arrives while plugins load is handled after they load.
 4. `.sc` and every natively read format open byte-identically to before.
 5. The offer appears once on enabling a plugin with importers in a window, never headless; a shared extension such as `.asm` starts unticked; **Not now** changes nothing and is not asked again; an update with one new extension offers only that one.
-6. Windows: adding writes only the recorded `HKCU` values, under a test registry root; removing deletes exactly them; `.<ext>`'s default value is never written.
-7. Linux and FreeBSD: adding writes only the recorded files under a test home; removing deletes exactly them; `mimeapps.list` is never written.
-8. Two plugins claiming one extension: removing one keeps the association while the other is enabled.
-9. `plugin.associations` and `plugin.set_associations` report and change the state without a dialog; the latter is refused without user settings.
-10. A UI scenario: enabling a plugin shows the offer; Preferences › Plugins shows the switch and the extensions; screenshots of both.
+6. A plugin manifest listing `plugin.set_associations` or `plugin.associations` is refused at load.
+7. Two enabled importers claiming one extension: File › Open shows the chooser; **Always use this** is kept and used next time from File › Open and from outside; scripts still need `format`.
+8. Windows: adding writes only the recorded `HKCU` values, under a test registry root; removing deletes exactly them; `.<ext>`'s default value is never written.
+9. Linux and FreeBSD: adding writes only the recorded files under a test home; `xdg-mime query default` for each type gives the same program before adding, after adding and after removing, both with a recorded default and without one; removing deletes exactly what was recorded.
+10. Two plugins claiming one extension: removing one keeps the association while the other is enabled.
+11. `plugin.associations` and `plugin.set_associations` report and change the state without a dialog; the latter is refused without user settings.
+12. A UI scenario: enabling a plugin shows the offer; Preferences › Plugins shows the switch and the extensions; screenshots of both.
 
 Manual checks before release: a Windows machine of ours (double-click after **Open with › SolidCraft › Always**, and removal), a Linux desktop (GNOME Files and KDE Dolphin), and macOS (Open With lists SolidCraft as an alternate for a listed extension).
 
