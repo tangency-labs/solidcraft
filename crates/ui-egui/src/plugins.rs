@@ -786,14 +786,13 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
         let _ = request.reply.send(reply);
     } else if let Err(error) = &result {
         app.set_status(error.clone(), true);
-    } else if matches!(job.action, PackageAction::Associations) {
-        if let Ok(reply) = result
-            && let Some(warnings) = reply.get("warnings").and_then(|v| v.as_array())
-        {
-            let text = warnings.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ");
-            if !text.is_empty() {
-                app.set_status(text, false);
-            }
+    } else if matches!(job.action, PackageAction::Associations)
+        && let Ok(reply) = result
+        && let Some(warnings) = reply.get("warnings").and_then(|v| v.as_array())
+    {
+        let text = warnings.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ");
+        if !text.is_empty() {
+            app.set_status(text, false);
         }
     }
     ctx.request_repaint();

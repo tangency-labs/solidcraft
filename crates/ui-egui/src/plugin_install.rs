@@ -501,7 +501,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ask.plugin.get("entry_points").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
             app.plugin_menu
                 .association_installs
-                .insert(text(&ask.plugin, "id").into(), (crate::plugin_associations::extensions(&entries), association_selection));
+                .insert(text(&ask.plugin, "id"), (crate::plugin_associations::extensions(&entries), association_selection));
             install_now(app, &ask);
         }
         ui_kit::Action::Cancel => {}
