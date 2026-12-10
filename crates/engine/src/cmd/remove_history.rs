@@ -412,7 +412,8 @@ fn trial(
         }
         let remove = if needs_remove {
             let remove_name = free(&doc, format!("Remove {name}"));
-            let id = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())] }, Some(&remove_name))?;
+            let id =
+                doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())], body_features: Vec::new() }, Some(&remove_name))?;
             if let Some(f) = doc.feature_mut(id) {
                 f.component = frozen.component;
             }
@@ -543,9 +544,9 @@ fn trial(
 /// changed, so `doc` is evaluated again.
 fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Option<u64>, removed: &mut Vec<u64>) -> Result<bool> {
     let mut deleted = Vec::new();
-    let mut trimmed: Vec<(u64, Vec<BodyName>)> = Vec::new();
+    let mut trimmed: Vec<(u64, Vec<BodyName>, Vec<solidcraft_doc::FeatureId>)> = Vec::new();
     for (i, f) in doc.features.iter().enumerate() {
-        let FeatureKind::Remove { bodies } = &f.kind else { continue };
+        let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
         let worked = s.model.result(f.id).is_some_and(|r| r.error.is_none());
         let fails = model.result(f.id).is_some_and(|r| r.error.is_some());
         if Some(f.id) == added || !worked || !fails {
@@ -562,16 +563,16 @@ fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Opti
         if left.len() == bodies.len() {
             continue;
         }
-        if left.is_empty() {
+        if left.is_empty() && body_features.is_empty() {
             deleted.push(f.id);
         } else {
-            trimmed.push((f.id, left));
+            trimmed.push((f.id, left, body_features.clone()));
         }
     }
     let changed = !deleted.is_empty() || !trimmed.is_empty();
-    for (id, left) in trimmed {
+    for (id, left, body_features) in trimmed {
         if let Some(f) = doc.feature_mut(id) {
-            f.kind = FeatureKind::Remove { bodies: left };
+            f.kind = FeatureKind::Remove { bodies: left, body_features };
         }
     }
     for id in deleted {

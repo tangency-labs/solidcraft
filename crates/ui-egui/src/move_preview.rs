@@ -209,17 +209,17 @@ impl MovePreview {
     /// beside the window.
     pub(crate) fn compute(&mut self, app: &SolveApp, commands: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
         let [(id, params)] = commands else { return None };
-        let params = match id.as_str() {
-            "solid.move" => params,
+        let (editing_id, params) = match id.as_str() {
+            "solid.move" => (None, params),
             "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("solid.move") => {
                 let key = params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())))?;
                 // Copies can use a captured placement or legacy local geometry, neither
                 // necessarily where today's source mesh is shown. Evaluate the saved move.
-                if app.session.doc.find_feature(&key).is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. }))
-                {
+                let feat = app.session.doc.find_feature(&key);
+                if feat.is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. })) {
                     return None;
                 }
-                params.get("params")?
+                (feat.map(|f| f.id), params.get("params")?)
             }
             _ => return None,
         };
@@ -260,7 +260,40 @@ impl MovePreview {
         {
             return None;
         }
-        let bodies: Vec<String> = params.get("bodies")?.as_array()?.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?;
+        let mut bodies: Vec<String> = match params.get("bodies") {
+            Some(Value::Array(list)) => list.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?,
+            None => Vec::new(),
+            Some(_) => return None,
+        };
+        let body_features: Vec<u64> = match params.get("body_features") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|v| match v {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(name) => doc.resolve_feature_name(name).ok().map(|f| f.id),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+            Some(_) => return None,
+        };
+        if !body_features.is_empty() {
+            let st = match editing_id {
+                Some(eid) => app.session.model.state_before(eid),
+                None => crate::open_meshing::session_world(&app.session),
+            };
+            // Drop missing static bodies when dynamic features are present (matching partial-failure tolerance).
+            bodies.retain(|n| st.body(n).is_some());
+            for fid in &body_features {
+                if doc.feature(*fid).is_some_and(|f| !f.suppressed) {
+                    for name in st.feature_body_names(*fid) {
+                        if !bodies.iter().any(|b| b == name) {
+                            bodies.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
         // The components copied (`occurrences`): their bodies are drawn moved, as copies of them.
         let components: Vec<Vec<u64>> = match params.get("occurrences") {
             None => Vec::new(),

@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body_features",
             "body_name",
             "body_names",
             "carry",
@@ -92,6 +93,7 @@ fn schemas_and_the_key_check_agree() {
             "symmetric_offset",
             "taper",
             "taper2",
+            "target_features",
             "targets",
             "thickness",
             "thickness2",
@@ -135,6 +137,7 @@ fn schemas_and_the_key_check_agree() {
             "profiles",
             "sketch",
             "symmetric",
+            "target_features",
             "targets",
             "to",
             "touching",
@@ -237,15 +240,16 @@ fn schemas_and_the_key_check_agree() {
             "path_body",
             "path_edges",
             "path_sketch",
+            "target_features",
             "targets",
             "wall",
         ],
     );
     assert_keys(
         input_schema_for::<BoundingSolidParams>(),
-        &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
+        &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
+    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
     assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
@@ -324,6 +328,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "placement",
             "target",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -675,6 +680,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_sketch",
         "profiles",
         "sketch",
+        "target_features",
         "targets",
         "touching",
         "whole_curves",

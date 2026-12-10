@@ -163,9 +163,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } => {
             let tol = val(vals, tolerance, Kind::Length)?;
-            let idx: Vec<usize> = bodies
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let idx: Vec<usize> = resolved_bodies
                 .iter()
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
@@ -221,16 +222,37 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             });
             Ok(())
         }
-        FeatureKind::Thicken { bodies, thickness, symmetric, form_half_walls, form_planar_walls, operation, targets } => {
+        FeatureKind::Thicken {
+            bodies,
+            body_features,
+            thickness,
+            symmetric,
+            form_half_walls,
+            form_planar_walls,
+            operation,
+            targets,
+            target_features,
+        } => {
             let t = val(vals, thickness, Kind::Length)?;
             if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
                 || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
             {
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            let resolved_targets = if *operation == Operation::NewBody {
+                Some(crate::plain(targets))
+            } else {
+                resolve_target_inputs(doc, st, f, targets, target_features, warning)?
+            };
+            let (op, resolved_targets) = match resolved_targets {
+                Some(t) => (*operation, t),
+                None if *operation == Operation::Join => (Operation::NewBody, Vec::new()),
+                None => return Ok(()),
+            };
             let saved_for = |choices: &Option<Vec<bool>>, index| choices.as_ref().and_then(|saved| saved.get(index)).copied().unwrap_or(false);
             let mut tools = Vec::new();
-            for (index, n) in bodies.iter().enumerate() {
+            for (index, n) in resolved_bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
                     FeatureKind::Form { definition, .. } => Some(definition),
@@ -286,7 +308,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if tools.is_empty() {
                 return Err(DocError::Invalid("pick the surfaces to thicken".into()));
             }
-            apply_traced(doc, st, f, tools, *operation, &crate::plain(targets))
+            apply_traced(doc, st, f, tools, op, &resolved_targets)
         }
         FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
             let r = val(vals, radius, Kind::Length)?;

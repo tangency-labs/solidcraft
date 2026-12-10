@@ -78,7 +78,7 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "tolerance"]));
+    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
@@ -90,11 +90,13 @@ fn schemas_and_the_key_check_agree() {
         &with(&[
             "all_bodies_touched",
             "bodies",
+            "body_features",
             "component_name",
             "keep_removed",
             "new_component",
             "operation",
             "symmetric",
+            "target_features",
             "targets",
             "thickness",
             "touching",

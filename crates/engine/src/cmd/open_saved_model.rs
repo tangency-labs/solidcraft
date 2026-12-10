@@ -600,7 +600,7 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
     let mut added = Vec::new();
     if still_built {
         let name = free(&next, format!("Remove {}", body.name));
-        added.push(next.add_feature(FeatureKind::Remove { bodies: vec![BodyName(body.name.clone())] }, Some(&name))?);
+        added.push(next.add_feature(FeatureKind::Remove { bodies: vec![BodyName(body.name.clone())], body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(

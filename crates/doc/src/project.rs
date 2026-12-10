@@ -6765,6 +6765,7 @@ mod projection_cache_tests {
                 extent: serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: vec![],
             },
             Some("Arch"),
         )
