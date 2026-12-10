@@ -2719,6 +2719,24 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// A coil of pitch 0 (every turn on the first), or of fewer turns than the screw sweep takes, is
+/// refused saying which, not as the sweep's "invalid argument".
+#[test]
+fn a_coil_of_no_pitch_or_too_few_turns_is_refused_saying_so() {
+    let mut s = Session::default();
+    for (p, want) in [
+        (json!({"diameter": 40, "revolutions": 3, "pitch": 0, "section_size": 4}), "pitch must be more than 0.000001 mm"),
+        (json!({"diameter": 40, "revolutions": 2, "height": 0, "section_size": 4}), "pitch must be more than 0.000001 mm"),
+        (json!({"diameter": 40, "revolutions": 3, "pitch": 1e-9, "section_size": 4, "end_cut": "square"}), "pitch must be more than"),
+        (json!({"diameter": 40, "revolutions": 1e-4, "pitch": 8, "section_size": 4}), "at least 0.001 turns"),
+    ] {
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(want) && !e.contains("invalid argument"), "{p}: {e}");
+    }
+    assert!(s.doc.features.is_empty());
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 0.001, "pitch": 8, "section_size": 4}));
+}
+
 /// A 3 mm shelled basin (100 x 60 x 30, open top) with a fall lofted from its whole outline
 /// 10 up down to a drain pad (`pad`: corners, 1 up), in either section order. The loft's top
 /// edges lie on the outer walls; the cut used to fail for one order of the sections (an
