@@ -129,7 +129,7 @@ fn geometry_scale(s: &mut Session, out: &std::path::Path, show: bool) -> Result<
     let single = geometry_counts(s)?;
     let increment = single.1.checked_sub(base.1).filter(|n| *n > 0).ok_or("invalid sphere increment")?;
     let target = ((CAP - base.1) / increment).min(96);
-    if target < 2 || target >= 96 {
+    if !(2..96).contains(&target) {
         return Err(format!("unexpected tessellation density: {increment} triangles per sphere").into());
     }
     for i in 1..target as u32 {
@@ -271,6 +271,7 @@ fn large(s: &mut Session, out: &std::path::Path, profile: &str) -> Result<(), Bo
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let mut args = std::env::args_os().skip(1);
     let output = args
         .next()

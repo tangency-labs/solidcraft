@@ -1,6 +1,7 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
@@ -269,8 +270,8 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             && let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b))
         {
             let ang = (pb - pa).angle();
-            let off_h = ang.sin().abs().asin();
-            let off_v = ang.cos().abs().asin();
+            let off_h = ang.det_sin().abs().det_asin();
+            let off_v = ang.det_cos().abs().det_asin();
             if off_h <= atol {
                 attempt(sk, doc, Horizontal { l: i }, false, &mut dof)?;
             } else if off_v <= atol {
@@ -297,7 +298,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
                 }
             };
             if let (Some(u), Some(v)) = (dir(i), dir(j))
-                && u.cross(v).abs() <= atol.sin()
+                && u.cross(v).abs() <= atol.det_sin()
             {
                 attempt(sk, doc, Tangent { a: i, b: j }, false, &mut dof)?;
             }
@@ -365,7 +366,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
-        r["dof"] = Value::from(rep.dof);
+        r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
@@ -597,10 +598,14 @@ fn reference_line(sk: &Sketch, l: usize) -> bool {
     matches!(c.kind, CurveKind::Line { .. })
         && (c.construction
             || c.centerline
-            || c.link
-                .as_deref()
-                .and_then(|k| sk.link(k))
-                .is_some_and(|k| matches!(k.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })))
+            || c.link.as_deref().and_then(|k| sk.link(k)).is_some_and(|k| {
+                matches!(
+                    k.source,
+                    solidcraft_sketch::LinkSource::Axis { .. }
+                        | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                        | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                )
+            }))
 }
 
 fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
@@ -655,9 +660,9 @@ fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
             let e = if solidcraft_doc::expr::references(&e).is_empty() {
                 doc.design_length(value).1
             } else if diameter {
-                format!("2 * ({e})")
+                format!("2 * ({})", solidcraft_doc::expr::without_formula_marker(&e))
             } else {
-                format!("({e}) / 2")
+                format!("({}) / 2", solidcraft_doc::expr::without_formula_marker(&e))
             };
             doc.set_param(name, &e, None, None).map_err(|e| bad(cmd, e.to_string()))?;
         }

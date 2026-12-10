@@ -1,6 +1,7 @@
 //! Sketch interaction tests: dimension placement, Fix/Unfix, the construction toggle, and
 //! which entity moves when a two-entity constraint is applied.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -141,7 +142,7 @@ fn an_angle_dimension_measures_and_draws_the_sector_its_text_is_in() {
     let (_, sk) = corner([20.0, 5.0], Some("30 deg"));
     let pt = |id: &str| sk.point(sk.resolve_point(id).expect("a point")).expect("its position");
     let (base, slant) = (pt("l1.end") - pt("l1.start"), pt("l2.end") - pt("l2.start"));
-    assert!((base.cross(slant).atan2(base.dot(slant)).to_degrees() - 30.0).abs() < 1e-6, "{base:?} {slant:?}");
+    assert!((base.cross(slant).det_atan2(base.dot(slant)).to_degrees() - 30.0).abs() < 1e-6, "{base:?} {slant:?}");
     let c = sk.constraints.iter().find(|c| c.kind.is_angle()).expect("an angle dimension");
     let Some(DimFrame::Angular { vertex, d0, sweep }) = dim_frame_at(&sk, &c.kind, c.text) else { panic!("an angular frame") };
     assert!(in_sector(d0, sweep, Vec2::new(20.0, 5.0) - vertex), "{d0:?} {sweep}");
@@ -799,7 +800,7 @@ fn dragging_a_circumscribed_polygon_keeps_it_regular() {
             let (corners, c, r) = polygon_shape(&s, &out);
             let what = format!("{sides} sides, dragged by its {}", if drag_corner { "corner" } else { "centre" });
             assert_regular(&corners, c, &what);
-            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).tan());
+            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).det_tan());
             assert!((apothem - r).abs() < 1e-6, "{what}: the sides touch the support circle (apothem {apothem}, radius {r})");
             // A drag may change a free size by a hair (an inscribed polygon's too); the polygon
             // went from radius 10 to 8.02.
@@ -976,10 +977,10 @@ fn arm_drags(links: Links) -> (usize, usize) {
     while kept < 1000 {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
         let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
@@ -1063,10 +1064,10 @@ fn hanging_triangle_flips(n: usize) -> usize {
     while kept < n {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
         let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
@@ -1206,7 +1207,7 @@ fn free_arc(sweep: f64) -> Session {
 
 fn on_arc(deg: f64) -> [f64; 2] {
     let t = deg.to_radians();
-    [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()]
+    [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()]
 }
 
 /// An arc's end dragged through its start never wraps the sweep (15° → 0° → 345°, or
@@ -1280,7 +1281,7 @@ fn a_dragged_fillet_stays_in_its_corner() {
         let corner = o;
         let at = |deg: f64| {
             let t = deg.to_radians();
-            [corner.x + leg * t.cos(), corner.y + leg * t.sin()]
+            [corner.x + leg * t.det_cos(), corner.y + leg * t.det_sin()]
         };
         let mut bad = Vec::new();
         let mut last = at(90.0);
@@ -1493,7 +1494,7 @@ fn arcs_near_a_full_turn_or_nothing_can_still_be_dragged() {
         let sw0 = sweep_deg(&s, "a1");
         // The arc's own end.
         let t = (end - v(50.0, 50.0)).angle() + nudge;
-        let to = [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()];
+        let to = [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()];
         drag(&mut s, "a1.end", [end.x, end.y], to);
         assert!(pt(&s, "a1.end").dist(v(to[0], to[1])) < 1e-9, "sweep {sweep}°: the arc's end did not move");
         // The joined line's far end, which pulls the arc's end along (inwards).
@@ -2046,7 +2047,7 @@ fn hung_elbow_side(s: &Session) -> f64 {
 fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> cad_values::Vec2 {
     let (b, h) = (pt(s, "ab.end"), pt(s, "eh.end"));
     let r = h - b;
-    let (c, si) = (angle.cos(), angle.sin());
+    let (c, si) = (angle.det_cos(), angle.det_sin());
     b + v(r.x * c - r.y * si, r.x * si + r.y * c) * scale
 }
 
@@ -2728,10 +2729,18 @@ fn editing_a_mid_timeline_sketch_rebuilds_later_features_once_at_finish() {
     assert_eq!(s.doc.marker, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
     assert!(s.model.results.iter().all(|r| !r.stale && !r.skipped));
-    run(&mut s, "edit.undo", json!({}));
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Edit Sketch");
+    assert_eq!(undone["undone_steps"], 2);
     assert!(unchanged(&s), "the edit is one Undo step");
     assert_eq!(s.active_sketch, None);
     assert_eq!(s.model.state().bodies.len(), bodies);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone"], "Edit Sketch");
+    assert_eq!(redone["redone_steps"], 2);
+    let undone_again = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone_again["undone"], "Edit Sketch");
+    assert_eq!(undone_again["undone_steps"], 2);
 
     // Cancel puts the timeline back as well, a save during the edit included.
     run(&mut s, "sketch.edit", json!({"sketch": id}));
@@ -3245,4 +3254,32 @@ fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
 #[test]
 fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
     failed_save_keeps_temporary_sketch_history(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A long line through a batch (#28864)
+
+/// Without `infer`, `sketch.line` adds its segments through a batch of the sketch's ids; with
+/// it, one by one as before. On a closed polyline where `infer` finds nothing to add, both make
+/// the same reply and the same sketch, with ids taken before the call and a reused point, and
+/// the same refusal for an id already taken.
+#[test]
+fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
+    let mut points = vec![json!("l3.end")];
+    points.extend((0..400).map(|i| {
+        let t = f64::from(i) * 0.015 + 0.003;
+        let r = 50.0 + 9.0 * (7.0 * t).det_sin();
+        json!([r * t.det_cos(), r * t.det_sin()])
+    }));
+    let draw = |infer: bool, ids: &[&str]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-100, -100], [-90, -100]], "ids": ["l3"]}));
+        let reply = s.execute("sketch.line", &json!({"points": points, "closed": true, "infer": infer, "ids": ids}));
+        (reply.map_err(|e| e.to_string()), sketch(&s))
+    };
+    for ids in [&["l5", "p9"][..], &["l2", "l3"]] {
+        let batched = draw(false, ids);
+        assert_eq!(batched, draw(true, ids), "{ids:?}");
+        assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
+    }
 }

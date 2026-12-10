@@ -164,11 +164,17 @@ impl<'k> PrimitiveModel<'k> {
         k: &'k mut Kernel,
         body: impl FnOnce(&mut PrimitiveCreation, &mut Self) -> Result<T>,
     ) -> Result<(Brep, T)> {
-        let brep = crate::topology::brep::p3::new_brep(
-            k,
-            crate::geom::tol::USE_DEFAULT,
-            crate::geom::tol::USE_DEFAULT,
-        )?;
+        Self::build_with_size(k, crate::geom::tol::USE_DEFAULT, body)
+    }
+
+    /// Build a primitive in a new B-rep with the supplied model size estimate.
+    pub(crate) fn build_with_size<T>(
+        k: &'k mut Kernel,
+        model_size: f64,
+        body: impl FnOnce(&mut PrimitiveCreation, &mut Self) -> Result<T>,
+    ) -> Result<(Brep, T)> {
+        let brep =
+            crate::topology::brep::p3::new_brep(k, model_size, crate::geom::tol::USE_DEFAULT)?;
         let mut pc = PrimitiveCreation::new(brep.infinite_region(), 0, true);
         let mut model = Self::new(k, brep);
         let value = body(&mut pc, &mut model)?;

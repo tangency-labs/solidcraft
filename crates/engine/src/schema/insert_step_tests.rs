@@ -32,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",
