@@ -218,7 +218,7 @@ pub fn roll_frame(
     let t = cross(axis, radial);
     let along = dot(w, t);
     let contact = sub(origin, scale(t, along));
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = cad_geom::det::sin_cos(angle);
     let turn = |v: [f64; 3]| add(add(scale(v, cos), scale(cross(axis, v), sin)), scale(axis, dot(axis, v) * (1.0 - cos)));
     let turned_t = turn(t);
     let rolled_contact = add(axis_origin, turn(sub(contact, axis_origin)));

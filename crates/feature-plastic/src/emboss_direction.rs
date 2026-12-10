@@ -86,7 +86,7 @@ pub fn bounds_middle(points: &[[f64; 2]]) -> Option<[f64; 2]> {
 /// How far the farthest of `points` is from `from`.
 #[must_use]
 pub fn reach(points: &[[f64; 2]], from: [f64; 2]) -> f64 {
-    points.iter().map(|p| (p[0] - from[0]).hypot(p[1] - from[1])).fold(0.0, f64::max)
+    points.iter().map(|p| cad_geom::det::hypot(p[0] - from[0], p[1] - from[1])).fold(0.0, f64::max)
 }
 
 /// The point `(u, v)` of the frame (`origin`, `x`, `y`).
@@ -184,7 +184,7 @@ pub fn scaled_loop(l: &Loop2, k: f64) -> Loop2 {
 /// slab `(lo, hi)` adds its own reach; `tol` pads it.
 #[must_use]
 pub fn sag_band(reach: f64, stretch: f64, (lo, hi): (f64, f64), tol: f64) -> f64 {
-    let lean = ((1.0 + stretch).powi(2) - 1.0).max(0.0).sqrt();
+    let lean = (cad_geom::det::powi(1.0 + stretch, 2) - 1.0).max(0.0).sqrt();
     reach * lean + lo.abs().max(hi.abs()) + tol * 1e3
 }
 
@@ -243,7 +243,7 @@ pub fn past_contact(points: &[[f64; 3]], contact: [f64; 3], tangent: [f64; 3], s
 /// the axis through `o` along unit `axis`, `height` along it.
 #[must_use]
 pub fn wall_point(o: [f64; 3], axis: [f64; 3], radius: f64, (radial, tangent): ([f64; 3], [f64; 3]), turn: f64, height: f64) -> [f64; 3] {
-    let (sin, cos) = turn.sin_cos();
+    let (sin, cos) = cad_geom::det::sin_cos(turn);
     (v(along(o, axis, height)) + (v(radial) * cos + v(tangent) * sin) * radius).into()
 }
 
