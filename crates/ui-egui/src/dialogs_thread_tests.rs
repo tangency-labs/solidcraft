@@ -1204,6 +1204,18 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
     assert_eq!(params(&h)["offset"], "0.1 in");
 }
 
+/// #4087 (review): a clearance is a length like the offset, so a bare number in an inch design is
+/// inches (sent with its unit), not millimetres.
+#[test]
+fn a_clearance_typed_in_an_inch_design_is_inches() {
+    let mut h = shaft();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.frames(2);
+    click(&mut h, &["dialog:Modeled"]);
+    type_in(&mut h, "Clearance", "0.01");
+    assert_eq!(params(&h)["clearance"], "0.01 in");
+}
+
 /// A tapped hole's Series row offers the thread catalogue's Unified series beside UNC and UNF:
 /// UNEF lists the catalogue's 25 sizes, 1/4-32 UNEF among them. Its Class row offers the classes
 /// the service gives the size in a hole, 2B and 3B (ASME B1.1 gives 1B to UNC and UNF from 1/4 in
