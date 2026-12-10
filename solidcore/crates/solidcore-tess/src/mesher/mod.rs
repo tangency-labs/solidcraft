@@ -48,6 +48,7 @@ pub(crate) mod cdt;
 pub(crate) mod collar;
 pub(crate) mod coons;
 pub(crate) mod cutgrid;
+pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
@@ -3388,15 +3389,11 @@ fn plan_face(
     } else if lenient == Lenient::Yes {
         delaunay()?
     } else {
-        let mut us = uv::divide(s, 0, bbox[0], bbox[1], rules, h, MAX_LINES);
-        let mut vs = uv::divide(s, 1, bbox[1], bbox[0], rules, h, MAX_LINES);
-        let asked = [us.len(), vs.len()];
-        grid::thin(&mut us, &mut vs, grid::MAX_FACE_GRID);
-        if [us.len(), vs.len()] != asked {
-            caps.push(crate::Cap::GridThinned {
-                asked,
-                kept: [us.len(), vs.len()],
-            });
+        // The face's grid lines, divided only as far as a layout reads them. The bound that thins
+        // them is named whether one does or not; a plane's boundary alone has none to name.
+        let mut division = division::Division::new(s, bbox, rules, h);
+        if !bare && let Some(cap) = division.thin(&uvs) {
+            caps.push(cap);
         }
         let structured = match (
             ranges.len(),
@@ -3409,7 +3406,7 @@ fn plan_face(
             (1, Some(q)) => {
                 // Interior lines: the boundary's own where opposite sides agree (refined where the
                 // surface turns more between them inside the face), else the division.
-                let lines = |d: usize, div: &Vec<f64>| {
+                let lines = |d: usize| {
                     let (Some(&(b0, b1)), Some(&across)) = (bbox.get(d), bbox.get(1 - d)) else {
                         return Vec::new();
                     };
@@ -3426,10 +3423,10 @@ fn plan_face(
                                 .collect();
                             inner(uv::refine(s, d, &ends, across, rules, h, MAX_LINES))
                         }
-                        None => inner(div.clone()),
+                        None => inner(division.lines(d).to_vec()),
                     }
                 };
-                let (lu, lv) = (lines(0, &us), lines(1, &vs));
+                let (lu, lv) = (lines(0), lines(1));
                 let strip = match (lu.is_empty(), lv.is_empty()) {
                     (false, true) => grid::strip(&uvs, &q, 0),
                     (true, false) => grid::strip(&uvs, &q, 1),
@@ -3488,11 +3485,13 @@ fn plan_face(
                     rules,
                     h,
                     speed,
-                    us: &us,
-                    vs: &vs,
+                    division: &division,
                 };
                 let room = cdt::has_room(bbox, step, &polys, speed);
-                let strip = !planar && (us.len() <= 2 || vs.len() <= 2) && !room;
+                let strip = !seamed
+                    && !planar
+                    && !room
+                    && (division.lines(0).len() <= 2 || division.lines(1).len() <= 2);
                 let trimmed = if seamed || strip {
                     None
                 } else if planar {
@@ -3504,7 +3503,8 @@ fn plan_face(
                 } else {
                     room.then(|| plan_pieces(&face)).flatten().or_else(|| {
                         let traces = motorcycle::traces(&uvs, &ranges, speed, 0.25 * h);
-                        cutgrid::cut_grid(&uvs, &ranges, &us, &vs, &traces, speed)
+                        let (us, vs) = (division.lines(0), division.lines(1));
+                        cutgrid::cut_grid(&uvs, &ranges, us, vs, &traces, speed)
                     })
                 };
                 match trimmed {
@@ -3633,8 +3633,7 @@ struct Region<'a> {
     rules: &'a size::Rules,
     h: f64,
     speed: [f64; 2],
-    us: &'a [f64],
-    vs: &'a [f64],
+    division: &'a division::Division<'a>,
 }
 
 /// A trimmed face cut into patches (squares round its holes or a butterfly in a round face,
@@ -3655,8 +3654,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
         gaps.sort_by(f64::total_cmp);
         gaps.get(gaps.len() / 2).copied().unwrap_or(f64::INFINITY)
     };
-    let seed = median_gap(f.us, f.speed[0])
-        .min(median_gap(f.vs, f.speed[1]))
+    let seed = median_gap(f.division.lines(0), f.speed[0])
+        .min(median_gap(f.division.lines(1), f.speed[1]))
         .min(f.h);
     let segments = collar::segments(
         f.uvs,
@@ -3803,8 +3802,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                 cutgrid::cut_grid(
                     &luv,
                     &ranges,
-                    &clip(f.us, bbox[0]),
-                    &clip(f.vs, bbox[1]),
+                    &clip(f.division.lines(0), bbox[0]),
+                    &clip(f.division.lines(1), bbox[1]),
                     &[],
                     f.speed,
                 )
