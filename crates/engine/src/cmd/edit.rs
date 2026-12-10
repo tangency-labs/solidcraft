@@ -3919,13 +3919,13 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
-/// An extrude's To, From and second side's To references, and a hole's To reference (#8527),
-/// through an edit. The Extrude and Hole dialogs reopen a reference as the point stored with it
-/// and send that point back unchanged: the same point keeps the reference, so the feature still
-/// follows it. Another point replaces it. An edit that gives a reference itself, or clears it,
-/// says what it is: `given` holds that for To, From and the second side's To. A point that keeps
-/// its reference names no face, so the name made for it goes. `new`'s names must already follow
-/// `new`'s picks as they are before the references come back.
+/// An extrude's To, From and second side's To references, and a revolve's or a hole's To
+/// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
+/// the point stored with it and send that point back unchanged: the same point keeps the
+/// reference, so the feature still follows it. Another point replaces it. An edit that gives a
+/// reference itself, or clears it, says what it is: `given` holds that for To, From and the second
+/// side's To. A point that keeps its reference names no face, so the name made for it goes.
+/// `new`'s names must already follow `new`'s picks as they are before the references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
@@ -3953,6 +3953,14 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
                 new.face_names.remove(from_at);
             }
             if named[0] && !now[0] && !new.face_names.is_empty() {
+                new.face_names.remove(0);
+            }
+        }
+        (FeatureKind::Revolve { to: a, to_ref: was, .. }, FeatureKind::Revolve { to: b, to_ref: is, .. }) if !given[0] => {
+            let named = b.is_some() && is.is_none();
+            *is = if same(*a, *b) { was.clone() } else { None };
+            // A revolve's only face pick is `to`, so its name is the first.
+            if named && is.is_some() && !new.face_names.is_empty() {
                 new.face_names.remove(0);
             }
         }
@@ -4220,6 +4228,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("convention").or_insert_with(|| json!(convention));
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
         parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
+    }
+    // The Revolve dialog reopens a To reference as the point stored with it and sends that point
+    // back (#8527; the frames step has already put a component's point back as stored). The
+    // trial turns to the reference itself, as the revolve will. As a plain point the stored point
+    // would be refused when the redefine moves the axis through it, though the plane still holds
+    // the axis.
+    if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
+        && cid == "solid.revolve"
+        && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && let Ok(reference) = serde_json::to_value(&r.0)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("to".into(), reference);
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
@@ -4774,6 +4795,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
         FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
         _ => [false; 3],
     };
