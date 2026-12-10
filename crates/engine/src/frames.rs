@@ -85,6 +85,18 @@ const PICKED_AXES: [&str; 5] = [
     "construct.axis.edge",
 ];
 
+/// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
+/// as a whole, as the picked planes and axes do.
+const PICKED_POINTS: [&str; 7] = [
+    "construct.point.vertex",
+    "construct.point.two_edges",
+    "construct.point.three_planes",
+    "construct.point.center",
+    "construct.point.edge_plane",
+    "construct.point.along_path",
+    "construct.point.average",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -121,10 +133,12 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
-        "solid.hole" => {
+        // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
+        "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
-        "solid.scale" => &[("origin", Make), ("bodies", Body)],
+        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
+        "solid.scale" => &[("origin", Moved), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
@@ -134,6 +148,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
         "solid.press_pull" => &[("face", Pick), ("edges", Picks), ("body", Body), ("face_body", Body)],
         "solid.replace_face" => &[("faces", Picks), ("target_face", Pick), ("target", Plane), ("body", Body)],
+        // A dogbone's edges, its faces and the bit's axis, all in the frame of the body picked.
+        "solid.dogbone" => &[("edges", Picks), ("faces", Picks), ("along", Dir), ("body", Body)],
         // Align finds its picks where they are shown and takes both ends into the moved bodies'
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
@@ -1615,6 +1631,27 @@ fn map_local_with_input(
         }
         return Some(out);
     }
+    if PICKED_POINTS.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
+        // named once they are in the component's frame, by the command (`picked_point_in`).
+        let def = crate::cmd::picked_point_in(s, id, params, &solidcraft_doc::ModelState::default()).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
+        let mut out = params.clone();
+        match def {
+            // The one parameter that is a list.
+            solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
+            // Its position and chain are not in the world: they stay as given.
+            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            _ => {
+                for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
+                    out[key] = serde_json::to_value(reference).ok()?;
+                }
+            }
+        }
+        return Some(out);
+    }
     let keys = table(id);
     if keys.is_empty() {
         return None;
@@ -1648,7 +1685,7 @@ fn map_local_with_input(
         Some(*frame)
     } else {
         saved_copies.and_then(|copies| copies.first()).map(|m| solidcraft_doc::mat_mul(&command_frames.active, m)).or_else(|| {
-            (id == "solid.move")
+            matches!(id, "solid.move" | "solid.scale")
                 .then(|| obj.get("bodies").and_then(Value::as_array)?.first()?.as_str())
                 .flatten()
                 .and_then(|b| command_frames.bodies(s).iter().find(|(world, own, _)| world == b || own == b).map(|(.., m)| *m))
