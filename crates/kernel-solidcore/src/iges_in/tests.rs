@@ -44,6 +44,24 @@ fn features_round_trip_through_iges() {
     round_trip(&fillet(&plate, &[Vec3::new(20.0, 0.0, 10.0)], 3.0).unwrap());
 }
 
+/// A surface body is exported as a shell (514) that no solid (186) holds. It comes back as one
+/// open body with its area, name and colour, not refused as "nothing to read" (#29769).
+#[test]
+fn a_surface_body_round_trips_through_iges_as_an_open_body() {
+    let sheet = patch_grid_sheet(3);
+    let body = ExportBody { name: "Hull skin".into(), body: &sheet, color: Some([0.2, 0.4, 0.8]) };
+    let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
+    let imp = iges_import(&text).unwrap();
+    // The one note is the one STEP gives the same body.
+    assert_eq!(imp.warnings, ["solid 'Hull skin': imported as an open body (the shell is not closed)"]);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(!imp.bodies[0].closed);
+    assert_eq!(imp.bodies[0].name, "Hull skin");
+    assert_eq!(imp.bodies[0].color, Some([0.2, 0.4, 0.8]));
+    let (a0, a1) = (measure(&sheet).unwrap().area, imported_area(&imp));
+    assert!(rel(a1, a0) < 1e-6, "area {a1} vs {a0}");
+}
+
 /// A body colour is written as a Color Definition (314) that IGES 5.3 readers accept: its
 /// directory status is subordinate switch 00 and entity use flag 02, "definition"
 /// (§2.2.4.4.9, §4.76), and its unnamed CNAME is omitted rather than written as `0H` (a
