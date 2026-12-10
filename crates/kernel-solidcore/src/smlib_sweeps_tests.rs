@@ -1,6 +1,7 @@
 //! The sweeps through SMLib ([`crate::smlib_sweeps`]): analytic volumes, and the history and
 //! construction sources the builders' vocabulary gives each face.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -71,7 +72,7 @@ fn an_extrusion_names_its_caps_and_walls_and_keeps_their_sources() {
         Some(Draft { taper, foot: 0.0, corner: crate::DraftCorner::default() }),
     )
     .unwrap();
-    let r2 = 5.0 + 4.0 * taper.tan();
+    let r2 = 5.0 + 4.0 * taper.det_tan();
     close(volume(&b), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-3, "drafted disc");
     assert!(origins(&b).iter().filter(|o| o.contains("Profile")).count() >= 1);
 }
@@ -101,7 +102,7 @@ fn an_extrusion_of_one_curve_drawn_in_many_pieces_names_every_piece_on_its_wall(
     let h = TAU / n as f64;
     let at = |i: usize| {
         let t = (i % n) as f64 * h;
-        (Vec2::new(a * t.cos(), b * t.sin()), Vec2::new(-a * t.sin(), b * t.cos()) * (h / 3.0))
+        (Vec2::new(a * t.det_cos(), b * t.det_sin()), Vec2::new(-a * t.det_sin(), b * t.det_cos()) * (h / 3.0))
     };
     let segs = (0..n)
         .map(|i| {
@@ -285,10 +286,10 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
     want.sort();
     assert_eq!(origins(&b), want);
     for t in [0.2, FRAC_PI_2 / 2.0, 1.5, FRAC_PI_2 - 1e-3] {
-        let at = Vec3::new(3.0 * t.cos(), -10.0 * t.cos(), 15.0 * t.sin());
+        let at = Vec3::new(3.0 * t.det_cos(), -10.0 * t.det_cos(), 15.0 * t.det_sin());
         let got = (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("no face at t = {t}"));
-        let len = (15.0 * t.cos()).hypot(10.0 * t.sin());
-        let want = Vec3::new(0.0, -15.0 * t.cos() / len, 10.0 * t.sin() / len);
+        let len = (15.0 * t.det_cos()).det_hypot(10.0 * t.det_sin());
+        let want = Vec3::new(0.0, -15.0 * t.det_cos() / len, 10.0 * t.det_sin() / len);
         assert!((got - want).len() < 1e-9, "normal at t = {t}: {got:?} vs {want:?}");
     }
     // Below the base and off its centre: the same volume, the base's area times 2/3 of the height.
@@ -317,7 +318,7 @@ fn a_drafted_extrusion_stands_on_a_straight_foot() {
         Some(Draft { taper, foot: 1.0, corner: crate::DraftCorner::default() }),
     )
     .unwrap();
-    let (a1, s2) = (100.0, 10.0 + 2.0 * 10.0 * taper.tan());
+    let (a1, s2) = (100.0, 10.0 + 2.0 * 10.0 * taper.det_tan());
     let a2 = s2 * s2;
     close(volume(&b), 100.0 + 9.0 / 3.0 * (a1 + a2 + (a1 * a2).sqrt()), 1e-9, "footed draft");
     let o = origins(&b);
@@ -339,7 +340,7 @@ fn a_drafted_extrusion_with_a_hole_names_each_side_on_its_foot_and_its_slope() {
     let taper = 3f64.to_radians();
     let b = crate::extrude_tapered_between(&Plane::XY, &r, 0.0, 10.0, 2.0, 1.0, taper, crate::DraftCorner::default()).unwrap();
     let frustum = |s1: f64, s2: f64| 8.0 / 3.0 * (s1 * s1 + s2 * s2 + s1 * s2);
-    let grow = 2.0 * 10.0 * taper.tan();
+    let grow = 2.0 * 10.0 * taper.det_tan();
     close(volume(&b), (400.0 - 36.0) * 2.0 + frustum(20.0, 20.0 + grow) - frustum(6.0, 6.0 - grow), 1e-9, "drafted ring");
     let o = origins(&b);
     assert!(o.contains(&cap(false)) && o.contains(&cap(true)), "{o:?}");
@@ -416,6 +417,25 @@ fn a_profile_off_the_path_in_a_plane_holding_its_direction_still_sweeps() {
     close(volume(&smlib_sweeps::sweep(&yz, &pieces_of(&near), &round, false).unwrap()), 8.008 * PI, 1e-3, "near ring");
 }
 
+/// A profile off the path but in the path's own plane (a square in XZ beside a circle in XZ, and
+/// one beside a straight line in XZ) stays in that plane at every station and sweeps no volume:
+/// the refusal says so, where SMLib failed with a bare status (#29057). Its plane holding the
+/// direction at the start alone is no reason (the profile off the path above still sweeps).
+#[test]
+fn a_profile_off_the_path_in_the_paths_own_plane_is_refused() {
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let square = region(Loop2::polygon(&[Vec2::new(50.0, -4.0), Vec2::new(58.0, -4.0), Vec2::new(58.0, 4.0), Vec2::new(50.0, 4.0)]));
+    let a = Vec3::new(30.0, 0.0, 0.0);
+    let flat = [
+        crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Y, angle: PI },
+        crate::PathSeg::Arc { a: -a, center: Vec3::ZERO, axis: Vec3::Y, angle: PI },
+    ];
+    let in_plane = |e: crate::KernelError| assert!(e.to_string().contains("the profile lies in the path's own plane"), "{e}");
+    in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &flat, false).unwrap_err());
+    let line = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &line, false).unwrap_err());
+}
+
 #[test]
 fn a_sweep_follows_a_free_form_path_as_a_curve() {
     // A 4 x 4 square along a planar S-shaped cubic Bézier (curvature radius above 20): V = A L.
@@ -442,7 +462,7 @@ fn z_cylinders(b: &Body, r: f64) -> usize {
     (0..b.face_count())
         .filter(|&f| match crate::face_surface(b, f) {
             Some(crate::FaceSurface::Cylinder { origin, axis, radius }) => {
-                (radius - r).abs() <= 1e-9 && axis.cross(Vec3::Z).len() <= 1e-12 && origin.x.hypot(origin.y) <= 1e-9
+                (radius - r).abs() <= 1e-9 && axis.cross(Vec3::Z).len() <= 1e-12 && origin.x.det_hypot(origin.y) <= 1e-9
             }
             _ => false,
         })
@@ -474,8 +494,9 @@ fn a_twisted_sweep_builds_circles_about_its_path_as_exact_cylinders() {
     // A hexagon (circumradius 2.5, across flats 4.33, clear of the extruded tube's r 2) with the
     // same bore, twisted 30 degrees: the hexagon's walls are skinned, the bore cut as the exact
     // cylinder and named by its circle. The join is A + B less A's ring over 1.25.
-    let hex =
-        Loop2::polygon(&(0..6).map(|i| Vec2::new(2.5 * (f64::from(i) * PI / 3.0).cos(), 2.5 * (f64::from(i) * PI / 3.0).sin())).collect::<Vec<_>>());
+    let hex = Loop2::polygon(
+        &(0..6).map(|i| Vec2::new(2.5 * (f64::from(i) * PI / 3.0).det_cos(), 2.5 * (f64::from(i) * PI / 3.0).det_sin())).collect::<Vec<_>>(),
+    );
     let hexed = Region2 { outer: hex, holes: vec![Loop2::circle(Vec2::ZERO, 1.5)] };
     let ctl = crate::SweepControl { twist: 30f64.to_radians(), ..Default::default() };
     let b = crate::sweep_with(&Plane::XY, &hexed, &up, &ctl).unwrap();
@@ -508,7 +529,7 @@ fn a_sweep_follows_the_whole_path_from_a_profile_drawn_part_way_along_it() {
     let mid_arc = {
         let (c, k, a) = (Vec3::new(-15.0, 15.0, 0.0), -Vec3::Z, PI / 4.0);
         let pl = at(15.0);
-        let turn = |v: Vec3| v * a.cos() + k.cross(v) * a.sin() + k * (k.dot(v) * (1.0 - a.cos()));
+        let turn = |v: Vec3| v * a.det_cos() + k.cross(v) * a.det_sin() + k * (k.dot(v) * (1.0 - a.det_cos()));
         Plane { origin: c + turn(pl.origin - c), x: turn(pl.x), y: turn(pl.y) }
     };
     let want = smlib_sweeps::sweep(&at(-15.0), &tri, &path, false).unwrap();
@@ -624,7 +645,7 @@ fn an_extrusion_of_a_cubic_whose_control_points_fold_back_passes_the_check() {
 /// y = c a u (1 - u²) with a = tan(edge / 2), from u = 1 round to u = -1, in `n` cubic pieces
 /// which hold that cubic exactly; its area is 8 a c² / 15.
 fn wedge_section(c: f64, edge: f64, n: usize) -> (Loop2, f64) {
-    let a = (edge / 2.0).tan();
+    let a = (edge / 2.0).det_tan();
     let at = |i: usize| {
         let u = 1.0 - 2.0 * i as f64 / n as f64;
         (Vec2::new(c * u * u, c * a * u * (1.0 - u * u)), Vec2::new(2.0 * c * u, c * a * (1.0 - 3.0 * u * u)) * (-2.0 / n as f64 / 3.0))
@@ -801,7 +822,7 @@ fn fast_cylinder_matches_extrude_geometry_seam_and_roles() {
         assert!(cm.bbox.min.dist(em.bbox.min) < 1e-6 && cm.bbox.max.dist(em.bbox.max) < 1e-6, "{name}: bbox {:?} vs {:?}", cm.bbox, em.bbox);
 
         // Seam direction lies at SEAM_ANGLE in `plane` on both the cylindrical surface and its vertices.
-        let seam_dir = plane.x * crate::build::SEAM_ANGLE.cos() + plane.y * crate::build::SEAM_ANGLE.sin();
+        let seam_dir = plane.x * crate::build::SEAM_ANGLE.det_cos() + plane.y * crate::build::SEAM_ANGLE.det_sin();
         let cyl_faces: Vec<_> = cyl
             .record()
             .faces
@@ -1068,7 +1089,7 @@ fn closed_path_with_arcs_and_corners_and_out_of_plane_profile_keeps_whole_body()
     // Exact analytic volume by Pappus:
     // trapezoid h(u) = 0.5 + u over u in [0, 6.5] => A = 24.375, I_1 = integral u*h(u) du = 102.1041666667.
     let area = 24.375;
-    let first_moment = 0.25 * 6.5_f64.powi(2) + 6.5_f64.powi(3) / 3.0;
+    let first_moment = 0.25 * 6.5_f64.det_powi(2) + 6.5_f64.det_powi(3) / 3.0;
     let straight_len = 165.0 + 330.0 + 306.5 + 339.0 + 141.5;
     let want_vol = area * straight_len + PI * (4.5 * area + first_moment) + 4.0 * first_moment;
 
@@ -1303,7 +1324,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };
     assert_eq!(points.len(), 2, "the side wall is ruled from the first section to the second");
-    let e = solidcraft_kernel_services::brep::eval::SurfaceEval::new(side).unwrap();
+    let e = solidcore_ops::eval_surface::ExactSurface::new(side).unwrap();
     for k in 1..50 {
         let u = f64::from(k) / 50.0;
         let ring: Vec<Vec2> = (0..1500)
@@ -1323,14 +1344,14 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
 /// walls fold through themselves for every pairing. The loft is refused, saying so.
 #[test]
 fn a_loft_whose_walls_fold_for_every_start_is_refused() {
-    let circle: Vec<[f64; 2]> = (0..24).map(|k| f64::from(k) * TAU / 24.0).map(|a| [100.0 * a.cos(), 100.0 * a.sin()]).collect();
+    let circle: Vec<[f64; 2]> = (0..24).map(|k| f64::from(k) * TAU / 24.0).map(|a| [100.0 * a.det_cos(), 100.0 * a.det_sin()]).collect();
     // The outline: an arc from 40° to 320°, then into the slot along its outer wall and back out
     // along its inner one, 7 mm either side of a centre line from radius 80 at 0° to radius 25
     // at -450°.
-    let mut spiral: Vec<[f64; 2]> = (4..=32).map(|k| f64::from(k * 10).to_radians()).map(|a| [100.0 * a.cos(), 100.0 * a.sin()]).collect();
+    let mut spiral: Vec<[f64; 2]> = (4..=32).map(|k| f64::from(k * 10).to_radians()).map(|a| [100.0 * a.det_cos(), 100.0 * a.det_sin()]).collect();
     let wall = |s: f64, side: f64| {
         let (r, a) = (80.0 - 55.0 * s + side, (360.0 - 450.0 * s).to_radians());
-        [r * a.cos(), r * a.sin()]
+        [r * a.det_cos(), r * a.det_sin()]
     };
     spiral.extend((0..=46).map(|i| wall(f64::from(i) / 46.0, 7.0)));
     spiral.extend((0..=46).rev().map(|i| wall(f64::from(i) / 46.0, -7.0)));
@@ -1500,7 +1521,7 @@ fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
     let whole = 24.0 * FRAC_PI_2 * ((1.25 * 1.25 - 1.08 * 1.08) + (1.14 * 1.14 - 0.97 * 0.97));
     let taken = |r: f64| {
         let (a, c) = (r - 0.17, r - 0.3);
-        PI * 0.7 / 0.3 * ((r.powi(3) - a.powi(3)) / 3.0 - c * (r * r - a * a) / 2.0)
+        PI * 0.7 / 0.3 * ((r.det_powi(3) - a.det_powi(3)) / 3.0 - c * (r * r - a * a) / 2.0)
     };
     let want = whole - taken(1.25) - taken(1.14);
     assert!((want - 27.854492662).abs() < 1e-8, "the closed form of the issue: {want}");

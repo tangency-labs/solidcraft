@@ -201,6 +201,15 @@ struct ResidualEval {
     e: [TcSrfEval; 2],
 }
 
+/// Not the fork's (T-4885): [`TangentTracer::solve`] stops a solve that cuts its cost by
+/// less than this ratio per step when that rate cannot bring it to an accepted point in the
+/// iterations left (`STALL_MARGIN`), after at least `STALL_MIN_ITS` iterations.
+const STALL_RATIO: f64 = 0.5;
+/// How far above the largest accepted cost the extrapolated cost must stay.
+const STALL_MARGIN: f64 = 1e4;
+/// Iterations a solve always runs before the stall test.
+const STALL_MIN_ITS: usize = 20;
+
 /// The tracer (`TcTracer`) over two surfaces and their domains.
 #[derive(Debug, Clone)]
 pub(crate) struct TangentTracer<'a> {
@@ -611,6 +620,7 @@ impl<'a> TangentTracer<'a> {
             }
             let mut stepped = false;
             let mut converged = false;
+            let mut stalled = false;
             for _tries in 0..12 {
                 let mut bm = a;
                 let mut nb = [0.0_f64; 4];
@@ -638,9 +648,25 @@ impl<'a> TangentTracer<'a> {
                         + (xt[1] - x[1]).abs()
                         + (xt[2] - x[2]).abs()
                         + (xt[3] - x[3]).abs();
+                    let ratio = cost_t / cost;
                     *x = xt;
                     cur = trial;
                     cost = cost_t;
+                    // Not the fork's (T-4885): a solve settling on a minimum where the
+                    // surfaces do not meet cuts the cost by a near-constant ratio per step
+                    // and runs all 200 iterations (about 330 residual evaluations) to be
+                    // refused. Once the cost, cut at this step's ratio for every iteration
+                    // left, still stays above `STALL_MARGIN` times the largest cost a point
+                    // the judge accepts can have, the solve stops.
+                    if ratio > STALL_RATIO && it >= STALL_MIN_ITS {
+                        let left = 200 - it - 1;
+                        let reach =
+                            cost * det::powi(ratio, i32::try_from(left).unwrap_or(i32::MAX));
+                        if reach > STALL_MARGIN * self.accepted_cost(&cur.e, mode, i_fix, d_fix)? {
+                            stalled = true;
+                            break;
+                        }
+                    }
                     lambda = smax(lambda / 4.0, 1e-12);
                     stepped = true;
                     if step < 1e-15 {
@@ -650,7 +676,7 @@ impl<'a> TangentTracer<'a> {
                 }
                 lambda *= 8.0;
             }
-            if !stepped || converged {
+            if !stepped || converged || stalled {
                 break;
             }
             it += 1;
@@ -688,6 +714,44 @@ impl<'a> TangentTracer<'a> {
             gap,
             ang: det::asin(smin(1.0, len(e0.n.cross(e1.n)))),
         }))
+    }
+
+    /// The largest cost [`Self::solve`]'s residual can have at a point its judge accepts:
+    /// a gap of a tenth of the tolerance, normals `1e-8` apart (weighted by `l`), in plane
+    /// mode the first point a tenth of the tolerance off the plane and the second that plus
+    /// the gap, and each held parameter `1e-9` relative off its value, weighted by its
+    /// partial at `e`.
+    ///
+    /// # Errors
+    ///
+    /// An index out of range.
+    fn accepted_cost(
+        &self,
+        e: &[TcSrfEval; 2],
+        mode: SolveMode,
+        i_fix: Option<usize>,
+        d_fix: f64,
+    ) -> Result<f64> {
+        let gap = 0.1 * self.tol;
+        let mut c = gap * gap;
+        if self.tangent {
+            let dn = self.l * 1e-8;
+            c += dn * dn;
+        }
+        if mode.plane() {
+            c += gap * gap + (2.0 * gap) * (2.0 * gap);
+        }
+        let mut fix_cost = |i: usize, d: f64| {
+            let r = smax(len(Self::fix_partial(e, i)), 1e-12) * 1e-9 * (1.0 + d.abs());
+            c += r * r;
+        };
+        if mode.fix() {
+            fix_cost(i_fix.ok_or_else(oob)?, d_fix);
+        }
+        if let Some((i2, d2)) = self.fix2.get() {
+            fix_cost(i2, d2);
+        }
+        Ok(c)
     }
 
     /// `DropDir`: a 3D tangent vector dropped into both parameter spaces; `None` where

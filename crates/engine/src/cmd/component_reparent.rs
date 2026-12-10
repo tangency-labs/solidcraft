@@ -203,8 +203,51 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.author_path);
                 }
             }
+            FeatureKind::Mirror { plane, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                let skip_members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
+                        for end in [reference1, reference2].into_iter().flatten() {
+                            nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Circular { axis_ref, skip_members, .. } => {
+                        if let Some(geo) = axis_ref {
+                            nested_too_deep |= !geo_paths(geo, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        rebase(path);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    // So does the plane a mirrored occurrence is placed across.
+    for m in &mut scratch.doc_mut().assembly.mirrors {
+        if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(&mut m.plane) {
+            rebase(&mut anchor.path);
+            rebase(&mut anchor.author_path);
+        }
+        nested_too_deep |= !plane_paths(&mut m.plane, &mut rebase, 0);
     }
     // A joint side on a placement's origin plane or axis names it by its path from the design
     // (`o:4/origin/XY`), which follows the move the same way (#22216), also when the plane is
@@ -231,7 +274,13 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if too_deep || nested_too_deep {
-        return Err(bad(cmd, format!("moving {} would nest a face attachment or a joint's origin plane more than 64 placements deep", o.name)));
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would nest a face attachment, mirror or pattern placement, or joint origin plane more than 64 placements deep",
+                o.name
+            ),
+        ));
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.
@@ -260,6 +309,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     s.accept_computed(scratch)?;
     follow_visibility(s, &old_path, &new_path);
     s.follow_moved_body_opacity(&names, &[(old_path, new_path.clone())]);
+    // A mirrored occurrence: where it is once the design has refreshed. Its mirror places it again
+    // by its parent's first placement, which need not be the one named in `parent_path`. Any
+    // other occurrence replies with the transform worked out for `parent_path`, as before.
+    let transform = if s.doc.assembly.mirrors.iter().any(|m| m.occurrence == id) {
+        s.doc.occurrences.iter().find(|x| x.id == id).map_or(transform, |x| x.transform)
+    } else {
+        transform
+    };
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 

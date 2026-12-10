@@ -30,6 +30,7 @@ pub use live::{
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::kernel::Kernel;
@@ -176,6 +177,94 @@ fn prepare_surface_cache(
     face: FaceId,
 ) -> Result<SurfaceCache<CacheObject>> {
     face_surface_cache(k, b, face, true)
+}
+
+/// Not upstream (#28544): what a face's trimmed cache was built against, as
+/// [`FaceBuildMarks::of`] reads it: the trim each of its edge uses reads (its own or its
+/// mate's, by [`Curve::geometry_mark`]) and the tolerances of the face and of its edges
+/// and vertices. Another face's UV trim pass can rewrite the trims of this face's
+/// edge uses after its cache was built (a trim made on an edge use edits the other
+/// uses' trims of its edge); a kept cache whose marks no longer hold answers for trims
+/// the B-rep no longer has, and is built again ([`FaceBuildMarks::hold`]).
+#[derive(Debug)]
+pub(super) struct FaceBuildMarks {
+    trims: Vec<(EdgeuseId, Option<crate::curve::curve::p2::GeometryMark>)>,
+    tolerances: Vec<u64>,
+}
+
+impl FaceBuildMarks {
+    /// The marks of `face` as the B-rep holds it now.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn of(b: &Brep, face: FaceId) -> Result<Self> {
+        let mut trims = Vec::new();
+        let mut tolerances = vec![b.face(face)?.tolerance.to_bits()];
+        Self::read(b, face, |eu, trim, tolerance| {
+            trims.push((eu, trim.map(Curve::geometry_mark)));
+            tolerances.extend(tolerance);
+        })?;
+        Ok(Self { trims, tolerances })
+    }
+
+    /// Whether `face` still has the trims and tolerances these marks were taken of.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn hold(&self, b: &Brep, face: FaceId) -> Result<bool> {
+        if self.tolerances.first() != Some(&b.face(face)?.tolerance.to_bits()) {
+            return Ok(false);
+        }
+        let (mut at, mut tol_at, mut same) = (0, 1, true);
+        Self::read(b, face, |eu, trim, tolerance| {
+            if !same {
+                return;
+            }
+            same = match (self.trims.get(at), trim) {
+                (Some((kept, None)), None) => *kept == eu,
+                (Some((kept, Some(mark))), Some(trim)) => {
+                    *kept == eu && trim.has_geometry_mark(mark)
+                }
+                _ => false,
+            };
+            at += 1;
+            for t in tolerance {
+                same = same && self.tolerances.get(tol_at) == Some(&t);
+                tol_at += 1;
+            }
+        })?;
+        Ok(same && at == self.trims.len() && tol_at == self.tolerances.len())
+    }
+
+    /// Each edge use of the face's upward loop uses, with the trim it reads and the
+    /// tolerances of its edge and start vertex.
+    fn read(
+        b: &Brep,
+        face: FaceId,
+        mut each: impl FnMut(EdgeuseId, Option<&Curve>, [u64; 2]),
+    ) -> Result<()> {
+        for lu in crate::topology::face::p4::upward_loopuses(b, face, false, None)? {
+            for eu in crate::topology::loopuse::edgeuses(b, lu, None, None)? {
+                let (trim, _) = eu1::uv_trim_curve(b, eu)?;
+                let record = b.edgeuse(eu)?;
+                let edge = match record.edge {
+                    Some(e) => b.edge(e)?.tolerance.to_bits(),
+                    None => 0,
+                };
+                let vertex = match record.vertexuse {
+                    Some(vu) => match crate::topology::vertexuse::vertex(b, vu)? {
+                        Some(v) => b.vertex(v)?.tolerance.to_bits(),
+                        None => 0,
+                    },
+                    None => 0,
+                };
+                each(eu, trim, [edge, vertex]);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `smsurf_GetSurfaceCache` of `face`'s surface: the trimmed cache its factory makes
@@ -446,6 +535,60 @@ mod tests {
     use crate::math::Point3;
     use crate::surface::surface::p1::LentSurfaceCache;
     use crate::surface::surface_cache::SurfaceCacheState;
+
+    /// #28544: a face's build marks hold while its trims and tolerances are the ones they
+    /// were taken of. A trim replaced by a clone of itself keeps them (same geometry);
+    /// an edit of a trim's geometry, a trim made anew and a raised edge tolerance break
+    /// them, and so does the trim a neighbour's use of a shared edge was given, when
+    /// this face's use reads it.
+    #[test]
+    fn face_build_marks_follow_the_trims_and_tolerances() {
+        use crate::topology::face::p4 as fp4;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let face = *b.face_list().first().unwrap();
+        let lu = fp4::upward_loopuses(&b, face, false, None).unwrap()[0];
+        let eu = crate::topology::loopuse::edgeuses(&b, lu, None, None).unwrap()[0];
+        let (_, slot) = eu1::uv_trim_curve(&b, eu).unwrap();
+        let holder = slot.unwrap();
+        let marks = FaceBuildMarks::of(&b, face).unwrap();
+        assert!(marks.hold(&b, face).unwrap());
+
+        // the same geometry, as a clone: still held
+        let same = b.edgeuse(holder).unwrap().uv_trim_curve.clone().unwrap();
+        b.edgeuse_mut(holder).unwrap().uv_trim_curve = Some(same);
+        assert!(marks.hold(&b, face).unwrap());
+
+        // an edit of the trim's geometry
+        let _ = b
+            .edgeuse_mut(holder)
+            .unwrap()
+            .uv_trim_curve
+            .as_mut()
+            .unwrap()
+            .kind_mut();
+        assert!(!marks.hold(&b, face).unwrap());
+        let marks = FaceBuildMarks::of(&b, face).unwrap();
+        assert!(marks.hold(&b, face).unwrap());
+
+        // the trim removed, then made again
+        b.edgeuse_mut(holder).unwrap().uv_trim_curve = None;
+        assert!(!marks.hold(&b, face).unwrap());
+        let marks = FaceBuildMarks::of(&b, face).unwrap();
+        crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+            &k, &mut b, eu, false, false, true,
+        )
+        .unwrap();
+        assert!(!marks.hold(&b, face).unwrap());
+
+        // a raised edge tolerance
+        let marks = FaceBuildMarks::of(&b, face).unwrap();
+        let edge = b.edgeuse(eu).unwrap().edge.unwrap();
+        b.edge_mut(edge).unwrap().tolerance *= 2.0;
+        assert!(!marks.hold(&b, face).unwrap());
+    }
 
     #[test]
     fn classification_reads_the_prepared_cache_before_vertex_fallback() {

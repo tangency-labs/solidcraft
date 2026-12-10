@@ -15,6 +15,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use solidcraft_theme::Tokens;
 
 mod gap;
 mod name_prompt;
+pub(crate) mod tap_size;
 pub(crate) mod window;
 
 /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398).
@@ -151,6 +153,8 @@ pub(super) struct Edit {
     /// An unnamed driven dimension was clicked: the prompt that names it is open, and the value
     /// waits under it for the name ([`name_prompt`]).
     naming: Option<name_prompt::Naming>,
+    /// A selection value was explicitly requested, even with persistent dimensions hidden.
+    show_when_hidden: bool,
 }
 
 /// A new [`Edit::opened`].
@@ -221,6 +225,8 @@ struct DimensionDraft {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
+    /// A quick-size label measures the whole item, independent of text placement.
+    dimension_type: Option<&'static str>,
     /// Where the text goes (None: the dimension's default place).
     at: Option<Vec2>,
     checked_expr: String,
@@ -264,6 +270,9 @@ impl DimensionDraft {
             "scale_sketch": self.scale_sketch,
             "scale_about_origin": self.scale_about_origin,
         });
+        if let Some(kind) = self.dimension_type {
+            params["type"] = json!(kind);
+        }
         if let Some(at) = self.at {
             params["text_at"] = json!([at.x, at.y]);
         }
@@ -317,6 +326,7 @@ fn shown_error(id: &str, e: &str) -> String {
 
 pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
+    name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
@@ -435,6 +445,11 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         }
         return Ok(());
     }
+    open_draft(param, expr, draft);
+    Ok(())
+}
+
+fn open_draft(param: String, expr: String, draft: DimensionDraft) {
     EDIT.with(|edit| {
         *edit.borrow_mut() = Some(Edit {
             param,
@@ -457,10 +472,10 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
-    Ok(())
 }
 
 /// Type-first creation: the picks determine a dimension, so its value takes the keyboard at
@@ -504,6 +519,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -751,8 +767,25 @@ fn draft_of(
     driven: bool,
     radial_diameter: Option<bool>,
 ) -> Result<(String, String, DimensionDraft), String> {
+    draft_of_kind(app, sketch, entities, at, orientation, driven, radial_diameter, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_of_kind(
+    app: &SolveApp,
+    sketch: u64,
+    entities: &[String],
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+    driven: bool,
+    radial_diameter: Option<bool>,
+    dimension_type: Option<&'static str>,
+) -> Result<(String, String, DimensionDraft), String> {
     let mut scratch = app.session.scratch();
     let mut params = json!({"entities": entities_value(entities), "driven": driven});
+    if let Some(kind) = dimension_type {
+        params["type"] = json!(kind);
+    }
     if let Some(at) = at {
         params["text_at"] = json!([at.x, at.y]);
     }
@@ -784,6 +817,7 @@ fn draft_of(
         path: app.session.active_occurrence_path.clone(),
         pending: app.session.pending_moves.clone(),
         entities: entities.to_vec(),
+        dimension_type,
         at,
         checked_expr: expr.clone(),
         preview: crate::open_meshing::session_world(&scratch),
@@ -1022,6 +1056,11 @@ fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
 }
 
+/// The annotation plane's dimension whose value text is under a screen position: (plane, id).
+pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
+    model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id))
+}
+
 /// Is a finished sketch's shown dimension value under a screen position?
 pub(crate) fn model_text_at(pos: Pos2) -> bool {
     model_hit(pos).is_some()
@@ -1073,6 +1112,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
     true
@@ -1146,6 +1186,10 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     let Some(d) = id.and_then(|id| DRAWN.with(|d| d.borrow().iter().find(|x| x.id == id).cloned())) else {
         return false;
     };
+    open_drawn_editor(app, d, false)
+}
+
+fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bool {
     // A dimension a closed group holds changes only with Edit Group Contents.
     let holder = app
         .session
@@ -1191,6 +1235,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden,
         })
     });
     true
@@ -1222,6 +1267,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
 }
@@ -1403,6 +1449,13 @@ fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> b
 
 /// Set dimension parameter `param` to the expression typed for it, in the parameter's unit.
 fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_json::Value, String> {
+    let change = value_change(app, param, typed);
+    app.run("parameters.change", change).map_err(|err| shown_error("parameters.change", &err))
+}
+
+/// The `parameters.change` that sets dimension parameter `param` to the expression typed for it,
+/// in the parameter's unit.
+fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
     let kind = app
         .session
         .doc
@@ -1411,7 +1464,37 @@ fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_js
         .map(|(k, _)| k)
         .unwrap_or(solidcraft_engine::doc::expr::Kind::Unitless);
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
-    app.run("parameters.change", json!({"name": param, "expression": expression})).map_err(|err| shown_error("parameters.change", &err))
+    json!({"name": param, "expression": expression})
+}
+
+/// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
+/// closed, for the outcome of the operation `serial` ([`heavy_finished`]).
+pub(crate) struct Waiting {
+    serial: u64,
+    edit: Edit,
+}
+
+/// The outcome of the operation `serial`, run once its evaluation came in: a value waiting for
+/// it answers as it did when it ran at once ([`answered`]). Refused while another box opened
+/// meanwhile, that box keeps the keyboard and the refusal shows in the status line.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
+    let Some(at) = app.dim_waiting.iter().position(|w| w.serial == serial) else { return };
+    let edit = app.dim_waiting.remove(at).edit;
+    match result.clone().map_err(|err| shown_error("parameters.change", &err)) {
+        Err(err) if editing() => app.set_status(err, true),
+        result => answered(app, edit, result),
+    }
+}
+
+/// Values whose computation was dropped (Cancel on the Computing toast or in the operations
+/// panel, a sketch left): their boxes go with it, the design as it was.
+pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if app.dim_waiting.is_empty() {
+        return;
+    }
+    let mut waiting = std::mem::take(&mut app.dim_waiting);
+    waiting.retain(|w| app.heavy_waiting(w.serial));
+    app.dim_waiting = waiting;
 }
 
 /// What a drag moves: one drag for a sketch's dimension text and for anything on a drawing's sheet,
@@ -1716,7 +1799,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let sk = &ss.sketch;
     if sk.view.hide_dimensions {
         DRAWN.with(|d| d.borrow_mut().clear());
+        // The dimension a name was being asked for is no longer shown: its prompt goes with it,
+        // or it would wait unseen and keep clicks from the view.
+        name_prompt::close_alone();
         if draft.is_none() {
+            if EDIT.with(|edit| edit.borrow().as_ref().is_some_and(|edit| edit.show_when_hidden)) {
+                window::paint(app, painter, proj);
+                edit_box(app, ui.ctx());
+            }
             return;
         }
     }
@@ -1843,7 +1933,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).sin()))
+                .map(|i| {
+                    c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).det_cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).det_sin())
+                })
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }
@@ -1860,10 +1952,17 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
     // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    // A named driven dimension (#29314) names its read-only parameter and what it measures.
     let tip = hover.as_deref().and_then(|id| {
-        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
-        let expr = app.session.doc.param(param)?.expr.as_str();
-        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+        let d = drawn.iter().find(|d| d.id == id)?;
+        if let Some(param) = d.param.as_deref() {
+            let expr = app.session.doc.param(param)?.expr.as_str();
+            return Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)));
+        }
+        let name = d.driven.as_deref()?;
+        let c = sk.constraints.iter().find(|c| c.id == id)?;
+        let (_, expr) = crate::params_dialog::driven_expression(&app.session.doc, &c.kind)?;
+        Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = name, expr = &expr)))
     });
     HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
     if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {
@@ -1963,6 +2062,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             create_variable: None,
             opened: next_opened(),
             naming: None,
+            show_when_hidden: false,
         })
     });
 }
@@ -2102,11 +2202,20 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
 
 /// The prompt naming a clicked driven dimension is open.
 fn naming() -> bool {
-    EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+    name_prompt::alone() || EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+}
+
+/// Ask for a name for the driven dimension `constraint` of the sketch being edited, from its
+/// right-click menu (#28554): the prompt a click shows while a value is typed, with the same
+/// suggested name. The dimension gets the name and nothing else changes.
+pub fn name_driven(app: &SolveApp, constraint: &str) {
+    if unnamed_driven(app, constraint) {
+        name_prompt::open_alone(app, constraint);
+    }
 }
 
 /// `id` is a driven dimension of the sketch being edited that has no read-only name.
-fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
+pub(crate) fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
     let Some(sketch) = app.session.active_sketch else { return false };
     app.session.doc.sketch(sketch).ok().is_some_and(|sk| sk.constraints.iter().any(|c| c.id == id && c.driven && c.driven_param.is_none()))
 }
@@ -2287,6 +2396,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
     let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
+    name_prompt::show_alone(app, ctx);
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
     if menu_was_over && !MENU_OVER_PLACEMENT.get() {
         // The menu closed (Esc, a click outside it, or a row that leaves the placement on): the
@@ -2581,40 +2691,55 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
             } else {
-                change_value(app, &e.param, &submitted)
+                // The rebuild computes off the window thread when it takes a while, as the
+                // parameter table's change does (#29138): the box waits, closed, for the outcome.
+                let serial = crate::operations::serial();
+                let change = value_change(app, &e.param, &submitted);
+                let result = app.run_heavy_as("parameters.change", change, serial);
+                if app.heavy_waiting(serial) {
+                    app.dim_waiting.push(Waiting { serial, edit: e });
+                    return;
+                }
+                result.map_err(|err| shown_error("parameters.change", &err))
             };
-            match result {
-                Err(err) => {
-                    e.create_variable = variable_offer(app, &e, &err);
-                    app.set_status(err, true);
-                    // Keep the refused expression until the person corrects or opts in.
-                    EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
-                }
-                Ok(_) if e.sheet.is_some() => {}
-                Ok(reply) => {
-                    finish_dimension(app);
-                    // A new dimension defines its parameter; an edited one renames its own (#4071).
-                    // The sentence comes from the catalog, so it reads in the interface language (#8863).
-                    let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
-                    let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
-                        (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
-                        (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
-                        (None, None) => tr!("sketch.dimension_applied").to_string(),
-                    };
-                    // A tool that stays on asks for its next picks again, as the other sketch tools
-                    // do once they finish; the confirmation alone read as the tool having ended,
-                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
-                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
-                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
-                    } else {
-                        app.set_status(status, false);
-                    }
-                }
-            }
+            answered(app, e, result);
         }
         Some(false) if escaped => clear_picks(app),
         Some(false) => {}
         None => EDIT.with(|x| *x.borrow_mut() = Some(e)),
+    }
+}
+
+/// What the box does with the outcome of its value: refused, it opens again with the value and
+/// the error; applied, it says so (the Dimension tool asks for its next picks).
+fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
+    match result {
+        Err(err) => {
+            e.create_variable = variable_offer(app, &e, &err);
+            app.set_status(err, true);
+            // Keep the refused expression until the person corrects or opts in.
+            EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
+        }
+        Ok(_) if e.sheet.is_some() => {}
+        Ok(reply) => {
+            finish_dimension(app);
+            // A new dimension defines its parameter; an edited one renames its own (#4071).
+            // The sentence comes from the catalog, so it reads in the interface language (#8863).
+            let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
+            let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
+                (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
+                (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
+                (None, None) => tr!("sketch.dimension_applied").to_string(),
+            };
+            // A tool that stays on asks for its next picks again, as the other sketch tools
+            // do once they finish; the confirmation alone read as the tool having ended,
+            // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+            if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+            } else {
+                app.set_status(status, false);
+            }
+        }
     }
 }
 
