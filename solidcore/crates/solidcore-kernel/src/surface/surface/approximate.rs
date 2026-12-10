@@ -61,6 +61,8 @@
 //!   `SetControlPoint`, `DegreeElevate` and `RemoveKnots` (a failed elevation or
 //!   removal leaves the surface unchanged); an unported dependency still stops the
 //!   port.
+//! - **Rational point writes.** Only the first write of a round converts missing
+//!   weights across the net. Every patch point is written at weight one.
 //! - **Memory and contexts.** `SmContext`, `SmNLibStackHandler` and `NL_STACKS` are
 //!   dropped; the debug dumps and drawing (`SM_DEBUG_CODE`) are omitted.
 
@@ -281,6 +283,10 @@ impl Surface {
         } else {
             ControlPointForm::NonRational
         };
+        let later_write_form = match form {
+            ControlPointForm::EuclideanRational => ControlPointForm::HomogeneousRational,
+            form => form,
+        };
 
         let mut more_knots: Vec<f64> = Vec::new();
 
@@ -348,6 +354,7 @@ impl Surface {
 
             // For each surface patch, compute the cubic Bezier approximation from the
             // actual surface and copy those control Points into new approx surface.
+            let mut write_form = form;
             for (iu, u_span) in u_knots.windows(2).enumerate() {
                 for (iv, v_span) in v_knots.windows(2).enumerate() {
                     let (&[u0, u1], &[v0, v1]) = (u_span, v_span) else {
@@ -391,16 +398,19 @@ impl Surface {
                                         },
                                     )
                                 })?;
-                            if form == ControlPointForm::EuclideanRational {
+                            if write_form == ControlPointForm::EuclideanRational {
                                 k.work_counters.add_surface_approximation_weight_pass();
                             }
                             approx_surf.set_control_point(
-                                form,
+                                write_form,
                                 u_min + iub,
                                 v_min + ivb,
                                 p,
                                 weight,
                             )?;
+                            // The first rational write gave the whole net weights. At
+                            // weight one the remaining coordinates are already homogeneous.
+                            write_form = later_write_form;
                         }
                     }
                 } // end iter every V patch
