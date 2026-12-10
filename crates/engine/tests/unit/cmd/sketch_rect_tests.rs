@@ -1,6 +1,7 @@
 //! Regression tests: freshly drawn rectangles take every ordinary edit without being reported
 //! over-constrained (dragging, dimensioning, pinning the centre, making them square).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -205,7 +206,6 @@ fn dimensioned_equal_rectangles_need_only_one_typed_size() {
     for (command, params) in [
         ("two_point", json!({"p0": [1, 1], "p1": [21, 15]})),
         ("center", json!({"center": [3, 2], "corner": [13, 9]})),
-        ("three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6]})),
         ("rounded", json!({"p0": [1, 1], "p1": [21, 15], "radius": 2})),
     ] {
         for role in ["width", "height"] {
@@ -227,11 +227,53 @@ fn dimensioned_equal_rectangles_need_only_one_typed_size() {
             let (count, area, ok) = profile(&s);
             let want = 400.0 - if command == "rounded" { (4.0 - std::f64::consts::PI) * 4.0 } else { 0.0 };
             assert!(ok && count == 1 && near(area, want), "{command}/{role}: {area}");
-            assert_eq!(healthy(&mut s, command), if command == "three_point" { 3 } else { 2 });
+            assert_eq!(healthy(&mut s, command), 2);
             run(&mut s, "edit.undo", json!({}));
             assert!(active(&s).curves.is_empty(), "{command}/{role}: creation and dimension undo together");
         }
     }
+}
+
+/// The 3-Point Rectangle is dimensioned by the edge it draws (length, angle) and the width across
+/// from it (#29733), so it has no height role: Equal ties the width to the drawn edge, the length
+/// as drawn is already determined and left out, and the edge's angle — free, the square can still
+/// turn — is placed beside the typed size. What is left is x and y.
+#[test]
+fn a_equal_three_point_rectangle_needs_only_one_typed_size_beside_its_angle() {
+    for role in ["width", "length"] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let mut params = json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6]});
+        params["equal"] = json!(true);
+        params["connect"] = json!(false);
+        let r = run(
+            &mut s,
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.rectangle.three_point", "params": params,
+                "dimensions": {(role): 20}, "as_drawn": true,
+            }),
+        );
+        assert!(r["dimensions"][role].is_object(), "{role}: {r}");
+        assert_eq!(r["dimensions"].as_object().unwrap().len(), 2, "{role}: the typed size and the free angle: {r}");
+        let (count, area, ok) = profile(&s);
+        assert!(ok && count == 1 && near(area, 400.0), "{role}: {area}");
+        assert_eq!(healthy(&mut s, "three_point"), 2, "{role}: x and y");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(active(&s).curves.is_empty(), "{role}: creation and dimension undo together");
+    }
+    // The role list is the boundary: a height is not one of the 3-Point Rectangle's sizes.
+    let mut refused = crate::session();
+    run(&mut refused, "sketch.create", json!({"plane": "XY"}));
+    let err = refused.execute(
+        "sketch.draw.dimensioned",
+        &json!({
+            "command": "sketch.rectangle.three_point",
+            "params": {"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6], "equal": true, "connect": false},
+            "dimensions": {"height": 20},
+        }),
+    );
+    assert!(err.is_err(), "the 3-Point Rectangle has no height role");
 }
 
 #[test]
@@ -433,7 +475,7 @@ fn edge_center_rectangle_horizontal_edge_and_positions() {
 #[test]
 fn edge_center_rectangle_rotated_edges() {
     for deg in [30.0_f64, 135.0, -70.0, 210.0] {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         let d = [cos, sin];
         let n = [-sin, cos];
         let (anchor, along, across) = ([4.0, -3.0], 2.5, 6.0);

@@ -2,6 +2,7 @@
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
 use crate::test_support::app_with_script as app_with;
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -4129,7 +4130,7 @@ fn patch_dialog_fills_a_loop_of_edges_that_is_not_planar() {
     assert!(fill.body.is_surface() && fill.body.face_count() == 1);
     // One smooth face over the rim: its area is close to the cylinder's inside the rim.
     let area = fill.mesh().measure().area;
-    let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).asin();
+    let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).det_asin();
     assert!((area - want).abs() < want * 1e-2, "{area} vs {want}");
 }
 
@@ -5778,6 +5779,79 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
     }
 }
 
+/// Edit Feature of a construction point opens its form, as of an axis, for every kind of point.
+#[test]
+fn every_point_kind_reopens_its_form_and_ok_keeps_its_references() {
+    let cases = [
+        ("construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}})),
+        ("construct.point.two_edges", json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [40, 15, 0]}})),
+        ("construct.point.three_planes", json!({"a": {"face": [40, 15, 10]}, "b": {"face": [20, 30, 10]}, "c": {"face": [20, 15, 20]}})),
+        ("construct.point.center", json!({"of": {"edge": [65, 0, 10]}})),
+        ("construct.point.edge_plane", json!({"edge": {"edge": [20, 0, 0]}, "plane": "YZ"})),
+        ("construct.point.average", json!({"points": [{"vertex": [0, 0, 0]}, {"point": [40, 30, 20]}, {"vertex": [40, 0, 0]}]})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [60, 0, 0], "radius": 5, "height": 10})).unwrap();
+        let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let before = h.app.session.doc.to_json();
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert!(!h.app.ui.palette_open, "{command} {params}: no command box");
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} {params}: the point's form"));
+        assert!(matches!(&d.kind, crate::dialogs::Kind::Construct { command: c, .. } if *c == command), "{command}: {:?}", d.kind);
+        let shown = if command == "construct.point.average" { 3 } else { 1 };
+        assert!(d.inputs.iter().all(|i| i.items.len() == shown), "{command} {params}: every pick shown: {:?}", d.inputs);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command} {params}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "{command} {params}: OK unchanged keeps the saved references");
+    }
+}
+
+/// A point taken out of a reopened Point at Average of Points leaves the average.
+#[test]
+fn point_average_edit_drops_a_removed_point() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let points = json!([{"vertex": [0, 0, 0]}, {"vertex": [40, 0, 0]}, {"vertex": [40, 30, 0]}]);
+    let made = h.app.run("construct.point.average", json!({"points": points, "name": "Mid"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().expect("the point's form");
+        let last = d.inputs[0].items.last().cloned().expect("the saved points are shown");
+        d.remove_listed(&h.app.session, 0, 2, &last);
+        assert_eq!(d.inputs[0].items.len(), 2, "{:?}", d.inputs[0].items);
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    let mid = points.iter().find(|(_, name, _)| name == "Mid").map(|(_, _, at)| *at);
+    assert!(mid.is_some_and(|at| at.dist(Vec3::new(20., 0., 0.)) < 1e-6), "the average of the two points left: {mid:?}");
+}
+
+/// In a moved component, an unchanged edit of a point at an average maps its saved references
+/// through the world and back once, as an axis's are.
+#[test]
+fn point_average_edit_in_a_moved_component_keeps_its_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
+    let made = h.app.run("construct.point.average", json!({"points": [{"point": [50, 20, 0]}, {"point": [60, 20, 10]}], "name": "Mid"})).unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    assert!(h.app.dialog.is_some(), "the point's form");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
+}
+
 /// #28024: a new pick in a reopened Axis Through Two Points replaces only its own point.
 #[test]
 fn axis_through_two_points_edit_replaces_only_the_picked_point() {
@@ -6373,7 +6447,7 @@ fn hovering_a_large_body_does_not_wait_for_its_pick_index() {
     let (rings, segments) = (500usize, 300usize);
     let at = |i: usize, j: usize| {
         let (theta, phi) = (std::f64::consts::PI * i as f64 / rings as f64, std::f64::consts::TAU * j as f64 / segments as f64);
-        [20.0 * theta.sin() * phi.cos(), 20.0 * theta.sin() * phi.sin(), 20.0 * theta.cos()]
+        [20.0 * theta.det_sin() * phi.det_cos(), 20.0 * theta.det_sin() * phi.det_sin(), 20.0 * theta.det_cos()]
     };
     let mut stl = vec![0u8; 80];
     let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();

@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 72;
+const COUNTERS: usize = 75;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -334,6 +334,7 @@ pub struct WorkCounters {
     band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    cylinder_rings: Cell<u64>,
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
@@ -342,6 +343,8 @@ pub struct WorkCounters {
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
+    geometry_owner_visits: Cell<u64>,
+    blend_knot_line_checks: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -871,6 +874,16 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Whole cylinder walls moved by a ring and committed
+    /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
+    /// Boolean ran and its result passed the local operation's final gate; a call that is then
+    /// not kept (cancelled, out of fuel, refused) puts the count back
+    /// ([`WorkCounters::set_cylinder_rings`]). Not the fork's.
+    #[must_use]
+    pub fn cylinder_rings(&self) -> u64 {
+        self.cylinder_rings.get()
+    }
+
     /// Unions of two solids proved apart made side by side, without a boolean
     /// (`boolean::apart::union_apart`). Not the fork's.
     #[must_use]
@@ -884,6 +897,13 @@ impl WorkCounters {
     #[must_use]
     pub fn volume_sign_decisions(&self) -> u64 {
         self.volume_sign_decisions.get()
+    }
+
+    /// Calls that test whether a support's knot line turns while placing a blend's
+    /// crossing stations.
+    #[must_use]
+    pub fn blend_knot_line_checks(&self) -> u64 {
+        self.blend_knot_line_checks.get()
     }
 
     /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
@@ -937,6 +957,15 @@ impl WorkCounters {
     #[must_use]
     pub fn ball_sections(&self) -> u64 {
         self.ball_sections.get()
+    }
+
+    /// Edges, edge uses and faces asked whether an edit bound their geometry under its
+    /// kernel identities, at its end (`topology::brep::p3::kernel_named_edit`): those
+    /// written since the B-rep's last such rebind, or all of a B-rep without that log, so a
+    /// stitch's glues each ask what they wrote, not the whole body (#13844). Not the fork's.
+    #[must_use]
+    pub fn geometry_owner_visits(&self) -> u64 {
+        self.geometry_owner_visits.get()
     }
 
     /// Zeroes every count (`SmWorkCounters::Reset`).
@@ -1005,6 +1034,7 @@ impl WorkCounters {
         self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.cylinder_rings.set(0);
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
@@ -1013,6 +1043,8 @@ impl WorkCounters {
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
+        self.geometry_owner_visits.set(0);
+        self.blend_knot_line_checks.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1080,6 +1112,18 @@ impl WorkCounters {
         self.booleans.set(self.booleans.get().saturating_add(1));
     }
 
+    /// Counts one cylinder wall moved by a ring and committed.
+    pub fn add_cylinder_ring(&self) {
+        self.cylinder_rings
+            .set(self.cylinder_rings.get().saturating_add(1));
+    }
+
+    /// Puts the count of [`WorkCounters::cylinder_rings`] back to `n`, taken before a call
+    /// whose edit was then not kept: its ring was rolled back with the body.
+    pub fn set_cylinder_rings(&self, n: u64) {
+        self.cylinder_rings.set(n);
+    }
+
     /// Counts one union of two solids made side by side.
     pub(crate) fn add_apart_union(&self) {
         self.apart_unions
@@ -1090,6 +1134,12 @@ impl WorkCounters {
     pub(crate) fn add_volume_sign_decision(&self) {
         self.volume_sign_decisions
             .set(self.volume_sign_decisions.get().saturating_add(1));
+    }
+
+    /// Counts one support knot-line check in the blend's crossing-station walk.
+    pub(crate) fn add_blend_knot_line_check(&self) {
+        self.blend_knot_line_checks
+            .set(self.blend_knot_line_checks.get().saturating_add(1));
     }
 
     /// Counts one UV trim curve built.
@@ -1238,6 +1288,12 @@ impl WorkCounters {
             .set(self.proto_vertex_point_solves.get().saturating_add(1));
     }
 
+    /// Counts `visits` entities an edit's geometry owner rebind asked.
+    pub(crate) fn add_geometry_owner_visits(&self, visits: u64) {
+        self.geometry_owner_visits
+            .set(self.geometry_owner_visits.get().saturating_add(visits));
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1336,6 +1392,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1344,6 +1401,8 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
+            blend_knot_line_checks,
         } = self;
         [
             face_pairs,
@@ -1410,6 +1469,7 @@ impl WorkCounters {
             band_pairs_sampled,
             shells,
             booleans,
+            cylinder_rings,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1418,6 +1478,8 @@ impl WorkCounters {
             edge_tight_box_solves,
             fit_gap_calcs,
             ball_sections,
+            geometry_owner_visits,
+            blend_knot_line_checks,
         ]
     }
 

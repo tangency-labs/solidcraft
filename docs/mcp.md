@@ -115,7 +115,11 @@ Endpoints and multi-client serialization:
 
 - `POST /mcp` accepts JSON-RPC requests and notifications (up to 16 MiB). `initialize` creates a
   new per-client `Mcp-Session-Id` returned in the response header; subsequent requests must send
-  that `Mcp-Session-Id`. Requests return `200 OK` (`application/json`, or `text/event-stream` when
+  that `Mcp-Session-Id`. The server keeps at most 256 sessions. A session ends on `DELETE`, or
+  when the 256 seats are taken and a new client initializes: sessions unused for a day end then,
+  and when there are none, the session unused the longest gives its seat. A request that still
+  carries an ended session's id gets `404 Not Found`, on which the client initializes again.
+  Requests return `200 OK` (`application/json`, or `text/event-stream` when
   `Accept` requests SSE only); notifications return `202 Accepted`.
 - `DELETE /mcp` with `Mcp-Session-Id` closes that client's MCP session (`204 No Content`) without
   shutting down the shared SolidCraft server or disrupting other connected clients.
@@ -634,8 +638,9 @@ An entry you changed (extra arguments, another program) is left as you have it. 
 
 SolidCraft also does this by itself: when the app starts it adds the `solidcraft` entry to each
 installed client (and refreshes its path after an update), and says once which clients it
-connected. It never touches an entry you changed. **Settings > Assistant > Make SolidCraft
-available to AI apps on this computer** turns it off, which removes the entries it added. Runs
+connected. It leaves alone an entry whose program or arguments you changed. Unticking
+**Preferences > Assistant > Add SolidCraft to AI apps** turns it off, which removes the entries
+that run `solidcraft-cli mcp`. Runs
 with `--control` or `SOLIDCRAFT_CONTROL_PORT` (automation) leave your clients alone.
 
 To configure a client by hand instead, these are the entries. OpenCode (`opencode.json`):
@@ -970,7 +975,8 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
 Errors: an unknown tool or arguments that don't match the tool's schema are JSON-RPC
 `-32602` errors (an unknown argument's error lists the tool's arguments); an engine failure
 (bad command parameters, a feature that fails) is a tool result with `isError: true` and the
-engine's message, which the model can read and correct.
+engine's message, which the model can read and correct. A request whose `id` is not a string or
+an integer (null included, as MCP requires) is refused unrun with `-32600` and a null `id`.
 
 ### Long-running requests
 
@@ -1186,6 +1192,17 @@ engine's reply directly, without an additional design-inspection request.
 
 ## Troubleshooting
 
+- **`solidcraft-cli` is running although SolidCraft is closed.** Usually an AI app started it: each one
+  with a `solidcraft` MCP server runs `solidcraft-cli mcp` itself, so the process can appear as
+  soon as that app starts, and closing SolidCraft doesn't end it. SolidCraft adds that entry to
+  the AI apps it finds ([client configuration](#client-configuration)). To end the process now,
+  for example before an update, quit those AI apps completely. To stop it coming back, untick
+  **Preferences > Assistant > Add SolidCraft to AI apps**, then restart the AI apps. This removes
+  each `solidcraft` entry that runs `solidcraft-cli mcp`, including any other settings in it, such as
+  `env`. An entry with another program or other arguments stays. If the process still starts (the
+  configuration file could not be written, for instance), delete the entry in that app's
+  configuration. A server you started yourself with [`mcp --http`](#streamable-http---http) doesn't
+  depend on an AI app: stop it where you started it.
 - **Check whether you are connected to the live app or headless (`version`).** Call `version {}`:
   it returns `{version, commit, mode}` where `mode` is `"app"` when bridged to the desktop window
   and `"headless"` when running in-process. Remember that `solidcraft-cli mcp` without `--connect`

@@ -821,6 +821,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::Camera;
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
@@ -1005,8 +1006,8 @@ mod tests {
             for a in angles {
                 let a = a * std::f64::consts::PI / N as f64;
                 row.push((a, mesh.positions.len() as u32));
-                mesh.positions.push(Vec3::new(5. * a.cos(), y, 5. * a.sin()));
-                mesh.normals.push(Vec3::new(a.cos(), 0., a.sin()));
+                mesh.positions.push(Vec3::new(5. * a.det_cos(), y, 5. * a.det_sin()));
+                mesh.normals.push(Vec3::new(a.det_cos(), 0., a.det_sin()));
             }
             rows.push(row);
         }

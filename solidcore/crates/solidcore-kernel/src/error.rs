@@ -124,7 +124,7 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
-pub use solidcore_failure::{Bound, ErrorKind, FitMeasure, Response};
+pub use solidcore_failure::{Bound, ErrorClass, ErrorKind, FailureCode, FitMeasure, Response};
 
 use crate::math::Point3;
 use crate::topology::{
@@ -1370,45 +1370,6 @@ pub const fn kind_of_status(status: i32) -> ErrorKind {
     }
 }
 
-/// What an error says about its way out, from [`SolidError::class`]: a refusal (change the
-/// input), a defect (the kernel's fault: report it), a port failure (a solidcore-side failure:
-/// a part not ported, a preparation the caller skipped), or none of them. A caller that acts on
-/// the class reads this instead of keeping its own table of the kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum ErrorClass {
-    /// [`SolidError::is_refusal`]: a fact of the geometry, so the way out is a different input.
-    Refusal,
-    /// [`SolidError::is_defect`]: the kernel's fault.
-    Defect,
-    /// [`SolidError::is_port_failure`]: a solidcore-side failure, not a failure of the operation
-    /// on its input.
-    PortFailure,
-    /// None of the classes: a kind solidcore has not classed (a bare status, a generic failure,
-    /// an invalid argument, a cancellation, a spent work budget).
-    Unclassed,
-}
-
-impl ErrorClass {
-    /// The class's stable name (`snake_case`): `refusal`, `defect`, `port_failure` or
-    /// `unclassed`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal",
-            Self::Defect => "defect",
-            Self::PortFailure => "port_failure",
-            Self::Unclassed => "unclassed",
-        }
-    }
-}
-
-impl core::fmt::Display for ErrorClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// The largest size (a distance) that works, as a refusal's message ends with it, when there
 /// is one.
 fn fmt_size(size: Option<f64>) -> String {
@@ -1819,6 +1780,18 @@ impl SolidError {
             Some(kind) if kind.is_defect() => ErrorClass::Defect,
             Some(kind) if kind.is_refusal() => ErrorClass::Refusal,
             _ => ErrorClass::Unclassed,
+        }
+    }
+
+    /// The code of the ops call `call` failing with this error: its kind's
+    /// [`ErrorKind::code`], its [`SolidError::operation`] and its [`SolidError::class`].
+    #[must_use]
+    pub fn failure_code(&self, call: &'static str) -> FailureCode {
+        FailureCode {
+            call,
+            kind: self.kind().code(),
+            operation: self.operation(),
+            class: self.class(),
         }
     }
 
@@ -2476,6 +2449,17 @@ mod tests {
             assert_eq!(e.class(), class, "{e:?}");
             assert_eq!(class.name(), name);
             assert_eq!(class.to_string(), name);
+            // the code of a call failing with it carries the same class, its kind and routine
+            assert_eq!(
+                e.failure_code("call"),
+                FailureCode {
+                    call: "call",
+                    kind: e.kind().code(),
+                    operation: e.operation(),
+                    class,
+                },
+                "{e:?}"
+            );
             assert_eq!(
                 e.class() == ErrorClass::PortFailure,
                 e.is_port_failure(),
