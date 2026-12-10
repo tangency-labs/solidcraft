@@ -288,3 +288,101 @@ Phase 1 therefore builds the host as `craft-plugin` plus `craft-plugin-wasm` aga
 8. **Result annotations.** Text a plugin adds to command results can steer a model, so it needs its own threat model.
 9. **Recorded macros.** A plugin kind or a core feature?
 10. **Version numbers.** Decided: `craft:plugin@0.1.0`.
+
+## Amendment 2: translated plugin text
+
+| | |
+|---|---|
+| Status | Proposed, open for comment. It grows the plugin API, so nothing is built before the owner says yes. |
+| Proposed | 2026-12-09, by EMAXX on the SolidCraft Discord |
+| Numbering | Follows Amendment 1 ([#29663](https://github.com/tangency-labs/solidcraft/pull/29663)); the two are independent |
+
+### Why
+
+SolidCraft speaks about 30 languages, but a plugin speaks only one. Its name and description in the manifest, its entry labels, its form titles and its option titles each have one text, so a German user sees German menus with English plugin buttons and forms in them. A plugin cannot add a second language itself: unknown manifest keys are refused, the dialog hook may only send a `hint`, and nothing tells the plugin which language the app is in.
+
+### What changes
+
+A package may carry translation files beside its manifest, and a plugin may ask which language the app uses. Nothing else changes: parameter names, option values, entry names and command ids are the same in every language, so saved operations, scripts, MCP calls and designs keep working whatever language they were made in.
+
+### Translation files
+
+A package may hold a folder `locales/` with one file per language, named by the language's id in SolidCraft's registry (`locales/de.json`, `locales/pt-BR.json`). Each file is a flat JSON object from a key to its text, the same shape as SolidCraft's own catalogs in `assets/locales/`:
+
+```json
+{
+  "name": "Zahnräder",
+  "description": "Stirnräder und Zahnstangen nach Modul",
+  "entries.spur.label": "Stirnrad",
+  "entries.spur.fields.module.title": "Modul",
+  "entries.spur.fields.profile.options.involute.title": "Evolvente",
+  "entries.spur.sections.Teeth": "Zähne"
+}
+```
+
+The keys name the manifest text they replace:
+
+| Key | Replaces |
+|---|---|
+| `name`, `description` | the plugin's name and description |
+| `entries.<entry>.label` | the entry's `label` |
+| `entries.<entry>.title`, `entries.<entry>.description` | the entry's input schema `title` and `description` |
+| `entries.<entry>.slots.<kind>.<name>.label` | the `label` of the entry's slot of that kind and name, such as `slots.ribbon.Model.label` |
+| `entries.<entry>.fields.<field>.title`, `.description` | a field's `title` and `description`; a field inside an object field is `fields.<field>.fields.<inner>` |
+| `entries.<entry>.fields.<field>.options.<value>.title` | the `title` of the field's `oneOf` option whose `const` is `<value>` |
+| `entries.<entry>.sections.<section>` | a heading named by `x-solidcraft-section` |
+| `defs.<def>.title`, `.description`, `.options.<value>.title` | the same for a shared field definition in `$defs`; a field that uses it takes this text unless the field has its own key |
+| `ribbon_groups.<n>.label` | the label of the ribbon group at position `<n>` (from 0) in `runtime.ribbon_groups`, which has no names |
+
+A field or option whose name contains a dot cannot be named by a key; `plugin check` says so, and that text stays as in the manifest.
+
+**Which text is shown.** The app looks for the text in the file for its language, then in the file for the base language (`pt` for `pt-BR`), then uses the manifest's text. This is the order SolidCraft uses for its own messages and for the system language. The manifest's text is the fallback in every case, whatever language its author wrote it in, so a package needs no file for the manifest's own language. A missing file, a missing key or a text that breaks a rule below all fall back the same way; a translation never stops a plugin loading or running.
+
+**Rules.**
+- A text follows the limit of the text it replaces: a name at most 80 characters, a description at most 240, a label at most 80 and on one line; titles and descriptions the same as in an input schema. Control characters are not allowed.
+- A file is at most 128 KiB, and a package has at most 64 files. Translation files do not count towards the manifest's own size cap.
+- Texts are plain: no placeholders and no markup.
+- A file that is not a JSON object of strings is ignored whole, with one warning in the plugin's log.
+- Changing the app's language redraws plugin text at once. No plugin code runs for it.
+
+**`plugin check`** reads every file and warns, without failing the check, about: a key that names no text in the manifest (so a renamed field or option shows up), a text over its limit, a file whose name is not a registered language, a field or option whose name cannot be keyed, and a file that is not valid. It lists the languages it found.
+
+**What stays in the manifest's language.** `plugin.list`, `engine.describe` and the schemas an agent or script reads keep the manifest's text, so their output is the same on every machine. Search in the command palette finds an entry by its translated label and by its manifest label. The host-drawn parts of a plugin dialog (the plugin badge, the read or edit effect, the grant requests and the approval screen's own words) are SolidCraft's text in the app's language, never the plugin's.
+
+### Asking the app's language
+
+A new import, `locale`, under a new capability `locale@0.1`:
+
+```wit
+interface locale {
+    /// The app's language: its id in SolidCraft's registry, a BCP 47 tag such as "de" or "pt-BR".
+    language: func() -> string;
+}
+```
+
+A plugin that lists `locale@0.1` may call it from `execute`, `update-fields` and the importer, and translate the text it makes itself: hints from the dialog hook, log lines and error messages. A plugin without the capability links and runs as before.
+
+- With the language preference on `system`, it returns the registered language the system matched, never the raw system tag.
+- In headless runs (the CLI, MCP and scripts) and in tests it returns `en`, so a script's results do not depend on the machine it runs on.
+- It returns the same value for a whole run; a language change applies from the next run.
+
+We add an import rather than a new argument to `execute` and `update-fields`, because a changed signature would break every plugin built for `craft:plugin` 0.1 and 0.2. The import is additive.
+
+### Tests
+
+1. A package with `locales/de.json` shows its German name, entry label, field titles and option titles in German, and its manifest text in English.
+2. With the app in `pt-BR`, a package with only `locales/pt.json` shows the `pt` text; with neither file, the manifest's text.
+3. A key missing from a file falls back to the manifest for that text only.
+4. A text over its limit, with a control character or with a line break where one line is allowed falls back to the manifest; a file that is not a JSON object of strings is ignored whole with one log warning, and the plugin still loads and runs.
+5. Changing the language preference redraws a plugin's ribbon button, menu row and open dialog in the new language without running plugin code.
+6. A saved operation and a script made in German run unchanged in English: parameter names and option values are the same.
+7. `plugin.list`, `engine.describe` and the schemas read by MCP give the manifest's text whatever the app's language.
+8. `plugin check` warns about a key naming no field, a text over its limit, an unregistered language file and an unkeyable field name, and still passes.
+9. A plugin with `locale@0.1` reads `de` in a German app and `en` in a headless run; a plugin without it links and runs as before, and one that imports `locale` without listing the capability is refused before it runs.
+10. A translation file cannot change a command id, a parameter, an option value, an effect or a grant: the run, its saved operation and the approval screen are the same with and without the file.
+
+### Not in this amendment
+
+- Text in panel layout files ([RFC 0015](0015-plugin-ui-workspaces.md)), shader and theme names. They can take the same files later, with their own keys.
+- Translations that come separately from the package, such as a language pack. A translation ships inside the package, so it is installed, approved and updated with it.
+- Right-to-left layout of plugin text follows the app's own handling of the language, with nothing extra from the plugin.
