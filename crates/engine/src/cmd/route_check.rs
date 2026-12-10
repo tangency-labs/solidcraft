@@ -641,12 +641,7 @@ fn shapes(
                 if let Some(wall_samples) = &mut wall_samples {
                     wall_samples.push(match touch {
                         Some(touch) => {
-                            let bend = solved
-                                .bends()
-                                .into_iter()
-                                .find(|b| b.span == touch.span && b.node == touch.node)
-                                .map(|b| b.radius_mm)
-                                .unwrap_or(f64::NAN);
+                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
                             RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
                         }
                         None => RouteWallSample::Free { sample },

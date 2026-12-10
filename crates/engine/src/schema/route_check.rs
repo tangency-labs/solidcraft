@@ -97,9 +97,10 @@ pub struct RouteWallParam {
     #[serde(default)]
     pub normal: Option<[f64; 3]>,
     /// A rounded wall: the cylinder of this radius (mm, above 0) about the axis `normal`
-    /// through `point`, the cable outside it. Without it the wall is a plane. A rounded wall
-    /// props the cable's bend open where it touches: the cable's centreline keeps at least the
-    /// wall's radius there, plus the cable's own.
+    /// through `point`, the cable outside it — the cylinder runs its whole axis, so keep the
+    /// cable near the corner's plane. Without it the wall is a plane. A rounded wall props the
+    /// cable's bend open where it touches: the cable's centreline keeps at least the wall's
+    /// radius there, plus the cable's own.
     #[serde(default)]
     pub radius: Option<f64>,
 }
