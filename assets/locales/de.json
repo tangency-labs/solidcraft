@@ -7489,7 +7489,7 @@
   "ui.body_name": "Körpername",
   "ui.body_name_hint": "Automatisch benannt",
   "ui.bottom": "Unten",
-  "ui.box": "Würfel",
+  "ui.box": "Quader",
   "ui.break": "Unterbrechen",
   "ui.break_link_done": "Verknüpfung getrennt: {name} folgt nicht mehr der Datei.",
   "ui.break_link_select_first": "Zuerst eine verknüpfte Komponente auswählen, deren Verknüpfung getrennt werden soll: in der Ansicht oder im Browser anklicken.",
