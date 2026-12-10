@@ -109,7 +109,7 @@
     "help.connect_state_not_connected": "No connectat",
     "help.connect_state_outdated": "Camí antic al SolidCraft",
     "help.connect_state_unreadable": "No es pot llegir el fitxer de configuració",
-    "help.drawing.view.break": "Tria dues línies de tall paral·leles a través d'una vista per escurçar-la. Tria'n un altre parell per afegir un altre trencament. Defineix l'angle, la direcció d'escurçament i la separació al paper a les opcions. Acaba surt de l'eina.",
+    "help.drawing.view.break": "Tria dues línies de tall paral·leles a través d'una vista per escurçar-la. Tria'n un altre parell per afegir un altre trencament. Defineix l'angle, la direcció d'escurçament i la separació al paper a les opcions. Amb Acabar, surts de l'eina.",
     "help.file.send_to_app": "Envia el disseny, o els cossos que triïs, a un programa que hagis afegit, en un format que admeti, i mostra l'ordre que ha executat. Serveix per passar el model a un visor, a una eina CAM o a una aplicació de sincronització.",
     "help.frame.end_plate": "Defineix una sola vegada una placa d'extrem cargolada, com a tipus, i l'afegeix a cada extrem de barra que triïs, amb una placa frontal opcional. Serveix per a les moltes plaques iguals d'una estructura d'acer.",
     "help.gear.edit": "Edita un engranatge inserit: canvia el mòdul, el nombre de dents, l'angle de pressió, l'amplada, l'hèlix, el joc, l'arrodoniment o el forat, i l'engranatge es reconstrueix al mateix lloc. Fes-ho servir en lloc d'eliminar-lo i tornar-lo a inserir, així la resta del disseny conserva les referències.",
