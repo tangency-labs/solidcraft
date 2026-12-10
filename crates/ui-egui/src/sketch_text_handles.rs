@@ -477,6 +477,25 @@ mod tests {
         assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "Add mode keeps the text selected");
     }
 
+    /// #24826 (review): in Add mode a double-click on a line beside a selected text adds the line
+    /// and opens no Edit Text: a text opens only on a double-click on that text.
+    #[test]
+    fn in_add_mode_double_clicking_a_line_opens_no_text() {
+        let (mut h, _) = setup();
+        h.app.preferences.selection_click_adds = true;
+        h.app.run("sketch.line", json!({"points":[[-5,-8],[15,-8]],"ids":["beside"]})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "the text is selected");
+        h.step(&json!({"click":{"sketch":[10,-8]},"double":true})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+        assert!(
+            h.app.session.selection.iter().any(|s| matches!(s, Sel::SketchCurve { id, .. } if id == "beside")),
+            "Add mode adds the line: {:?}",
+            h.app.session.selection
+        );
+    }
+
     #[test]
     fn a_point_of_a_letter_stands_for_its_text() {
         let (mut h, link) = setup();

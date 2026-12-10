@@ -382,6 +382,7 @@ fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
         NavAction::Item { menu, item } if menu == SELECTION_MODE => match item.as_str() {
             "filters_reset" => crate::selection_mode::reset_filters(app),
             "shape:0" | "shape:1" => app.ui.lasso_select = item == "shape:1",
+            "click_adds" => app.preferences.selection_click_adds = !app.preferences.selection_click_adds,
             _ => match item.strip_prefix("filter:") {
                 Some(filter) => crate::selection_mode::toggle_filter(app, filter),
                 None => {
@@ -505,6 +506,10 @@ fn selection_menu(app: &SolveApp) -> Menu {
         entries.push(row);
     }
     entries.extend([ui_kit::Item::sep(), pick_filters_row(app)]);
+    // Add mode (#24826) beside the modes it changes: two clicks here, not a Preferences visit.
+    let mut click_adds = menu_row("click_adds", app.tr_by_id("prefs.selection_click_adds"), "", "nav:selection:click_adds");
+    click_adds.checked = Some(app.preferences.selection_click_adds);
+    entries.extend([ui_kit::Item::sep(), click_adds]);
     Menu { entries, close_on_pick: true }
 }
 
@@ -936,6 +941,20 @@ mod tests {
     /// the bar it is greyed out with nothing selected, isolates the selection, then shows on in the
     /// strong fill with Unisolate's icon (alone, labels or not), and a second click brings the
     /// rest back.
+    /// #24826: Add mode is a row of the bar's selection menu, beside the modes it changes: two
+    /// clicks switch it, with no Preferences visit, and the row shows the setting.
+    #[test]
+    fn the_selection_menu_switches_add_mode() {
+        let mut h = crate::scenario::Harness::new();
+        let row = |app: &crate::SolveApp| selection_menu(app).entries.into_iter().find(|item| item.id == "click_adds").and_then(|item| item.checked);
+        assert_eq!(row(&h.app), Some(false), "off by default, shown unchecked");
+        for on in [true, false] {
+            run(&mut h.app, &h.ctx, NavAction::Item { menu: SELECTION_MODE.into(), item: "click_adds".into() });
+            assert_eq!(h.app.preferences.selection_click_adds, on);
+            assert_eq!(row(&h.app), Some(on));
+        }
+    }
+
     #[test]
     fn the_isolate_slot_isolates_and_unisolates() {
         let mut h = crate::scenario::Harness::new();

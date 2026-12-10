@@ -201,6 +201,18 @@ pub(crate) fn selected_link(app: &SolveApp) -> Option<String> {
     sk.curves.iter().find(|curve| curve.id == entity)?.link.clone()
 }
 
+/// Whether `selection`, the item under the pointer, belongs to the one text the selection holds
+/// (see [`selected_entity`]). A double-click edits that text only when it lands on it, whatever
+/// the click did to the selection before (#24826: Add mode keeps the selection).
+pub(crate) fn holds(app: &SolveApp, selection: &Sel) -> bool {
+    let link_of = |id: String| {
+        let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+        sk.curves.iter().find(|curve| curve.id == id)?.link.clone()
+    };
+    let under = entity_for_selection(app, selection).and_then(link_of);
+    under.is_some() && under == selected_link(app)
+}
+
 /// Show every outline affected by the open editor without changing feature selections.
 pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
     let Some(Kind::Text(tx)) = app.dialog.as_ref().map(|dialog| &dialog.kind) else { return Vec::new() };
