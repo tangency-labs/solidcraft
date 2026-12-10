@@ -808,6 +808,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
     }
 }
 
+/// A long text with many apostrophes and a space at its end, typed inside double quotes, is
+/// exported inside double quotes too. Exported inside single quotes, each apostrophe would be
+/// doubled, and the import would refuse the export as longer than 4096 bytes.
+#[test]
+fn a_long_text_full_of_apostrophes_exports_no_longer_than_it_was_typed() {
+    let mut s = Session::default();
+    let text = "it's ".repeat(818);
+    let typed = format!("\"{text}\"");
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": typed, "unit": "text"}));
+    assert_eq!(s.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()));
+    for format in ["csv", "json"] {
+        let exported = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        let reply = t.execute("parameters.import", &json!({"text": exported}));
+        assert!(reply.is_ok(), "{format}: {reply:?}");
+        assert_eq!(t.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()), "{format}");
+    }
+}
+
 /// #26038: a text parameter typed as a words expression that reads a count (`"STRIP-" + k`) keeps
 /// the expression and follows the count. `parameters.add`, `parameters.change`, `parameters.list`
 /// and `expr.evaluate` show what it comes to now; a rename follows into it, deleting the count is
