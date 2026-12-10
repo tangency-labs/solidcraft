@@ -9,6 +9,8 @@ use serde_json::json;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
+use solidcraft_engine::kernel::Body;
 
 /// What `joint_glyphs` paints for the design as it stands.
 fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
@@ -1375,6 +1377,201 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
     assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
     assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
+/// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
+/// drilled in the gaps): the weld ids, in the plates' order.
+fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
+    h.app.home.open = false;
+    let at = |i: usize| pitch * i as f64;
+    h.app
+        .run("solid.box", json!({"length": at(n) + 10.0, "width": 40, "height": 8, "corner": [-10, -20, 0], "operation": "new", "body_name": "Base"}))
+        .unwrap();
+    if holes {
+        for i in 0..n {
+            h.app.run("solid.hole", json!({"position": [at(i) + 14.0, 10, 8], "direction": [0, 0, -1], "diameter": 4, "targets": ["Base"]})).unwrap();
+        }
+    }
+    for i in 0..n {
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}")}),
+            )
+            .unwrap();
+    }
+    let state = h.app.session.model.state();
+    let base = &state.body("Base").unwrap().body;
+    let picks: Vec<_> = (0..n)
+        .map(|i| {
+            let plate = &state.body(&format!("P{i}")).unwrap().body;
+            let side = plate
+                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
+                .unwrap()
+                .into_iter()
+                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
+                .unwrap();
+            let top = base
+                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
+                .unwrap()
+                .into_iter()
+                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
+                .unwrap();
+            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+                {"face": side.point, "body": format!("P{i}"), "index": side.face},
+                {"face": top.point, "body": "Base", "index": top.face}
+            ]}})
+        })
+        .collect();
+    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+}
+
+/// Each weld's id and where its symbol stands, as the view works them out now.
+fn places(h: &Harness) -> Vec<(u64, Option<Resolved>)> {
+    crate::model_weld_symbols::worked(&h.app).iter().map(|w| (w.id, w.place())).collect()
+}
+
+/// Weld `id`'s place with the kernel asked directly, as the view did before it kept ties.
+fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
+    let state = h.app.session.model.state();
+    let record = h.app.session.doc.welds.iter().find(|w| w.id == id).unwrap();
+    let parts: Vec<(&str, &Body)> = record
+        .settings
+        .picks
+        .values()
+        .flatten()
+        .filter_map(|p| p.body.as_deref())
+        .filter_map(|name| state.body(name).map(|b| (name, &b.body)))
+        .collect();
+    weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&record.symbol_place.unwrap_or_default()))
+}
+
+/// A change that touches no weld, or one only of them, finds again only the joints it touches:
+/// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
+/// directly, and undoing the move finds it once more.
+#[test]
+fn weld_symbols_find_again_only_the_joints_a_change_touches() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
+    let calls = crate::model_weld_symbols::tie_calls();
+    assert!(calls >= 2, "each weld was found once: {calls}");
+
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    assert_eq!(places(&h), first, "the same places");
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no weld found again");
+
+    h.app.run("solid.move", json!({"bodies": ["P1"], "translate": [3, 0, 0]})).unwrap();
+    let moved = places(&h);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls + 1, "only the moved part's weld");
+    assert_eq!(moved[0], first[0]);
+    assert_ne!(moved[1], first[1], "its symbol follows the part");
+    assert_eq!(moved[1].1, place_direct(&h, ids[1]));
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(places(&h), first, "back where it was");
+    assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
+#[test]
+fn moving_a_weld_symbol_finds_no_joint_again() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    let calls = crate::model_weld_symbols::tie_calls();
+    h.app.run("weld.symbol.place", json!({"id": ids[0], "along": 0.25, "offset": [2, 30, -4]})).unwrap();
+    let placed = places(&h);
+    assert_ne!(placed[0], first[0], "the symbol moved");
+    assert_eq!(placed[1], first[1]);
+    assert_eq!(placed[0].1, place_direct(&h, ids[0]));
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint found again");
+}
+
+/// Two designs may hold a weld of the same id on other parts: what one found is never given to the
+/// other.
+#[test]
+fn two_designs_with_the_same_weld_id_do_not_share_a_tie() {
+    let (mut a, mut b) = (Harness::new(), Harness::new());
+    assert_eq!(plated_base(&mut a, 2, 20.0, false), plated_base(&mut b, 2, 30.0, false), "the same ids");
+    let (pa, pb) = (places(&a), places(&b));
+    assert_ne!(pa, pb, "other parts, other places");
+    for _ in 0..2 {
+        assert_eq!(places(&a), pa);
+        assert_eq!(places(&b), pb);
+    }
+    assert_eq!(pa[1].1, place_direct(&a, pa[1].0));
+    assert_eq!(pb[1].1, place_direct(&b, pb[1].0));
+}
+
+/// A deleted weld's tie goes with it, and a design with no weld keeps none.
+#[test]
+fn a_deleted_welds_tie_is_forgotten() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), ids);
+    h.app.run("weld.delete", json!({"id": ids[0]})).unwrap();
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+    h.app.run("weld.delete", json!({"id": ids[1]})).unwrap();
+    places(&h);
+    assert!(crate::model_weld_symbols::kept_ties().is_empty());
+}
+
+/// A weld left with no symbol to draw keeps no tie, so its parts are not held for nothing.
+#[test]
+fn a_weld_with_no_symbol_keeps_no_tie() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), ids);
+    // A fillet with no size has no symbol.
+    let weld = h.app.session.doc_mut().welds.iter_mut().find(|w| w.id == ids[0]).unwrap();
+    weld.symbol = None;
+    weld.settings.size.clear();
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    assert_eq!(places(&h).len(), 1, "one weld still has a symbol");
+    assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+}
+
+/// Prints the time `worked` takes after a change that touches no weld, with the ties kept and with
+/// them forgotten each time: `cargo test -p solidcraft-ui-egui --lib weld_symbols_bench -- --ignored
+/// --nocapture`. Run it in a `profiling` build for times that mean something.
+#[test]
+#[ignore = "a measure, not a check"]
+fn weld_symbols_bench() {
+    const WELDS: usize = 100;
+    const ROUNDS: usize = 5;
+    println!("| Base | Ties | ms per pass | ms per weld |");
+    println!("|---|---|---|---|");
+    for holes in [false, true] {
+        let mut h = Harness::new();
+        plated_base(&mut h, WELDS, 20.0, holes);
+        // Every weld found once, so that a kept pass measures only what a change costs.
+        crate::model_weld_symbols::worked(&h.app);
+        for kept in [true, false] {
+            let mut spent = std::time::Duration::ZERO;
+            for round in 0..ROUNDS {
+                h.app.run("parameters.add", json!({"name": format!("k{}{round}", u8::from(kept)), "expression": "4", "unit": ""})).unwrap();
+                if !kept {
+                    crate::model_weld_symbols::forget_ties();
+                }
+                let began = std::time::Instant::now();
+                let shown = crate::model_weld_symbols::worked(&h.app);
+                spent += began.elapsed();
+                assert_eq!(shown.iter().filter(|w| w.place().is_some()).count(), WELDS, "every weld is found");
+            }
+            let pass = spent.as_secs_f64() * 1e3 / ROUNDS as f64;
+            println!(
+                "| {} | {} | {pass:.3} | {:.4} |",
+                if holes { "100 holes" } else { "plain" },
+                if kept { "kept" } else { "forgotten" },
+                pass / WELDS as f64
+            );
+        }
+    }
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted

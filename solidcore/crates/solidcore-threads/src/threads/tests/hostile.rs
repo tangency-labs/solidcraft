@@ -197,7 +197,7 @@ fn source_files() -> Vec<String> {
 }
 
 /// The files each sweep covers.
-const SWEEPS: [(&str, &[&str]); 17] = [
+const SWEEPS: [(&str, &[&str]); 18] = [
     (
         "acme",
         &["src/threads/acme.rs", "src/threads/acme/oracle.rs"],
@@ -206,6 +206,7 @@ const SWEEPS: [(&str, &[&str]); 17] = [
         "buttress",
         &["src/threads/buttress.rs", "src/threads/buttress/oracle.rs"],
     ),
+    ("camera_filter", &["src/threads/camera_filter.rs"]),
     (
         "catalogue",
         &[
@@ -306,7 +307,7 @@ fn every_source_file_is_swept() {
 }
 
 /// How many public functions the module has (methods and free functions, the test-only oracle modules included).
-const PUBLIC_FUNCTIONS: usize = 764;
+const PUBLIC_FUNCTIONS: usize = 780;
 
 /// One module's sweep: what it called and what went wrong.
 struct Sweep {
@@ -2360,6 +2361,65 @@ fn knuckle() {
             .is_empty());
         for c in Class::ALL {
             s.call("Thread::limits", &(t, c), || t.limits(c));
+        }
+    }
+    s.finish();
+}
+
+#[test]
+fn camera_filter() {
+    use crate::threads::camera_filter::{self, Series, Thread};
+    use crate::threads::metric;
+    let mut s = Sweep::new("camera_filter");
+    for &d in &numbers() {
+        for &p in &numbers() {
+            s.call("find", &(d, p), || camera_filter::find(d, p));
+        }
+    }
+    for n in whole() {
+        s.call("Thread::new", &(n, 50), || Thread::new(n, 50));
+        s.call("Thread::new", &(5200, n), || Thread::new(5200, n));
+    }
+    for series in Series::ALL {
+        s.val("Series::name", &series, || series.name());
+        s.val("Series::threads", &series, || series.threads());
+    }
+    let all = s
+        .val("all_threads", &"all", camera_filter::all_threads)
+        .unwrap_or_default();
+    for t in texts(&sample(&all, 10, |t| t.designation())) {
+        let l = label(&t);
+        s.call("Thread::from_designation", &l, || {
+            Thread::from_designation(&t)
+        });
+        s.call("Series::from_name", &l, || Series::from_name(&t));
+    }
+    for t in all {
+        s.val("Thread::series", &t, || t.series());
+        s.val("Thread::diameter_hundredths", &t, || {
+            t.diameter_hundredths()
+        });
+        s.val("Thread::pitch_hundredths", &t, || t.pitch_hundredths());
+        s.val("Thread::diameter", &t, || t.diameter());
+        s.val("Thread::pitch", &t, || t.pitch());
+        s.val("Thread::designation", &t, || t.designation());
+        if let Some(Ok(b)) = s.call("Thread::basic", &t, || t.basic()) {
+            s.basic(
+                "Thread::basic",
+                &t,
+                [b.minor_external, b.minor_internal],
+                b.pitch_diameter,
+                b.major,
+                None,
+            );
+        }
+        let classes = s
+            .val("Thread::classes", &t, || t.classes())
+            .unwrap_or_default();
+        for c in classes.into_iter().chain([metric::Class::ALL[0]]) {
+            if let Some(Ok(cl)) = s.call("Thread::limits", &(t, c), || t.limits(c)) {
+                s.limits("Thread::limits", &(t, c), &cl.limits);
+            }
         }
     }
     s.finish();

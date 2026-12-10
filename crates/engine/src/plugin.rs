@@ -1242,7 +1242,7 @@ impl PluginHost for SolidCraftHost {
             .map(|c| CommandSchema {
                 name: c.id.into(),
                 input_schema: c.contract.map(|c| c.input_schema().to_value()).unwrap_or_else(|| json!({"type":"object"})),
-                output_schema: c.output.map(|f| f().to_value()).unwrap_or(json!({})),
+                output_schema: c.output.map(|f| crate::schema::published_output_schema(c.id, f)).unwrap_or(json!({})),
                 effect: c.effect,
                 group: command_group(c.id).map(String::from),
             })

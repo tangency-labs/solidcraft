@@ -7273,6 +7273,9 @@ fn the_heal_of_an_imported_part_reuses_the_imports_check_of_it() {
 
     solidcraft_profile::set_enabled(true);
     for workers in [1, 2] {
+        // The same part read again: a body keeps the check of its record once made (#3653), and
+        // the checks above were made on `part`'s.
+        let part = hair_step_with_a_lifted_corner();
         let mark = solidcraft_profile::mark();
         let (issues, heals) = heal_run(&part, &[IDENTITY], workers);
         let rep = mark.report();
@@ -8983,6 +8986,29 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
     }
 }
 
+#[test]
+fn a_failed_step_import_names_each_rejected_solid_despite_a_property_warning() {
+    let text = format!(
+        "{HEAD}#1=MANIFOLD_SOLID_BREP('First',#2);\n\
+         #2=CLOSED_SHELL('',());\n\
+         #3=PROPERTY_DEFINITION('finish','',#1);\n\
+         #4=PROPERTY_DEFINITION_REPRESENTATION(#3,#5);\n\
+         #5=REPRESENTATION('',(),$);\n\
+         #6=MANIFOLD_SOLID_BREP('Second',#7);\n\
+         #7=CLOSED_SHELL('',());\n\
+         #8=SHAPE_REPRESENTATION('',(#1,#6),$);\n{TAIL}"
+    );
+    let error = step_import_shared(&text).expect_err("both shells are empty").to_string();
+    assert!(error.contains("STEP import: no bodies"), "{error}");
+    assert!(error.contains("solid 'First': not imported: shell #2 has no faces"), "{error}");
+    assert!(error.contains("solid 'Second': not imported: shell #7 has no faces"), "{error}");
+
+    let selected = step_import_selection_shared(&text, Some(1)).expect_err("the second shell is empty").to_string();
+    assert!(selected.contains("body_index 1"), "{selected}");
+    assert!(selected.contains("solid 'Second': not imported: shell #7 has no faces"), "{selected}");
+    assert!(!selected.contains("solid 'First'"), "{selected}");
+}
+
 /// `body_index` selects one body occurrence: an index past the last is refused, a selection is
 /// cached apart from the whole read, and the selected body is the one the whole read has there.
 #[test]
@@ -10221,6 +10247,23 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     // Bytes cut short, or of another format, are no import.
     assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
+/// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
+/// on a kept import takes it instead of running the same check and heals again.
+#[test]
+fn a_kept_import_comes_back_knowing_its_parts_check_and_heals() {
+    let read = step_import(&lifted_bezier_block(2e-3)).unwrap();
+    let _ = read.report.checks.wait();
+    let body = &read.bodies[0].body;
+    let check = crate::validation::known_check(body).expect("the import checked the part");
+    assert!(check.failures > 0, "the lifted block fails the check");
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let back = &kept.bodies[0].body;
+    assert_eq!(crate::validation::known_check(back), Some(check));
+    assert_eq!(crate::validation::tried(back), crate::validation::tried(body));
+    assert_eq!(crate::validation::failing_check(back).unwrap(), crate::validation::failing_check(body).unwrap());
 }
 
 /// What an import's check found and healed is kept with it, and comes back as the check's run,

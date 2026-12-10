@@ -841,6 +841,27 @@ fn entries_share_field_definitions_through_defs_and_ref() {
     }
     doubling.insert("d20".into(), json!({"type":"string"}));
     assert!(refused(Value::Object(doubling), json!({"$ref":"#/$defs/d0"})));
+    // Few refs to one large definition multiply the manifest too: 20 x 100 refs copy a 60 KB
+    // definition 2,000 times, 120 MB from a 64 KB manifest. What they copy has a limit as well.
+    let large = |copies: usize| {
+        let refs = |name: &str, count: usize| -> serde_json::Map<String, Value> {
+            (0..count).map(|i| (format!("p{i}"), json!({"$ref": format!("#/$defs/{name}")}))).collect()
+        };
+        let defs = json!({
+            "big": {"type":"string","description":"x".repeat(60_000)},
+            "hundred": {"type":"object","properties":refs("big", 100)},
+        });
+        (defs, json!({"type":"object","properties":refs("hundred", copies)}))
+    };
+    let (defs, property) = large(20);
+    assert!(serde_json::to_vec(&defs).unwrap().len() < 64 * 1024);
+    assert!(refused(defs, property), "copying 120 MB of definitions is refused");
+    // Under the 8 MiB limit the same definitions still expand: 100 copies of 60 KB, 6 MB.
+    let (defs, property) = large(1);
+    let mut value = manifest();
+    value["$defs"] = defs;
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"a":property}}}]);
+    assert!(parse(&value).is_ok(), "{:?}", parse(&value).err());
 }
 
 #[test]

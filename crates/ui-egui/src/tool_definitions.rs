@@ -39,8 +39,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip)];
+        Kind::Rib { thickness, depth, flip, normal, extend, symmetric, .. } => {
+            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
             if !*normal {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }

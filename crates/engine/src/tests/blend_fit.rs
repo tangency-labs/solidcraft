@@ -910,27 +910,6 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
     });
 }
 
-/// [T-4812](https://tickets.solidcraft.io/t/4812) certified: the rim's round along the first
-/// round, where the sliver runs down to its lowest, was refused as cutting the part in pieces.
-/// At one of its 32 sections the plane solve had found a ball touching the faces' extensions
-/// about 32 mm from the edge (the band's own section there lies about 6 mm out, as at its
-/// neighbours), and that ball's section lies wholly outside the part. The part is not cut
-/// there: the round with Certify geometry off builds one valid body through the same place.
-/// Certified, the rim is no longer refused as cutting the part.
-#[test]
-fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    let cuts: Vec<String> = s
-        .model
-        .results
-        .iter()
-        .filter_map(|r| r.error.as_ref().filter(|e| e.contains("cut the part in pieces")).map(|e| format!("{}: {e}", r.name)))
-        .collect();
-    assert!(cuts.is_empty(), "{cuts:?}");
-}
-
 /// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
 /// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
 /// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
@@ -938,6 +917,11 @@ fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
 /// line was refused at the order the certificate needs, at every budget, so both rounds failed
 /// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
 /// builds and every body passes the check.
+///
+/// Before that, the rim's round along the first round, where the sliver runs down to its lowest,
+/// was refused as cutting the part in pieces: at one of its 32 sections the plane solve had found
+/// a ball touching the faces' extensions about 32 mm from the edge, whose section lies wholly
+/// outside the part. No feature failing covers that refusal too.
 #[test]
 fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
@@ -982,4 +966,40 @@ fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
     let removed = before - volume(&mut s);
     let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
     assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
+}
+
+/// #29960: a slab between two S-shaped spline sides, its four long edges rounded (5, 4, 4 and
+/// 3 mm), then the edges round its flat end rounded 1.75 mm. Where the end's round turns from a
+/// spline side onto an earlier round, the section the two rounds share ends on a corner of the
+/// second round's parameter domain. Its trim on that round was the line joining the section's
+/// ends, slipping along the arc by up to 0.14 mm, because the foot of the section's end on the
+/// round was not found there. The display plan refuses a trim farther from its edge than 10
+/// chords, so at the Ultra quality (a 0.0073 mm chord on this 73 mm part) it left the faces beside
+/// the section out of the mesh. Built as the app builds a design without Certify geometry (a few
+/// seconds; certified, these rounds take minutes), every face meshes at Ultra.
+#[test]
+fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
+    use crate::doc::display_quality::DisplayQuality;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 20], [40, 0], [60, 20]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 20], [20, 40], [40, 20], [60, 40]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        for (edge, radius) in [([20, 20, 10], 5), ([20, 40, 10], 4), ([20, 40, 0], 4), ([20, 20, 0], 3)] {
+            run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": radius}));
+        }
+        run(&mut s, "solid.fillet", json!({"faces": [[60, 30, 5]], "radius": 1.75}));
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let ultra = DisplayQuality::Ultra;
+        let tolerance = solidcraft_kernel::MeshTolerance { chord: ultra.chord(body.size()), angle: Some(ultra.angle()) };
+        let plan = body.mesh_plan(&tolerance).unwrap();
+        let meshed = plan.faces_with_triangles(body.face_count());
+        assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
+    });
 }
