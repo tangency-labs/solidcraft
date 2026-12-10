@@ -10423,6 +10423,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = json!({"axis": axis, "direction_only": direction_only});
             if !edge_only {
                 p["base"] = plane_arg(app, sels(d, 0).first())?;
+                // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
+                if angle_plane_fixed(d)
+                    && let Some(face) = p["base"].as_object_mut()
+                {
+                    face.insert("fixed".into(), json!(true));
+                }
             }
             // Sent only when it applies: direction only wins, as in the dense form (#6180).
             if *through_axis && !*direction_only && !edge_only {
@@ -11274,6 +11280,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
             if k == crate::dialogs_new_component::NAME {
+                continue;
+            }
+            // Plane at Angle's "Use fixed plane" goes on the face pick (`base`, above).
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == ANGLE_FIXED_FACE {
                 continue;
             }
             // Join goes with bodies, the copy's kind and whether it follows with components.
@@ -12374,6 +12384,62 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
+}
+
+/// The face a Plane at Angle dialog was told to use as a fixed plane ("Use fixed plane"), kept in
+/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
+pub(crate) const ANGLE_FIXED_FACE: &str = "fixed_face";
+
+/// What a construction-plane command says when a face can't keep an attachment and a fixed plane
+/// would do: the refusal that "Use fixed plane" answers.
+const ATTACHMENT_FIXED_REMEDY: &str = "\"fixed\": true to the face pick";
+
+/// The Plane at Angle's Plane pick when it is a face, as `extra` keeps it.
+fn angle_plane_face(d: &Dialog) -> Option<Value> {
+    if !matches!(d.kind, Kind::AnglePlane { .. }) {
+        return None;
+    }
+    sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
+}
+
+/// Whether the Plane at Angle's picked face goes to the command as a fixed plane.
+pub(crate) fn angle_plane_fixed(d: &Dialog) -> bool {
+    angle_plane_face(d).is_some_and(|face| d.extra.get(ANGLE_FIXED_FACE) == Some(&face))
+}
+
+/// Plane at Angle on a face whose history can't name it: the preview (or OK) is refused with a
+/// fixed plane named as the way out, and the panel offers it as Create Sketch does ("Use fixed
+/// plane"). Once chosen, the refusal is cleared and the plane turns from the face's plane as it
+/// is now, and the panel says so (#29494).
+pub(crate) fn angle_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    // An edited plane keeps the base it was made from: no new face pick to fix.
+    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.editing.is_some() {
+        return;
+    }
+    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.angle_plane_use_fixed_plane_explained"));
+    if angle_plane_fixed(d) {
+        render(host, [explained()]);
+        return;
+    }
+    // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
+    d.extra.remove(ANGLE_FIXED_FACE);
+    let Some(face) = angle_plane_face(d) else { return };
+    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(ATTACHMENT_FIXED_REMEDY)) {
+        return;
+    }
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [explained()]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    if use_fixed {
+        d.extra.insert(ANGLE_FIXED_FACE.into(), face);
+        d.error = None;
+    }
 }
 
 /// The axis the Plane at Angle dialog turns about, as the command reads it: the picked axis, a
