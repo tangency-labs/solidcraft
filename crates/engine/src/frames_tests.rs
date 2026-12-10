@@ -691,6 +691,45 @@ fn an_object_form_pick_in_a_list_maps_into_a_moved_component() {
     assert!((array - object).abs() < 1e-9 * array.max(1.0), "{array} against {object}");
 }
 
+/// A fillet's other points, given in the world, are found in a moved component as its edges are:
+/// the faces of a fillet by faces, a corner setback's vertex, and a variable fillet's start.
+#[test]
+fn fillet_faces_setbacks_and_start_map_into_a_moved_component() {
+    // What a fillet removes from the part where it was made (local points), and from the part
+    // moved 50 mm along X (the same points in the world).
+    let removed = |local: Value, world: Value| {
+        let mut home = moved_part();
+        run(&mut home, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-50, 0, 0]}));
+        let v0 = volume(&mut home);
+        run(&mut home, "solid.fillet", local);
+        let mut moved = moved_part();
+        run(&mut moved, "solid.fillet", world);
+        (v0 - volume(&mut home), v0 - volume(&mut moved))
+    };
+    // The block's top face, rounded all round.
+    let (home, moved) = removed(json!({"faces": [[15, 10, 10]], "radius": 1}), json!({"faces": [[65, 10, 10]], "radius": 1}));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "faces: {home} against {moved}");
+    // Three edges meeting at the corner (30, 0, 10), set back 4 mm there.
+    let corner =
+        |x: f64| json!({"edges": [[x - 15.0, 0, 10], [x, 10, 10], [x, 0, 5]], "radius": 2, "setbacks": [{"vertex": [x, 0, 10], "distance": 4}]});
+    let (home, moved) = removed(corner(30.0), corner(80.0));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "setbacks: {home} against {moved}");
+    // Radius 1 at the start (local x = 0), 3 at the far end: a point 0.5 mm in from both faces
+    // stays in the material at the start and is cut away at the far end. Moved, and also turned a
+    // quarter about Z there (local x along world Y).
+    for (turn, edge, start) in [(false, [65, 0, 10], [50, 0, 10]), (true, [50, 15, 10], [50, 0, 10])] {
+        let mut s = moved_part();
+        if turn {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [50, 0, 0]}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 1, "radius2": 3, "type": "variable", "start": start}));
+        let state = s.model.state();
+        let body = &state.body("Body1").unwrap().body;
+        let at = |x: f64| body.classify_point(Vec3::new(x, 0.5, 9.5)).unwrap();
+        assert_eq!((at(0.5), at(29.5)), (solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside), "turned: {turn}");
+    }
+}
+
 /// A revolve axis given only by its direction passes through the world origin in a moved
 /// component, as one with `origin: [0, 0, 0]` does: solid and surface revolves, made and edited.
 #[test]
