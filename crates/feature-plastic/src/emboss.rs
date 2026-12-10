@@ -305,10 +305,8 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let Some(local) = Plane::new(at_c - x * c.x - y * c.y, x, y) else { continue };
                 // Through the ring under the whole region, where its inside falls `sag` away from the
                 // region's tangent plane at its widest, short of the ring's far side.
-                let w = if along_axis { (c.y - lo2.y).max(hi2.y - c.y) } else { (c.x - lo2.x).max(hi2.x - c.x) };
-                let sag = r - (r_in * r_in - w * w).max(0.0).sqrt();
-                let far = (r + (r_in * r_in - w * w).max(0.0).sqrt() - overlap).max(r);
-                let pad = ((d + overlap) * 2.5 + 2.0 + sag).min(far);
+                let w = cad_geom::cylinder::region_half_width([c.x, c.y], [lo2.x, lo2.y], [hi2.x, hi2.y], along_axis);
+                let pad = cad_geom::cylinder::ring_pad(r, r_in, w, d + overlap, overlap);
                 prisms.extend(solidcraft_kernel::extrude(&local, std::slice::from_ref(reg), -pad, pad)?);
             }
             slab

@@ -6676,6 +6676,7 @@ dependencies = [
 name = "solidcraft-feature-plastic"
 version = "0.59.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcore-record",
  "solidcraft-feature-sheet-metal",

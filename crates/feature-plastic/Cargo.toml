@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 thiserror = { workspace = true }
 solidcore-record = { workspace = true }
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-geom = { workspace = true }
