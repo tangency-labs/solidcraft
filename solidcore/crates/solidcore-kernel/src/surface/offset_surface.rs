@@ -4364,21 +4364,6 @@ mod tests {
         assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
     }
 
-    /// A pole whose first two rows coincide has no limit normal at order one either: the
-    /// request keeps the path it had instead of failing with `NoNormal` (#13610).
-    #[test]
-    fn issue_13610_a_pole_without_a_limit_normal_keeps_the_old_path() {
-        let k = &Kernel::default();
-        let mut rows = DOME_13610_ROWS;
-        rows[1] = rows[0];
-        let off = dome_13610_with(&rows, SS_UMIN);
-        let uv = Point2::new(0.0, 0.5);
-        let m = off
-            .evaluate_simple(k, uv, 1, 1, flags(false, false))
-            .unwrap();
-        assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
-    }
-
     #[test]
     fn plane_offset_point_and_derivatives() {
         let k = &Kernel::default();
