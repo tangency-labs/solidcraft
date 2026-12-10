@@ -766,8 +766,8 @@ fn library_rules_keep_the_values_given_beside_them_and_refuse_what_the_library_l
 /// Every bend keeps an inside radius. At 0 the inside fiber would close to nothing (all of its
 /// length compressed away), which no press brake or forming tool makes, and the bend could not be
 /// built either: its end wall would join a line on one face of the sheet to an arc on the other.
-/// So a radius of 0 is refused wherever it is given: in a rule, on a fold, on a flange, and as a
-/// hem's gap (its bend's inside radius is half the gap). Each refusal leaves the design as it was.
+/// So a radius of 0 is refused wherever it is given: in a rule, on a fold, on a flange (an edge
+/// or a contour flange), and as a hem's gap (its bend's inside radius is half the gap). Each refusal leaves the design as it was.
 #[test]
 fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
     let mut s = Session::default();
@@ -786,6 +786,18 @@ fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
         assert!(e.contains(knife) && (command != "sheet.hem" || e.contains("knife edge")), "{command}: {e}");
         assert_eq!(s.doc.to_json(), before, "{command}");
     }
+    // A contour flange's own radius as well.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -100, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Contour"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, -30]], "ids": ["l1", "l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    let contour = json!({"type": "contour", "sketch": "Contour", "curves": ["l1", "l2"], "distance": 20, "radius": 0});
+    let e = match s.execute("sheet.flange", &contour) {
+        Ok(r) => format!("built: {r}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("the bend radius must be more than 0"), "contour: {e}");
+    assert_eq!(s.doc.to_json(), before, "contour");
 }
 
 /// #9623: `Thickness` in a rule's expressions is the rule's thickness, also when the design has a
