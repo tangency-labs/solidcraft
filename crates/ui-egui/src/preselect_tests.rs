@@ -5834,6 +5834,38 @@ fn point_average_edit_drops_a_removed_point() {
     assert!(mid.is_some_and(|at| at.dist(Vec3::new(20., 0., 0.)) < 1e-6), "the average of the two points left: {mid:?}");
 }
 
+/// The rows left in a reopened Point at Average of Points keep their saved references: a fixed
+/// point stays a fixed point, not the vertex nearest it, and a component origin stays in the list.
+#[test]
+fn point_average_edit_keeps_the_references_of_the_rows_left() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let origin = format!("o:{}/origin/O", part["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 100})).unwrap();
+    let points = json!([origin, {"point": [10, 10, 10]}, {"point": [20, 10, 10]}, {"point": [30, 10, 10]}]);
+    let made = h.app.run("construct.point.average", json!({"points": points, "name": "Mid"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().expect("the point's form");
+        assert_eq!(d.inputs[0].items.len(), 4, "every saved point is a row, the origin too: {:?}", d.inputs[0].items);
+        let last = d.inputs[0].items[3].clone();
+        d.remove_listed(&h.app.session, 0, 3, &last);
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let definition = h.app.run("timeline.inspect", json!({"feature": "Mid"})).unwrap();
+    let kept: Vec<_> = definition["definition"]["def"]["points"].as_array().unwrap().iter().map(|p| p["type"].clone()).collect();
+    assert_eq!(kept, [json!("datum"), json!("point"), json!("point")], "{definition}");
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    let mid = points.iter().find(|(_, name, _)| name == "Mid").map(|(_, _, at)| *at);
+    assert!(
+        mid.is_some_and(|at| at.dist(Vec3::new(10., 20. / 3., 20. / 3.)) < 1e-6),
+        "(0+10+20, 0+10+10, 0+10+10) / 3: the average of the origin and the two points left: {mid:?}"
+    );
+}
+
 /// In a moved component, an unchanged edit of a point at an average maps its saved references
 /// through the world and back once, as an axis's are.
 #[test]

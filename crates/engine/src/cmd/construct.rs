@@ -498,11 +498,7 @@ fn point_edge_plane(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn point_along(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "construct.point.along_path";
-    let path = pick_ref(s, p.get("path"), cmd, "path")?;
-    let t = t_param(s, p, cmd)?;
-    let chain = chain_param(p, cmd)?;
-    point(s, p, PointDef::AlongPath { path, t, chain })
+    point_of_picks(s, p, "construct.point.along_path")
 }
 
 /// The most points a point at their average takes; the same number as the `max` of
@@ -528,16 +524,16 @@ fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
     list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
 }
 
-/// The construction points made of picks alone, read from `cmd`'s parameters as that command
-/// reads them (`None`: `cmd` makes no such point; a point along a path also takes a position).
-/// Shared by the constructors and the world-to-authoring-frame boundary, which maps an edit's
-/// saved references once (`frames`).
+/// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
+/// `cmd` makes no point). Shared by the constructors and the world-to-authoring-frame boundary,
+/// which maps an edit's saved references once (`frames`).
 pub(crate) fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
     picked_point_in(s, cmd, p, &pick_names(s))
 }
 
-/// [`picked_point`], with its picks named in `st`. The frame boundary reads an edit's world picks
-/// with nothing to name them in: the command names them once they are in the component's frame.
+/// [`picked_point`], with its picked faces and edges named in `st`. The frame boundary reads
+/// world picks with nothing to name them in: named in the component's own model before they are
+/// moved into its frame, a pick would take the name of whatever lies there unmoved.
 pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PointDef>> {
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
@@ -546,6 +542,7 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
+        "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
     }))
