@@ -922,7 +922,7 @@ fn an_emboss_on_a_picked_face_leaves_a_design_that_saves() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
     for name in ["Lid\tTop", "Lid\nTop", "Lid\u{7}"] {
         let e = s.execute("body.rename", &json!({"body": "Body1", "name": name})).unwrap_err().to_string();
-        assert!(e.contains("without control characters"), "{name:?}: {e}");
+        assert!(e.contains("control characters"), "{name:?}: {e}");
         let e =
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": name})).unwrap_err().to_string();
         assert!(e.contains("control characters"), "{name:?}: {e}");

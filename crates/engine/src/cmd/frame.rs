@@ -511,11 +511,14 @@ fn member_group(s: &Session, cmd: &str, p: &Value, at: &str, several: bool) -> R
         Some(_) => Some(
             str_(p, "body_name")
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n))
-                .ok_or_else(|| bad(cmd, format!("{at}`body_name` must be 1…128 characters, without control characters")))?
+                .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+                .ok_or_else(|| bad(cmd, format!("{at}`body_name` must be 1…128 characters")))?
                 .to_string(),
         ),
     };
+    if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
+        return Err(bad(cmd, format!("{at}`body_name` must not contain line breaks or other control characters")));
+    }
     let anchor: Anchor = match p.get("anchor") {
         None | Some(Value::Null) => Anchor::default(),
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
@@ -656,11 +659,14 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
         Some(_) => Some(
             str_(p, "body_name")
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n))
-                .ok_or_else(|| bad(cmd, "`body_name` must be 1…128 characters, without control characters"))?
+                .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+                .ok_or_else(|| bad(cmd, "`body_name` must be 1…128 characters"))?
                 .to_string(),
         ),
     };
+    if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
+        return Err(bad(cmd, "`body_name` must not contain line breaks or other control characters"));
+    }
     let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch")) {
         (Some(_), None) => {
             let spec = profile_spec(cmd, p)?;
@@ -758,10 +764,14 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
         Some(Value::Object(m)) if m.len() <= frame::MAX_MEMBERS => m
             .iter()
             .map(|(line, v)| {
-                let name =
-                    v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 128 && !super::browser::body_name_has_control(n));
-                name.map(|n| (line.clone(), n.to_string()))
-                    .ok_or_else(|| bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters, without control characters")))
+                let name = v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.chars().count() <= 128);
+                match name {
+                    Some(n) if super::browser::body_name_has_control(n) => {
+                        Err(bad(cmd, format!("`names`: the name of line `{line}` must not contain line breaks or other control characters")))
+                    }
+                    Some(n) => Ok((line.clone(), n.to_string())),
+                    None => Err(bad(cmd, format!("`names`: the name of line `{line}` must be 1…128 characters"))),
+                }
             })
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, format!("`names` must map up to {} line ids to names", frame::MAX_MEMBERS))),
