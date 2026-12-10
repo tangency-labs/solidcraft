@@ -3012,19 +3012,93 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         occurrences: Vec::new(),
         join: false,
     };
-    let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces (New Body makes it a body of its own)";
-    let cases: [(&str, &dyn Fn(u64) -> FeatureKind, usize); 5] = [
-        ("a Box Join beside the cube", &|_| boxed(Vec3::new(28.0, 0.0, 0.0), 2.0, Operation::Join), 2),
-        ("a Mirror apart", &|tab| mirror(tab, 20.0), 2),
-        ("a Pattern apart", &|tab| pattern(tab, Vec3::X, 20.0), 2),
-        ("a Mirror onto the cube", &|tab| mirror(tab, 5.0), 1),
-        ("a Pattern onto the cube", &|tab| pattern(tab, Vec3::new(-1.0, 0.0, 0.0), 12.0), 1),
+    let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces";
+    let hint = " (New Body makes it a body of its own)";
+    // Each case adds its features after the cube and gives the last one's id: the tab joined to
+    // the cube by a Box Join, then copies of it.
+    let tab = |doc: &mut Document| doc.add_feature(boxed(Vec3::new(10.0, 0.0, 0.0), 2.0, Operation::Join), None).unwrap();
+    let cases: [(&str, &dyn Fn(&mut Document) -> u64, usize, &str); 7] = [
+        ("a Box Join beside the cube", &|doc| doc.add_feature(boxed(Vec3::new(28.0, 0.0, 0.0), 2.0, Operation::Join), None).unwrap(), 2, hint),
+        (
+            "a Mirror apart",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(mirror(tab, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        (
+            "a Pattern apart",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(pattern(tab, Vec3::X, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        (
+            "a Mirror onto the cube",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(mirror(tab, 5.0), None).unwrap()
+            },
+            1,
+            "",
+        ),
+        (
+            "a Pattern onto the cube",
+            &|doc| {
+                let tab = tab(doc);
+                doc.add_feature(pattern(tab, Vec3::new(-1.0, 0.0, 0.0), 12.0), None).unwrap()
+            },
+            1,
+            "",
+        ),
+        // The inner Mirror's copy lies on the cube's -X face (x -2 to 0) and joins it; the outer
+        // one copies that copy about x = 20, to x 40 to 42.
+        (
+            "a Mirror of a Mirror apart",
+            &|doc| {
+                let tab = tab(doc);
+                let inner = doc.add_feature(mirror(tab, 5.0), None).unwrap();
+                doc.add_feature(mirror(inner, 20.0), None).unwrap()
+            },
+            2,
+            hint,
+        ),
+        // The tab made as a body of its own and joined to the cube by a Combine, which a Mirror
+        // copies about x = 20. A Combine has no New Body to point to.
+        (
+            "a Mirror of a Combine Join apart",
+            &|doc| {
+                doc.add_feature(boxed(Vec3::new(10.0, 0.0, 0.0), 2.0, Operation::NewBody), None).unwrap();
+                let combine = doc
+                    .add_feature(
+                        FeatureKind::Combine {
+                            target: "Body1".into(),
+                            tools: vec!["Body2".into()],
+                            operation: Operation::Join,
+                            keep_tools: false,
+                            offset: None,
+                            offset_edges: OffsetEdges::Sharp,
+                            offset_faces: Vec::new(),
+                            offset_radius: None,
+                            placement: Vec::new(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                doc.add_feature(mirror(combine, 20.0), None).unwrap()
+            },
+            2,
+            "",
+        ),
     ];
-    for (case, copy, pieces) in cases {
+    for (case, copies, pieces, hint) in cases {
         let mut doc = Document::new("p");
         doc.add_feature(boxed(Vec3::ZERO, 10.0, Operation::NewBody), None).unwrap();
-        let tab = doc.add_feature(boxed(Vec3::new(10.0, 0.0, 0.0), 2.0, Operation::Join), None).unwrap();
-        let last = doc.add_feature(copy(tab), None).unwrap();
+        let last = copies(&mut doc);
         let mut m = Model::new();
         m.evaluate(&doc);
         let lumps: Vec<usize> = m.state().bodies.iter().map(|b| b.body.lumps().map_or(0, |l| l.len())).collect();
@@ -3034,7 +3108,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         if pieces == 1 {
             assert!(r.warning.is_none(), "{case}: {:?}", r.warning);
         } else {
-            assert_eq!(r.warning.as_deref(), Some(apart), "{case}");
+            assert_eq!(r.warning, Some(format!("{apart}{hint}")), "{case}");
         }
     }
 }
