@@ -640,8 +640,6 @@ pub struct ViewportState {
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
-    /// Fillet by pulling an edge (Creative Mode).
-    pub(crate) drag_fillet: crate::drag_fillet::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
@@ -11672,11 +11670,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::pencil::finish_sketch_stroke(app);
     }
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
-    // crossed nothing was a click that moved on the way (#2448): the release clicks.
+    // crossed nothing was a click that moved on the way (#2448): the release clicks. A move that
+    // arrives with the release (a quick flick) joins the path before it ends, however short its
+    // last step; a move after the release in the same frame does not. A release outside the view
+    // ends the path where it last was in the view; only a frame without a release event (the
+    // button went up unseen) takes the pointer's latest position.
     if app.viewport.trim_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let at = match released {
+                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                None => at,
+            };
+            if let Some(p) = at {
+                crate::sketch_tools::trim_drag_release_at(app, &proj, p);
+            }
             if !crate::sketch_tools::trim_drag_end(app)
                 && let Some(p) = at
                 && app.tool.is_some()
@@ -12094,9 +12109,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .collect();
             let _ = app.run("select.set", json!({ "items": items, "add": add }));
         }
-        // Double-click a face: edit a linked component in place, activate another component, in
-        // Creative Mode move the body, or else open the editor of the feature that made the face
-        // (as the Browser's row does).
+        // Double-click a face: edit a linked component in place, activate another component, or
+        // else open the editor of the feature that made the face (as the Browser's row does).
         if resp.double_clicked()
             && !pen_select
             && !held
@@ -12108,10 +12122,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
             && !crate::edit_in_place::double_click_face(app, &body)
         {
-            // In Creative Mode a double-click picks the body up to move it instead.
-            if !crate::creative_mode::move_body(app, &body) {
-                app.edit_feature_of_face(&body, index, point);
-            }
+            app.edit_feature_of_face(&body, index, point);
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
@@ -12485,7 +12496,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.session.assembling()
         {
             crate::drag_extrude::press(app, &proj, a);
-            crate::drag_fillet::press(app, &proj, a);
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -12536,13 +12546,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
     if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
-        crate::drag_fillet::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
-        // Where it was let go: the release frame's movement counts before the gesture ends.
-        let release = hover.filter(|_| resp.drag_stopped()).map(|p| (&proj, p));
-        crate::drag_extrude::end(app, release);
-        crate::drag_fillet::end(app, release);
+        crate::drag_extrude::end(app);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -12570,7 +12576,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::occurrence_drag::active(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
-        && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)

@@ -7207,7 +7207,6 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-look",
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
