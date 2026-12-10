@@ -7,12 +7,12 @@
 //!
 //! A moving flat face also comes flush against a fixed flat face it faces ([`snap_faces`]), when
 //! the gap between them is within the reach on screen and the two faces overlap seen along their
-//! normal: the drag's move then goes on along that normal by the gap.
+//! normal: the drag's move then goes on along that normal by the gap. Whether two faces face and
+//! overlap, and the gap, are `cad_geom::plane_geom::flush_gap`'s; this picks the pair on screen.
 
-use cad_geom::aabb2::Aabb2;
-use cad_geom::plane_geom::PlaneGeom;
+use cad_geom::plane_geom::flush_gap;
 use cad_geom::vector::{distance_along, dot, length, unit, unit_ortho_vectors};
-use cad_values::{Plane, Vec3};
+use cad_values::Vec3;
 
 /// A point taking part in a snap, in world coordinates: whether it snaps as a point, and its
 /// axis when it snaps onto (or takes) a parallel axis (a hole's or a pin's centre).
@@ -132,26 +132,10 @@ pub fn snap_faces(
     let dist = |a: (f32, f32), b: (f32, f32)| length([f64::from(a.0 - b.0), f64::from(a.1 - b.1), 0.0]) as f32;
     let mut best: Option<(f32, FaceFound)> = None;
     for (j, f) in fixed.iter().enumerate() {
-        let Some(plane) = f.outline.first().and_then(|on| Plane::from_normal(*on, f.normal)) else { continue };
-        let n = plane.normal();
-        let mut area = Aabb2::EMPTY;
-        for p in &f.outline {
-            area.add(plane.to_local(*p));
-        }
         for (i, m) in moving.iter().enumerate() {
-            let Some(own) = unit(m.normal.into()) else { continue };
-            if dot(own, n.into()) > -1.0 + FACING {
-                continue;
-            }
-            let Some(at) = m.outline.first().map(|p| *p + delta) else { continue };
-            let mut covers = Aabb2::EMPTY;
-            for p in &m.outline {
-                covers.add(plane.to_local(*p + delta));
-            }
-            if !covers.meets(&area) {
-                continue;
-            }
-            let gap = plane.height(at);
+            let moved: Vec<Vec3> = m.outline.iter().map(|p| *p + delta).collect();
+            let Some((gap, n)) = flush_gap(m.normal, &moved, f.normal, &f.outline, FACING) else { continue };
+            let Some(at) = moved.first().copied() else { continue };
             let (Some(screen), Some(step)) = (to_screen(at), to_screen(at + side)) else { continue };
             let d = (gap.abs() as f32) * dist(screen, step);
             if d.is_finite() && d <= reach && best.as_ref().is_none_or(|(b, _)| d < *b) {
