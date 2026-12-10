@@ -56,15 +56,15 @@ pub struct LatticeParams {
     /// The cell's edge, or the gyroid's period, in millimetres.
     pub size: f64,
     /// The strut radius in millimetres, less than half of `size`. Struts only.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub radius: Option<f64>,
     /// The gyroid level, strictly between -1.5 and 1.5 (default 0). Gyroid only.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub level: Option<f64>,
     /// Makes the radius or level change linearly between two points.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LatticeGradeParam")]
     pub grade: Option<LatticeGradeParam>,
     /// The box's lower corner, in millimetres. The lattice is anchored here.
@@ -73,11 +73,11 @@ pub struct LatticeParams {
     pub max: [f64; 3],
     /// The largest distance allowed between the mesh and the exact surface, in millimetres (default
     /// 0.2).
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub tolerance: Option<f64>,
     /// Timeline feature name.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
 }
