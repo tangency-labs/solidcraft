@@ -24,7 +24,7 @@
     "ui.kernel_kind_other": "Otra",
     "ui.kernel_kind_plane": "Plano",
     "ui.kernel_kind_plane_through": "Plano por 3 puntos",
-    "ui.kernel_kind_revolution": "Perfil de revolución",
+    "ui.kernel_kind_revolution": "Superficie de revolución",
     "ui.kernel_kind_sphere": "Esfera",
     "ui.kernel_kind_spline": "B-spline",
     "ui.kernel_kind_sweep": "Barrido helicoidal",
