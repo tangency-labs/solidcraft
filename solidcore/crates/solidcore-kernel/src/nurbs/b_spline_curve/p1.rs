@@ -138,7 +138,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::{min2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::basis_basic::reparam;
 use crate::nurbs::crv_basic::{ConicType, Curve};
-use crate::nurbs::crv_common::{circ_arc, quadratic_arc_min_arcs, Arc, DEFAULT_ANGLE_TOL};
+use crate::nurbs::crv_common::{circ_arc_tol, quadratic_arc_min_arcs, Arc};
 use crate::nurbs::crv_nurb::{line_from_pt_and_vector, Projection};
 use crate::nurbs::geom::Interval;
 use crate::nurbs::iges::{iges_126_curve, Entity126};
@@ -1961,10 +1961,16 @@ impl BSplineCurve {
             start: start_deg,
             end: end_deg,
         };
+        // These angles define the arc, rather than a fit to measured geometry.
+        // A rational circle needs no approximation tolerance. Welding the ends
+        // within a fixed angular band (formerly 0.01 degrees) moves the endpoint
+        // by 2*r*sin(gap/2), unbounded as the radius grows, and closes real slits
+        // in near-full revolutions. Preserve the requested endpoints in both
+        // parameterisations and for every quadratic subdivision count.
         let made = if min_arcs > 0 && ctp == ConicType::Quadratic {
-            quadratic_arc_min_arcs(&arc, DEFAULT_ANGLE_TOL, min_arcs)
+            quadratic_arc_min_arcs(&arc, 0.0, min_arcs)
         } else {
-            circ_arc(&arc, ctp)
+            circ_arc_tol(&arc, 0.0, ctp)
         };
         let mut cur = made.map_err(SolidError::nurbs_routine(OP_CIRCLE))?;
         if dim == 2 {

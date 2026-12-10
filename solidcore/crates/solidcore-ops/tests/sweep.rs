@@ -4286,3 +4286,29 @@ fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygo
     let (folded, _) = tube(3.0, 1.0, 0.0);
     assert!(folded.is_err(), "a radius past the tightest bend folds");
 }
+
+/// The XZ sketch circle, radius 8 at (30, 0), revolved about Z.
+#[test]
+fn near_full_circle_revolve_keeps_the_slit() {
+    rig_fixes();
+    let profile = [circle(
+        [30.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        8.0,
+    )];
+    for degrees in [359.99, 359.995, 359.999, 359.9999, 360.0] {
+        let body = revolve(&profile, [0.0; 3], Z, degrees * PI / 180.0, true)
+            .unwrap_or_else(|e| panic!("{degrees}: {e}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "{degrees}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees}: {report:?}");
+        let want = 2.0 * PI * PI * 64.0 * 30.0 * degrees / 360.0;
+        let got = body.volume(1e-10).unwrap();
+        println!("{degrees}: {got:.15}, expected {want:.15}");
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{degrees}: {got} vs {want}"
+        );
+    }
+}

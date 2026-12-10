@@ -1527,6 +1527,10 @@ impl Ellipse {
         if is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
             && are_same_to_tol(self.anal_domain.length(), 360.0, EFF_ZERO_DEG)
+            // A near-full arc can still have a resolvable slit. Only identify
+            // its ends when they coincide in space within the same tolerance
+            // used to identify the query point with the end.
+            && end.distance(self.step_point(self.anal_domain.min())) <= approx_tol
         {
             angular_param = self.anal_domain.min();
         }
