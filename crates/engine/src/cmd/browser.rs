@@ -1788,8 +1788,19 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
     }
     let mut ids = Vec::with_capacity(keys.len());
     let mut component = None;
+    // An id first, as before; a name by the rule every name lookup follows (#11258, #28953),
+    // among the features that can be given here, so a name several of them share is refused with
+    // their ids, never read as the first of them.
+    let not_sketch = |f: &solidcraft_doc::Feature| !matches!(f.kind, FeatureKind::Sketch { .. });
     for k in &keys {
-        let f = s.doc.find_feature(k).ok_or_else(|| bad(cmd, format!("no feature `{k}`")))?;
+        let named = match k.parse::<u64>().ok().and_then(|id| s.doc.feature(id)) {
+            Some(f) => Some(f),
+            None => s.doc.find_one_feature_in(k, Some(s.active_component), not_sketch).map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several features are called `{k}` (ids {ids}): give the feature's id"))
+            })?,
+        };
+        let f = named.or_else(|| s.doc.find_feature(k)).ok_or_else(|| bad(cmd, format!("no feature `{k}`")))?;
         if matches!(f.kind, FeatureKind::Sketch { .. }) {
             return Err(bad(cmd, format!("`{k}` is a sketch: give it in `items`")));
         }
@@ -6226,6 +6237,33 @@ mod tests {
         assert!(all.as_array().unwrap().contains(&one[0]) && one[0] != all[0], "the copy's body: {one} of {all}");
         let e = s.execute("browser.visibility", &json!({"visible": false, "features": ["Sphere1"], "path": [first]})).expect_err("other component");
         assert!(e.to_string().contains("component"), "{e}");
+    }
+
+    /// A name two features share hides neither: it is refused with both ids, as `timeline.*`
+    /// refuses it, instead of hiding the first feature's bodies only. A sketch of that name does
+    /// not count, since sketches are given in `items`.
+    #[test]
+    fn a_feature_name_two_features_share_is_refused_with_their_ids() {
+        let mut s = Session::default();
+        let a =
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "name": "Peg"}))["feature"].as_u64().unwrap();
+        let b =
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "B", "name": "Peg"}))["feature"]
+                .as_u64()
+                .unwrap();
+        let e = s.execute("browser.visibility", &json!({"visible": false, "features": ["Peg"]})).expect_err("ambiguous").to_string();
+        assert!(e.contains(&format!("several features are called `Peg` (ids {a}, {b})")), "{e}");
+        assert!(s.visibility.hidden_bodies.is_empty(), "nothing is hidden: {:?}", s.visibility.hidden_bodies);
+        let hidden = run(&mut s, "browser.visibility", json!({"visible": false, "features": [b]}))["visibility"]["hidden_bodies"].clone();
+        assert_eq!(hidden, json!(["B"]), "an id still names one of them");
+        // A sketch and a feature may share a name: the feature is the one meant here.
+        run(&mut s, "browser.visibility", json!({"visible": true, "features": [b]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lid"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [4, 44]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Lid", "distance": 2, "operation": "new_body", "body_name": "C", "name": "Lid"}));
+        let hidden = run(&mut s, "browser.visibility", json!({"visible": false, "features": ["Lid"]}))["visibility"]["hidden_bodies"].clone();
+        assert_eq!(hidden, json!(["C"]));
     }
 
     #[test]
