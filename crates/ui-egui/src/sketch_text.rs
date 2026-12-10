@@ -768,8 +768,10 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         params["font"] = json!(k.font.trim());
     }
 
-    // An unchanged colour stays as saved; null restores the automatic theme colour.
-    if k.color != k.initial_color {
+    // Compare with the current design colour, which may have changed during live preview.
+    let current_color = source(app, k.sketch, &k.link).map(|current| current.2).ok_or_else(|| "text source no longer exists".to_string())?;
+
+    if k.color != current_color {
         params["color"] = match k.color {
             Some(rgb) => json!(rgb),
             None => Value::Null,
@@ -795,6 +797,67 @@ mod tests {
             Some(Kind::Text(k)) => k,
             _ => panic!("Edit Text is not open"),
         }
+    }
+
+    fn set_text_color(app: &mut SolveApp, color: Option<[u8; 3]>) {
+        match app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.color = color,
+            _ => panic!("Edit Text is not open"),
+        }
+    }
+
+    #[test]
+    fn text_color_can_return_to_automatic_after_preview() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+
+        // Select red and generate the edit parameters.
+        set_text_color(&mut h.app, Some([255, 0, 0]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+        assert_eq!(params["color"], json!([255, 0, 0]));
+
+        // Apply the change to the document, simulating a live preview.
+        h.app.run("sketch.edit_text", params).unwrap();
+
+        // Select Automatic again.
+        set_text_color(&mut h.app, None);
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+
+        // The command must explicitly clear the custom colour.
+        assert_eq!(params["color"], Value::Null);
+
+        // Apply the change and verify the document.
+        h.app.run("sketch.edit_text", params).unwrap();
+
+        let sid = h.app.session.active_sketch.unwrap();
+        assert_eq!(source(&h.app, sid, &link).unwrap().2, None);
+    }
+
+    #[test]
+    fn text_color_can_return_to_previous_custom_color_after_preview() {
+        let (mut h, link, _) = setup();
+
+        // Start with red as the document's initial color.
+        h.app.session.execute("sketch.edit_text", &json!({"link": link, "color": [255, 0, 0]})).unwrap();
+
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+
+        // Select blue.
+        set_text_color(&mut h.app, Some([0, 0, 255]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+        assert_eq!(params["color"], json!([0, 0, 255]));
+
+        // Apply blue to the document, simulating a live preview.
+        h.app.session.execute("sketch.edit_text", &params).unwrap();
+
+        // Select the original red again.
+        set_text_color(&mut h.app, Some([255, 0, 0]));
+        let params = edit_params(&h.app, tx(&h.app)).unwrap();
+
+        // Red must be sent explicitly, not omitted.
+        assert_eq!(params["color"], json!([255, 0, 0]));
     }
 
     #[test]

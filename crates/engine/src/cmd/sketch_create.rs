@@ -2303,3 +2303,183 @@ mod blend_tests {
         assert!(m["bodies"][0]["faces"].as_u64().unwrap_or(0) >= 3, "a solid with the blend as a side: {m}");
     }
 }
+
+#[cfg(test)]
+mod text_color_tests {
+    use serde_json::json;
+    use solidcraft_sketch::LinkSource;
+
+    use crate::Session;
+
+    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
+        match s.execute(id, &p) {
+            Ok(v) => v,
+            Err(e) => panic!("{id} {p}: {e}"),
+        }
+    }
+
+    #[test]
+    fn text_creation_stores_custom_rgb_color() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().expect("text link").to_string();
+
+        let sketch_id = s.active_sketch.unwrap();
+        let state = s.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+
+        let source = &sketch.sketch.link(&link).expect("text source").source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_edit_preserves_custom_color_when_omitted() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+
+        run(
+            &mut s,
+            "sketch.edit_text",
+            json!({
+                "link": link,
+                "text": "SolidCraft 2"
+            }),
+        );
+
+        let sketch_id = s.active_sketch.unwrap();
+        let state = s.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+        let source = &sketch.sketch.link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_edit_clears_custom_color_with_null() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+
+        run(
+            &mut s,
+            "sketch.edit_text",
+            json!({
+                "link": link,
+                "color": null
+            }),
+        );
+
+        let sketch_id = s.active_sketch.unwrap();
+        let state = s.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+        let source = &sketch.sketch.link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, None);
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_custom_color_survives_save_and_reopen() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+        let sketch_id = s.active_sketch.unwrap();
+
+        let saved = s.doc.to_json();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+
+        let state = reopened.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+        let source = &sketch.sketch.link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_creation_rejects_invalid_rgb_values() {
+        for color in [json!([256, 0, 0]), json!([-1, 0, 0]), json!([1, 2])] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+            let result = s.execute(
+                "sketch.text",
+                &json!({
+                    "text": "SolidCraft",
+                    "at": [0, 0],
+                    "color": color
+                }),
+            );
+
+            assert!(result.is_err(), "Invalid color was accepted");
+        }
+    }
+}
