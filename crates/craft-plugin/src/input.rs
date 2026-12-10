@@ -19,6 +19,27 @@ pub fn font_field(schema: &Value) -> Result<bool> {
     }
 }
 
+/// Dialog annotation for a string whose choices the entry's dialog hook lists at run time, each
+/// with its own title (`"x-solidcraft-choices": "hook"`); programmatic values remain strings.
+pub const HOOK_CHOICES_KEY: &str = "x-solidcraft-choices";
+
+/// Validate the optional hook-choices annotation: `"hook"` on a string property that declares no
+/// `enum` or `oneOf` of its own.
+pub fn hook_choices_field(schema: &Value) -> Result<bool> {
+    match schema.get(HOOK_CHOICES_KEY) {
+        None => Ok(false),
+        Some(Value::String(source))
+            if source == "hook"
+                && schema.get("type").and_then(Value::as_str) == Some("string")
+                && schema.get("enum").is_none()
+                && schema.get("oneOf").is_none() =>
+        {
+            Ok(true)
+        }
+        Some(_) => Err(bad(HOOK_CHOICES_KEY, "must be \"hook\" on a string property without enum or oneOf")),
+    }
+}
+
 /// How deep a schema and value are followed.
 const MAX_DEPTH: usize = 32;
 /// The most schema nodes one check visits (`oneOf` inside `oneOf` multiplies).

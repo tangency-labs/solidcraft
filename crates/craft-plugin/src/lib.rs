@@ -85,9 +85,11 @@ mod schema_refs;
 pub mod swatches;
 pub mod ui;
 pub use input::FONT_KEY;
+pub use input::HOOK_CHOICES_KEY;
 pub use input::check_input;
 pub use input::check_input_field;
 pub use input::font_field;
+pub use input::hook_choices_field;
 pub use input::prepare_input;
 pub use input::strict_input_schema;
 
@@ -1455,6 +1457,8 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(&field, "selection and target inputs must be lists"));
             }
             font_field(property).map_err(|_| invalid(format!("{field}.{FONT_KEY}"), "must be true on a string property"))?;
+            hook_choices_field(property)
+                .map_err(|_| invalid(format!("{field}.{HOOK_CHOICES_KEY}"), "must be \"hook\" on a string property without enum or oneOf"))?;
             validate_list_inputs(property, &field)?;
         }
     }
