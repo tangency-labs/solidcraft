@@ -209,12 +209,12 @@ fn text_hash(text: &[u8]) -> u64 {
         let product = u128::from(x) * u128::from(MIX);
         (product >> 64) as u64 ^ product as u64
     };
-    let mut words = text.chunks_exact(8);
+    let (words, rest) = text.as_chunks::<8>();
     let mut hash = MIX ^ text.len() as u64;
-    for word in &mut words {
-        hash = fold(hash ^ u64::from_le_bytes(word.try_into().unwrap_or_default()));
+    for word in words {
+        hash = fold(hash ^ u64::from_le_bytes(*word));
     }
-    let rest = words.remainder().iter().fold(0u64, |rest, byte| (rest << 8) | u64::from(*byte));
+    let rest = rest.iter().fold(0u64, |rest, byte| (rest << 8) | u64::from(*byte));
     fold(hash ^ rest)
 }
 
