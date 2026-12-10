@@ -1035,6 +1035,266 @@ fn a_sphere_face_that_holds_its_frames_pole_reads_as_with_the_pole_outside() {
     }
 }
 
+/// Builds the files of [`a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_whole`]:
+/// a ball about the origin whose sphere (axis +z, reference +x) is one face bounded by a
+/// `VERTEX_LOOP` at its north pole and one loop for each rim of a hole, with no seam edge, as
+/// OpenCASCADE writes a sphere whose holes all miss its seam.
+struct PoleLoopBall {
+    w: Entities,
+    radius: f64,
+    /// The sphere face's bounds, the pole's vertex loop first.
+    bounds: Vec<usize>,
+    faces: Vec<usize>,
+}
+
+impl PoleLoopBall {
+    fn new(radius: f64) -> Self {
+        let mut w = Entities::default();
+        let pole = w.vertex([0.0, 0.0, radius]);
+        let l = w.add(format!("VERTEX_LOOP('',#{pole})"));
+        let bound = w.add(format!("FACE_BOUND('',#{l},.T.)"));
+        Self { w, radius, bounds: vec![bound], faces: Vec::new() }
+    }
+    /// A closed circle of `r` about `o`, round `z` from `x`, on one vertex.
+    fn circle(&mut self, o: [f64; 3], z: [f64; 3], x: [f64; 3], r: f64) -> (usize, usize) {
+        let v = self.w.vertex([o[0] + r * x[0], o[1] + r * x[1], o[2] + r * x[2]]);
+        let a = self.w.axis(o, z, x);
+        let c = self.w.add(format!("CIRCLE('',#{a},{r:?})"));
+        (self.w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)")), v)
+    }
+    fn bound(&mut self, uses: &[(usize, bool)], forward: bool) -> usize {
+        let oes: Vec<String> =
+            uses.iter().map(|&(e, o)| format!("#{}", self.w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{}.)", if o { "T" } else { "F" })))).collect();
+        let l = self.w.add(format!("EDGE_LOOP('',({}))", oes.join(",")));
+        self.w.add(format!("FACE_BOUND('',#{l},.{}.)", if forward { "T" } else { "F" }))
+    }
+    /// A round hole of radius `r` along the unit `d` (`x` a unit direction square to it), from
+    /// the sphere at +`d` down to the sphere at −`d` (`floor` `None`), or to a flat floor at
+    /// `floor` along `d` from the centre. The rims are full circles on one vertex each and the
+    /// wall one cylinder face with one seam line, facing its axis.
+    fn bore(&mut self, d: [f64; 3], x: [f64; 3], r: f64, floor: Option<f64>) {
+        let h = (self.radius * self.radius - r * r).sqrt();
+        let low = floor.unwrap_or(-h);
+        let at = |s: f64| [s * d[0], s * d[1], s * d[2]];
+        let (top, v_top) = self.circle(at(h), d, x, r);
+        let (bottom, v_bottom) = self.circle(at(low), d, x, r);
+        let from = self.w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", low * d[0] + r * x[0], low * d[1] + r * x[1], low * d[2] + r * x[2]));
+        let along = self.w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+        let vector = self.w.add(format!("VECTOR('',#{along},1.)"));
+        let line = self.w.add(format!("LINE('',#{from},#{vector})"));
+        let seam = self.w.add(format!("EDGE_CURVE('',#{v_bottom},#{v_top},#{line},.T.)"));
+        // A hole's rim runs clockwise about the sphere's outward normal: against the circle at
+        // +d, and with it at −d.
+        let rim = self.bound(&[(top, false)], true);
+        self.bounds.push(rim);
+        let a = self.w.axis(at(low), d, x);
+        let cylinder = self.w.add(format!("CYLINDRICAL_SURFACE('',#{a},{r:?})"));
+        let wall = self.bound(&[(top, false), (seam, false), (bottom, true), (seam, true)], false);
+        let wall = self.w.add(format!("ADVANCED_FACE('',(#{wall}),#{cylinder},.F.)"));
+        self.faces.push(wall);
+        match floor {
+            None => {
+                let rim = self.bound(&[(bottom, true)], true);
+                self.bounds.push(rim);
+            }
+            Some(_) => {
+                let plane = self.w.add(format!("PLANE('',#{a})"));
+                let disc = self.bound(&[(bottom, true)], true);
+                let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+                self.faces.push(disc);
+            }
+        }
+    }
+    /// A square pocket 2 `half` wide about the −y axis, from the sphere in to a flat floor at
+    /// y = −`floor`: its rim four arcs of the sphere's circles in the planes x = ±`half` and
+    /// z = ±`half`, its walls and floor planes. Each face's loop is put counter-clockwise about
+    /// the normal out of the solid (the rim's, on the sphere, about +y: clockwise about the
+    /// sphere's outward normal there).
+    fn square_pocket(&mut self, half: f64, floor: f64) {
+        let s = (self.radius * self.radius - 2.0 * half * half).sqrt();
+        let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]];
+        let points: Vec<[f64; 3]> =
+            corners.iter().map(|c| [half * c[0], -s, half * c[1]]).chain(corners.iter().map(|c| [half * c[0], -floor, half * c[1]])).collect();
+        let vertices: Vec<usize> = points.iter().map(|p| self.w.vertex(*p)).collect();
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |a: [f64; 3]| {
+            let l = dot(a, a).sqrt();
+            [a[0] / l, a[1] / l, a[2] / l]
+        };
+        // The edges, each between two corners: a rim arc runs the short way round its circle,
+        // whose centre is the sphere's centre dropped on the arc's plane.
+        let mut edges: Vec<(usize, usize, usize)> = Vec::new();
+        for k in 0..4 {
+            let (i, j) = (k, (k + 1) % 4);
+            let (p, q) = (points[i], points[j]);
+            let centre = if p[0] == q[0] { [p[0], 0.0, 0.0] } else { [0.0, 0.0, p[2]] };
+            let (rp, rq) = (sub(p, centre), sub(q, centre));
+            let a = self.w.axis(centre, unit(cross(rp, rq)), unit(rp));
+            let c = self.w.add(format!("CIRCLE('',#{a},{:?})", dot(rp, rp).sqrt()));
+            edges.push((i, j, self.w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[i], vertices[j]))));
+        }
+        for (i, j) in [(4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)] {
+            let (p, q) = (points[i], points[j]);
+            let d = unit(sub(q, p));
+            let from = self.w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]));
+            let along = self.w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+            let vector = self.w.add(format!("VECTOR('',#{along},1.)"));
+            let line = self.w.add(format!("LINE('',#{from},#{vector})"));
+            edges.push((i, j, self.w.add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[i], vertices[j]))));
+        }
+        // The corners' cycle run counter-clockwise about `normal`, as edge uses.
+        let cycle = |around: [usize; 4], normal: [f64; 3]| -> Vec<(usize, bool)> {
+            let turn = cross(sub(points[around[1]], points[around[0]]), sub(points[around[2]], points[around[1]]));
+            let mut around = around.to_vec();
+            if dot(turn, normal) < 0.0 {
+                around.reverse();
+            }
+            (0..4)
+                .map(|k| {
+                    let (a, b) = (around[k], around[(k + 1) % 4]);
+                    edges
+                        .iter()
+                        .find_map(|&(i, j, e)| {
+                            if (i, j) == (a, b) {
+                                Some((e, true))
+                            } else if (i, j) == (b, a) {
+                                Some((e, false))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect()
+        };
+        let rim = cycle([0, 1, 2, 3], [0.0, 1.0, 0.0]);
+        let rim = self.bound(&rim, true);
+        self.bounds.push(rim);
+        // The floor faces the opening, and each wall the pocket's axis.
+        let plane_face = |ball: &mut Self, around: [usize; 4], normal: [f64; 3], x: [f64; 3]| {
+            let uses = cycle(around, normal);
+            let b = ball.bound(&uses, true);
+            let a = ball.w.axis(points[around[0]], normal, x);
+            let plane = ball.w.add(format!("PLANE('',#{a})"));
+            let face = ball.w.add(format!("ADVANCED_FACE('',(#{b}),#{plane},.T.)"));
+            ball.faces.push(face);
+        };
+        plane_face(self, [4, 5, 6, 7], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        for k in 0..4 {
+            let j = (k + 1) % 4;
+            let middle = [0.5 * (points[k][0] + points[j][0]), 0.0, 0.5 * (points[k][2] + points[j][2])];
+            plane_face(self, [k, j, j + 4, k + 4], unit([-middle[0], 0.0, -middle[2]]), [0.0, 1.0, 0.0]);
+        }
+    }
+    /// The file: the sphere's face with its bounds, then the holes' faces, one closed solid.
+    fn file(mut self) -> String {
+        let a = self.w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = self.w.add(format!("SPHERICAL_SURFACE('',#{a},{:?})", self.radius));
+        let bounds: Vec<String> = self.bounds.iter().map(|b| format!("#{b}")).collect();
+        let face = self.w.add(format!("ADVANCED_FACE('',({}),#{sphere},.T.)", bounds.join(",")));
+        let mut faces = vec![face];
+        faces.extend(&self.faces);
+        self.w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-7)")
+    }
+}
+
+/// #7075: a ball with holes that all miss its sphere's seam, as FreeCAD 26.3 (OpenCASCADE)
+/// writes it: the sphere one face bounded by a `VERTEX_LOOP` at the north pole and one loop for
+/// each hole's rim, with no seam edge. No loop goes round the axis, so the face got no seam, and
+/// one hole's rim was taken for its outer loop: the solid was refused ("a shell with
+/// contradictory edge orientations"), or, with one pocket whose rim is no full circle, came in
+/// as the patch inside the pocket (volume 70 for 4779). The face is the sphere less its holes,
+/// bounded outside by the sphere's own seam.
+///
+/// A hole of radius r right through a ball of radius R leaves 4/3·π·h³ with h = √(R² − r²) (the
+/// napkin ring), under the sphere's zone 4πRh and the wall 4πrh. A blind one, to a flat floor
+/// at a from the centre, takes the cylinder πr²(h − a) and the cap π(R − h)²(2R + h)/3 from the
+/// ball, and for the cap's 2πR(R − h) of sphere leaves the wall 2πr(h − a) and the floor πr².
+/// The square pocket (4 × 4, its floor 6 from the centre, its rim's corners at s = √(R² − 8)
+/// and its rim reaching R) takes between 16(s − 6) and 16(R − 6) from the ball; for a patch of
+/// sphere between 16 and 16·R/s (its 16 seen along the pocket, tilted at most as at a corner)
+/// it leaves walls between 16(s − 6) and 16(R − 6) and the floor's 16.
+#[test]
+fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let ball = (4.0 / 3.0 * PI * radius.det_powi(3), 4.0 * PI * radius * radius);
+    let through = (4.0 / 3.0 * PI * h.det_powi(3), 4.0 * PI * h * (radius + r));
+    let blind = |a: f64| {
+        let cap = radius - h;
+        (
+            ball.0 - PI * r * r * (h - a) - PI * cap * cap * (2.0 * radius + h) / 3.0,
+            ball.1 - 2.0 * PI * radius * cap + 2.0 * PI * r * (h - a) + PI * r * r,
+        )
+    };
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let tilted = unit([-0.2, 1.0, 0.3]);
+    let across = unit([tilted[1], -tilted[0], 0.0]);
+    let slanted = unit([-1.0, 0.3, 0.4]);
+    let beside = unit([slanted[1], -slanted[0], 0.0]);
+    // Each case: its holes as (direction, a direction square to it, the floor), what the file
+    // has, the faces it reads as, and its volume and area as (least, most).
+    type Bore = ([f64; 3], [f64; 3], Option<f64>);
+    let exact = |(v, a): (f64, f64)| ((v * (1.0 - 1e-6), v * (1.0 + 1e-6)), (a * (1.0 - 1e-6), a * (1.0 + 1e-6)));
+    let y = [0.0, 1.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let both = (blind(6.0).0 + blind(5.0).0 - ball.0, blind(6.0).1 + blind(5.0).1 - ball.1);
+    let cases: Vec<(&str, Vec<Bore>, usize, _)> = vec![
+        // The issue's `equator_far.step`: both rims a quarter turn from the seam.
+        ("a hole through along +y", vec![(y, z, None)], 2, exact(through)),
+        ("a hole through, tilted", vec![(tilted, across, None)], 2, exact(through)),
+        // Written the same way with the rims across the file's seam: the seam goes clear of them.
+        ("a hole through along +x", vec![([1.0, 0.0, 0.0], z, None)], 2, exact(through)),
+        ("two blind holes", vec![(y, z, Some(6.0)), (slanted, beside, Some(5.0))], 5, exact(both)),
+        // One round rim alone turns the sphere's axis into the hole, as before: the pole's
+        // vertex is then off the poles, and the loop goes round the axis.
+        ("one blind hole along +y", vec![(y, z, Some(6.0))], 3, exact(blind(6.0))),
+        ("one blind hole along -z", vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
+    ];
+    let mut failed = Vec::new();
+    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
+    {
+        Err(e) => failed.push(format!("{case}: {e}")),
+        Ok(imp) => {
+            let body = imp.bodies.first();
+            let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+            let m = body.and_then(|b| measure(&b.body).ok());
+            let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
+            // The sphere's face is given its seam where its bounds are the pole and patches, and
+            // nothing is left for a repair.
+            let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
+            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+            if !closed || !fits || noted != completed || !sound {
+                failed.push(format!(
+                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    m.map(|m| (m.faces, m.volume, m.area)),
+                    imp.warnings
+                ));
+            }
+        }
+    };
+    for (case, bores, faces, bounds) in cases {
+        let mut file = PoleLoopBall::new(radius);
+        for (d, x, floor) in bores {
+            file.bore(d, x, r, floor);
+        }
+        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+    }
+    let s = (radius * radius - 8.0).sqrt();
+    let mut file = PoleLoopBall::new(radius);
+    file.square_pocket(2.0, 6.0);
+    let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
+    let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
+    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A 30 × 30 × 10 block with a Ø14 hole through it, its top edge rounded at 1 mm, as SolidCraft
 /// 0.30.1 wrote it after reading its own file (#17929): the round on a SURFACE_OF_REVOLUTION of
 /// a rational circle, which got no pcurves, so the block came in open. The round reads as a
