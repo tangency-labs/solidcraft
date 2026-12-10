@@ -272,10 +272,18 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
     ] {
         if present {
             let label = app.tr_by_id(label).to_string();
-            row(
-                rows,
-                Node { key: &format!("{key}:{kind}"), row: Row { depth: 2, label: &label, icon, name: true, ..Row::default() }, ..Node::default() },
-            );
+            let row_key = format!("{key}:{kind}");
+            let hit = row(rows, Node { key: &row_key, row: Row { depth: 2, label: &label, icon, name: true, ..Row::default() }, ..Node::default() });
+            // The title block opens its window, as a view's row opens its options.
+            if kind == "title-block" {
+                if let Some(rect) = hit.rect {
+                    crate::scenario::publish_target(&row_key, rect);
+                }
+                if hit.events.iter().any(|event| matches!(event, Event::Open(_))) {
+                    select_sheet(app, sheet.id);
+                    super::title_block::open(app, sheet.id);
+                }
+            }
         }
     }
 
