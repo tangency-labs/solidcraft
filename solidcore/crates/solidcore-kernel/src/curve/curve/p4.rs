@@ -1175,6 +1175,13 @@ impl Curve {
 
     /// `IsDegenerate` (base: [`is_degenerate_base`]; B-spline, ellipse and line overrides).
     ///
+    /// Not upstream (#30044): upstream's `SmEllipse::IsDegenerate` ignores its interval argument
+    /// and tests only the full ellipse's radius and domain, which makes a sub-tolerance sliver on
+    /// a non-degenerate circle look closed rather than degenerate during curve-classification
+    /// merging (for example when two concentric closed edges' seams nearly coincide). Here a
+    /// proper sub-interval of a non-degenerate ellipse delegates to [`is_degenerate_base`],
+    /// matching `BSplineCurve::is_degenerate`.
+    ///
     /// # Errors
     ///
     /// Those of [`crate::nurbs::b_spline_curve::BSplineCurve::is_degenerate`];
@@ -1188,7 +1195,16 @@ impl Curve {
         match self.kind() {
             CurveKind::BSpline(c) => c.is_degenerate(k, tol3d, interval),
             CurveKind::Hyperbola(c) => c.base().is_degenerate(k, tol3d, interval),
-            CurveKind::Ellipse(e) => Ok(e.is_degenerate(tol3d)),
+            CurveKind::Ellipse(e) => {
+                if e.is_degenerate(tol3d) {
+                    Ok(true)
+                } else if interval.is_some_and(|i| !i.are_equal(&e.base().natural_interval(), 0.0))
+                {
+                    is_degenerate_base(k, self, tol3d, interval)
+                } else {
+                    Ok(false)
+                }
+            }
             CurveKind::Parabola(c) => c.base().is_degenerate(k, tol3d, interval),
             CurveKind::Line(l) => Ok(l.is_degenerate(tol3d, interval)),
             _ => is_degenerate_base(k, self, tol3d, interval),
@@ -2576,5 +2592,60 @@ mod tests {
         // perpendicular unit tangents: 0 - (-1)
         assert!((f2[0] - 1.0).abs() < 1e-12);
         assert!(f2[1].abs() < 1e-12);
+    }
+
+    #[test]
+    fn ellipse_sub_interval_degeneracy() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+
+        let k = Kernel::default();
+        let full = Curve::from(
+            Ellipse::new(
+                &k,
+                Vec3::new(0.0, 0.0, 0.28),
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                0.11,
+                0.11,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let nat = full.natural_interval();
+        let tol = 8e-5;
+        // Full circle is not degenerate (None or natural interval).
+        assert!(!full.is_degenerate(&k, tol, None).unwrap());
+        assert!(!full.is_degenerate(&k, tol, Some(&nat)).unwrap());
+
+        // A tiny sub-arc (arc length ~1.1e-5 mm < 8e-5 mm) is degenerate.
+        let sliver = Extent1d::from_min_max(nat.min(), nat.evaluate(1.7677e-5));
+        assert!(full.is_degenerate(&k, tol, Some(&sliver)).unwrap());
+
+        // The complementary 359.994° arc whose endpoints are 1.1e-5 mm apart is closed, not degenerate.
+        let rest = Extent1d::from_min_max(nat.evaluate(1.7677e-5), nat.max());
+        assert!(!full.is_degenerate(&k, tol, Some(&rest)).unwrap());
+
+        // A zero-length sub-interval is degenerate.
+        let zero = Extent1d::from_value(nat.evaluate(0.25));
+        assert!(full.is_degenerate(&k, tol, Some(&zero)).unwrap());
+
+        // A sub-arc of an already-degenerate tiny circle remains degenerate.
+        let tiny = Curve::from(
+            Ellipse::new(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                1e-5,
+                1e-5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let half =
+            Extent1d::from_min_max(tiny.natural_interval().min(), tiny.natural_interval().mid());
+        assert!(tiny.is_degenerate(&k, tol, Some(&half)).unwrap());
     }
 }
