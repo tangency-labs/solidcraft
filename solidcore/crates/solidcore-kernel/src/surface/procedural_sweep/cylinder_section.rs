@@ -301,7 +301,7 @@ fn wall_iso_trim(
         let invalid = || {
             SolidError::surface(
                 "surface::cylinder_section::wall_iso_trim",
-                SurfaceFailure::InvalidValue("wall trim requires a finite space curve knot vector"),
+                SurfaceFailure::WallTrimRailKnotsIncompatible,
             )
         };
         let original = curve.gw_nurb().ok_or_else(invalid)?;
@@ -1367,6 +1367,14 @@ mod tests {
             assert_eq!(
                 rail.gw_nurb().unwrap().knots(),
                 trim.base().gw_nurb().unwrap().knots(),
+            );
+            let mismatched_interval =
+                Extent1d::from_min_max(interval.min(), interval.evaluate(0.5));
+            let error = wall_iso_trim(false, 0.0, interval, false, mismatched_interval, Some(rail))
+                .unwrap_err();
+            assert_eq!(
+                error.surface_failure(),
+                Some(&SurfaceFailure::WallTrimRailKnotsIncompatible)
             );
             for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let t = interval.evaluate(fraction);

@@ -312,7 +312,7 @@ impl Plane {
         {
             return Err(SolidError::surface(
                 "plane::offset_preserving_frame",
-                SurfaceFailure::InvalidValue("offset displacement must be finite"),
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
             ));
         }
         let mut transform = Axis2Placement::IDENTITY;
@@ -2017,7 +2017,11 @@ mod tests {
         let uv = Point2::new(0.25, 0.75);
         let before = plane.evaluate_point(uv);
         for distance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(plane.offset_preserving_frame(distance).is_err());
+            let error = plane.offset_preserving_frame(distance).unwrap_err();
+            assert_eq!(
+                error.surface_failure(),
+                Some(&SurfaceFailure::PlaneOffsetDisplacementNotFinite)
+            );
         }
         for distance in [0.0, EFF_ZERO * 0.5, EFF_ZERO * 2.0, -0.2] {
             let offset = plane.offset_preserving_frame(distance).unwrap();
