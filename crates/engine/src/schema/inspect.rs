@@ -164,11 +164,10 @@ pub struct ColoredComponentsResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Show or hide the Kernel Debug colours (`inspect.kernel_debug`), which the `--kernel-debug`
-/// launch option turns on.
+/// Show or hide the Surface Types colours (`inspect.surface_types`), the Inspect panel's toggle.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct KernelDebugParams {
+pub struct SurfaceTypesParams {
     /// True colours every face by how the kernel holds it, false shows the model's own looks;
     /// left out, the command toggles them.
     #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
@@ -176,9 +175,9 @@ pub struct KernelDebugParams {
     pub enabled: Option<bool>,
 }
 
-/// What `inspect.kernel_debug` returns: whether the Kernel Debug colours are shown now.
+/// What `inspect.surface_types` returns: whether the Surface Types colours are shown now.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct KernelDebugResult {
+pub struct SurfaceTypesResult {
     /// Whether every face is coloured by how the kernel holds it. A view setting: never saved
     /// with the design, and no appearance is changed.
     pub enabled: bool,

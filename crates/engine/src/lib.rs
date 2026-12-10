@@ -1589,9 +1589,9 @@ pub struct Session {
     pub section_slices: std::collections::BTreeMap<u64, f64>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
-    /// Every face is coloured by the surface label the kernel stores it on (`inspect.kernel_debug`,
-    /// the `--kernel-debug` launch option); view state only, never saved.
-    pub kernel_debug: bool,
+    /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
+    /// view state only, kept per view like the component colours.
+    pub surface_types: bool,
     /// Surface analysis shading the model (zebra, draft, curvature map).
     pub analysis: Option<SurfaceAnalysis>,
     /// The seams `inspect.continuity` last measured, for the viewport to shade. View state: not
@@ -2009,20 +2009,6 @@ pub enum CombPick {
     Face { at: Vec3, count: usize },
 }
 
-/// Whether sessions made from now on start with the Kernel Debug colours on: the app's
-/// `--kernel-debug` launch option sets it once, before its first session.
-static KERNEL_DEBUG_AT_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Turn the Kernel Debug colours on for every session made from now on (`--kernel-debug`).
-pub fn set_kernel_debug_at_launch(on: bool) {
-    KERNEL_DEBUG_AT_LAUNCH.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether a new session starts with the Kernel Debug colours on.
-pub fn kernel_debug_at_launch() -> bool {
-    KERNEL_DEBUG_AT_LAUNCH.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// What a view shows of its design besides the camera: the section cut and the analyses. View
 /// state only (not saved, not an undo step), so each view of a design keeps its own and they differ
 /// while the design stays one. [`Session::inspect`] reads it and [`Session::set_inspect`] shows it.
@@ -2031,6 +2017,7 @@ pub struct InspectState {
     // Retaining the snapshot makes document mutation change its copy-on-write identity.
     source: Arc<Document>,
     pub colored_components: Option<()>,
+    pub surface_types: bool,
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
@@ -2045,6 +2032,7 @@ impl Session {
         InspectState {
             source: self.doc.clone(),
             colored_components: self.colored_components,
+            surface_types: self.surface_types,
             section: self.section_state(),
             analysis: self.analysis,
             continuity: self.continuity.clone(),
@@ -2058,6 +2046,7 @@ impl Session {
     pub fn set_inspect(&mut self, state: InspectState) {
         let current = Arc::ptr_eq(&state.source, &self.doc);
         self.colored_components = state.colored_components;
+        self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
         let SectionState { planes, hidden, hatch, folder, slices } = state.section;
@@ -2502,7 +2491,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
-            kernel_debug: kernel_debug_at_launch(),
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -5829,7 +5818,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
-            kernel_debug: self.kernel_debug,
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -6057,7 +6046,7 @@ impl Session {
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
-            kernel_debug: kernel_debug_at_launch(),
+            surface_types: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),

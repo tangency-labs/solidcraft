@@ -19,19 +19,19 @@ use crate::schema::inspect::{
     BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
-    FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelDebugParams,
-    KernelDebugResult, KernelEdgeCurves, KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams,
-    MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody,
-    ModelBodyFeatures, ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult,
-    SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType,
-    TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
+    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
+    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
+    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
+    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
-const KERNEL_DEBUG_CONTRACT: TypedContract<KernelDebugParams> = TypedContract::new();
+const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
 const BODY_LIST_CONTRACT: TypedContract<BodyListParams> = TypedContract::new();
 const THREADS_CONTRACT: TypedContract<ModelThreadsParams> = TypedContract::new();
@@ -66,15 +66,6 @@ pub static COMMANDS: &[CommandSpec] = &[
              modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
              in model.faces order",
         ),
-    CommandSpec::new("inspect.kernel_debug", "Kernel Debug", crate::checked!("inspect.kernel_debug", kernel_debug))
-        .icon("inspect")
-        .noundo()
-        .contract(&KERNEL_DEBUG_CONTRACT)
-        .output(output_schema_for::<KernelDebugResult>)
-        .params(
-            "enabled?: bool (omitted: toggle); colours every face by the surface label the kernel stores it on (the --kernel-debug launch \
-             option turns it on), without changing appearances",
-        ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
         .noundo().read_only()
@@ -93,6 +84,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COLORED_COMPONENTS_CONTRACT)
         .output(output_schema_for::<ColoredComponentsResult>)
         .params("enabled?: bool (omitted: toggle); temporary component colours, without changing appearances"),
+    CommandSpec::new("inspect.surface_types", "Surface Types", crate::checked!("inspect.surface_types", surface_types))
+        .at("SOLID", "INSPECT")
+        .icon("inspect")
+        .noundo()
+        .contract(&SURFACE_TYPES_CONTRACT)
+        .output(output_schema_for::<SurfaceTypesResult>)
+        .params(
+            "enabled?: bool (omitted: toggle); colours every face by the surface label the kernel stores it on (plane, cylinder, ..., \
+             B-spline, NURBS), in the component colours' palette, without changing appearances",
+        ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
         .at("SOLID", "INSPECT")
         .icon("measure")
@@ -1714,13 +1715,13 @@ fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
     typed_reply("inspect.colored_components", ColoredComponentsResult { enabled, param_warnings: Vec::new() })
 }
 
-fn kernel_debug(s: &mut Session, p: &Value) -> Result<Value> {
+fn surface_types(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("enabled").is_some_and(|v| !v.is_boolean()) {
-        return Err(bad("inspect.kernel_debug", "enabled must be a boolean"));
+        return Err(bad("inspect.surface_types", "enabled must be a boolean"));
     }
-    let enabled = bool_(p, "enabled").unwrap_or(!s.kernel_debug);
-    s.kernel_debug = enabled;
-    typed_reply("inspect.kernel_debug", KernelDebugResult { enabled, param_warnings: Vec::new() })
+    let enabled = bool_(p, "enabled").unwrap_or(!s.surface_types);
+    s.surface_types = enabled;
+    typed_reply("inspect.surface_types", SurfaceTypesResult { enabled, param_warnings: Vec::new() })
 }
 
 fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {

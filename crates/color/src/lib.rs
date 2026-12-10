@@ -7,10 +7,12 @@
 
 mod analysis;
 pub mod hex;
+mod identification;
 mod kernel_kinds;
 pub mod srgb;
 
 pub use analysis::AnalysisColors;
+pub use identification::PALETTE as IDENTIFICATION_PALETTE;
 pub use kernel_kinds::KernelKindColors;
 
 /// Shared compile-time input: `crates/color/inputs/palette.toml`.

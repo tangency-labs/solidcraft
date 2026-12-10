@@ -1,4 +1,4 @@
-//! The Kernel Debug view (`--kernel-debug`, `inspect.kernel_debug`): the legend of the colours it
+//! The Surface Types view (`inspect.surface_types`, a toggle on the Inspect panel): the legend of the colours it
 //! gives each kind of face, and the tooltip that says what the kernel holds for the face under the
 //! pointer (`inspect.face_kernel_info`).
 
@@ -54,14 +54,19 @@ fn detail_label(id: &str) -> Option<&'static str> {
     })
 }
 
-/// The legend: every kind of face and its colour, while the view is on.
+/// The legend: each kind of face the model has, in its colour, while the view is on.
 pub(crate) fn legend(app: &SolveApp) -> Option<Details> {
-    if !app.session.kernel_debug {
+    if !app.session.surface_types {
+        return None;
+    }
+    let shown = shown_kinds(app);
+    if shown.is_empty() {
         return None;
     }
     let t = Tokens::get();
     let key = FaceKind::ALL
         .iter()
+        .filter(|kind| shown.contains(kind))
         .map(|kind| DetailKey {
             colour: kind_colour(&t, *kind),
             pattern: false,
@@ -71,7 +76,33 @@ pub(crate) fn legend(app: &SolveApp) -> Option<Details> {
             pattern_colour: None,
         })
         .collect();
-    Some(Details { caption: Some(tr!("ui.kernel_debug").to_owned()), key, ..Default::default() })
+    Some(Details { caption: Some(tr!("ui.surface_types").to_owned()), key, ..Default::default() })
+}
+
+thread_local! {
+    /// The model the legend last read and the kinds of face it has: read again only when the
+    /// model changes, so a large model is not walked every frame.
+    static SHOWN_KINDS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::ModelState>, Vec<FaceKind>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The kinds of face the model's bodies have, in [`FaceKind::ALL`] order.
+fn shown_kinds(app: &SolveApp) -> Vec<FaceKind> {
+    let Ok(state) = app.session.world_state() else { return Vec::new() };
+    SHOWN_KINDS.with_borrow_mut(|kept| {
+        if let Some((model, kinds)) = kept.as_ref()
+            && std::sync::Arc::ptr_eq(model, &state)
+        {
+            return kinds.clone();
+        }
+        let mut found = std::collections::BTreeSet::new();
+        for b in &state.bodies {
+            found.extend(solidcraft_kernel::face_kinds(&b.body));
+        }
+        let kinds: Vec<FaceKind> = found.into_iter().collect();
+        *kept = Some((state, kinds.clone()));
+        kinds
+    })
 }
 
 /// What `inspect.face_kernel_info` says of face `face` of `body`, asked once per face and model:
@@ -84,7 +115,7 @@ fn info(app: &mut SolveApp, ctx: &egui::Context, body: &str, face: usize) -> Opt
     (std::sync::Arc::as_ptr(&app.session.doc) as usize).hash(&mut h);
     (std::sync::Arc::as_ptr(&app.session.model.state()) as usize).hash(&mut h);
     let key = h.finish();
-    let id = egui::Id::unique("kernel_debug_face_info");
+    let id = egui::Id::unique("surface_types_face_info");
     if let Some((kept, value)) = ctx.data(|d| d.get_temp::<(u64, std::sync::Arc<Value>)>(id))
         && kept == key
     {
@@ -98,7 +129,7 @@ fn info(app: &mut SolveApp, ctx: &egui::Context, body: &str, face: usize) -> Opt
 /// While the view is on and the pointer rests on a face, the tooltip of what the kernel holds
 /// for it: a swatch of its colour, its kind, and the kernel's data.
 pub(crate) fn face_tooltip(app: &mut SolveApp, response: &egui::Response) {
-    if !app.session.kernel_debug {
+    if !app.session.surface_types {
         return;
     }
     let Some(Hit::Face { body, index, .. }) = app.viewport.hover.clone() else { return };
@@ -128,7 +159,7 @@ pub(crate) fn face_tooltip(app: &mut SolveApp, response: &egui::Response) {
 fn heading(kind: FaceKind, v: &Value) -> String {
     let detail = v["blend"].as_str().or_else(|| v["profile"].as_str()).and_then(detail_label);
     match detail {
-        Some(detail) => tr!("ui.kernel_debug_kind_detail", kind = kind_label(kind), detail = detail).to_string(),
+        Some(detail) => tr!("ui.surface_types_kind_detail", kind = kind_label(kind), detail = detail).to_string(),
         None => kind_label(kind).to_owned(),
     }
 }
@@ -157,40 +188,40 @@ pub(crate) fn describe(v: &Value) -> Lines {
     let mut rows = Vec::new();
     let n = |key: &str| v[key].as_u64().unwrap_or(0).to_string();
     let body = v["body"].as_str().unwrap_or_default();
-    rows.push(tr!("ui.kernel_debug_face", index = &n("face"), body = body).to_string());
+    rows.push(tr!("ui.surface_types_face", index = &n("face"), body = body).to_string());
     if let Some(name) = v["name"].as_str() {
-        rows.push(if v["exact"].as_bool() == Some(false) { tr!("ui.kernel_debug_name_guessed", name = name).to_string() } else { name.to_owned() });
+        rows.push(if v["exact"].as_bool() == Some(false) { tr!("ui.surface_types_name_guessed", name = name).to_string() } else { name.to_owned() });
     }
     if let Some(r) = v["cylinder"]["radius"].as_f64().or_else(|| v["sphere"]["radius"].as_f64()) {
-        rows.push(tr!("ui.kernel_debug_radius", radius = &mm(r)).to_string());
+        rows.push(tr!("ui.surface_types_radius", radius = &mm(r)).to_string());
     }
     if let Some(a) = v["cone"]["half_angle_deg"].as_f64() {
-        rows.push(tr!("ui.kernel_debug_cone", angle = &format!("{}°", short(a))).to_string());
+        rows.push(tr!("ui.surface_types_cone", angle = &format!("{}°", short(a))).to_string());
     }
     if let (Some(major), Some(minor)) = (v["torus"]["major"].as_f64(), v["torus"]["minor"].as_f64()) {
-        rows.push(tr!("ui.kernel_debug_torus", major = &mm(major), minor = &mm(minor)).to_string());
+        rows.push(tr!("ui.surface_types_torus", major = &mm(major), minor = &mm(minor)).to_string());
     }
     if v["nurbs_form"].as_bool() == Some(true) {
-        rows.push(tr!("ui.kernel_debug_nurbs_form").to_string());
+        rows.push(tr!("ui.surface_types_nurbs_form").to_string());
     }
     if let Some(net) = v["net"].as_object() {
         let pair = |key: &str, i: usize| net.get(key).and_then(|a| a[i].as_u64()).unwrap_or(0).to_string();
         let (u, vv, pu, pv, ku, kv) =
             (pair("degree", 0), pair("degree", 1), pair("points", 0), pair("points", 1), pair("knots", 0), pair("knots", 1));
         rows.push(if net.get("rational").and_then(Value::as_bool) == Some(true) {
-            tr!("ui.kernel_debug_rational_net", u = &u, v = &vv, pu = &pu, pv = &pv, ku = &ku, kv = &kv).to_string()
+            tr!("ui.surface_types_rational_net", u = &u, v = &vv, pu = &pu, pv = &pv, ku = &ku, kv = &kv).to_string()
         } else {
-            tr!("ui.kernel_debug_net", u = &u, v = &vv, pu = &pu, pv = &pv, ku = &ku, kv = &kv).to_string()
+            tr!("ui.surface_types_net", u = &u, v = &vv, pu = &pu, pv = &pv, ku = &ku, kv = &kv).to_string()
         });
     }
     match v["forward"].as_bool() {
-        Some(true) => rows.push(tr!("ui.kernel_debug_forward").to_string()),
-        Some(false) => rows.push(tr!("ui.kernel_debug_reversed").to_string()),
+        Some(true) => rows.push(tr!("ui.surface_types_forward").to_string()),
+        Some(false) => rows.push(tr!("ui.surface_types_reversed").to_string()),
         None => {}
     }
     if v["loops"].as_u64().is_some_and(|l| l > 0) {
         rows.push(
-            tr!("ui.kernel_debug_topology", loops = &n("loops"), edges = &n("edges"), seams = &n("seam_edges"), vertices = &n("vertices"))
+            tr!("ui.surface_types_topology", loops = &n("loops"), edges = &n("edges"), seams = &n("seam_edges"), vertices = &n("vertices"))
                 .to_string(),
         );
     }
@@ -201,17 +232,17 @@ pub(crate) fn describe(v: &Value) -> Lines {
         .filter_map(|c| Some(format!("{} {}", detail_label(c["curve"].as_str()?)?, c["count"].as_u64()?)))
         .collect();
     if !curves.is_empty() {
-        rows.push(tr!("ui.kernel_debug_edge_curves", curves = &curves.join(", ")).to_string());
+        rows.push(tr!("ui.surface_types_edge_curves", curves = &curves.join(", ")).to_string());
     }
     if let Some(a) = v["area"].as_f64() {
-        rows.push(tr!("ui.kernel_debug_area", area = &format!("{} mm²", short(a))).to_string());
+        rows.push(tr!("ui.surface_types_area", area = &format!("{} mm²", short(a))).to_string());
     }
     if let Some(tol) = v["tolerance"].as_f64() {
-        rows.push(tr!("ui.kernel_debug_tolerance", tolerance = &format!("{tol:.1e} mm")).to_string());
+        rows.push(tr!("ui.surface_types_tolerance", tolerance = &format!("{tol:.1e} mm")).to_string());
     }
     if let Some(d) = v["domain"].as_array() {
         let at = |i: usize, j: usize| d.get(i).and_then(|r| r[j].as_f64()).map(short).unwrap_or_default();
-        rows.push(tr!("ui.kernel_debug_domain", u0 = &at(0, 0), u1 = &at(0, 1), v0 = &at(1, 0), v1 = &at(1, 1)).to_string());
+        rows.push(tr!("ui.surface_types_domain", u0 = &at(0, 0), u1 = &at(0, 1), v0 = &at(1, 0), v1 = &at(1, 1)).to_string());
     }
     let time = |f: &Value| {
         let ms = f["ms"].as_f64().map_or_else(|| "?".to_owned(), |ms| format!("{} ms", short((ms * 10.0).round() / 10.0)));
@@ -220,17 +251,17 @@ pub(crate) fn describe(v: &Value) -> Lines {
     let mut timed = false;
     if v["made_by"].is_object() {
         let (feature, ms) = time(&v["made_by"]);
-        rows.push(tr!("ui.kernel_debug_made_by", feature = &feature, time = &ms).to_string());
+        rows.push(tr!("ui.surface_types_made_by", feature = &feature, time = &ms).to_string());
         timed = true;
     }
     if v["body_built_by"].is_object() {
         let (feature, ms) = time(&v["body_built_by"]);
-        rows.push(tr!("ui.kernel_debug_built_by", feature = &feature, time = &ms).to_string());
+        rows.push(tr!("ui.surface_types_built_by", feature = &feature, time = &ms).to_string());
         timed = true;
     }
-    Lines { rows, note: timed.then(|| tr!("ui.kernel_debug_time_note").to_string()) }
+    Lines { rows, note: timed.then(|| tr!("ui.surface_types_time_note").to_string()) }
 }
 
 #[cfg(test)]
-#[path = "kernel_debug_view_tests.rs"]
+#[path = "surface_types_view_tests.rs"]
 mod tests;

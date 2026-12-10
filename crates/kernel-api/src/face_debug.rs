@@ -1,4 +1,4 @@
-//! How a kernel holds each face of a body, for the Kernel Debug view (`--kernel-debug`): the
+//! How a kernel holds each face of a body, for the Surface Types view (`inspect.surface_types`): the
 //! surface label the kernel stores ([`FaceKind`]) and what else it keeps about the face
 //! ([`FaceDebug`]). Plain data read from what the kernel already holds; nothing is computed from
 //! the face's shape, so a flat face held as a B-spline is a [`FaceKind::Spline`].

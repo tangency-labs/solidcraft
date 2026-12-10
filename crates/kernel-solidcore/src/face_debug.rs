@@ -1,4 +1,4 @@
-//! How solidcore holds each face of a body, for the Kernel Debug view ([`face_kinds`],
+//! How solidcore holds each face of a body, for the Surface Types view ([`face_kinds`],
 //! [`face_debug`]). Read from the body's record as it is stored: its surface labels, NURBS forms,
 //! loops and tolerances. Nothing is measured on the face's shape.
 

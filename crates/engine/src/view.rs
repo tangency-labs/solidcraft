@@ -187,7 +187,7 @@ pub struct Palette {
     pub isocurve: Rgb,
     /// The surface analysis colours.
     pub analysis: AnalysisColors,
-    /// The Kernel Debug view's colour of each kind of face.
+    /// The Surface Types view's colour of each kind of face.
     pub kernel_kinds: KernelKindColors,
 }
 
@@ -239,9 +239,9 @@ impl Default for Palette {
     }
 }
 
-/// Each face of `body` the Kernel Debug view colours, with its kind's colour: every face but the
+/// Each face of `body` the Surface Types view colours, with its kind's colour: every face but the
 /// kinds drawn in the body's own colour (a plane).
-pub fn kernel_debug_face_colors(
+pub fn surface_types_face_colors(
     body: &solidcraft_kernel::Body,
     colors: &KernelKindColors,
 ) -> Vec<(u32, Rgb, Option<solidcraft_viewport::surface::OpaqueSurface>)> {
@@ -1439,8 +1439,8 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
-        } else if s.kernel_debug {
-            // Kernel Debug: a plane keeps the stock grey, whatever look the body has.
+        } else if s.surface_types {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
         } else if let Some([r, g, b]) = component_color(s, body.component) {
             Rgb(r, g, b)
@@ -1450,10 +1450,10 @@ fn build_scene(
         let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
-        } else if s.kernel_debug {
-            // Kernel Debug: each face in its kind's colour, whatever look the design gives it.
+        } else if s.surface_types {
+            // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
-            kernel_debug_face_colors(&body.body, &p.kernel_kinds)
+            surface_types_face_colors(&body.body, &p.kernel_kinds)
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1474,7 +1474,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.kernel_debug || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;

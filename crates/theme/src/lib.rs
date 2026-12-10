@@ -1465,8 +1465,8 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
-    /// The Kernel Debug view (`--kernel-debug`): each kind of face by the surface label the kernel
-    /// stores it on.
+    /// The Surface Types view (`inspect.surface_types`): each kind of face by the surface label the
+    /// kernel stores it on, in the component colours' palette.
     pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between

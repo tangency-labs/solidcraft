@@ -329,10 +329,10 @@ fn colored_components_override_appearances_and_restore_them() {
     }
 }
 
-/// Kernel Debug colours a cylinder's wall in the cylinder colour over the body's own look, keeps
+/// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
 /// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
 #[test]
-fn kernel_debug_colours_faces_by_kind_over_appearances_and_restores_them() {
+fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
     s.execute("appearance.assign", &json!({"bodies": ["Rod"], "color": [220, 60, 40]})).unwrap();
@@ -340,10 +340,10 @@ fn kernel_debug_colours_faces_by_kind_over_appearances_and_restores_them() {
     let cam = Camera::default();
     let original = scene(&s, &cam).unwrap();
     assert_eq!(original.meshes[0].color, Rgb(220, 60, 40));
-    assert!(!s.kernel_debug, "off unless asked for");
-    assert_eq!(s.execute("inspect.kernel_debug", &json!({})).unwrap()["enabled"], true);
-    assert!(s.kernel_debug);
-    assert!(s.execute("inspect.kernel_debug", &json!({"enabled": "yes"})).is_err());
+    assert!(!s.surface_types, "off unless asked for");
+    assert_eq!(s.execute("inspect.surface_types", &json!({})).unwrap()["enabled"], true);
+    assert!(s.surface_types);
+    assert!(s.execute("inspect.surface_types", &json!({"enabled": "yes"})).is_err());
     let debug = scene(&s, &cam).unwrap();
     let mesh = &debug.meshes[0];
     assert_eq!(mesh.color, Palette::DEFAULT.body, "a plane keeps the stock grey, not the body's look");
@@ -352,7 +352,13 @@ fn kernel_debug_colours_faces_by_kind_over_appearances_and_restores_them() {
     let wall = faces["faces"].as_array().unwrap().iter().position(|f| f["surface_type"] == "cylinder").unwrap();
     assert_eq!(mesh.face_colors, vec![(wall as u32, cylinder, None)], "only the wall has a colour of its own");
     assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
-    assert_eq!(s.execute("inspect.kernel_debug", &json!({"enabled": false})).unwrap()["enabled"], false);
+    // A view keeps its own setting, as with the component colours.
+    let shown = s.inspect();
+    assert!(shown.surface_types);
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    s.set_inspect(shown);
+    assert!(s.surface_types, "the view's own setting comes back with it");
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
     let restored = scene(&s, &cam).unwrap();
     assert_eq!(restored.meshes[0].color, original.meshes[0].color);
     assert_eq!(restored.meshes[0].face_colors, original.meshes[0].face_colors);

@@ -1351,6 +1351,7 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
+    app.session.surface_types.hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -2501,7 +2502,7 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 /// What a body's resolved look depends on: its geometry (imported paint), the body/component
 /// looks, its material and that material's look, its face appearances, and component colouring.
 /// What colours the view gives bodies over their own looks: the temporary component colours
-/// (`inspect.colored_components`) or the Kernel Debug view's (`inspect.kernel_debug`).
+/// (`inspect.colored_components`) or the Surface Types view's (`inspect.surface_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Colouring {
     components: bool,
@@ -2510,7 +2511,7 @@ struct Colouring {
 
 impl Colouring {
     fn of(s: &solidcraft_engine::Session) -> Colouring {
-        Colouring { components: s.colored_components.is_some(), kernel: s.kernel_debug }
+        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types }
     }
 }
 
@@ -2568,15 +2569,15 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
 
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
-    if s.kernel_debug {
-        // Kernel Debug: every face in its kind's colour, drawn solid; a plane keeps the theme's
+    if s.surface_types {
+        // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
         // body grey, whatever look, material or component colour the design gives it.
         return ResolvedAppearance {
             component: None,
             body: None,
             opacity: 1.0,
             display: app.display_opacity(&b.name),
-            face_looks: kernel_debug_looks(&b.body),
+            face_looks: surface_types_looks(&b.body),
             pbr: None,
         };
     }
@@ -2590,10 +2591,10 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
     }
 }
 
-/// The Kernel Debug view's look of each face of `body` drawn in a colour of its own: its kind's
+/// The Surface Types view's look of each face of `body` drawn in a colour of its own: its kind's
 /// ([`solidcraft_kernel::face_kinds`]). A face of a kind drawn in the body's colour (a plane) has
 /// none.
-fn kernel_debug_looks(body: &solidcraft_kernel::Body) -> std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look> {
+fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look> {
     let colors = Tokens::get().kernel_kinds;
     solidcraft_kernel::face_kinds(body)
         .into_iter()
@@ -9410,7 +9411,7 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name) || app.session.kernel_debug || !app.session.doc.face_colors(b).is_empty() {
+        if app.preview.effective_replaced().contains(&b.name) || app.session.surface_types || !app.session.doc.face_colors(b).is_empty() {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -9598,7 +9599,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && app.session.analysis.is_none()
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
-        && !app.session.kernel_debug
+        && !app.session.surface_types
         && app.session.doc.face_colors(b).is_empty()
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
@@ -11341,9 +11342,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::select_other::hover_override(app);
     list_hover(app);
-    // Kernel Debug: what the kernel holds for the face under a resting pointer.
+    // Surface Types: what the kernel holds for the face under a resting pointer.
     if inside && !navigating && !held {
-        crate::kernel_debug_view::face_tooltip(app, &resp);
+        crate::surface_types_view::face_tooltip(app, &resp);
     }
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
@@ -14367,8 +14368,8 @@ impl QuietMotion {
             || crate::occurrence_drag::active(app)
             || crate::occurrence_rotate::active(app)
             || crate::frame::dock_dragging(ui.ctx())
-            // Kernel Debug's tooltip follows the pointer across a face: every move draws a frame.
-            || app.session.kernel_debug
+            // Surface Types's tooltip follows the pointer across a face: every move draws a frame.
+            || app.session.surface_types
             || !ui.is_enabled()
             || ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.pointer.any_pressed());
         if busy {
@@ -18265,6 +18266,21 @@ mod tests {
         assert_eq!(highlight.palette.get(slot).map(|c| [c[0], c[1], c[2]]), Some(look.color), "the face's colour, not the body's paint");
         let finish = highlight.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
         assert!(finish.pbr && finish.metallic == 1.0, "the face's metal finish: {finish:?}");
+    }
+
+    /// Turning Surface Types on or off builds the scene again, as the component colours do, so the
+    /// faces take their kinds' colours at once and not at the next model or theme change.
+    #[test]
+    fn surface_types_rebuild_the_scene() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let off = scene_key_base(&app);
+        app.run("inspect.surface_types", json!({"enabled": true})).unwrap();
+        let on = scene_key_base(&app);
+        assert_ne!(off, on);
+        app.run("inspect.surface_types", json!({"enabled": false})).unwrap();
+        assert_eq!(scene_key_base(&app), off);
     }
 
     /// A hovered face of a see-through body is lit in the colour the model draws it in: when

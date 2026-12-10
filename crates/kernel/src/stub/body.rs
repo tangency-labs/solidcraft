@@ -990,7 +990,7 @@ pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::rec
     refused("the body's record")
 }
 
-/// The kind of every face of `b` (the Kernel Debug view): counted, since the stub reads no
+/// The kind of every face of `b` (the Surface Types view): counted, since the stub reads no
 /// face's surface; each face is [`FaceKind::Other`].
 #[must_use]
 pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
