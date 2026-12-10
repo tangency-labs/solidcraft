@@ -830,6 +830,21 @@ known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
 vertex on the seam was left open there (tangency-labs/solidcore#3339).
 
+For an analytic seam curve, the intersection's other defining surface can prove that its
+exact curve never reaches the seam, even inside the intersection search band
+(`NativeSupport::outside_definition`). The cylinder/sphere radial enclosure intersects
+a harmonic bound with a coordinate box bound, retaining a constant coordinate normal to
+the seam's plane. A strictly separated definition contributes no seam crossing. This
+keeps a near-tangent notch from shortening the meridian before its trims are built.
+Material boundary contacts still use their existing local tolerances.
+
+During intersection tracing, an accepted Hermite span whose endpoints lie in a
+periodic chart also keeps its Bezier control hull inside that period. A span whose
+controls cross the chart boundary takes a shorter step through the existing trace
+refinement, even when clamped distance samples would accept it. The same criterion
+prevents the final span merge from reintroducing a seam crossing. No control is moved
+after fitting and the strict face seam check is unchanged.
+
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
 can take in two points on one face of an operand, one just after its seam and one just before it,

@@ -1630,13 +1630,33 @@ impl<'s> SurfaceIntersector<'s> {
         [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(self.surfaces)
-            .all(|(srf, surface)| {
+            .enumerate()
+            .all(|(side, (srf, surface))| {
                 let uv = [
                     lift(a.uv_pos(srf)),
                     lift_d(a.uv_deriv(srf)),
                     lift(b.uv_pos(srf)),
                     lift_d(b.uv_deriv(srf)),
                 ];
+                // A periodic chart is a topological boundary, not a modelling
+                // tolerance band. Refine a Hermite span whose control hull leaves
+                // the period even when its clamped samples pass the distance test.
+                // This is the same Bezier construction that flush_curve publishes.
+                let controls = [uv[0], uv[0] + uv[1] / 3.0, uv[2] - uv[3] / 3.0, uv[2]];
+                let domain = self.uv_domains[side];
+                let (lo, hi) = (domain.min(), domain.max());
+                let inside = |value: f64, low: f64, high: f64| value >= low && value <= high;
+                let endpoints_u = inside(uv[0].x, lo.x, hi.x) && inside(uv[2].x, lo.x, hi.x);
+                let endpoints_v = inside(uv[0].y, lo.y, hi.y) && inside(uv[2].y, lo.y, hi.y);
+                if (self.closed_u[side]
+                    && endpoints_u
+                    && controls.iter().any(|p| !inside(p.x, lo.x, hi.x)))
+                    || (self.closed_v[side]
+                        && endpoints_v
+                        && controls.iter().any(|p| !inside(p.y, lo.y, hi.y)))
+                {
+                    return false;
+                }
                 !matches!(
                     sphere_span::sphere_span_image(surface, uv, xyz, self.this_approx_tol_3d),
                     sphere_span::SpanImage::NotCertified(_)

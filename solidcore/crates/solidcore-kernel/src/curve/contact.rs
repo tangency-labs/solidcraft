@@ -151,11 +151,28 @@ impl<'a> NativeSupport<'a> {
         if !surface_zone.is_finite() || surface_zone < 0.0 {
             return false;
         }
+        let Some((distance, size)) = self.surface_clearance(support) else {
+            return false;
+        };
+        distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
+    }
+
+    /// A native analytic chart edge cannot intersect a defining surface when its
+    /// complete analytic curve is strictly separated from it. Model contact bands
+    /// do not widen an arbitrary parameter seam into a boundary of material.
+    pub(crate) fn outside_definition(&self, support: &AnalyticSupport) -> bool {
+        matches!(self.geometry, Geometry::Ellipse(..))
+            && self
+                .surface_clearance(support)
+                .is_some_and(|(distance, _)| distance.mig() > 0.0)
+    }
+
+    fn surface_clearance(&self, support: &AnalyticSupport) -> Option<(Ivl, f64)> {
         let (placement, radius) = match support {
             AnalyticSupport::Plane { placement, .. } => (placement, 0.0),
             AnalyticSupport::Sphere { placement, radius }
             | AnalyticSupport::Cylinder { placement, radius } => (placement, *radius),
-            _ => return false,
+            _ => return None,
         };
         let origin = placement.origin();
         let (x_axis, y_axis) = (placement.x_axis(), placement.y_axis());
@@ -164,16 +181,11 @@ impl<'a> NativeSupport<'a> {
             || radius < 0.0
             || ![origin.x, origin.y, origin.z].iter().all(|v| v.is_finite())
         {
-            return false;
+            return None;
         }
-        let Some(axis) = unit(cross(xyz(x_axis), xyz(y_axis))) else {
-            return false;
-        };
+        let axis = unit(cross(xyz(x_axis), xyz(y_axis)))?;
         let distance = if matches!(support, AnalyticSupport::Plane { .. }) {
-            let Some(projected) = self.project(origin, axis) else {
-                return false;
-            };
-            projected
+            self.project(origin, axis)?
         } else {
             let radial = |vector: [Ivl; 3]| {
                 if matches!(support, AnalyticSupport::Cylinder { .. }) {
@@ -210,16 +222,23 @@ impl<'a> NativeSupport<'a> {
                     ]);
                     let second = norm([(aa - bb) * half, dot(a, b), Ivl::from(0.0)]);
                     let variation = first + second;
-                    (mean + Ivl::new(-variation.hi, variation.hi)).sqrt()
+                    let harmonic = (mean + Ivl::new(-variation.hi, variation.hi)).sqrt();
+                    // Each radial coordinate is enclosed independently too. This
+                    // retains a constant coordinate normal to the ellipse's plane,
+                    // which the harmonic bound can lose through cancellation.
+                    let bounds = std::array::from_fn(|i| {
+                        let extent = (Ivl::from(a[i].mag()) + Ivl::from(b[i].mag())).hi;
+                        center[i] + Ivl::new(-extent, extent)
+                    });
+                    let boxed = norm(bounds);
+                    Ivl::new(harmonic.lo.max(boxed.lo), harmonic.hi.min(boxed.hi))
                 }
-                Geometry::Hull(_) => return false,
+                Geometry::Hull(_) => return None,
             };
             radial_distance - Ivl::from(radius)
         };
         let size = self.size().max(origin.max_dimension()) + radius;
-        distance.is_finite()
-            && size.is_finite()
-            && distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
+        (distance.is_finite() && size.is_finite()).then_some((distance, size))
     }
 
     /// Includes the actual owning curve's zone, abstaining on unknown numeric bounds.
