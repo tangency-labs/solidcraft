@@ -391,6 +391,9 @@ impl Surface {
                                         },
                                     )
                                 })?;
+                            if form == ControlPointForm::EuclideanRational {
+                                k.work_counters.add_surface_approximation_weight_pass();
+                            }
                             approx_surf.set_control_point(
                                 form,
                                 u_min + iub,
@@ -920,6 +923,41 @@ mod tests {
         let p = s.evaluate_point(&k, uv).unwrap();
         let q = off.evaluate_point(&k, uv).unwrap();
         assert!(p.distance(q) <= 2.0 * tol, "{}", p.distance(q));
+    }
+
+    #[test]
+    fn a_rational_offset_fit_converts_weights_at_most_once_per_round() {
+        let k = kernel();
+        let cylinder = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            4.0,
+            0.0,
+            60.0,
+            8.0,
+            false,
+            false,
+            false,
+        ));
+        let offset = Surface::from(OffsetSurface::new(&k, 0.2, cylinder, true, 0).unwrap());
+        let tolerance = 1e-3;
+        let subdivision_level = 3;
+        let fit = offset
+            .approximate_surface(&k, tolerance, subdivision_level, false)
+            .unwrap();
+        let point = fit
+            .surface
+            .unwrap()
+            .evaluate_point(&k, offset.natural_uv_domain_with_nurb(&k).unwrap().mid())
+            .unwrap();
+        let radius = Point3::new(point.x, point.y, 0.0).length();
+        assert!((radius - 4.2).abs() <= tolerance, "{radius}");
+
+        // The fit can run at most two rounds per subdivision level, plus the initial u and v rounds.
+        let max_rounds = 2 * subdivision_level as u64 + 2;
+        let passes = k.work_counters.surface_approximation_weight_passes();
+        assert!(passes > 0 && passes <= max_rounds, "{passes} weight passes");
     }
 
     /// Issue #1501 (WR-573): the offset 0.5 of a sheet on a cubic wave of 6 control

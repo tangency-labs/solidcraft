@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 74;
+const COUNTERS: usize = 75;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -344,6 +344,7 @@ pub struct WorkCounters {
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
+    surface_approximation_weight_passes: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -960,6 +961,12 @@ impl WorkCounters {
         self.geometry_owner_visits.get()
     }
 
+    /// Full control-net passes to give missing weights a value during surface approximation.
+    #[must_use]
+    pub fn surface_approximation_weight_passes(&self) -> u64 {
+        self.surface_approximation_weight_passes.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1036,6 +1043,7 @@ impl WorkCounters {
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
+        self.surface_approximation_weight_passes.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1279,6 +1287,14 @@ impl WorkCounters {
             .set(self.geometry_owner_visits.get().saturating_add(visits));
     }
 
+    pub(crate) fn add_surface_approximation_weight_pass(&self) {
+        self.surface_approximation_weight_passes.set(
+            self.surface_approximation_weight_passes
+                .get()
+                .saturating_add(1),
+        );
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1387,6 +1403,7 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
+            surface_approximation_weight_passes,
         } = self;
         [
             face_pairs,
@@ -1463,6 +1480,7 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
+            surface_approximation_weight_passes,
         ]
     }
 
