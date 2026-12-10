@@ -1,6 +1,7 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -465,7 +466,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
             text_value(doc, v, cmd, "`height`", "`height` must be a length in mm, or an expression", solidcraft_doc::expr::Kind::Length)?;
     }
     if !(height > 1e-6 && height < 1e5) {
-        return Err(bad(cmd, "`height` must be positive"));
+        return Err(bad(cmd, if height >= 1e5 { "`height` must be less than 100000 mm" } else { "`height` must be positive" }));
     }
     if let Some(v) = p.get("angle").filter(|v| !v.is_null()) {
         (angle, exprs.angle) =
@@ -584,7 +585,7 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
 pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
-    let (sin, cos) = rotation.sin_cos();
+    let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
@@ -906,7 +907,7 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
             // Minor radius so the ellipse passes through q.
             let d = q - c;
             let (x, y) = (d.dot(u), d.cross(u).abs());
-            let k = 1.0 - (x / a).powi(2);
+            let k = 1.0 - (x / a).det_powi(2);
             if k <= 1e-12 {
                 return Err(bad(cmd, "the minor point must lie within the major axis span"));
             }

@@ -6,7 +6,7 @@ use crate::ui_kit::present::resolve;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, SURFACE_TYPES, StateOverlay, command_state};
 #[cfg(test)]
 use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
@@ -441,13 +441,6 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Transient Update and Managed by controls follow the saved End items.
             let _ = draw_bar_offers(app, ui, &out);
             let tabs_end = out.tabs_end;
-            // The Creative switch takes the right end of the space left to the tabs, left of the
-            // End items, and hides when the tabs need that room. That space ends at the next
-            // part's edge, so it keeps a pill's gap.
-            let switch_right = tabs_end - 6.0;
-            let span = Rect::from_min_max(pos2(out.tabs_start.min(switch_right), out.offer.min.y), pos2(switch_right, out.offer.max.y));
-            let creative = if design_shown(app) { crate::creative_mode::bar_switch(app, ui, span) } else { None };
-            let tabs_end = creative.map_or(tabs_end, |c| tabs_end.min(c.left() - 8.0));
             // Narrow title bars can fit only part of the tab strip. Its hit regions must not
             // extend into the persistent report and window controls.
             let tabs_rect = Rect::from_min_max(pos2(out.tabs_start.min(tabs_end), r.top()), pos2(tabs_end, r.bottom()));
@@ -1011,7 +1004,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "document.metadata" => FileAction::Command("document.metadata").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
-        "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
+        "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),
@@ -1372,7 +1365,7 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && persistent_pressed(app, command.id)).then(|| {
+    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -3735,6 +3728,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
+                // New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma: a Shift chord on
+                // those keys that the user bound runs its command, as a bound Ctrl+Shift+W does.
+                Key::N | Key::O | Key::Comma
+                    if shown && mods.shift && !crate::keymap::commands_for(app, &crate::keymap::key_name(k, mods)).is_empty() =>
+                {
+                    ran.push(index);
+                    crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat);
+                }
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),

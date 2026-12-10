@@ -123,7 +123,7 @@ pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::Outline as DrawingOutline;
-pub use drawing_dimension::outline as drawing_outline;
+pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
@@ -440,6 +440,7 @@ mod view_navigation;
 mod view_pick;
 mod weld;
 mod weld_export;
+mod weld_import;
 mod where_used;
 
 use serde::Serialize;
@@ -889,6 +890,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
+    v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());

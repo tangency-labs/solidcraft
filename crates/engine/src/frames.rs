@@ -163,7 +163,6 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
-        "inspect.curvature_comb" | "inspect.minimum_radius" | "inspect.isocurve" => &[("edges", Picks), ("faces", Picks)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
         "parts.insert" | "parts.fastener" => &[("point", Make), ("direction", Dir)],
@@ -234,7 +233,7 @@ fn minus(a: &Value, b: &Value) -> Option<(Value, Option<String>)> {
     }
     let text = |v: &Value| match v {
         Value::Number(n) => crate::params::number_text(n),
-        Value::String(t) => Some(t.trim().to_string()),
+        Value::String(t) => Some(solidcraft_doc::expr::without_formula_marker(t).trim().to_string()),
         _ => None,
     };
     let a = text(a)?;
@@ -1232,7 +1231,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // Use the same name/id precedence as timeline.redefine, not the final model:
         // the existing transform or a later feature can have moved or removed this face.
         let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name(name).ok(),
+            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
             Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
             None => None,
         };

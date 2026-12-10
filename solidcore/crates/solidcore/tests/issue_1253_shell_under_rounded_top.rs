@@ -104,3 +104,36 @@ fn issue_1253_open_bottom_shell() {
         1e-6
     ));
 }
+
+/// The shell's mates work their intersections out ahead on the kept workers
+/// (`MateSsiAhead`) and take them in the mates' own order: the shell is the one a kernel
+/// that works everything out alone builds (its cancel token counts its polls,
+/// `CancelToken::after_polls`), bit for bit, with the same work counted.
+#[test]
+fn issue_1253_shell_mates_worked_out_ahead_build_what_alone_builds() {
+    let run = |alone: bool| {
+        let mut k = Kernel::default();
+        if alone {
+            k.set_cancel_token(solidcore::CancelToken::after_polls(u64::MAX));
+        }
+        let b = part(&mut k);
+        let bottom = planar_faces_at(&k, &b, 2, 0.0);
+        k.work_counters.reset();
+        let beside = !solidcore::works_alone(&k);
+        let result = shell(&mut k, b, -2.0, &bottom).unwrap();
+        (
+            beside,
+            format!("{result:?}"),
+            format!("{:?}", k.work_counters),
+        )
+    };
+    let (alone_beside, alone_shell, alone_counts) = run(true);
+    assert!(!alone_beside, "a kernel counting its polls works alone");
+    let (beside, shell_beside, counts_beside) = run(false);
+    if !beside {
+        // (one core: nothing is worked out beside)
+        return;
+    }
+    assert!(shell_beside == alone_shell, "the shells differ");
+    assert_eq!(counts_beside, alone_counts);
+}

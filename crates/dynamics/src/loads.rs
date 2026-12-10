@@ -8,6 +8,7 @@
 //! in mN·mm), the bolt split in whatever its numbers are in.
 
 use crate::Vec3;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 
 use crate::math::Mat3;
@@ -154,7 +155,7 @@ fn solve_symmetric(p: f64, q: f64, r: f64, rhs: [f64; 2]) -> ([f64; 2], bool) {
     } else {
         let unit = |l: f64| {
             let (x, y) = (q, l - p);
-            let n = x.hypot(y);
+            let n = x.det_hypot(y);
             [x / n, y / n]
         };
         (unit(big), unit(small))
@@ -219,5 +220,5 @@ pub fn distribute(points: &[[f64; 2]], force: [f64; 3], moment: [f64; 3]) -> Bol
 
 /// The size of a bolt's shear `(x, y)`.
 pub fn shear_size(shear: [f64; 2]) -> f64 {
-    shear[0].hypot(shear[1])
+    shear[0].det_hypot(shear[1])
 }

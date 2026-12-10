@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -1935,7 +1936,7 @@ fn a_rim_cut_where_its_visibility_changes_is_exact() {
     let mut s = plate();
     run(&mut s, "solid.box", json!({"length": 30, "width": 4, "height": 2, "corner": [5, 18, 10], "body_name": "Bar", "operation": "new"}));
     let v = snap(&mut s, json!({"view": "top", "scale": "1:1", "visual_style": "visible_hidden"}));
-    let hidden = 4.0 * 0.4f64.asin();
+    let hidden = 4.0 * 0.4f64.det_asin();
     for (visibility, want) in [("hidden", hidden), ("visible", std::f64::consts::TAU - hidden)] {
         let rims = arcs(&v, visibility);
         let on_rim = |(c, r, _, a): &(Vec2, f64, f64, Value)| c.dist(Vec2::new(210.0, 148.5)) < 1e-9 && (r - 5.0).abs() < 1e-9 && a == "analytic";
@@ -2376,7 +2377,7 @@ fn a_reference_parts_arcs_stay_exact_inside_the_view_and_are_cut_at_its_edge() {
     let [(centre, radius, sweep, kind)] = rims.as_slice() else { panic!("one arc: {peg}") };
     assert!(centre.dist(Vec2::new(230.0, 148.5)) < 1e-9 && (radius - 5.0).abs() < 1e-9, "{peg}");
     // A cut on a chord is at most its sag (0.01 mm) off the circle: that far round on either end.
-    let off = 2.0 * (0.01f64 / 5.0).asin();
+    let off = 2.0 * (0.01f64 / 5.0).det_asin();
     assert!((sweep.abs() - std::f64::consts::PI).abs() <= off && kind == "sampled", "{sweep}: {peg}");
     assert!(segments(&peg, "visible").is_empty(), "{peg}");
 }
@@ -3593,7 +3594,7 @@ fn study(s: &mut Session, steps: u32, points: Value) {
 
 /// The top view's height with the leaf at `degrees`: the plate's 20 mm and the leaf's 20 cos.
 fn turned(degrees: f64) -> f64 {
-    20.0 + 20.0 * degrees.to_radians().cos()
+    20.0 + 20.0 * degrees.to_radians().det_cos()
 }
 
 /// A view at a step of a motion study draws the assembly as `motion.play` sets it there, and the design
@@ -3747,7 +3748,7 @@ fn a_study_holds_only_the_values_it_keys_and_a_closed_loop_moves_the_rest() {
     let (want, yaw) = (values.get(&id("Slot")).cloned().unwrap(), values.get(&id("Yaw")).and_then(|v| v.first().copied()).unwrap());
     // Play moved the loop: the slot turned to 20° and the pin slid out to the fixture's closed form for the
     // clamp's turn, √(26² + 52² − 2·26·52 cos θ), 26.80 mm here, off the 26 mm it starts at.
-    let slid = (26.0f64.powi(2) + 52.0f64.powi(2) - 2.0 * 26.0 * 52.0 * yaw.cos()).sqrt();
+    let slid = (26.0f64.det_powi(2) + 52.0f64.det_powi(2) - 2.0 * 26.0 * 52.0 * yaw.det_cos()).sqrt();
     assert!(
         (want[0].to_degrees().abs() - 20.0).abs() < 1e-6 && (want[1].abs() - slid).abs() < 1e-6 && (want[1].abs() - 26.0).abs() > 0.5,
         "play moved the loop: {want:?}, the clamp turned {yaw} rad"
@@ -5466,7 +5467,7 @@ fn a_turned_flat_view_turns_its_lines_and_its_box() {
     assert!((turned - want).len() < EPS, "{turned:?}, want {want:?}");
 
     edit_view(&mut s, id, json!({"rotation": 30}));
-    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
     let points = reply["outline"].as_array().unwrap().iter().flat_map(|ring| ring.as_array().unwrap().iter().map(point));
     let want: Aabb2 = points.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos)).collect();
     let turned = size(&mut s, id);
@@ -6341,7 +6342,7 @@ fn a_full_section_through_a_bore_and_pocket_hatches_only_material() {
         let (set, hatches) = drawn_hatches(&s, id);
         let hatch = hatch_of(&set, &hatches, "Plaque");
         assert!(!hatch.filled && !hatch.strokes.is_empty(), "hole={hole}, pocket={pocket}, y={cut_y}: {hatch:?}");
-        let hole_half = (25.0 - (cut_y - 30.0).powi(2)).sqrt();
+        let hole_half = (25.0 - (cut_y - 30.0).det_powi(2)).sqrt();
         let mut left = false;
         let mut right = false;
         let mut below_pocket = false;
@@ -6546,7 +6547,7 @@ fn flange(scale: f64) -> Session {
     run(&mut s, "solid.cylinder", bore);
     for k in 0..8 {
         let a = f64::from(k) * std::f64::consts::TAU / 8.0;
-        let base = [35.0 * scale * a.cos(), 35.0 * scale * a.sin(), -scale];
+        let base = [35.0 * scale * a.det_cos(), 35.0 * scale * a.det_sin(), -scale];
         run(
             &mut s,
             "solid.cylinder",

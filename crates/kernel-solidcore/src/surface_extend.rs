@@ -56,6 +56,8 @@ use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
 const MAX_PICKS: usize = 10_000;
+/// The longest extension by a distance, in mm (a kilometre).
+const MAX_DISTANCE: f64 = 1e6;
 /// How far past its edge, in body sizes, an extension up to a target runs before it is trimmed
 /// back to the target: a target farther than that is not reached.
 const REACH: f64 = 50.0;
@@ -127,8 +129,11 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
         return Err(KernelError::Invalid("an edge point is not finite".into()));
     }
     match opts.limit {
-        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0 && d <= 1e6) => {
+        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0) => {
             return Err(KernelError::Invalid("the extension distance must be positive".into()));
+        }
+        ExtendLimit::Distance(d) if d > MAX_DISTANCE => {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
         }
         ExtendLimit::Bounds if opts.mode != ExtendMode::Natural => {
             return Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into()));
@@ -702,6 +707,7 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
 mod tests {
     use super::*;
     use crate::{measure, patch_region};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -736,7 +742,7 @@ mod tests {
 
     /// Arc length of z = x²/20 from 0 to x.
     fn parabola_arc(x: f64) -> f64 {
-        0.5 * x * (1.0 + (x / 10.0).powi(2)).sqrt() + 5.0 * (x / 10.0).asinh()
+        0.5 * x * (1.0 + (x / 10.0).det_powi(2)).sqrt() + 5.0 * (x / 10.0).det_asinh()
     }
     /// The parabolic sheet z = x²/20 over 0 ≤ x, y ≤ 10: the parabola (a quadratic Bézier,
     /// sketched on the plane y = 0 whose sketch y is −z) extruded 10 along y.
@@ -796,7 +802,7 @@ mod tests {
     fn a_cylinder_strip_extended_along_its_axis_and_around() {
         let c = cylinder_strip(FRAC_PI_2);
         assert!(rel(area(&c), 100.0 * PI) < 1e-3);
-        let top = Vec3::new(10.0 * FRAC_PI_4.cos(), 10.0 * FRAC_PI_4.sin(), 20.0);
+        let top = Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0);
         let side = Vec3::new(0.0, 10.0, 10.0);
         let cylinder =
             |b: &Body| matches!(crate::face_surface(b, 0), Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-6);
@@ -812,7 +818,7 @@ mod tests {
         assert!(rel(area(&round), want) < 1e-3, "{} vs {want}", area(&round)); // (measured on meshes)
         assert!(round.face_count() == 1 && cylinder(&round) && edges(&round) == 4);
         // The moved edge is at angle π/2 + ½ (5 mm of arc): x = −10 sin ½.
-        assert!((measure(&round).unwrap().bbox.min.x + 10.0 * 0.5f64.sin()).abs() < 1e-6, "{:?}", measure(&round).unwrap().bbox);
+        assert!((measure(&round).unwrap().bbox.min.x + 10.0 * 0.5f64.det_sin()).abs() < 1e-6, "{:?}", measure(&round).unwrap().bbox);
 
         let both = extend_surface(&c, &[top, side], &natural(5.0)).unwrap();
         let want = 10.0 * (FRAC_PI_2 + 0.5) * 25.0;
@@ -834,7 +840,7 @@ mod tests {
     #[test]
     fn an_extruded_cylinder_strip_continues_on_its_cylinder() {
         let sheet = cylinder_strip(FRAC_PI_2);
-        let top = Vec3::new(10.0 * FRAC_PI_4.cos(), 10.0 * FRAC_PI_4.sin(), 20.0);
+        let top = Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0);
         let up = extend_surface(&sheet, &[top], &natural(5.0)).unwrap();
         let want = 10.0 * FRAC_PI_2 * 25.0;
         assert!(rel(area(&up), want) < 1e-3, "{} vs {want}", area(&up)); // (measured on meshes)
@@ -1011,7 +1017,7 @@ mod tests {
             let out = extend_surface(&s, &at, &law(deg, ExtendLimit::Distance(5.0))).unwrap();
             assert!(rel(area(&out), 150.0) < 1e-9, "{deg}: {}", area(&out));
             let bb = measure(&out).unwrap().bbox;
-            let x = 10.0 + 5.0 * 30f64.to_radians().cos();
+            let x = 10.0 + 5.0 * 30f64.to_radians().det_cos();
             assert!((bb.max.x - x).abs() < 1e-9 && (bb.max.y - 10.0).abs() < 1e-9, "{deg}: {bb:?}");
             assert!((bb.max.z.max(0.0) + bb.min.z.min(0.0) - z).abs() < 1e-9 && (bb.max.z - bb.min.z - 2.5).abs() < 1e-9, "{deg}: {bb:?}");
             assert_eq!(out.face_count(), 2);
@@ -1026,7 +1032,7 @@ mod tests {
     #[test]
     fn a_law_extension_off_a_cylinder() {
         let c = cylinder_strip(FRAC_PI_2);
-        let top = [Vec3::new(10.0 * FRAC_PI_4.cos(), 10.0 * FRAC_PI_4.sin(), 20.0)];
+        let top = [Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0)];
         let up = extend_surface(&c, &top, &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
         assert!(rel(area(&up), 125.0 * PI) < 1e-3, "{} vs {}", area(&up), 125.0 * PI); // (measured on meshes)
         assert!((measure(&up).unwrap().bbox.max.z - 25.0).abs() < 1e-6);
@@ -1040,7 +1046,7 @@ mod tests {
         let want = 100.0 * PI + FRAC_PI_4 * 22.5 * 5.0;
         assert!(rel(area(&cone), want) < 1e-3, "{} vs {want}", area(&cone)); // (measured on meshes)
         let bb = measure(&cone).unwrap().bbox;
-        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().cos())).abs() < 1e-6, "{bb:?}");
+        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().det_cos())).abs() < 1e-6, "{bb:?}");
         assert!((bb.max.x - 12.5).abs() < 1e-6 && (bb.max.y - 12.5).abs() < 1e-6, "{bb:?}");
         let half = (0..2).find_map(|f| match crate::face_surface(&cone, f) {
             Some(crate::FaceSurface::Cone { half_angle, .. }) => Some(half_angle),
@@ -1069,14 +1075,14 @@ mod tests {
         let bb = measure(&off).unwrap().bbox;
         assert!((bb.max.z.abs() - 2.0).abs() < 1e-9 && (bb.max.x - 8.0).abs() < 1e-6, "{bb:?}");
         let z = bb.max.z;
-        let rim = [Vec3::new(8.0 * FRAC_PI_4.cos(), 8.0 * FRAC_PI_4.sin(), z)];
+        let rim = [Vec3::new(8.0 * FRAC_PI_4.det_cos(), 8.0 * FRAC_PI_4.det_sin(), z)];
         let flat = extend_surface(&off, &rim, &law(0.0, ExtendLimit::Distance(2.0))).unwrap();
         assert!(rel(area(&flat), 25.0 * PI) < 1e-3, "{} vs {}", area(&flat), 25.0 * PI); // (measured on meshes)
         let bb = measure(&flat).unwrap().bbox;
         assert!((bb.max.x - 10.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6 && (bb.max.z - bb.min.z).abs() < 1e-9, "{bb:?}");
         assert_eq!(flat.face_count(), 2);
         let tilted = extend_surface(&off, &rim, &law(30.0, ExtendLimit::Distance(2.0))).unwrap();
-        let c30 = 30f64.to_radians().cos();
+        let c30 = 30f64.to_radians().det_cos();
         let want = 16.0 * PI + FRAC_PI_4 * (16.0 + 2.0 * c30) * 2.0;
         assert!(rel(area(&tilted), want) < 1e-3, "{} vs {want}", area(&tilted)); // (measured on meshes)
         let bb = measure(&tilted).unwrap().bbox;
@@ -1099,7 +1105,7 @@ mod tests {
         let off = crate::offset_surface(&trimmed, &[0], 2.0, 1e-3).unwrap();
         let base = 90.0 * PI - 60.0;
         assert!(rel(area(&off), base) < 1e-3, "{} vs {base}", area(&off)); // (measured on meshes)
-        let on_edge = |phi: f64| Vec3::new(12.0 * phi.cos(), 12.0 * phi.sin(), 15.0 - 5.0 * phi.sin());
+        let on_edge = |phi: f64| Vec3::new(12.0 * phi.det_cos(), 12.0 * phi.det_sin(), 15.0 - 5.0 * phi.det_sin());
         let at = [on_edge(FRAC_PI_4)];
         for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
             let e = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap_err();
@@ -1107,9 +1113,9 @@ mod tests {
         }
         let out = extend_surface(&off, &at, &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
         // The strip by its formulas.
-        let dc = |phi: f64| Vec3::new(-12.0 * phi.sin(), 12.0 * phi.cos(), -5.0 * phi.cos());
+        let dc = |phi: f64| Vec3::new(-12.0 * phi.det_sin(), 12.0 * phi.det_cos(), -5.0 * phi.det_cos());
         let dir = |phi: f64| {
-            let n = Vec3::new(phi.cos(), phi.sin(), 0.0);
+            let n = Vec3::new(phi.det_cos(), phi.det_sin(), 0.0);
             let d = n.cross(dc(phi)).normalized().unwrap();
             if d.z < 0.0 { d * -1.0 } else { d }
         };
@@ -1156,7 +1162,7 @@ mod tests {
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&z2))).unwrap();
         assert!(rel(area(&out), 140.0) < 1e-9, "{}", area(&out));
         let bb = measure(&out).unwrap().bbox;
-        assert!((bb.max.z - 2.0).abs() < 1e-9 && (bb.max.x - (10.0 + 4.0 * 30f64.to_radians().cos())).abs() < 1e-9, "{bb:?}");
+        assert!((bb.max.z - 2.0).abs() < 1e-9 && (bb.max.x - (10.0 + 4.0 * 30f64.to_radians().det_cos())).abs() < 1e-9, "{bb:?}");
         let wall = crate::box_solid(Vec3::new(13.0, -5.0, -5.0), Vec3::new(20.0, 15.0, 5.0)).unwrap();
         let face = crate::surfaces::nearest_face(&wall, Vec3::new(13.0, 5.0, 0.0)).unwrap();
         let tool = SplitTool::Face { body: &wall, face };
@@ -1167,7 +1173,7 @@ mod tests {
         // square stays whole: 100 + 10 t.
         let slant = plane(Vec3::new(5.0, 0.0, 0.0), Vec3::new(1.0, 0.0, -3.0));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&slant))).unwrap();
-        let t = 5.0 / (1.5 - 30f64.to_radians().cos());
+        let t = 5.0 / (1.5 - 30f64.to_radians().det_cos());
         assert!(rel(area(&out), 100.0 + 10.0 * t) < 1e-9, "{} vs {}", area(&out), 100.0 + 10.0 * t);
         assert!(measure(&out).unwrap().bbox.min.x.abs() < 1e-9);
     }
@@ -1186,7 +1192,7 @@ mod tests {
         let out = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&curves))).unwrap();
         assert!(rel(area(&out), 170.0) < 1e-9, "{}", area(&out));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&curves))).unwrap();
-        let want = 100.0 + 10.0 * 7.0 / 30f64.to_radians().cos();
+        let want = 100.0 + 10.0 * 7.0 / 30f64.to_radians().det_cos();
         assert!(rel(area(&out), want) < 1e-9, "{} vs {want}", area(&out));
         assert!(out.face_count() == 2 && measure(&out).unwrap().bbox.min.x.abs() < 1e-9, "{:?}", measure(&out));
         let x17 = SplitTool::Plane(Plane::from_normal(Vec3::new(17.0, 0.0, 0.0), Vec3::X).unwrap());
@@ -1252,7 +1258,7 @@ mod tests {
         let out = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpToBody(&wall))).unwrap();
         assert!(rel(area(&out), 130.0) < 1e-9, "{}", area(&out));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpToBody(&wall))).unwrap();
-        let want = 100.0 + 10.0 * 3.0 / 30f64.to_radians().cos();
+        let want = 100.0 + 10.0 * 3.0 / 30f64.to_radians().det_cos();
         assert!(rel(area(&out), want) < 1e-9, "{} vs {want}", area(&out));
         assert!(out.face_count() == 2 && measure(&out).unwrap().bbox.min.x.abs() < 1e-9, "{:?}", measure(&out));
         let half = crate::box_solid(Vec3::new(13.0, -5.0, -5.0), Vec3::new(20.0, 5.0, 5.0)).unwrap();
@@ -1278,7 +1284,7 @@ mod tests {
     #[test]
     fn a_law_extension_up_to_a_target_short_of_a_fold_or_far_out() {
         let c = cylinder_strip(FRAC_PI_2);
-        let top = [Vec3::new(10.0 * FRAC_PI_4.cos(), 10.0 * FRAC_PI_4.sin(), 20.0)];
+        let top = [Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0)];
         let plane = |o: Vec3, n: Vec3| SplitTool::Plane(Plane::from_normal(o, n).unwrap());
         let z22 = plane(Vec3::new(0.0, 0.0, 22.0), Vec3::Z);
         let out = extend_surface(&c, &top, &law(-60.0, ExtendLimit::UpTo(&z22))).unwrap();
@@ -1313,7 +1319,7 @@ mod tests {
         assert!(e.to_string().contains("cut a strip away"), "{e}");
         let plane = |z: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, z), Vec3::Z).unwrap());
         let out = extend_surface(&notched, &at, &law(30.0, ExtendLimit::UpTo(&plane(0.5)))).unwrap();
-        let want = 102.0 - 2.0 * 30f64.to_radians().cos();
+        let want = 102.0 - 2.0 * 30f64.to_radians().det_cos();
         assert!(rel(area(&out), want) < 1e-9, "{} vs {want}", area(&out));
         assert!((measure(&out).unwrap().bbox.max.z - 0.5).abs() < 1e-9);
         let e = extend_surface(&notched, &at, &law(30.0, ExtendLimit::UpTo(&plane(0.7)))).unwrap_err();
@@ -1333,7 +1339,7 @@ mod tests {
         }
         assert!(extend_surface(&s, &at, &law(89.0, ExtendLimit::Distance(5.0))).is_ok());
         let c = cylinder_strip(FRAC_PI_2);
-        let top = [Vec3::new(10.0 * FRAC_PI_4.cos(), 10.0 * FRAC_PI_4.sin(), 20.0)];
+        let top = [Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0)];
         let e = extend_surface(&c, &top, &law(-60.0, ExtendLimit::Distance(15.0))).unwrap_err();
         assert!(e.to_string().contains("fold"), "{e}");
         assert!(extend_surface(&c, &top, &law(-60.0, ExtendLimit::Distance(5.0))).is_ok());
