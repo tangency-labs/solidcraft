@@ -201,16 +201,14 @@ pub(crate) fn selected_link(app: &SolveApp) -> Option<String> {
     sk.curves.iter().find(|curve| curve.id == entity)?.link.clone()
 }
 
-/// Whether `selection`, the item under the pointer, belongs to the one text the selection holds
-/// (see [`selected_entity`]). A double-click edits that text only when it lands on it, whatever
-/// the click did to the selection before (#24826: Add mode keeps the selection).
-pub(crate) fn holds(app: &SolveApp, selection: &Sel) -> bool {
-    let link_of = |id: String| {
-        let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
-        sk.curves.iter().find(|curve| curve.id == id)?.link.clone()
-    };
-    let under = entity_for_selection(app, selection).and_then(link_of);
-    under.is_some() && under == selected_link(app)
+/// The curve of a sketch text that `selection`, the item under the pointer, picks, if it picks
+/// one. A double-click edits the text it lands on, whatever else the selection holds: in Add
+/// mode (#24826) the selection keeps earlier picks, such as a line, beside the text.
+pub(crate) fn text_entity(app: &SolveApp, selection: &Sel) -> Option<String> {
+    let id = entity_for_selection(app, selection)?;
+    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    let curve = sk.curves.iter().find(|curve| curve.id == id)?;
+    (sk.link(curve.link.as_deref()?)?.kind == LinkKind::Text).then_some(id)
 }
 
 /// Show every outline affected by the open editor without changing feature selections.

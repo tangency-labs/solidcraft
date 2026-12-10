@@ -11694,11 +11694,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Add mode is for the model's selection: a dialog's input, a pattern's skip list and a canvas
     // being traced or calibrated take the keys as they are, so a plain click there still picks.
     let (key_add, key_toggle) = keys;
-    // A double-click opens a text only when it lands on that text: on empty space or other
-    // geometry Add mode keeps the selection, and that alone must not open the text it holds.
-    // What is under the pointer is kept here and checked against the selection only once this
-    // click has changed it: in Add mode a double-click's first click takes a selected text off
-    // and its second click puts it back.
+    // A double-click opens the text it lands on, read from what is under the pointer rather than
+    // from the selection: in Add mode the selection keeps earlier picks (a line beside the text,
+    // or the text itself on empty space), and a double-click elsewhere opens nothing.
     let clicked = cand.as_ref().and_then(|(_, sel)| sel.clone());
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
@@ -12047,8 +12045,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && app.tool.is_none()
             && app.dialog.is_none()
-            && clicked.as_ref().is_some_and(|sel| crate::sketch_text::holds(app, sel))
-            && let Some(entity) = crate::sketch_text::selected_entity(app)
+            && let Some(entity) = clicked.as_ref().and_then(|sel| crate::sketch_text::text_entity(app, sel))
         {
             crate::sketch_text::open(app, &entity);
         }
@@ -12621,9 +12618,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped()
             && let Some(bx) = app.viewport.boxsel.take()
         {
-            // A tool dialog's input takes the keys as they are, as a click there does.
-            let (box_add, box_toggle) = if app.dialog.is_some() { keys } else { (add, allow_toggle) };
-            box_select(app, &proj, bx, box_add, box_toggle);
+            // A marquee takes the keys as they are, in Add mode too (#24826): the setting is
+            // about plain clicks, so a plain marquee still replaces and a Shift marquee adds.
+            box_select(app, &proj, bx, key_add, key_toggle);
         }
     } else {
         app.viewport.boxsel = None;
@@ -26371,6 +26368,39 @@ mod tests {
             vec![Sel::Profile { sketch, index: 0 }, Sel::Profile { sketch, index: 1 }],
             "the shift marquee adds the second region"
         );
+    }
+
+    /// #24826 (review): Add mode is about plain clicks. A marquee keeps its keys' meaning: a plain
+    /// marquee replaces the selection and a Shift marquee adds, as with the setting off.
+    #[test]
+    fn in_add_mode_a_plain_marquee_still_replaces_and_a_shift_marquee_adds() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.home_fit_size = 0.8;
+        h.app.preferences.selection_click_adds = true;
+        let svg = r#"<svg width="80mm" height="40mm" viewBox="0 0 80 40"><path d="M0 0 H30 V30 H0 Z"/><path d="M50 0 H80 V30 H50 Z"/></svg>"#;
+        let sketch = h.app.run("sketch.insert_svg", json!({"text": svg})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sketch).unwrap();
+        let corners = |i: usize| {
+            let segs = &ss.profiles[i].region.outer.segs;
+            let xs = segs.iter().flat_map(|s| [s.start().x, s.end().x]);
+            let ys = segs.iter().flat_map(|s| [s.start().y, s.end().y]);
+            let (lx, hx) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+            let (ly, hy) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), y| (l.min(y), h.max(y)));
+            // From the top-left corner to the bottom-right one, so the release lands on the model
+            // rather than on the navigator compass.
+            (ss.plane.to_world(Vec2::new(lx - 2.0, hy + 2.0)), ss.plane.to_world(Vec2::new(hx + 2.0, ly - 2.0)))
+        };
+        let ((a, b), (c, d)) = (corners(0), corners(1));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 0 }], "the first marquee takes the first region");
+        h.step(&json!({"drag": [{"world": [c.x, c.y, c.z]}, {"world": [d.x, d.y, d.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 1 }], "a plain marquee replaces, in Add mode too");
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}], "shift": true})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 1 }, Sel::Profile { sketch, index: 0 }], "a Shift marquee adds");
     }
 
     /// #7058: the regions are what a body-less design has to select. A body elsewhere in the

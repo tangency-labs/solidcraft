@@ -500,6 +500,31 @@ mod tests {
         assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "Add mode keeps the text selected");
     }
 
+    /// #24826 (review): in Add mode a double-click on a letter opens its text even when the
+    /// selection also holds a line picked earlier: Add mode keeps that line through both clicks,
+    /// so the text to edit is the one under the pointer, not one the whole selection belongs to.
+    #[test]
+    fn in_add_mode_double_clicking_a_text_beside_a_selected_line_opens_it() {
+        let (mut h, link) = setup();
+        h.app.preferences.selection_click_adds = true;
+        h.app.run("sketch.line", json!({"points":[[-5,-8],[15,-8]],"ids":["beside"]})).unwrap();
+        h.app.session.selection = vec![Sel::SketchCurve { sketch: h.app.session.active_sketch, id: "beside".into() }];
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let inside = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[0].centroid;
+        h.step(&json!({"click":{"sketch":[inside.x,inside.y]},"double":true})).unwrap();
+        h.frames(2);
+        assert!(
+            h.app.session.selection.iter().any(|s| matches!(s, Sel::SketchCurve { id, .. } if id == "beside")),
+            "Add mode keeps the line: {:?}",
+            h.app.session.selection
+        );
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Text(tx)) => assert_eq!(tx.link, link),
+            other => panic!("Edit Text is not open with a line selected beside the text: {other:?}"),
+        }
+    }
+
     /// #24826 (review): in Add mode a double-click on a line beside a selected text adds the line
     /// and opens no Edit Text: a text opens only on a double-click on that text.
     #[test]
