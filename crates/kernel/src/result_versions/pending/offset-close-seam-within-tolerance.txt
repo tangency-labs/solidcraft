@@ -1,1 +1,0 @@
-offset: close smooth offset seams whose base boundary curves agree within half tolerance (#29345)

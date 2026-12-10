@@ -1782,47 +1782,47 @@ fn a_foot_blend_keeps_its_legs_round_a_tube_joint() {
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
-/// Round the tee at legs of 20 some stations are found only from their neighbour's foot: the
-/// root's direction into the face (a foot's first start) misses there, and the foot of the
-/// station before (its second start) finds it. The joint is walked up as a build walks it,
-/// each station from the one before. What is found is a station: each foot at its leg from
-/// the root, square to the joint, on its own tube. Without the second start it is a miss.
+/// Round the tee at legs of 20 every station is found from the root's direction into the face
+/// alone (a foot's first start), and walking the joint up as a build walks it, each station
+/// from the one before, finds the same feet. Each foot is at its leg from the root, square to
+/// the joint, on its own tube. Before the foot's Newton wrapped a step past a tube's seam
+/// (#24180 W80), 14 of these 400 stations missed from the root's direction, where a foot lay
+/// past the seam, and were found only from their neighbour's foot.
 #[test]
-fn a_station_the_root_s_direction_misses_is_found_from_its_neighbour_s_foot() {
+fn every_station_round_the_tee_is_found_from_the_root_s_direction() {
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &joint);
     let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let legs = [20.0, 20.0];
-    let at = |i: u32| lo + (hi - lo) * f64::from(i) / 400.0;
     let mut near = None;
-    for i in 0..23 {
-        near = Some(blend.station(&k, at(i), legs, near.as_ref()).unwrap());
+    for i in 0..400 {
+        let t = lo + (hi - lo) * f64::from(i) / 400.0;
+        let alone = blend
+            .station(&k, t, legs, None)
+            .unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let walked = blend.station(&k, t, legs, near.as_ref()).unwrap();
+        let mut on = Vec::new();
+        for (foot, other) in alone.feet.into_iter().zip(walked.feet) {
+            assert!(foot.distance(other) <= 1e-9, "t {t}: {foot:?} {other:?}");
+            let w = foot - alone.root;
+            assert!(
+                (w.length() - 20.0).abs() <= 1e-6,
+                "t {t}: a leg of {}",
+                w.length()
+            );
+            assert!(
+                w.dot(alone.tangent).abs() <= 1e-6,
+                "t {t}: not square to the joint"
+            );
+            let tube = joint.iter().position(|tb| tb.off(foot) <= 1e-6);
+            assert!(tube.is_some(), "t {t}: a foot off both tubes");
+            on.push(tube);
+        }
+        assert_ne!(on[0], on[1], "t {t}: both feet on one tube");
+        near = Some(walked);
     }
-    let t = at(23);
-    assert!(
-        blend.station(&k, t, legs, None).is_err(),
-        "t {t}: found from the root's direction, so this station does not test the second start"
-    );
-    let s = blend.station(&k, t, legs, near.as_ref()).unwrap();
-    let mut on = Vec::new();
-    for foot in s.feet {
-        let w = foot - s.root;
-        assert!(
-            (w.length() - 20.0).abs() <= 1e-6,
-            "t {t}: a leg of {}",
-            w.length()
-        );
-        assert!(
-            w.dot(s.tangent).abs() <= 1e-6,
-            "t {t}: not square to the joint"
-        );
-        let tube = joint.iter().position(|tb| tb.off(foot) <= 1e-6);
-        assert!(tube.is_some(), "t {t}: a foot off both tubes");
-        on.push(tube);
-    }
-    assert_ne!(on[0], on[1], "t {t}: both feet on one tube");
 }
 
 /// The foot blend's section face between planes (equal and unequal legs, chord, convex and
@@ -7685,6 +7685,51 @@ mod among {
                 assert!(got > 0.0 && got < square, "{end:?}: {got} {square}");
             }
         }
+    }
+}
+
+/// #24180 W80: a foot just past its tube's seam is found. Round a 20 mm branch on a 40 mm main,
+/// the branch turned 45 degrees about its own axis, the branch's feet at legs of 2.5 cross its
+/// seam near s = 63.27: there the root lies on one side of the seam and the foot on the other.
+/// Every station solves, each foot at its leg from the root, square to the joint, on its own
+/// tube. Before, the foot's Newton stepped past the seam, the surface held its parameter at the
+/// seam, and the station did not converge.
+#[test]
+fn a_foot_just_past_its_tube_s_seam_is_found() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let joint = [main, branch];
+    let mut k = kernel();
+    let (part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, 45.0_f64.to_radians())]);
+    assert_eq!(joints.len(), 1);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let crossing = 63.273_436_976_265_145;
+    assert!(lo < crossing && crossing < hi, "[{lo}, {hi}]");
+    let ts = (0..2000)
+        .map(|i| lo + (hi - lo) * (f64::from(i) + 0.5) / 2000.0)
+        .chain([crossing]);
+    for t in ts {
+        let s = blend
+            .station(&k, t, [2.5, 2.5], None)
+            .unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let mut on = Vec::new();
+        for foot in s.feet {
+            let w = foot - s.root;
+            assert!(
+                (w.length() - 2.5).abs() <= 1e-9,
+                "t {t}: a leg of {}",
+                w.length()
+            );
+            assert!(
+                w.dot(s.tangent).abs() <= 1e-9,
+                "t {t}: not square to the joint"
+            );
+            on.push(joint.iter().position(|tb| tb.off(foot) <= 1e-9));
+        }
+        assert!(
+            on.iter().all(Option::is_some) && on[0] != on[1],
+            "t {t}: {on:?}"
+        );
     }
 }
 

@@ -1,5 +1,8 @@
 // Exact occurrence workflows through the same commands used by the Browser.
+use std::sync::Arc;
+
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -492,6 +495,35 @@ fn placed_body_names_match_naming_each_body_alone() {
     check(&s, "the fallback marker");
 }
 
+/// A copy adds a placement, not geometry: it must keep the evaluated model instead of paying
+/// for every unrelated body in the design (#1147).
+#[test]
+fn copying_a_placement_keeps_the_evaluated_model() {
+    let mut s = Session::default();
+    for i in 0..8 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": 1,
+                "width": 1,
+                "height": 1,
+                "operation": "new",
+                "body_name": format!("L{i}"),
+                "corner": [100 + 2 * (i % 4), 100 + 2 * (i / 4), 0],
+            }),
+        );
+    }
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "operation": "new", "body_name": "M"}));
+    let (component, _) = created(&mut s, "C");
+    run(&mut s, "component.move_bodies", json!({"bodies": ["M"], "component": component}));
+    let state = s.model.state();
+    let evaluations = s.evaluation_count();
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
+    assert!(Arc::ptr_eq(&state, &s.model.state()), "a copy must keep the evaluated model");
+    assert_eq!(s.evaluation_count(), evaluations, "a copy must not evaluate the timeline");
+}
+
 #[test]
 fn instance_copy_uses_selected_source_transform() {
     let mut s = Session::default();
@@ -794,7 +826,7 @@ fn hostile_moves_copies_and_reused_ids_do_not_leak_state() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.pending_moves.is_empty());
     let (_, other) = created(&mut s, "Other");
-    assert_eq!(first, other);
+    assert_ne!(first, other, "an occurrence made after an undo takes a new id (#28014)");
     assert_eq!(s.occurrence_placement(&[other]).unwrap().world[3][0], 0.0);
     run(&mut s, "occurrence.move", json!({"occurrence":other,"translate":[20,0,0],"capture":false}));
     run(&mut s, "component.capture_position", json!({}));
@@ -1368,7 +1400,7 @@ fn a_stood_up_nested_step_part_is_cut_and_joined_from_its_face() {
 fn matrix_move_orthonormalises_rounding_and_refuses_what_is_not_rigid() {
     let mut s = Session::default();
     let (_, occ) = created(&mut s, "Block");
-    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
     let e = 3e-10;
     let nearly = json!([cos + e, -sin, 0, 5, sin, cos - e, e, 0, 0, -e, 1.0 + e, 0]);
     let r = run(&mut s, "occurrence.move", json!({"occurrence": occ, "matrix": nearly, "space": "world"}));

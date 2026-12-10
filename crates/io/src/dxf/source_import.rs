@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
+use cad_geom::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,
@@ -183,6 +184,12 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     _ => omitted("CIRCLE")?,
                 },
                 "ARC" => match (entity.get(10), entity.get(20), entity.get(40), entity.get(50), entity.get(51)) {
+                    // A whole turn (0 to 360 degrees, as some writers store a circle) has ends that
+                    // meet, so as an arc it would have none of its length: it is recorded as the
+                    // circle it draws, judged on the file's own angles.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if whole_turns(a0, a1) => {
+                        DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k }
+                    }
                     // Mirrored in X, the arc runs clockwise from 180 - a0 to 180 - a1 degrees:
                     // counter-clockwise, as an arc is stored, from 180 - a1 to 180 - a0.
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if reversed_x(&entity) => {
@@ -314,6 +321,15 @@ pub(super) fn push(out: &mut Vec<Geom2>, geometry: Geom2) -> Result<()> {
     Ok(())
 }
 
+/// Whether an ARC from `a0` to `a1` degrees sweeps a whole number of turns, one or more either
+/// way: 0 to 360, 90 to 450, 360 to 0. Only rounding is allowed for (a writer that converts a
+/// full turn from radians writes 359.99999999999994), so a very short arc across a whole angle
+/// stays an arc. Equal angles are not a turn.
+fn whole_turns(a0: f64, a1: f64) -> bool {
+    let sweep = (a1 - a0).abs();
+    sweep >= 180.0 && (sweep - 360.0 * (sweep / 360.0).round()).abs() <= 1e-13 * sweep
+}
+
 impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
@@ -414,14 +430,14 @@ fn project_records(
                 } else {
                     let u = (major - *c) / a.max(1e-12);
                     let v = u.perp() * (*a * *ratio);
-                    let at = |t: f64| *c + u * (*a * t.cos()) + v * t.sin();
+                    let at = |t: f64| *c + u * (*a * t.det_cos()) + v * t.det_sin();
                     let pieces = (sweep / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().clamp(1.0, 4.0) as usize;
                     let step = sweep / pieces as f64;
-                    let w = (step / 2.0).cos();
+                    let w = (step / 2.0).det_cos();
                     for j in 0..pieces {
                         let (from, to) = (*t0 + step * j as f64, *t0 + step * (j + 1) as f64);
                         let mid = (from + to) / 2.0;
-                        let apex = *c + (u * (*a * mid.cos()) + v * mid.sin()) / w;
+                        let apex = *c + (u * (*a * mid.det_cos()) + v * mid.det_sin()) / w;
                         push(out, Geom2::Conic { a: at(from), apex, b: at(to), rho: w / (1.0 + w) })?;
                     }
                 }

@@ -1,6 +1,7 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -684,7 +685,7 @@ fn point_along_a_path() {
     let path = json!({"sketch": "Round", "curve": arc});
     run(&mut s, "construct.point.along_path", json!({"path": path, "t": "1/3", "name": "Third"}));
     let third = point(&s, "Third");
-    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).cos(), 5.0, 0.0);
+    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).det_cos(), 5.0, 0.0);
     assert!(third.dist(want) < 1e-12, "{third:?} is {:e} off", third.dist(want));
     for t in [json!(1.5), json!(-0.25), json!("2")] {
         let e = s.execute("construct.point.along_path", &json!({"path": path, "t": t})).unwrap_err();
@@ -1597,7 +1598,7 @@ fn plane_at_angle_from_one_sketch_line_is_square_to_its_sketch_and_turns_about_i
     let square = plane(&s, "Square");
     assert!(parallel(square.normal(), Vec3::Y), "square to XY through the line: {square:?}");
     // The square plane's normal, ±Y, turned 30 degrees about +X.
-    let (c, n) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c, n) = (30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     let turned = plane(&s, "Turned");
     assert!(parallel(turned.normal(), Vec3::new(0.0, c, n)), "{turned:?}");
     for p in [Vec3::ZERO, Vec3::X * 30.0] {
@@ -1761,7 +1762,7 @@ fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
     // the plane as it was built before this check, from the stored angle `a`.
     let as_before = |angle: &str| {
         let a = Document::eval_in(&vals, angle, Kind::Angle).unwrap();
-        (Vec3::ZERO, Vec3::new(a.cos(), 0.0, -a.sin()), Vec3::Y)
+        (Vec3::ZERO, Vec3::new(a.det_cos(), 0.0, -a.det_sin()), Vec3::Y)
     };
     let cases = [
         ("1e308 deg", "1.000e308 deg"),
@@ -2559,11 +2560,11 @@ fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
 #[test]
 fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
     let mut s = crate::session();
-    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    let (sin, cos) = (1.0_f64.to_radians().det_sin(), 1.0_f64.to_radians().det_cos());
     run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
     let m = plane(&s, "M");
     let half = 0.5_f64.to_radians();
-    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.det_sin(), half.det_cos())), "{m:?}");
 }
 
 /// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
