@@ -4995,10 +4995,7 @@ mod tests {
                 raw,
             };
             let bound = circular_section_reach(Vec3::ZERO, plane, &q).unwrap();
-            assert!(
-                bound.is_finite() && bound >= 2.5 && bound < 2.500_001,
-                "{bound}"
-            );
+            assert!((2.5..2.500_001).contains(&bound), "{bound}");
         }
     }
 
