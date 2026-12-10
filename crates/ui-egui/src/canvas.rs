@@ -7,6 +7,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
@@ -52,6 +53,25 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             bounds.add(p);
         }
         return Some((bounds.center(), None));
+    }
+    // Offset Plane from a sketch or a face: the arrow and the plane it shows sit at the middle
+    // of the sketch's geometry or of the face, where the plane's origin will be.
+    if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        match first {
+            Sel::Feature { id } => {
+                let pl = solidcraft_engine::doc::construct::sketch_centre_plane(&st, *id).ok()?;
+                return Some((pl.origin, Some(pl.normal())));
+            }
+            Sel::Face { body, index, .. } => {
+                if let (Some(middle), Some(pl)) = (
+                    face_middle(&st, body, *index),
+                    crate::dialogs::planar_face(&app.session, body, *index).and_then(|(on, n)| cad_values::Plane::from_normal(on, n)),
+                ) {
+                    return Some((pl.to_world(pl.to_local(middle)), Some(pl.normal())));
+                }
+            }
+            _ => {}
+        }
     }
     let (at, normal) = match first {
         Sel::Profile { sketch, index } => {
@@ -108,8 +128,10 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // A feature picked as a whole (a pattern or mirror of features): the middle of what it
         // made, as a body sits at the middle of its box.
         Sel::Feature { id } => (crate::viewport::feature_bounds(app, *id)?.center(), None),
-        Sel::Plane { name } => {
-            let pl = cad_values::Plane::named(name)
+        Sel::Plane { name, feature } => {
+            let pl = crate::dialogs::plane_of_pick(&app.session, name, *feature)
+                .filter(|_| feature.is_some())
+                .or_else(|| cad_values::Plane::named(name))
                 .or_else(|| solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, pl)| pl))
                 .or_else(|| {
                     // A component origin remains a valid Offset Plane input when its folder is hidden.
@@ -195,7 +217,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::PatternRect { .. } => {
             let heading = pattern_heading(&d.extra, 0);
             let dir1 = match d.inputs.get(1).and_then(|i| i.items.first()) {
-                Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+                Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
                 None => d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
             };
             (at, dir1.map(|n| n * heading))
@@ -221,7 +243,7 @@ fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
         Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
-            Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+            Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
         }
         .map(|n| n * pattern_heading(&d.extra, 1)),
@@ -281,10 +303,11 @@ fn from_slope_height(
     tapers: [&str; 2],
     two_sided: bool,
 ) -> Option<f64> {
-    let to_point = crate::dialogs::object_point(&d.inputs, "To Object").and_then(|point| {
-        let p = point.as_array()?;
-        Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
-    });
+    use crate::dialogs::ObjectPlace;
+    let to_point = match crate::dialogs::object_place(&app.session, &d.inputs, "To Object") {
+        Some(ObjectPlace::Point(p)) => Some(p),
+        _ => None,
+    };
     let tapered = tapers
         .into_iter()
         .any(|taper| !taper.trim().is_empty() && crate::length_input::eval(&app.session.doc, taper, ValueKind::Angle).is_ok_and(|a| a != 0.0));
@@ -296,22 +319,24 @@ fn from_slope_height(
     if kept_level {
         return None;
     }
-    let point = crate::dialogs::object_point(&d.inputs, "From Object")?;
-    let p = point.as_array()?;
-    let p = Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?);
+    // A From plane starts the arrow where it meets the line through the profiles' middle
+    // ([`reference_height`]).
+    let Some(ObjectPlace::Point(p)) = crate::dialogs::object_place(&app.session, &d.inputs, "From Object") else { return None };
     let ends = solidcraft_engine::doc::ExtrudeEnds { to: None, through_all: all, tapered, two_sided };
     solidcraft_engine::doc::from_slope_height(&crate::open_meshing::session_world(&app.session), plane, centre, p, to_point, ends)
 }
 
-fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &cad_values::Plane, centre: Vec3) -> Option<f64> {
+/// The height above `plane` along its normal through `centre` of the To or From Object pick at
+/// `end`: a point's, or where a plane meets that line (#8527).
+pub(crate) fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane: &cad_values::Plane, centre: Vec3) -> Option<f64> {
     let label = match end {
         ObjectEnd::From => "From Object",
         ObjectEnd::To => "To Object",
     };
-    let point = crate::dialogs::object_point(&d.inputs, label)?;
-    let p = point.as_array()?;
-    let p = Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?);
-    Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p))
+    match crate::dialogs::object_place(&app.session, &d.inputs, label)? {
+        crate::dialogs::ObjectPlace::Point(p) => Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p)),
+        crate::dialogs::ObjectPlace::Plane(to) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &to).ok(),
+    }
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
@@ -401,6 +426,31 @@ pub(crate) fn blend_grow_dir(m: &Mesh, index: usize, p: Vec3) -> Option<Vec3> {
     let sides = edge_sides(m, index, p)?;
     let n = edge_bisector(&sides)?;
     Some(if edge_concave(&sides, p).unwrap_or(false) { n } else { -n })
+}
+
+type FaceMiddle = (std::sync::Weak<solidcraft_engine::doc::ModelState>, String, usize, Option<Vec3>);
+
+thread_local! {
+    /// The last face [`face_middle`] found the middle of, until the model changes. The model is
+    /// held weakly, so a model gone since is not kept alive by it.
+    static FACE_MIDDLE: std::cell::RefCell<Option<FaceMiddle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The middle (area centroid) of face `index` of `body` as `st` has it: where an Offset Plane
+/// from that face has its origin. Kept for the frames that draw the same pick again.
+fn face_middle(st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, body: &str, index: usize) -> Option<Vec3> {
+    let known = FACE_MIDDLE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, b, i, _)| k.upgrade().is_some_and(|k| std::sync::Arc::ptr_eq(&k, st)) && b == body && *i == index)
+            .map(|(.., middle)| *middle)
+    });
+    if let Some(middle) = known {
+        return middle;
+    }
+    let middle = st.body(body).and_then(|b| solidcraft_engine::doc::face_anchor::face_centroid(b, &[index]));
+    FACE_MIDDLE.with(|c| *c.borrow_mut() = Some((std::sync::Arc::downgrade(st), body.to_string(), index, middle)));
+    middle
 }
 
 /// A reopened section or Offset Plane can keep a fixed plane without a selection item. Its
@@ -788,7 +838,7 @@ impl MoveRotation {
     fn point(&self, angle: f64) -> Vec3 {
         let e1 = self.axis.any_perp();
         let e2 = self.axis.cross(e1);
-        self.centre + (e1 * angle.cos() + e2 * angle.sin()) * self.radius
+        self.centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * self.radius
     }
 }
 
@@ -861,7 +911,7 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
     // The command turns the in-plane part about the centre, then moves it.
     let from = pivot - centre;
     let (u, v) = (from.dot(px), from.dot(py));
-    let (sin, cos) = turn.sin_cos();
+    let (sin, cos) = turn.det_sin_cos();
     let turned = pivot + px * ((u * cos - v * sin) - u) + py * ((u * sin + v * cos) - v);
     Some(crate::gizmo::Triad {
         center: turned + px * len(x) + py * len(y) + pn * dz,
@@ -910,7 +960,7 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
 /// A round step for dragged values at this zoom (1, 2 or 5 times a power of ten).
 pub fn snap_step(half_height: f64) -> f64 {
     let raw = (half_height / 40.0).max(1e-4);
-    let p = 10f64.powf(raw.log10().floor());
+    let p = 10f64.det_powf(raw.det_log10().floor());
     if raw / p < 2.0 {
         p
     } else if raw / p < 5.0 {
@@ -1085,14 +1135,19 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Two sides: the second distance gets its own arrow, the other way from the first side.
     // A second side through all or to an object has no distance to drag.
     let second_is_distance = !crate::dialogs::object_on(&d.inputs, crate::dialogs::TO_OBJECT2) && !matches!(d.kind, Kind::Extrude { all2: true, .. });
-    if let (Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }, Some(n)) = (&mut d.kind, dir)
+    // An extrude whose base dot offsets it (#25590): the first arrow leaves the dot its presses.
+    let base_dot = second_is_distance && matches!(d.kind, Kind::Extrude { direction, .. } if direction < 2 || crate::dialogs::two_sided(direction));
+    // Where Distance 2's arrow is on screen, which the first arrow gives way to along it.
+    let mut second_line = None;
+    // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
+    // All the first side is the through-all reach, and the model sends the second side the
+    // other way from it. (To Object's side is already in `sign`, and All is off with it.)
+    let second_dir =
+        dir.map(|n| n * solidcraft_engine::doc::second_side(all_span.map_or(sign, |reach| sign * reach), sign < 0.0, all_span.is_some()));
+    if let (Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }, Some(n2)) =
+        (&mut d.kind, second_dir)
         && second_is_distance
     {
-        // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
-        // All the first side is the through-all reach, and the model sends the second side the
-        // other way from it. (To Object's side is already in `sign`, and All is off with it.)
-        let first = all_span.map_or(sign, |reach| sign * reach);
-        let n2 = n * solidcraft_engine::doc::second_side(first, sign < 0.0, all_span.is_some());
         let before = distance2.clone();
         // While its text does not evaluate (cleared, or a `-` typed first) there is no arrow,
         // but the box stays below the base so the typing can be finished there.
@@ -1117,6 +1172,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         if let Some(tip) = ts {
             handles.push(arrow_grab(bs, tip));
         }
+        second_line = ts.map(|tip| (bs, tip));
         secondary_boxes.push(SecondaryCanvasBox {
             field: SecondaryCanvasField::ExtrudeDistance2,
             ids: (egui::Id::unique("sc_canvas_area2"), egui::Id::unique("sc_canvas_value2")),
@@ -1541,6 +1597,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // when the arrow does not point up, and clearing that overlap flung the box across the view
     // to the command window (#25902). Other tools keep that step: their box was not reported wrong.
     let mut past_tip = None;
+    let mut dot_drawn = false;
     if let (Some(n), Some(l)) = (dir, len.filter(|_| kind == ValueKind::Length)) {
         let n = n * sign;
         let baseline = to_span.map(f64::abs).unwrap_or(0.0);
@@ -1554,7 +1611,19 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             ui,
             painter,
             proj,
-            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1, max: blend_cap, head_on_value },
+            ArrowLine {
+                base,
+                bs,
+                n,
+                l: half + baseline,
+                signed,
+                clear_px: clear,
+                look: look1,
+                max: blend_cap,
+                head_on_value,
+                give_way: second_line,
+                base_dot: base_dot && clear == 0.0 && !dot_under,
+            },
             arrow_id,
             half_height,
             &stops,
@@ -1582,6 +1651,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             }
             if clear == 0.0 && !dot_under {
                 measure_end(painter, bs);
+                dot_drawn = true;
             }
             handles.push(arrow_grab(bs, ts));
             if along_arrow {
@@ -1695,6 +1765,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         *direction = reversed;
         smart.manual_dir = true;
         *auto_op = false;
+    }
+    // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
+    if dot_drawn
+        && !reverse
+        && let Some(n2) = second_dir.filter(|_| second_is_distance)
+    {
+        drag_base_dot(&app.session.doc, ui, proj, &mut d.kind, (base, bs, n2), half_height, decimals);
     }
     draw_secondary_boxes(ui, d, secondary_boxes, place);
 }
@@ -2170,6 +2247,67 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
 /// How far (logical points) from an arrow's stem a press still takes the arrow.
 const ARROW_STEM_REACH: f32 = 6.0;
 
+/// Where a press takes an extrude's base dot at `bs`.
+fn base_dot_area(bs: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(bs, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH))
+}
+
+/// An extrude's base dot offsets it along `n2` (#25590): One Side becomes Two Sides with the
+/// drag as Distance 2, and back on the sketch it is One Side again. The dot itself stays put.
+fn drag_base_dot(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    proj: &Proj,
+    kind: &mut Kind,
+    (base, bs, n2): (Vec3, Pos2, Vec3),
+    half_height: f64,
+    decimals: u8,
+) {
+    use crate::dialogs::{TWO_SIDES, TWO_SIDES_REVERSED};
+    let Kind::Extrude { direction, distance2, smart, .. } = kind else { return };
+    let one_side = matches!(*direction, 0 | 1);
+    if !one_side && !crate::dialogs::two_sided(*direction) {
+        return;
+    }
+    // Like the arrows: hovered or pressed on (a finger or pen has no hover before its press), and
+    // only the primary button, so a pan or orbit that starts on the dot moves the view.
+    let hit = base_dot_area(bs);
+    let pressed_on = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| hit.contains(p));
+    let area = if pressed_on || ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p)) { hit } else { egui::Rect::NOTHING };
+    let r =
+        crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, egui::Id::unique("sc_base_dot"), egui::Sense::DRAG), pressed_on));
+    crate::scenario::publish_handle("base_dot", bs);
+    if r.hovered() || r.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    // A press alone changes nothing; the drag counts from where the press was.
+    let (origin, moved) = ui.input(|i| (i.pointer.press_origin(), i.pointer.is_decidedly_dragging()));
+    let Some(v) = r
+        .interact_pointer_pos()
+        .filter(|_| r.dragged() && moved)
+        .zip(origin)
+        .and_then(|(p, o)| Some(along(proj, p, base, n2)? - along(proj, o, base, n2)?))
+    else {
+        return;
+    };
+    crate::tool_modifiers::set_manipulator_dragging(true);
+    let free = crate::tool_modifiers::manipulator_free();
+    let step = snap_step(half_height);
+    let snapped = (v / step).round() * step;
+    if snapped.abs() < step * 0.5 {
+        if !one_side {
+            *direction = if *direction == TWO_SIDES { 0 } else { 1 };
+            smart.manual_dir = true;
+        }
+        return;
+    }
+    if one_side {
+        *direction = if *direction == 0 { TWO_SIDES } else { TWO_SIDES_REVERSED };
+        smart.manual_dir = true;
+    }
+    *distance2 = if free { format_len(doc, v) } else { format_len_drag(doc, snapped, step, decimals) };
+}
+
 /// An extrude direction turned the other way: One Side and Two Sides swap with their reversed
 /// forms; Symmetric has none.
 fn reversed_direction(direction: usize) -> Option<usize> {
@@ -2371,7 +2509,19 @@ fn extent_arrow(
 ) -> Option<Pos2> {
     let l = crate::length_input::eval(doc, value, ValueKind::Length).ok().filter(|v| v.is_finite())?;
     let scale = if ahead > 0.0 { ahead } else { 1.0 };
-    let line = ArrowLine { base, bs, n, l: l * scale, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false };
+    let line = ArrowLine {
+        base,
+        bs,
+        n,
+        l: l * scale,
+        signed: false,
+        clear_px: 0.0,
+        look: ArrowLook::Plain,
+        max: None,
+        head_on_value: false,
+        give_way: None,
+        base_dot: false,
+    };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
         let original = shown.clone();
@@ -2408,7 +2558,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -2430,6 +2580,10 @@ struct ArrowLine {
     /// the shortest length behind it (a fillet's or chamfer's arrow, [`arrow_ends`]), instead of
     /// the tail on the base and the head past the value.
     head_on_value: bool,
+    /// A shorter arrow along this one (base, tip on screen) keeps its line and head (#25589).
+    give_way: Option<(Pos2, Pos2)>,
+    /// The base dot takes presses at the base ([`drag_base_dot`]).
+    base_dot: bool,
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -2508,7 +2662,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     // The arrow's tail and head on screen for a value.
@@ -2526,16 +2680,27 @@ fn drag_arrow_to(
     // Over the stem, the arrow answers where the pointer is. A placement handle the arrow crosses
     // (the turn ring's grip) keeps the pointer: the arrow then answers nowhere.
     let hover = ui.input(|i| i.pointer.hover_pos());
-    let on_handle = hover.is_some_and(crate::place_gizmo::drawn_at);
+    // A shorter arrow along this one (its tip on this arrow's line, so the same way) keeps its line
+    // and head, unless this one is being dragged.
+    let other = give_way.filter(|(from, to)| {
+        (*to - *from).length() < (ts - tail).length() && to_segment(*to, tail, ts) <= ARROW_STEM_REACH && !ui.ctx().is_being_dragged(id)
+    });
+    let on_other = |p: Pos2| {
+        other.is_some_and(|(from, to)| {
+            egui::Rect::from_center_size(to, vec2(ARROW_TIP, ARROW_TIP)).contains(p) || to_segment(p, from, to) <= ARROW_STEM_REACH
+        })
+    };
+    let on_dot = |p: Pos2| base_dot && base_dot_area(bs).contains(p);
+    let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
     let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
     let area = if on_handle {
         egui::Rect::NOTHING
     } else {
         on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
     };
-    let press_on_stem = ui
-        .input(|i| i.pointer.press_origin())
-        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH);
+    let press_on_stem = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| {
+        !crate::place_gizmo::drawn_at(p) && !on_dot(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH
+    });
     // Taken presses are the primary button's; what egui reads back for them is filtered again.
     let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem));
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
@@ -3215,7 +3380,7 @@ pub(crate) fn taper_limits((inward, outward): (f64, f64), height: f64) -> (f64, 
     if !(height > 1e-9) {
         return (-MAX, MAX);
     }
-    let at = |r: f64| (0.99 * r / height).atan().to_degrees().min(MAX);
+    let at = |r: f64| (0.99 * r / height).det_atan().to_degrees().min(MAX);
     (if inward.is_finite() { -at(inward) } else { -MAX }, if outward.is_finite() { at(outward) } else { MAX })
 }
 
@@ -3273,7 +3438,7 @@ fn taper_handle(
 ) {
     let t = Tokens::get();
     let l = span.len();
-    let end = foot + span + e * (l * angle.tan().clamp(-10.0, 10.0));
+    let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
     let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return };
     let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
     handles.push(r.rect);
@@ -3290,7 +3455,7 @@ fn taper_handle(
         && let Some(s) = along(proj, p, foot + span, e)
     {
         crate::tool_modifiers::set_manipulator_dragging(true);
-        let mut deg = s.atan2(l).to_degrees();
+        let mut deg = s.det_atan2(l).to_degrees();
         let (lo, hi) = limits;
         if crate::tool_modifiers::manipulator_free() {
             deg = deg.clamp(lo, hi);
@@ -3309,7 +3474,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         return None;
     }
     if let Some(selected) = d.inputs.get(1)?.items.first() {
-        if let Sel::Axis { name } = selected
+        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "X" | "Y" | "Z")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
@@ -3322,7 +3487,7 @@ pub(crate) fn revolve_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             };
             return Some((solidcraft_engine::doc::apply_point(&frame, Vec3::ZERO), solidcraft_engine::doc::apply_vector(&frame, dir)));
         }
-        if let Sel::Axis { name } = selected
+        if let Sel::Axis { name, .. } = selected
             && matches!(name.as_str(), "x" | "y")
             && let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()?
         {
@@ -3374,7 +3539,7 @@ fn draw_revolve(
                 solidcraft_engine::doc::RevolveConvention::LegacyAxisStart => -direction.dot(extent.rotation_axis),
                 solidcraft_engine::doc::RevolveConvention::SketchNormal => 1.0,
             };
-            let at = |angle: f64| centre + (e1 * angle.cos() + e2 * angle.sin()) * radius;
+            let at = |angle: f64| centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius;
             let points: Vec<_> = (0..=48).filter_map(|i| proj.to_screen(at(extent.display_start + extent.sweep * i as f64 / 48.0))).collect();
             painter.add(egui::Shape::line(points, Stroke::new(2.0, Tokens::get().manipulator)));
             if let Some(end) = proj.to_screen(at(extent.display_start + extent.sweep)) {
@@ -3531,7 +3696,7 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
             return None;
         }
         let base = d.inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
-            Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name),
+            Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature),
             _ => None,
         })?;
         (base, crate::dialogs::angle_axis(app, d)?)
@@ -3590,9 +3755,10 @@ fn angle_pivot_point(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
             let st = crate::open_meshing::session_world(&app.session);
             sketch_point_at(app, &st, id)
         }
-        Sel::ConstructionPoint { name } => {
-            solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)
-        }
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
+            .into_iter()
+            .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
+            .map(|(_, _, p)| p),
         _ => None,
     }
 }
@@ -3613,7 +3779,7 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
         let points: Vec<Pos2> = (0..=48)
             .filter_map(|i| {
                 let a = i as f64 * std::f64::consts::TAU / 48.0;
-                proj.to_screen(turn.centre + (turn.e1 * a.cos() + turn.e2 * a.sin()) * turn.radius)
+                proj.to_screen(turn.centre + (turn.e1 * a.det_cos() + turn.e2 * a.det_sin()) * turn.radius)
             })
             .collect();
         if points.len() > 1 {
@@ -3841,8 +4007,11 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
     let plane = profile_plane(app, *sketch)?;
     let to_mode = d.inputs.iter().any(|input| input.label == "To Object");
     let to = if to_mode {
-        let point = crate::dialogs::object_point(&d.inputs, "To Object")?;
-        Some(Vec3::new(point.get(0)?.as_f64()?, point.get(1)?.as_f64()?, point.get(2)?.as_f64()?))
+        // A construction point is where it is; a plane gives no one point to show the sweep to.
+        match crate::dialogs::object_place(&app.session, &d.inputs, "To Object")? {
+            crate::dialogs::ObjectPlace::Point(point) => Some(point),
+            crate::dialogs::ObjectPlace::Plane(_) => return None,
+        }
     } else {
         None
     };
@@ -3891,7 +4060,7 @@ fn rotation_handle(
     name: &str,
     value: &mut String,
 ) -> Option<Pos2> {
-    let end = proj.to_screen(centre + (e1 * boundary.cos() + e2 * boundary.sin()) * radius)?;
+    let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
     crate::scenario::publish_handle(name, end);
     let response =
         crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
@@ -3911,7 +4080,7 @@ fn rotation_handle(
         // Near edge-on, a plane intersection magnifies subpixel pointer error.
         let raw = if den.abs() > 0.05 {
             let point = origin + direction * ((centre - origin).dot(axis) / den) - centre;
-            Some(point.dot(e2).atan2(point.dot(e1)))
+            Some(point.dot(e2).det_atan2(point.dot(e1)))
         } else {
             projected_rotation_angle(proj, pointer, centre, e1, e2, radius, boundary, bounds)
         };
@@ -3948,7 +4117,7 @@ pub(crate) fn projected_rotation_angle(
     (lo, hi): (f64, f64),
 ) -> Option<f64> {
     let distance = |angle: f64| {
-        proj.to_screen(centre + (e1 * angle.cos() + e2 * angle.sin()) * radius)
+        proj.to_screen(centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius)
             .map(|point| f64::from(point.distance_sq(pointer)))
             .unwrap_or(f64::INFINITY)
     };
@@ -4073,6 +4242,7 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
@@ -4703,7 +4873,7 @@ mod tests {
         for k in 0..32 {
             let a = k as f32 * std::f32::consts::TAU / 32.0;
             for len in [0.0, 40.0, 120.0] {
-                let from = ts - vec2(a.cos(), a.sin()) * len;
+                let from = ts - vec2(a.det_cos(), a.det_sin()) * len;
                 let rect = past_arrow(from, ts, size);
                 assert!((rect.size() - size).length() < 1e-3, "{rect:?}");
                 let grab = arrow_grab(from, ts).expand(ARROW_BOX_GAP - 0.5);
@@ -4719,7 +4889,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
-        h.app.session.selection = vec![Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("inspect.section");
         for view in [cad_values::Vec3::new(1.0, -1.0, 1.0), cad_values::Vec3::new(0.0, -1.0, 0.0), cad_values::Vec3::new(-1.0, -0.3, 0.4)] {
             for distance in [60.0, 150.0, 400.0, 1200.0] {
@@ -4788,6 +4958,7 @@ mod tests {
 #[cfg(test)]
 mod taper_limit_tests {
     use super::{taper_limits, taper_radii};
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;
 
@@ -4795,7 +4966,7 @@ mod taper_limit_tests {
     #[test]
     fn a_taper_drag_stops_before_the_profile_closes() {
         let close = |a: f64, b: f64| (a - b).abs() < 0.05;
-        let deg = |r: f64, h: f64| (0.99 * r / h).atan().to_degrees();
+        let deg = |r: f64, h: f64| (0.99 * r / h).det_atan().to_degrees();
         // A 10 × 4 rectangle 26 high: going in closes at its half width; going out never does.
         let rect = Region2 {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), Vec2::new(0.0, 4.0)]),

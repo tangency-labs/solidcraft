@@ -2,6 +2,7 @@
 //! a laser-cutting shop can use it as it is: layers by role, bend notes, letters cut or etched,
 //! one file per sheet body.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
@@ -318,7 +319,7 @@ fn arcs_option_writes_only_lines_and_tangent_arcs_within_a_thousandth() {
     // Distance to the ellipse ((x − 40)/15)² + ((y − 30)/8)² = 1, to first order |f| / |∇f|.
     let off = |p: Vec2| {
         let (x, y) = (p.x - 40.0, p.y - 30.0);
-        let f = (x / 15.0).powi(2) + (y / 8.0).powi(2) - 1.0;
+        let f = (x / 15.0).det_powi(2) + (y / 8.0).det_powi(2) - 1.0;
         f.abs() / Vec2::new(2.0 * x / 225.0, 2.0 * y / 64.0).len()
     };
     // (The joint of a biarc's two arcs lies within the tolerance of the curve, not on it.)
@@ -1415,7 +1416,7 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     // nearer far edge; starting at the farther-out bend line, y = 1.242640687, left the strip
     // y 1.242640687…3 joined.
     let inner = Vec2::new(50.0, 3.0);
-    let farther_out = Vec2::new(50.0, 3.0 * (std::f64::consts::SQRT_2 - 1.0));
+    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).det_tan());
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
@@ -2237,7 +2238,7 @@ fn a_two_setback_junction_relief_clears_both_bend_lines() {
             {"from":0.5,"to":1,"angle":"45 deg","height":"15 mm"}]}],
             "height":"20 mm","angle":"90 deg"}),
     );
-    let setback = 3.0 * (std::f64::consts::SQRT_2 - 1.0);
+    let setback = 3.0 * (PI / 8.0).det_tan();
     let step = setback - (PI / 2.0 + (15.0 - setback));
     assert!((step - -14.085514952556325).abs() < 1e-9, "the far edge of the 45 degree stretch is at {step}");
     let (ld, rd) = (Vec2::new(49.0, 4.0), Vec2::new(51.0, 4.0));

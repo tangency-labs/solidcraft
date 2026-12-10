@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
 /// a round keeps the ball's words.
@@ -190,6 +191,9 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_chain_edges",
     "chamfer_sides",
     "chamfer_sides_edges",
+    "chamfer_sides_firsts",
+    "chamfer_sides_firsts_edges",
+    "chamfer_end",
     "fillet_two_distances",
     "shell",
     "shell_faces",
@@ -363,6 +367,9 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
@@ -735,7 +742,7 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
                     let cut = shared.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
                     let rounded = Brep::make_box([0.0; 3], [10.0; 3]).unwrap().fillet(&[[5.0, 0.0, 0.0]], 1e-6, 1.0).unwrap();
                     let lost = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
-                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.powi(3))).abs() < 1e-5);
+                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.det_powi(3))).abs() < 1e-5);
                     assert!((rounded.volume(1e-7).unwrap() - (1000.0 - lost)).abs() < 1e-4);
                 }
             })

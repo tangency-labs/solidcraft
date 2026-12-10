@@ -24,7 +24,8 @@
 //! the executive its candidates in the fork's order; it notes them as the fork does. The
 //! fork's map of faces is keyed by face pointer; the port visits faces in id order (the
 //! least size is noted either way; ties keep the first face's solver). Every loop is bounded by fixed counts (32 steps, 60 bisections,
-//! 60 or 40 golden-section steps, halvings down to a millionth of the radius); there is no
+//! 60 or 40 golden-section steps, a root search of at most 65 steps, halvings down to a
+//! millionth of the radius); there is no
 //! recursion. The knife chamfer's limit is a closed form over the body's vertices, line ends
 //! and circle points, one pass over its faces and edges.
 
@@ -499,10 +500,10 @@ fn ball_touching(
         Ok(Some(value))
     };
     let mut lo = 0.0;
-    match h(&mut st, solver, 0.0)? {
-        Some(h_lo) if h_lo > 0.0 => {}
+    let mut h_lo = match h(&mut st, solver, 0.0)? {
+        Some(h_lo) if h_lo > 0.0 => h_lo,
         _ => return Ok(None), // q not on the ball's side of the other face
-    }
+    };
     for i in 1..=STEPS {
         let hi = max * i as f64 / STEPS as f64;
         let Some(h_hi) = h(&mut st, solver, hi)? else {
@@ -510,21 +511,13 @@ fn ball_touching(
         };
         if h_hi > 0.0 {
             lo = hi;
+            h_lo = h_hi;
             continue;
         }
-        let (mut a, mut b) = (lo, hi);
-        for _ in 0..60 {
-            let mid = 0.5 * (a + b);
-            let Some(h_mid) = h(&mut st, solver, mid)? else {
-                return Ok(None);
-            };
-            if h_mid > 0.0 {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        let rho = 0.5 * (a + b);
+        let Some(rho) = root_between(&mut |rho| h(&mut st, solver, rho), (lo, h_lo), (hi, h_hi))?
+        else {
+            return Ok(None);
+        };
         // the fork's pdChord: h at rho again for its foot
         let _ = h(&mut st, solver, rho)?;
         let chord = q.distance(st.foot_at);
@@ -532,6 +525,145 @@ fn ball_touching(
     }
     Ok(None)
 }
+
+/// Not the fork's: the fork's root of `h` between `a` and `b` (`h(a) > 0 >= h(b)`, their values
+/// given), found in fewer evaluations. The fork bisected 60 times, one evaluation each (on a
+/// pair of planes, a drop and two evaluations), to the resolution of the doubles: halving
+/// stalls at adjacent doubles after some 47 of them, and the answer is the middle of the last
+/// bracket. Here a bracket `[ra, rb]` of the same sign change is first narrowed to `2 eps`
+/// (`eps = 2 EPSILON b`) by regula falsi with the Illinois rule (the value kept at an end the
+/// last two steps did not move is halved), each point moved no further from the bracket's
+/// middle than leaves it as narrow as halving would after as many steps, plus one (the
+/// projection of the ITP search: Oliveira and Takahashi, ACM TOMS 47, 2020), and at least
+/// `eps` inside it; that takes a few evaluations where `h` is smooth, never more than halving
+/// to `2 eps` plus one. Then the fork's 60 halvings are replayed: a middle at or below `ra`
+/// takes `h > 0`, one at or above `rb` takes `h <= 0` (as `h` has them where its sign changes
+/// once in `[a, b]`), and only a middle inside `(ra, rb)` is evaluated, narrowing it; inside
+/// a bracket of `2 eps`, a handful of doubles, that is a few more. So the answer is the
+/// fork's own wherever `h` changes sign once between `a` and `b`, bit for bit, and its
+/// refusals name the same sizes. `None` where `h` has no value at a point it is asked at, as
+/// for the bisection.
+///
+/// # Errors
+/// Those of `h`.
+fn root_between(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+) -> Result<Option<f64>> {
+    root_of_halvings(h, (a, fa), (b, fb), 60)
+}
+
+/// [`root_between`] for a bisection of `halvings` halvings of `[a, b]` (the fork's 60 there):
+/// the bracket is narrowed only as far as those halvings resolve, `2 eps` with `eps` the larger
+/// of `2 EPSILON b` and the last halving's half width, then the halvings are replayed, so the
+/// answer is that bisection's own, bit for bit, wherever `h` changes sign once in `[a, b]`.
+///
+/// # Errors
+/// Those of `h`.
+fn root_of_halvings(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+    halvings: u32,
+) -> Result<Option<f64>> {
+    let last = (b - a) * det::powi(0.5_f64, i32::try_from(halvings).unwrap_or(i32::MAX)) * 0.5;
+    let eps = smos_max(2.0 * f64::EPSILON * b.abs(), last);
+    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb), eps)? else {
+        return Ok(None);
+    };
+    // the halvings of [a, b], evaluating only inside (ra, rb)
+    let (mut lo, mut hi) = (a, b);
+    for _ in 0..halvings {
+        let mid = 0.5 * (lo + hi);
+        let above = if mid <= ra {
+            true
+        } else if mid >= rb {
+            false
+        } else {
+            let Some(h_mid) = h(mid)? else {
+                return Ok(None);
+            };
+            if h_mid > 0.0 {
+                ra = mid;
+                true
+            } else {
+                rb = mid;
+                false
+            }
+        };
+        if above {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(0.5 * (lo + hi)))
+}
+
+/// [`root_between`]'s first stage: a bracket `[a, b]` of the root of `h` (`h(a) > 0 >= h(b)`)
+/// no wider than `2 eps` (`eps = 2 EPSILON b` for [`root_between`]), by Illinois regula falsi
+/// with the ITP projection, in at most as many evaluations as halving to that width takes,
+/// plus one. `None` where `h` has no value at a point it is asked at.
+///
+/// # Errors
+/// Those of `h`.
+fn narrowed(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (mut a, mut fa): (f64, f64),
+    (mut b, mut fb): (f64, f64),
+    eps: f64,
+) -> Result<Option<(f64, f64)>> {
+    let w0 = b - a;
+    // halving's count to a bracket of 2 eps, plus one; `scale` is eps 2^(that count): the
+    // projection's radius about the middle is `scale - width / 2`, `scale` halved each step
+    let (mut most, mut halved, mut scale) = (1_usize, w0, 2.0 * eps);
+    while halved > 2.0 * eps && most <= ITP_MOST {
+        halved *= 0.5;
+        scale *= 2.0;
+        most += 1;
+    }
+    let mut last = 0_i8;
+    for _ in 0..most {
+        let width = b - a;
+        if !(width > 2.0 * eps) {
+            break;
+        }
+        let middle = 0.5 * (a + b);
+        let reach = (scale - 0.5 * width).max(0.0);
+        scale *= 0.5;
+        let mut x = (fa * b - fb * a) / (fa - fb);
+        if !x.is_finite() {
+            x = middle;
+        }
+        // into [middle - reach, middle + reach], then at least eps inside the bracket
+        x = x.min(middle + reach).max(middle - reach);
+        x = x.min(b - eps).max(a + eps);
+        let Some(fx) = h(x)? else {
+            return Ok(None);
+        };
+        if fx > 0.0 {
+            a = x;
+            fa = fx;
+            if last > 0 {
+                fb *= 0.5;
+            }
+            last = 1;
+        } else {
+            b = x;
+            fb = fx;
+            if last < 0 {
+                fa *= 0.5;
+            }
+            last = -1;
+        }
+    }
+    Ok(Some((a, b)))
+}
+
+/// The most halvings [`root_between`] allows for: a bracket as wide as `b` to `4 EPSILON b`
+/// takes 51.
+const ITP_MOST: usize = 64;
 
 /// Not the fork's (#20314): the radius at which the corner of two constant balls `a` and `b`
 /// that roll on one face, meeting at `corner`, leaves that face: the ball of that radius
@@ -653,34 +785,25 @@ pub fn corner_leaves_face(
     Ok(found)
 }
 
-/// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
-/// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
-/// of a ball, or of the solver's two offsets, that touches one face at a point of that
-/// face's boundary (an edge not the filleted one nor at its ends) and the other face, with
-/// what it sizes, and the face and the boundary point where it is least (not the fork's,
-/// #24997: a refusal names where its blend runs off the face, not only its edge). `None` where
-/// no boundary point bounds it, or for a radius law.
-///
-/// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled
-/// over a smooth far edge of its face, the whole length, rolls on the face beyond, and its
-/// face's boundary is that face's: less the edges it rolled over, and with the edges at their
-/// ends taken as the side edges the rail ends on (as those at the filleted edge's ends). The
-/// face it rolled off lies inside the band and does not bound it. Each boundary point of a
-/// solver with a rolled rail sizes it only where the solver's own ball of that size touches
-/// that point, or where that cannot be told ([`rolls_through`]): the ball through it may lie
-/// on another sheet of the rolled-onto face's surface (beyond a boss, against the extension
-/// of the other face). Such a solver of another kind than a constant ball is not sized.
+/// How [`largest_size_on_its_faces`] sizes a solver's blend: what the size measures, the
+/// ratio of its two offsets to it, the largest size looked for, and its two edge uses (each
+/// on the face its rail of that index rolls on).
+struct Sizing {
+    kind: FitKind,
+    ratio: [f64; 2],
+    max: f64,
+    edgeuses: [EdgeuseId; 2],
+}
+
+/// The [`Sizing`] of `solver`'s blend (the head of `SmFilletSolver::LargestSizeOnItsFaces`):
+/// a ball by its radius, a chord blend by its chord, two offsets by one factor on both.
+/// `None` for a radius law (no single size), a solver of another kind, or one without its
+/// edge uses or offset surfaces.
 ///
 /// # Errors
 ///
-/// Those of [`ball_through`], [`rolls_through`] and the topology lookups.
-pub fn largest_size_on_its_faces(
-    k: &Kernel,
-    target: &mut Brep,
-    solver: &mut SolverObject,
-    only: Option<FaceId>,
-) -> Result<Option<FaceFit<FaceId>>> {
-    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+/// Those of the solver's lookups.
+fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
     let mut kind = FitKind::Radius;
     let base = solver.base();
     let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
@@ -712,6 +835,101 @@ pub fn largest_size_on_its_faces(
     } else {
         return Ok(None);
     }
+    Ok(Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+    }))
+}
+
+/// Not the fork's (SolidCraft #27668): the size at which `solver`'s rail on its face `face`
+/// passes through `q`, a point of that face's surface that may lie past an end of the
+/// filleted edge (a rail runs on past the edge's ends to the faces that end the blend):
+/// sized as [`largest_size_on_its_faces`] sizes a point of the face's boundary, without
+/// its test of the ball's centre against the edge's ends. `None` where no ball up to twice
+/// the blend's own size touches `q` and the other face, for a blend it does not size, a
+/// rail rolled onto another face, or a face the solver does not roll on.
+///
+/// # Errors
+///
+/// Those of [`ball_through`]'s search and the topology lookups.
+pub fn size_reaching(
+    k: &Kernel,
+    target: &Brep,
+    solver: &mut SolverObject,
+    face: FaceId,
+    q: Point3,
+) -> Result<Option<(f64, FitKind)>> {
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses,
+    }) = sizing_of(solver)?
+    else {
+        return Ok(None);
+    };
+    if solver.base().rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let mut rail = None;
+    for (lk, edgeuse) in edgeuses.into_iter().enumerate() {
+        if eu::face(target, edgeuse)? == Some(face) {
+            rail = Some(lk);
+        }
+    }
+    let Some(lk) = rail else {
+        return Ok(None);
+    };
+    Ok(
+        ball_touching(k, solver, lk, q, max, Some(ratio))?.map(|(rho, chord, _)| {
+            if kind == FitKind::Chord {
+                (chord, kind)
+            } else {
+                (rho, kind)
+            }
+        }),
+    )
+}
+
+/// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
+/// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
+/// of a ball, or of the solver's two offsets, that touches one face at a point of that
+/// face's boundary (an edge not the filleted one nor at its ends) and the other face, with
+/// what it sizes, and the face and the boundary point where it is least (not the fork's,
+/// #24997: a refusal names where its blend runs off the face, not only its edge). `None` where
+/// no boundary point bounds it, or for a radius law.
+///
+/// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled
+/// over a smooth far edge of its face, the whole length, rolls on the face beyond, and its
+/// face's boundary is that face's: less the edges it rolled over, and with the edges at their
+/// ends taken as the side edges the rail ends on (as those at the filleted edge's ends). The
+/// face it rolled off lies inside the band and does not bound it. Each boundary point of a
+/// solver with a rolled rail sizes it only where the solver's own ball of that size touches
+/// that point, or where that cannot be told ([`rolls_through`]): the ball through it may lie
+/// on another sheet of the rolled-onto face's surface (beyond a boss, against the extension
+/// of the other face). Such a solver of another kind than a constant ball is not sized.
+///
+/// # Errors
+///
+/// Those of [`ball_through`], [`rolls_through`] and the topology lookups.
+pub fn largest_size_on_its_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    only: Option<FaceId>,
+) -> Result<Option<FaceFit<FaceId>>> {
+    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+    }) = sizing_of(solver)?
+    else {
+        return Ok(None);
+    };
     let blended = eu::edge(target, eu0)?.ok_or_else(|| edgeuse_without_edge(eu0))?;
     let v0 = edge::vertex(target, blended)?;
     let ends = [v0, edge::other_vertex(target, blended, v0)?];
@@ -1017,7 +1235,9 @@ pub fn bands_meet_at(
         }
         Ok(through.map_or(BIG_DOUBLE, |(through, _)| through - rho))
     };
-    // the least of g over the rail at rho
+    // the least of g over the rail at rho; T-5606: the callers ask only whether it is above
+    // zero, so a station at or below zero answers (the least is at most its value) without the
+    // stations after it or the refinement, which only lower it further
     let least_at = |target: &mut Brep,
                     this: &mut SolverObject,
                     other: &mut SolverObject,
@@ -1029,6 +1249,9 @@ pub fn bands_meet_at(
         for j in 0..STEPS {
             let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
             let value = g(target, this, other, t, rho, &mut near)?;
+            if value <= 0.0 {
+                return Ok(value);
+            }
             if value < least {
                 least = value;
                 at = t;
@@ -1070,27 +1293,29 @@ pub fn bands_meet_at(
         if !(least <= 0.0) {
             break 'stations None; // the bands do not overlap at the blends' radius
         }
+        let (mut f_hi, mut f_lo) = (least, 0.0);
         let mut tr = 0.5 * own;
         while tr > 1.0e-6 * own {
-            if least_at(target, this, other, tr)? > 0.0 {
-                lo = tr;
+            let f = least_at(target, this, other, tr)?;
+            if f > 0.0 {
+                (lo, f_lo) = (tr, f);
                 break;
             }
-            hi = tr;
+            (hi, f_hi) = (tr, f);
             tr *= 0.5;
         }
         if !(lo > 0.0) {
             break 'stations None;
         }
-        for _ in 0..40 {
-            let mid = 0.5 * (lo + hi);
-            if least_at(target, this, other, mid)? > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(0.5 * (lo + hi))
+        // the 40 halvings of [lo, hi], their answer bit for bit (T-5606: a few evaluations
+        // where the least changes smoothly with the radius, each of the 32 stations and the
+        // refinement where the bands are apart, instead of 40 of them)
+        root_of_halvings(
+            &mut |rho| least_at(target, this, other, rho).map(Some),
+            (lo, f_lo),
+            (hi, f_hi),
+            40,
+        )?
     };
     // the stations lie along the edge: rails that run on past its ends meet beyond them
     let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
@@ -2414,7 +2639,165 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::knife_chamfer_distance_through;
+    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
+
+    /// The most points the replay of the halvings evaluates in these cases, inside a bracket
+    /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
+    const REPLAY_MOST: usize = 8;
+
+    /// The fork's search: 60 halvings of `[a, b]` (`h(a) > 0 >= h(b)`).
+    fn bisected(h: impl Fn(f64) -> f64, (mut a, mut b): (f64, f64)) -> f64 {
+        for _ in 0..60 {
+            let mid = 0.5 * (a + b);
+            if h(mid) > 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,
+    /// bit for bit, and takes fewer evaluations than its 40 where `h` is smooth: the bands of
+    /// two rims of a 1 mm wall meet at 0.5, the least gap between them `1 - 2 rho`.
+    #[test]
+    fn forty_halvings_are_replayed_bit_for_bit_in_fewer_evaluations() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64));
+        let cases: [Case; 5] = [
+            ("thin wall", |x| 1.0 - 2.0 * x, (0.25, 0.5)),
+            ("thin wall, asked 0.501", |x| 1.0 - 2.0 * x, (0.25, 0.501)),
+            ("curved", |x| crate::math::det::cos(x) - x, (0.0, 1.0)),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+            ),
+        ];
+        for (what, h, (a, b)) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_of_halvings(&mut counted, (a, h(a)), (b, h(b)), 40)
+                .unwrap()
+                .unwrap();
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if h(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let halved = 0.5 * (lo + hi);
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            assert!(
+                calls.get() <= 40 + 1 + REPLAY_MOST,
+                "{what}: {} evaluations",
+                calls.get()
+            );
+            if what.starts_with("thin wall") {
+                assert!(
+                    calls.get() <= 1 + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+    }
+
+    /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations
+    /// where `h` is smooth (straight, as between two planes, or curved), and never in more
+    /// than the halvings to `4 EPSILON b` take, plus one, plus the few the replay of the
+    /// halvings evaluates inside that bracket: steep at one end of the bracket, kinked at the
+    /// root, or with its root at the top. Where `h` has no value at a point it asks, none.
+    #[test]
+    fn the_root_search_finds_the_halvings_root_in_a_few_steps() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64), Option<usize>);
+        let cases: [Case; 6] = [
+            ("straight", |x| 7.5 - x, (7.265625, 7.5), Some(3)),
+            ("straight, inside", |x| 0.09 - x, (0.0, 0.3125), Some(3)),
+            (
+                "curved",
+                |x| crate::math::det::cos(x) - x,
+                (0.0, 1.0),
+                Some(10),
+            ),
+            (
+                "steep at one end",
+                |x| crate::math::det::cbrt(1e-3 - x),
+                (0.0, 0.03125),
+                None,
+            ),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+                None,
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+                None,
+            ),
+        ];
+        for (what, h, (a, b), smooth) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_between(&mut counted, (a, h(a)), (b, h(b)))
+                .unwrap()
+                .unwrap();
+            let halved = bisected(h, (a, b));
+            eprintln!(
+                "{what}: {} evaluations, {found:e} vs {halved:e}",
+                calls.get()
+            );
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            // the halvings from b - a to 4 EPSILON b, plus one, plus the replay's few
+            let (mut halvings, mut w) = (0, b - a);
+            while w > 4.0 * f64::EPSILON * b {
+                w *= 0.5;
+                halvings += 1;
+            }
+            assert!(
+                calls.get() <= halvings + 1 + REPLAY_MOST,
+                "{what}: {} evaluations, halving takes {halvings}",
+                calls.get()
+            );
+            // (the narrowing's few where `h` is smooth, plus the replay's)
+            if let Some(most) = smooth {
+                assert!(
+                    calls.get() <= most + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+        let mut none = |_: f64| Ok(None);
+        assert!(root_between(&mut none, (0.0, 1.0), (1.0, -1.0))
+            .unwrap()
+            .is_none());
+    }
 
     /// The contacts of the ball of radius `d` touching the plane `y = 0` from below and the
     /// circle of radius `r` about `(0, -r)` from outside: its centre `(-b, -d)` with
