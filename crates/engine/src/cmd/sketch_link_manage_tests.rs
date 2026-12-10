@@ -4,6 +4,7 @@
 
 use super::Vec2;
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -586,7 +587,7 @@ fn a_turned_source_keeps_its_face_projection_and_ids() {
     run(&mut s, "sketch.finish", json!({}));
     // A:2 turned 30 degrees about its corner at (100, 0): the hole centre (120, 20) turns with it.
     run(&mut s, "occurrence.move", json!({"occurrence":a2,"space":"world","axis":[0,0,1],"angle":"30 deg","origin":[100,0,0]}));
-    let (c, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     let turned = Vec2::new(100.0 + 20.0 * c - 20.0 * n, 20.0 * n + 20.0 * c);
     assert!(!s.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
     assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-6, "{:?}", hole_centre(&s, sketch, &face));
@@ -805,7 +806,7 @@ fn a_freshly_projected_hole_is_one_circle_and_stays_deleted_through_a_resize() {
 #[test]
 fn only_arcs_on_the_circle_that_close_the_turn_are_all_of_it() {
     let mut sk = Sketch::new();
-    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * 5.0;
+    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().det_cos(), deg.to_radians().det_sin()) * 5.0;
     let mut arc = |centre: Vec2, from: f64, to: f64| sk.add_arc(centre, at(centre, from), at(centre, to), [None; 3], None).unwrap();
     let near_full = arc(Vec2::ZERO, 27.5, 17.5);
     let across = arc(Vec2::ZERO, 300.0, 60.0);

@@ -231,8 +231,10 @@ fn gt(a: f64, b: f64) -> bool {
     matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
 }
 
-/// Most curves in one direction of a network.
-pub const MAX_NETWORK_CURVES: usize = 32;
+/// Most curves in one direction of a network. 64 lets a surface run through many sections (a
+/// texture lofted through 50 slices, #29082); the fit stays bounded by [`MAX_SPANS`] spans each way,
+/// and the crossings to find by at most 64 × 64.
+pub const MAX_NETWORK_CURVES: usize = 64;
 /// Most spans of the common fitting space in one direction.
 const MAX_SPANS: usize = 512;
 /// Breaks closer than this are one break ([`sorted_breaks`]): the network parameter carries
@@ -5103,6 +5105,33 @@ mod tests {
                 "{q:?} off the plane"
             );
         }
+    }
+
+    /// #29082: a network takes up to [`MAX_NETWORK_CURVES`] (64) curves in one direction. Sixty-four
+    /// sections of the smooth surface z = 0.05x² − 0.03y² + 0.02xy, between two of its v-curves,
+    /// build a surface that follows it; a 65th section is refused as too many.
+    #[test]
+    fn sixty_four_sections_one_way_build_and_a_65th_is_refused() {
+        let z = |x: f64, y: f64| 0.05 * x * x - 0.03 * y * y + 0.02 * x * y;
+        let ucurve = |y: f64| move |t: f64| v(10.0 * t, y, z(10.0 * t, y));
+        let vcurve = |x: f64| move |t: f64| v(x, 8.0 * t, z(x, 8.0 * t));
+        let sections = |n: usize| {
+            (0..n)
+                .map(|j| curve(ucurve(8.0 * j as f64 / (n - 1) as f64)))
+                .collect::<Vec<_>>()
+        };
+        let sides = || vec![curve(vcurve(10.0)), curve(vcurve(0.0))];
+        assert_eq!(MAX_NETWORK_CURVES, 64);
+        let s = built(sections(64), sides());
+        let worst = grid(&s, 20)
+            .into_iter()
+            .map(|q| (q.z - z(q.x, q.y)).abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-4, "the surface leaves z(x, y) by {worst}");
+        assert!(matches!(
+            refused(sections(65), sides()),
+            NetworkSurfaceRefusal::TooManyCurves
+        ));
     }
 
     /// Area of a surface over its whole domain: `|S_u × S_v|` by central differences on an n × n grid
