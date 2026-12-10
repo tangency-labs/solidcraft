@@ -1555,8 +1555,10 @@ impl Dialog {
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks =
-                    if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS } | selection::SNAP_POINTS;
+                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
+                // so a click on a face takes the face (flush and facing), not a snap point near it.
+                let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
                 let mut d = Dialog::new(
                     Kind::Align { flip: false, components, axes: [true; 3], angle: String::new() },
                     vec![
