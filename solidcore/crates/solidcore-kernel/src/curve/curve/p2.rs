@@ -5531,15 +5531,42 @@ mod tests {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         let k = Kernel::default();
         for o in [Vec3::ZERO, Vec3::new(1e9, 1e9, 1e9)] {
-            let square = BSplineSurface::create_bilinear_surface(o, o + Vec3::X, o + Vec3::Y, o + Vec3::new(1.0, 1.0, 0.0))
-                .unwrap();
-            for uv in [Point2::new(0.5, 0.0), Point2::new(0.0, 0.5), Point2::new(1.0, 1.0)] {
-                assert!(!on_pole(&k, &square, uv).unwrap(), "square at {o:?}: {uv:?} called a pole");
+            let square = BSplineSurface::create_bilinear_surface(
+                o,
+                o + Vec3::X,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            for uv in [
+                Point2::new(0.5, 0.0),
+                Point2::new(0.0, 0.5),
+                Point2::new(1.0, 1.0),
+            ] {
+                assert!(
+                    !on_pole(&k, &square, uv).unwrap(),
+                    "square at {o:?}: {uv:?} called a pole"
+                );
             }
-            let pole = BSplineSurface::create_bilinear_surface(o, o, o + Vec3::Y, o + Vec3::new(1.0, 1.0, 0.0)).unwrap();
-            assert!(on_pole(&k, &pole, Point2::new(0.3, 0.0)).unwrap(), "pole at {o:?} missed");
-            assert!(!on_pole(&k, &pole, Point2::new(0.3, 0.5)).unwrap(), "inside at {o:?} called a pole");
-            assert!(!on_pole(&k, &pole, Point2::new(0.3, 1.0)).unwrap(), "far side at {o:?} called a pole");
+            let pole = BSplineSurface::create_bilinear_surface(
+                o,
+                o,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            assert!(
+                on_pole(&k, &pole, Point2::new(0.3, 0.0)).unwrap(),
+                "pole at {o:?} missed"
+            );
+            assert!(
+                !on_pole(&k, &pole, Point2::new(0.3, 0.5)).unwrap(),
+                "inside at {o:?} called a pole"
+            );
+            assert!(
+                !on_pole(&k, &pole, Point2::new(0.3, 1.0)).unwrap(),
+                "far side at {o:?} called a pole"
+            );
         }
     }
 

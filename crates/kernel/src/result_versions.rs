@@ -28,11 +28,14 @@ pub enum Family {
     Split,
     /// Reading and writing exchange files (STEP), and bodies built from a record taken apart.
     Exchange,
+    /// Surface operations on bodies: stitching and unstitching, patches, extensions, blends
+    /// between faces, faces copied, removed or reversed, and morphs (`crate::surface_ops`).
+    Surface,
 }
 
 impl Family {
     /// Every family, in the order of [`RESULT_VERSIONS`].
-    pub const ALL: [Family; 6] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange];
+    pub const ALL: [Family; 7] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange, Family::Surface];
 
     /// The family's stable name, as a saved tag writes it.
     #[must_use]
@@ -44,6 +47,7 @@ impl Family {
             Family::Offset => "offset",
             Family::Split => "split",
             Family::Exchange => "exchange",
+            Family::Surface => "surface",
         }
     }
 
@@ -101,8 +105,15 @@ impl Family {
 /// family's operations give another result for the same input adds one file to
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
-const BASE: [(Family, u32); Family::ALL.len()] =
-    [(Family::Make, 2), (Family::Boolean, 3), (Family::Blend, 2), (Family::Offset, 2), (Family::Split, 2), (Family::Exchange, 2)];
+const BASE: [(Family, u32); Family::ALL.len()] = [
+    (Family::Make, 2),
+    (Family::Boolean, 3),
+    (Family::Blend, 2),
+    (Family::Offset, 2),
+    (Family::Split, 2),
+    (Family::Exchange, 2),
+    (Family::Surface, 1),
+];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
 /// `(family, file name, why)`, by file name (listed by `build.rs`, which refuses a file that names
@@ -192,8 +203,14 @@ thread_local! {
 /// Marks `op`'s family used on this thread ([`crate::which`] calls it for every operation it routes).
 pub(crate) fn mark(op: OpKind) {
     if let Some(family) = Family::of(op) {
-        USED.with(|u| u.set(u.get() | family.bit()));
+        mark_family(family);
     }
+}
+
+/// Marks `family` used on this thread: the surface operations, which no [`OpKind`] routes
+/// (`crate::surface_ops`), mark [`Family::Surface`] with it.
+pub(crate) fn mark_family(family: Family) {
+    USED.with(|u| u.set(u.get() | family.bit()));
 }
 
 /// The families used on this thread since the last call, and starts over.
@@ -277,5 +294,17 @@ mod tests {
         assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
         assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
         assert_eq!(from_tag([]), Some(Used::default()));
+    }
+
+    /// The surface operations, which no `OpKind` routes, mark their own family: a saved stitch
+    /// is tagged, and a change to it raises a number its tag holds.
+    #[test]
+    fn a_surface_operation_marks_the_surface_family() {
+        let _ = take_used();
+        let _ = crate::surface_ops::stitch(&[], 1e-3);
+        let used = take_used();
+        assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Surface]);
+        assert_eq!(tag(used), vec![("surface", version(Family::Surface))]);
+        assert_eq!(from_tag([("surface", u64::from(version(Family::Surface)) + 1)]), None);
     }
 }
