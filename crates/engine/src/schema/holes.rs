@@ -80,7 +80,8 @@ pub struct Hole {
     /// The counterbore at the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterbore: Option<Counterbore>,
-    /// The countersink (or chamfer) at the entry.
+    /// The countersink (or chamfer) at the entry, or at the floor of the counterbore there (a
+    /// countersink's head clearance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countersink: Option<Countersink>,
     /// The feature that made the hole's wall, when its face name traces to one.
