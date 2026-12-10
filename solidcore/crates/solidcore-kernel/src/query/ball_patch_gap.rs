@@ -170,9 +170,9 @@ fn eval_patch_and_derivs(
     }
     let su = ((u - patch.u[0]) / du_span).clamp(0.0, 1.0);
     let sv = ((v - patch.v[0]) / dv_span).clamp(0.0, 1.0);
-    let mut row_val = Vec::with_capacity(patch.p + 1);
-    let mut row_dv = Vec::with_capacity(patch.p + 1);
-    let mut row = Vec::with_capacity(patch.q + 1);
+    let mut row_val = Vec::new();
+    let mut row_dv = Vec::new();
+    let mut row = Vec::new();
     for i in 0..=patch.p {
         row.clear();
         for j in 0..=patch.q {
@@ -220,6 +220,17 @@ fn sub3_arr(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+/// `x`, brought into the window `win`; as it is where a bound is not a number.
+fn within(x: f64, win: [f64; 2]) -> f64 {
+    if x < win[0] {
+        win[0]
+    } else if x > win[1] {
+        win[1]
+    } else {
+        x
+    }
+}
+
 fn drop_on_patch(
     patch: &Patch<'_>,
     win_u: [f64; 2],
@@ -233,8 +244,8 @@ fn drop_on_patch(
     let mut best_v = 0.5 * (win_v[0] + win_v[1]);
     let mut best_d2 = f64::INFINITY;
     if let Some(g) = guess {
-        let gu = g.x.clamp(win_u[0], win_u[1]);
-        let gv = g.y.clamp(win_v[0], win_v[1]);
+        let gu = within(g.x, win_u);
+        let gv = within(g.y, win_v);
         if let Some((p, _, _)) = eval_patch_and_derivs(patch, gu, gv) {
             let r = sub3_arr(target, p);
             let d2 = dot3_arr(r, r);
@@ -304,8 +315,8 @@ fn drop_on_patch(
             }
             let mut alpha = 1.0;
             for _ in 0..max_halves {
-                let nu = (u + alpha * step_u).clamp(win_u[0], win_u[1]);
-                let nv = (v + alpha * step_v).clamp(win_v[0], win_v[1]);
+                let nu = within(u + alpha * step_u, win_u);
+                let nv = within(v + alpha * step_v, win_v);
                 if (nu - u).abs() <= 1.0e-15 * du_win && (nv - v).abs() <= 1.0e-15 * dv_win {
                     break;
                 }
@@ -709,8 +720,8 @@ pub(super) fn ball_patch_gap_bound(
                             .zip(&cv)
                             .map(|(&u, &v)| {
                                 [
-                                    Ivl::from(u.clamp(win_u[0], win_u[1])),
-                                    Ivl::from(v.clamp(win_v[0], win_v[1])),
+                                    Ivl::from(within(u, win_u)),
+                                    Ivl::from(within(v, win_v)),
                                     Ivl::from(1.0),
                                 ]
                             })
