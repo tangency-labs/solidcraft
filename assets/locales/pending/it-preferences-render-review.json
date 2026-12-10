@@ -22,7 +22,7 @@
     "prefs.hover_edge_width": "Spessore dello spigolo al passaggio",
     "prefs.hover_feature_outline": "Contorna la lavorazione sotto il puntatore",
     "prefs.hover_feature_outline_help": "Senza comandi in corso, le facce della lavorazione che ha creato la faccia sotto il puntatore ricevono un contorno sottile in un colore di evidenziazione a parte, uguale per ogni lavorazione. Disattivato, si illumina solo la faccia sotto il puntatore, come prima.",
-    "prefs.layout_page.timeline": "Linea temporale della cronologia",
+    "prefs.layout_page.timeline": "Cronologia",
     "prefs.layout_page.timeline_note": "Mostra la barra della cronologia con le lavorazioni del progetto.",
     "prefs.pen.buttons_empty": "Nessun pulsante della penna ancora ricevuto.",
     "prefs.pen.input_readings": "Letture in ingresso",
