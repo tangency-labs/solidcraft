@@ -4933,6 +4933,55 @@ pub(crate) fn body_placement_path(s: &Session, body: &str) -> Option<Vec<u64>> {
     (!path.is_empty()).then_some(path)
 }
 
+/// [`occurrence_path_of_body`] for many bodies of one frame: the placed bodies are listed once, on
+/// the first body of a component, not once per body. Nothing outlives the value, so it never
+/// goes stale.
+pub(crate) struct PlacementPaths<'a> {
+    s: &'a Session,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    /// World body name to its first row's full placement path (as `find` takes the first row).
+    rows: Option<std::collections::HashMap<String, Vec<u64>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many tables [`PlacementPaths`] built on this thread.
+    pub(crate) static PLACEMENT_TABLES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> PlacementPaths<'a> {
+    pub(crate) fn new(s: &'a Session) -> Self {
+        Self { s, world: crate::open_meshing::session_world(s), rows: None }
+    }
+
+    /// Same answer as [`body_placement_path`].
+    pub(crate) fn full_path(&mut self, body: &str) -> Option<Vec<u64>> {
+        let b = self.world.body(body)?;
+        if self.s.doc.model_body_component(b) == 0 {
+            return None;
+        }
+        let s = self.s;
+        let rows = self.rows.get_or_insert_with(|| {
+            #[cfg(test)]
+            PLACEMENT_TABLES_BUILT.with(|n| n.set(n.get() + 1));
+            let mut rows = std::collections::HashMap::new();
+            for (world, _, _, path, _) in s.placed_document().body_frames_with_source(&s.model.state()) {
+                rows.entry(world).or_insert(path);
+            }
+            rows
+        });
+        rows.get(body).filter(|path| !path.is_empty()).cloned()
+    }
+
+    /// Same answer as [`occurrence_path_of_body`].
+    pub(crate) fn occurrence_path_of_body(&mut self, body: &str) -> Option<Vec<u64>> {
+        let path = self.full_path(body)?;
+        let depth = pick_depth(self.s, &path);
+        let path: Vec<u64> = path.into_iter().take(depth).collect();
+        (!path.is_empty()).then_some(path)
+    }
+}
+
 /// How many ids of a body's full placement `path` a component pick keeps (see
 /// [`occurrence_path_of_body`]).
 pub(crate) fn pick_depth(s: &Session, path: &[u64]) -> usize {
