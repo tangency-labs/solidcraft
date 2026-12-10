@@ -685,6 +685,10 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    // Another program's `.json` has none of a design's marks; say that, not which field is missing.
+    if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
+        return Err(DocError::Invalid("not a SolidCraft design".into()));
+    }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     decode(v, version, applied.as_deref(), raw_drawings)
 }
@@ -2580,8 +2584,10 @@ mod tests {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2972,6 +2978,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });
@@ -4043,6 +4050,9 @@ mod tests {
 
         // Header errors match Family::take_version exactly.
         assert_eq!(read("[]").unwrap_err().to_string(), "not a SolidCraft design (expected a JSON object)");
+        for other in ["{}", r#"{"hello":1}"#, r#"{"mcpServers":{"demo":{"command":"x"}}}"#] {
+            assert_eq!(read(other).unwrap_err().to_string(), "not a SolidCraft design", "{other}");
+        }
         assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a SolidCraft design (format is not a string)");
         assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a SolidCraft design (format 0)");
         assert_eq!(

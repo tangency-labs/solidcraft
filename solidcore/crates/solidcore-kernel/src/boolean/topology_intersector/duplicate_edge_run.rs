@@ -78,7 +78,7 @@ use super::coincident_strip::FacePairIntersection;
 const OP: &str = "boolean::topology_intersector::duplicate_edge_run::drop_duplicate_edge_runs";
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
-fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
+pub(super) fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Edge(e)) => Some((b, e)),
         (b, EntityRef::Edgeuse(eu)) => Some((b, eu1::edge(b, eu).ok()??)),
@@ -87,7 +87,11 @@ fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, Ed
 }
 
 /// The vertex a classification object of B-rep `b` names (a vertex or its use).
-fn vertex_of<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, o: O) -> Option<VertexId> {
+pub(super) fn vertex_of<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    b: &Brep,
+    o: O,
+) -> Option<VertexId> {
     match g.topology_entity(o)? {
         (ob, EntityRef::Vertex(v)) if core::ptr::eq(ob, b) => Some(v),
         (ob, EntityRef::Vertexuse(vu)) if core::ptr::eq(ob, b) => vertexuse::vertex(b, vu).ok()?,
@@ -96,7 +100,7 @@ fn vertex_of<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, o: O) -> Optio
 }
 
 /// The two vertices of the edge `o` names, with its B-rep and the edge.
-fn edge_ends<O: ClassObject>(
+pub(super) fn edge_ends<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     o: O,
 ) -> Option<(&Brep, EdgeId, VertexId, VertexId)> {
@@ -108,7 +112,7 @@ fn edge_ends<O: ClassObject>(
 
 /// Whether the end classified `class` to `object` lies on the edge `ends` names: it is
 /// classified to that edge itself or to one of its two vertices.
-fn end_on_edge<O: ClassObject>(
+pub(super) fn end_on_edge<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
     class: PointClassType,
@@ -147,7 +151,7 @@ fn partial_edge_run<'g, O: ClassObject>(
 
 /// Whether `ivl` is the whole of the edge `ends` names: its middle is that edge and its
 /// ends are the edge's own two vertices.
-fn is_whole_edge<O: ClassObject>(
+pub(super) fn is_whole_edge<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     ivl: &CurveInterval<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
@@ -172,7 +176,7 @@ fn is_whole_edge<O: ClassObject>(
 
 /// The 3D point of curve classification `cc` at parameter `t`, `None` when its curve is
 /// not there.
-fn point_of<O: ClassObject>(
+pub(super) fn point_of<O: ClassObject>(
     k: &Kernel,
     g: &impl ClassGeometry<O>,
     cc: &CurveClassification<O>,
