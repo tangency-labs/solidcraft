@@ -455,6 +455,28 @@ mod tests {
         }
     }
 
+    /// #24826 (review): in Add mode a double-click on empty sketch space keeps the text selected
+    /// but opens no Edit Text: a text opens only on a double-click on it, as without Add mode.
+    #[test]
+    fn in_add_mode_double_clicking_empty_space_opens_no_text() {
+        let (mut h, link) = setup();
+        h.app.preferences.selection_click_adds = true;
+        h.app.session.selection.clear();
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let inside = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[0].centroid;
+        h.step(&json!({"click":{"sketch":[inside.x,inside.y]}})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "the click selected the text");
+        let f = frame(&h.app, &link).unwrap();
+        let (low, high) = (f.to_sketch(f.min), f.to_sketch(f.max));
+        let empty = high + (high - low) * 0.5;
+        h.step(&json!({"click":{"sketch":[empty.x,empty.y]},"double":true})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+        assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "Add mode keeps the text selected");
+    }
+
     #[test]
     fn a_point_of_a_letter_stands_for_its_text() {
         let (mut h, link) = setup();

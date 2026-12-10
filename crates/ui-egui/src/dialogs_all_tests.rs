@@ -5734,6 +5734,33 @@ fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
     h.app.run(command, params.clone()).unwrap();
 }
 
+/// #24826 (review): Add mode is for the model's selection, so a plain box in a tool dialog
+/// replaces the dialog's picks as without it: in Fillet, a crossing box over the box's front edges
+/// leaves out the back edge picked before.
+#[test]
+fn in_add_mode_a_plain_box_in_a_dialog_replaces_its_picks() {
+    let edges = |h: &Harness| h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap_or_default();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.selection_click_adds = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.session.selection.clear();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"start": "solid.fillet"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [10, 20, 20]}})).unwrap();
+    h.frames(2);
+    let back = edges(&h);
+    assert!(matches!(back.as_slice(), [Sel::Edge { .. }]), "{back:?}");
+    h.step(&json!({"drag": [{"world": [23, 2, 20]}, {"world": [-3, -2, 20]}], "steps": 6})).unwrap();
+    h.frames(2);
+    let picked = edges(&h);
+    assert!(!picked.is_empty(), "the box takes the front edges");
+    assert!(!picked.iter().any(|s| crate::selection::same_item(s, &back[0])), "{picked:?}");
+}
+
 /// Draft's Faces keep what was picked when a click moves the pointer a few pixels (#27315): the
 /// view reads that as a box, which takes no whole face and must not clear the faces picked.
 #[test]

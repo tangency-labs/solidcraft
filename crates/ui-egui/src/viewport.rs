@@ -11694,6 +11694,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Add mode is for the model's selection: a dialog's input, a pattern's skip list and a canvas
     // being traced or calibrated take the keys as they are, so a plain click there still picks.
     let (key_add, key_toggle) = keys;
+    // A double-click opens a text only when it is on something: on empty space Add mode keeps
+    // the selection, and that alone must not open the text it holds.
+    let on_item = cand.is_some();
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
@@ -12041,6 +12044,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && app.tool.is_none()
             && app.dialog.is_none()
+            && on_item
             && let Some(entity) = crate::sketch_text::selected_entity(app)
         {
             crate::sketch_text::open(app, &entity);
@@ -12614,7 +12618,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped()
             && let Some(bx) = app.viewport.boxsel.take()
         {
-            box_select(app, &proj, bx, add, allow_toggle);
+            // A tool dialog's input takes the keys as they are, as a click there does.
+            let (box_add, box_toggle) = if app.dialog.is_some() { keys } else { (add, allow_toggle) };
+            box_select(app, &proj, bx, box_add, box_toggle);
         }
     } else {
         app.viewport.boxsel = None;
