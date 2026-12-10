@@ -6166,12 +6166,14 @@ pub struct Feature {
     /// (`Session::pin_body_names`), so later count changes keep each name with its source.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_in_order: bool,
-    /// Made by inserting a file (STEP, IGES or a mesh file) into the design: the feature built
-    /// the component tree its component is the top of, and deleting it removes that tree
-    /// ([`Document::remove_component_tree`]). Not set on other imported bodies, such as the
-    /// independent base of a copied component.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub inserted: bool,
+    /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
+    /// design: the top of the component tree it built. Deleting the feature removes that tree
+    /// ([`Document::remove_component_tree`]) while the feature is still in it; once moved into
+    /// another component, the feature goes alone (#29633). `None` on other imported bodies, such
+    /// as the independent base of a copied component, and on an import built into a component
+    /// that was already there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_component: Option<u64>,
     /// The Import feature of a linked design (Insert Design): the names that design gave the
     /// faces of its bodies (by body, then face, in the file's order; empty where not known), so
     /// its faces are named after them and references follow them through Update Links (#3330).
@@ -8327,7 +8329,7 @@ impl Document {
             section_face_order: false,
             plate_face_history: false,
             pattern_names_in_order: false,
-            inserted: false,
+            made_component: None,
             link_faces: Vec::new(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
