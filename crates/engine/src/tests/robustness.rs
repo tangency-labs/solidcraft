@@ -1,6 +1,7 @@
 //! Cases found by the robustness runs (`solidcraft-cli fuzz`, docs/robustness.md), cut down to
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
@@ -521,8 +522,8 @@ fn lens_volume(tube: f64, ball: f64) -> f64 {
         };
         let ring: f64 = (0..m)
             .map(|j| {
-                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).cos();
-                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).acos()
+                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).det_cos();
+                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).det_acos()
             })
             .sum::<f64>()
             * std::f64::consts::TAU

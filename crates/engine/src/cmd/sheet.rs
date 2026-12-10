@@ -1,6 +1,7 @@
 //! Sheet metal: rules, Flange (base, edge, contour), Path Flange, Tab, Hem, Unfold/Refold, Convert to Sheet Metal,
 //! the flat pattern (outline, bend lines, bend table) and its DXF export.
 
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
@@ -1886,7 +1887,7 @@ fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcra
 /// [`surfaces_named`]'s sheet in `st`, read where it is.
 fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(b))),
         None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }
@@ -1984,7 +1985,7 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
             let n = sk.perforation_holes(p).len();
             json!({"feature": p.feature, "diameter": p.diameter, "pitch": p.pitch, "margin": p.margin,
                 "pattern": if p.square { "square" } else { "staggered" }, "count": n,
-                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).powi(2)})
+                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).det_powi(2)})
         })
         .collect();
     let roll_table: Vec<Value> = sk

@@ -10,6 +10,7 @@
 //! and selected interval. Straight edges stay lines, and tilted circles become ellipses or
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -2556,6 +2557,46 @@ fn resolve_anchored_face_omitting(
     Ok(resolved)
 }
 
+/// The one piece of an attached face, among the pieces its anchor finds, that holds the point the
+/// link `source` saved (a point inside the face when the link was last read), read alone. A cut
+/// that splits the face leaves each piece with its name and certificate; when their outline
+/// together no longer matches the link, the piece it was read at is the face. The point is laid
+/// on each piece's exact plane (the face may have moved along its normal) and must lie inside that
+/// piece's exact trim: the nearest piece is not taken for it. `None` when the anchor finds one
+/// piece or none, or when no piece or several hold the point.
+#[allow(clippy::too_many_arguments)]
+fn anchored_picked_piece(
+    doc: &Document,
+    st: &ModelState,
+    plane: &Plane,
+    kind: LinkKind,
+    anchor: &crate::FaceAnchor,
+    source: &LinkSource,
+    skip: &std::collections::BTreeSet<usize>,
+    in_space: bool,
+) -> Option<Resolved> {
+    let LinkSource::Face { at: pick, .. } = source else { return None };
+    let pick = *pick;
+    let body = doc.anchored_body(st, &anchor.target)?;
+    let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane).ok()?;
+    if indices.len() < 2 || indices.len() > 10_000 || !pick.is_finite() || body.body.is_mesh() {
+        return None;
+    }
+    let tolerance = (body.body.size() * 1e-7).max(1e-6);
+    let holds = |i: usize| {
+        body.body
+            .planar_face(i)
+            .is_some_and(|face| matches!(body.body.point_lies_on_face(i, face.to_world(face.to_local(pick)), tolerance), Ok(Some(_))))
+    };
+    let mut holding = indices.iter().copied().filter(|i| holds(*i));
+    let (Some(piece), None) = (holding.next(), holding.next()) else { return None };
+    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &[piece], skip, None, in_space).ok()?;
+    if let LinkSource::Face { body, .. } = &mut resolved.source {
+        body.clone_from(&anchor.target.body);
+    }
+    Some(resolved)
+}
+
 /// Project explicitly selected current face indices, without claiming persistent provenance.
 /// Callers retaining a link must supply their own replay identity policy. The edges in `skip`
 /// (a face link's deleted members) are left out. `pieces`, when given, receives each projected
@@ -2712,6 +2753,21 @@ pub fn resolve_face_indices(
     Ok(resolved)
 }
 
+/// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
+/// faces its links outline (a face extrude's sketch), and no sketch projects its curves.
+pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
+    doc.features.iter().filter(|g| g.id != id).all(|g| {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &g.kind
+            && sketch.links.iter().any(|l| source_sketches(&l.source).is_ok_and(|ids| ids.contains(&id)))
+        {
+            return false;
+        }
+        let refs = g.kind.input_sketches().into_iter().filter(|s| *s == id).count();
+        let sels: Vec<_> = g.kind.profile_sels().into_iter().filter(|(s, _)| *s == id).collect();
+        sels.len() == refs && sels.iter().all(|(_, sel)| matches!(sel, crate::ProfileSel::LinkedFaces { .. }))
+    })
+}
+
 /// [`refresh_links`] for a sketch attached to a face by `anchor`.
 pub fn refresh_face_anchor_links(
     doc: &Document,
@@ -2763,7 +2819,7 @@ fn refresh_links_in(
     frame: Option<&(u64, crate::Mat)>,
 ) -> Result<Vec<String>> {
     let placed = Placed { raw: st, component: frame.map_or(0, |(component, _)| *component) };
-    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, lost_names, frame)
+    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, lost_names, frame, None)
 }
 
 /// Remove degree-two straight stations introduced by coplanar face subdivision.
@@ -3178,7 +3234,10 @@ fn map_wires(r: &mut Resolved, m: &Mat) {
 /// sees it, `placed` what links to an exact placement read, `anchor` the face the sketch is
 /// attached to, `frame` as [`resolve_at`] takes it. Returns warnings for lost, moved or rebuilt
 /// links; lost links keep their last geometry, and frozen ones are left as they are. A link kept
-/// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]).
+/// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]). `sketch_id`,
+/// the sketch's feature, lets a face link whose curves nothing outside the sketch names be read
+/// again from the piece of its face it was read at, or made again from an outline it cannot be
+/// matched to, as evaluation does ([`sketch_curves_unnamed`]).
 #[allow(clippy::too_many_arguments)]
 pub fn refresh_sketch_links(
     doc: &Document,
@@ -3189,8 +3248,9 @@ pub fn refresh_sketch_links(
     sk: &mut Sketch,
     anchor: Option<&crate::FaceAnchor>,
     frame: Option<&(u64, crate::Mat)>,
+    sketch_id: Option<u64>,
 ) -> Result<Vec<String>> {
-    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, LostNames::Fail, frame)
+    refresh_sketch_links_with(doc, vals, placed, st, plane, sk, anchor, LostNames::Fail, frame, sketch_id)
 }
 
 /// [`refresh_sketch_links`] with what a lost face or edge name does (`lost_names`).
@@ -3205,6 +3265,7 @@ pub(crate) fn refresh_sketch_links_with(
     anchor: Option<&crate::FaceAnchor>,
     lost_names: LostNames,
     frame: Option<&(u64, crate::Mat)>,
+    sketch_id: Option<u64>,
 ) -> Result<Vec<String>> {
     let mut warn = Vec::new();
     let mut lost_by_name = Vec::new();
@@ -3396,33 +3457,70 @@ pub(crate) fn refresh_sketch_links_with(
                     Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
                     _ => None,
                 });
-                // Retain the arc's saved pick. The resolved point is on the display polyline.
-                if saved_arc.is_none() {
-                    sk.set_link_source(&l.id, r.source);
-                }
-                if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
-                    warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
-                }
-                let mut geom = saved_arc.map_or_else(|| r.geom.clone(), |arc| vec![arc]);
                 // A source that turned or moved within the sketch plane since the link was read
                 // is matched where it was, then moved: its curves keep their ids.
                 let motion = relative.as_ref().and_then(|now| {
                     let seen = l.placement.as_ref()?.seen.filter(is_rigid)?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                if let Some(m) = &motion {
-                    let back = m.inverse();
-                    geom = geom.iter().map(|g| back.geom(g)).collect();
-                }
-                let geom = saved_spline_copies(sk, &l.id, geom);
-                let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
-                // Match a face by its saved model-edge names while retaining the occurrence
-                // motion and the exact list of constraints a rebuild removed.
-                let updated = if l.kind == LinkKind::Project {
-                    sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
-                } else {
-                    sk.update_link_detail(&l.id, &geom)
+                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
+                    // Retain the arc's saved pick. The resolved point is on the display polyline.
+                    if saved_arc.is_none() {
+                        sk.set_link_source(&l.id, r.source.clone());
+                    }
+                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
+                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
+                    }
+                    let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
+                    if let Some(m) = &motion {
+                        let back = m.inverse();
+                        geom = geom.iter().map(|g| back.geom(g)).collect();
+                    }
+                    let geom = saved_spline_copies(sk, &l.id, geom);
+                    let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
+                    // Match a face by its saved model-edge names while retaining the occurrence
+                    // motion and the exact list of constraints a rebuild removed.
+                    if renew {
+                        sk.renew_unheld_link(&l.id, &geom, &edge_names)
+                    } else if l.kind == LinkKind::Project {
+                        sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
+                    } else {
+                        sk.update_link_detail(&l.id, &geom)
+                    }
                 };
+                // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
+                // find its loops too changed to tell apart) is still the face its anchor finds.
+                let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
+                let mut updated = read_into(sk, &r, &mut warn, false);
+                // Both readings below make the link from another outline than the one it was
+                // matched to, so its curves may change: they are taken only while nothing outside
+                // the sketch names them (the features built from the sketch take the face its link
+                // outlines, and no sketch projects its curves). Otherwise the link keeps its last
+                // outline, as a profile picked by its curves needs.
+                if updated.is_err()
+                    && let Some(before) = before
+                    && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id))
+                {
+                    // Read as several pieces (a cut split it, and each piece keeps its name and
+                    // certificate): the face is the piece the link was read at, read alone.
+                    if r.face_index.is_none()
+                        && let Some(mut piece) =
+                            anchor.and_then(|anchor| anchored_picked_piece(doc, st, plane, l.kind, anchor, &l.source, &skip, in_space))
+                    {
+                        if let Some(relative) = &relative {
+                            map_wires(&mut piece, relative);
+                        }
+                        sk.clone_from(&before);
+                        updated = read_into(sk, &piece, &mut warn, false);
+                        r = piece;
+                    }
+                    // One face, and nothing in the sketch holds the link's curves either (no
+                    // constraint or curve of it): the link is that face's outline, made again.
+                    if updated.is_err() && r.face_index.is_some() {
+                        sk.clone_from(&before);
+                        updated = read_into(sk, &r, &mut warn, true);
+                    }
+                }
                 // A name captured from a point on this rebuild did not identify
                 // the saved curve. Publish it only after matching the old link.
                 if let Some(name) = new_edge_name
@@ -4247,7 +4345,7 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     let p0 = *pts.first()?;
     let e1 = (p0 - c).normalized()?;
     let e2 = n.cross(e1);
-    let ang = |p: Vec3| (p - c).dot(e2).atan2((p - c).dot(e1));
+    let ang = |p: Vec3| (p - c).dot(e2).det_atan2((p - c).dot(e1));
     let mut sweep = 0.0;
     for w in pts.windows(2) {
         let mut d = ang(w[1]) - ang(w[0]);
@@ -4261,13 +4359,13 @@ fn tilted_circle(plane: &Plane, pts: &[Vec3], within: Option<f64>) -> Option<Vec
     }
     let k = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).clamp(1, 8);
     let h = sweep / k as f64;
-    let at = |t: f64| c + (e1 * t.cos() + e2 * t.sin()) * r;
-    let w = (h.abs() / 2.0).cos();
+    let at = |t: f64| c + (e1 * t.det_cos() + e2 * t.det_sin()) * r;
+    let w = (h.abs() / 2.0).det_cos();
     let rho = w / (1.0 + w);
     let mut out = Vec::new();
     for i in 0..k {
         let (t0, t1) = (h * i as f64, h * (i + 1) as f64);
-        let apex = c + (e1 * ((t0 + t1) / 2.0).cos() + e2 * ((t0 + t1) / 2.0).sin()) * (r / w);
+        let apex = c + (e1 * ((t0 + t1) / 2.0).det_cos() + e2 * ((t0 + t1) / 2.0).det_sin()) * (r / w);
         out.push(LinkGeom::Conic { a: plane.to_local(at(t0)), apex: plane.to_local(apex), b: plane.to_local(at(t1)), rho });
     }
     Some(out)
@@ -4284,7 +4382,7 @@ fn as_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
     // No sharp corners.
     for w in pts.windows(3) {
         let (Some(u), Some(v)) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized()) else { continue };
-        if u.dot(v) < 30f64.to_radians().cos() {
+        if u.dot(v) < 30f64.to_radians().det_cos() {
             return None;
         }
     }
@@ -5425,8 +5523,8 @@ fn section_segments(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: boo
         let (na, nb) = edge_ends.get(&(key(a), key(b))).copied().unwrap_or_else(|| (normal(a), normal(b)));
         let l = match (na, nb) {
             (Some(x), Some(y)) => {
-                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).acos();
-                if half > 1e-9 { d.len() * half / half.sin() } else { d.len() }
+                let half = 0.5 * x.dot(y).clamp(-1.0, 1.0).det_acos();
+                if half > 1e-9 { d.len() * half / half.det_sin() } else { d.len() }
             }
             _ => d.len(),
         };
@@ -5981,7 +6079,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let next = if i + 1 >= n { if closed { 1 } else { return 0.0 } } else { i + 1 };
             match (p.get(prev), p.get(i), p.get(next)) {
                 (Some(a), Some(b), Some(c)) => match ((*b - *a).normalized(), (*c - *b).normalized()) {
-                    (Some(u), Some(v)) => u.cross(v).atan2(u.dot(v)).abs(),
+                    (Some(u), Some(v)) => u.cross(v).det_atan2(u.dot(v)).abs(),
                     _ => 0.0,
                 },
                 _ => 0.0,

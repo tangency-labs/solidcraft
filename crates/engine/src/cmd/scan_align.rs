@@ -141,7 +141,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         // #28984), read by its id (#28953). A name several axes hold is refused.
         let feature = s
             .doc
-            .find_one_feature(trimmed, |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
+            .find_one_feature_in(trimmed, Some(s.active_component), |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
             .map_err(|ids| {
                 let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
                 bad(cmd, format!("several construction axes are called `{trimmed}` (ids {ids}): give its id"))
@@ -515,6 +515,7 @@ mod overlap_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
@@ -529,8 +530,8 @@ mod tests {
     fn tilt(p: Vec3) -> Vec3 {
         // Rotate 25° about X, then 35° about Y, then translate by (80, -40, 25).
         let (ax, ay) = (25.0_f64.to_radians(), 35.0_f64.to_radians());
-        let (sx, cx) = ax.sin_cos();
-        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.det_sin_cos();
+        let (sy, cy) = ay.det_sin_cos();
         let y1 = p.y * cx - p.z * sx;
         let z1 = p.y * sx + p.z * cx;
         let x2 = p.x * cy + z1 * sy;

@@ -200,7 +200,8 @@ pub(crate) fn contract_complete_cone(
     b.with_rollback_untouched(
         |b| {
             let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-            let mut tool = radial_sweep(k, &old, &new, &slab, b.tolerance())?;
+            let (tool, inner, _) = radial_sweep(k, &old, &new, &slab, b.tolerance(), None)?;
+            let mut tool = (tool, inner);
             // The inner wall is the only drafted face, and must inherit its source's marks;
             // so is the wall's rim on a capped end the rim it replaces: the edge where the
             // wall meets that end plane, which the cap moves in to the drafted support.
@@ -238,6 +239,261 @@ pub(crate) fn contract_complete_cone(
         Result::is_ok,
     )?;
     Ok(Some(()))
+}
+
+/// (#27064) A complete cylinder wall `f` between two planes square to its axis, moved
+/// `distance` along its outward normal (negative: into the body), by one Boolean with the ring
+/// between its old and new radii over the wall's height: added where the move adds material
+/// (`distance` > 0), taken away where it removes it. As [`contract_complete_cone`] does for a
+/// draft, the wall's attributes go to the ring's wall at the new radius, which becomes the face.
+///
+/// Moving such a wall changes no connection of the body (Zou and Feng, "Push-pull direct
+/// modeling of solid CAD models", 2019): its two rims stay circles on the same planes, and the
+/// wall crosses no other face, its loop being its two rims and its seam alone. So the result is
+/// the old body with the ring added or removed, which the Boolean builds exactly (it imprints the
+/// ring on any face it meets), without the general move's intersections of the whole body.
+///
+/// `None` where `f` is not such a wall, or the offset support is not where the move puts it: the
+/// caller moves the face the general way. The body is as it was then, and on an error.
+///
+/// # Errors
+///
+/// Those of building the ring and of the Boolean (the body rolled back).
+pub fn offset_complete_cylinder(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    distance: f64,
+) -> Result<Option<()>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    if !(distance.is_finite() && distance != 0.0) {
+        return Ok(None);
+    }
+    let Some(old) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = old.kind() else {
+        return Ok(None);
+    };
+    let sweep = exact::sub(
+        &[c.rev.anal_uv_domain.max().x],
+        &[c.rev.anal_uv_domain.min().x],
+    );
+    if !c.cylinder
+        || old.procedural_definition().is_some()
+        || c.inside_out()
+        || c.rev.swap_uv()
+        || !exact::is_zero(&exact::sub(&sweep, &[360.0]))
+    {
+        return Ok(None);
+    }
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    // The side the material is on: the face's outward normal points away from the axis on a
+    // boss, to it in a hole (the net's proved sense, as `contract_complete_cone` reads it).
+    let same = b.faceuse(fu)?.orientation == OrientType::Same;
+    let Some(sense) = crate::offset::draft::net_sense(
+        c.rev.base(),
+        c.rev.position.origin(),
+        c.rev.position.x_axis(),
+        c.rev.position.y_axis(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let boss = (sense > 0.0) == same;
+    let Some([lo, hi]) = wall_heights(k, b, f, c)? else {
+        return Ok(None);
+    };
+    if !p2::is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let r_old = c.radius(lo);
+    let r_new = if boss {
+        r_old + distance
+    } else {
+        r_old - distance
+    };
+    if r_new.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    // a move within the tolerance leaves no ring between the radii to build
+    if (r_new - r_old).abs() <= tol {
+        return Ok(None);
+    }
+    // The ring lies between the smaller radius (inner) and the larger (outer).
+    let grows = r_new > r_old;
+    // The offset support at the radius the move gives. The cylinder is not inside out, so its
+    // own normal points away from the axis and its offset by the radius's signed change is the
+    // new wall: chosen before anything is built, not matched within the tolerance, which a move
+    // smaller than twice the tolerance would let the opposite side pass. The support must then
+    // lie at the new radius, on the side of the old one the move goes to.
+    let signed = if grows {
+        distance.abs()
+    } else {
+        -distance.abs()
+    };
+    let Some(new) = old.create_offset_surface(k, signed, tol)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(d) = new.kind() else {
+        return Ok(None);
+    };
+    let at = d.radius(lo);
+    if !d.cylinder || (at - r_new).abs() > tol || (at > r_old) != grows {
+        return Ok(None);
+    }
+    let (outer_c, inner_c) = if grows { (d, c) } else { (c, d) };
+    let Some(mut slab) = coaxial_slab(outer_c, inner_c, tol)? else {
+        return Ok(None);
+    };
+    // The wall's heights on the outer support's axis, and on the inner's through the slab's shift.
+    let on_outer = (c.rev.position.origin() - outer_c.rev.position.origin())
+        .dot(outer_c.rev.position.z_axis());
+    let range = [lo + on_outer, hi + on_outer];
+    let shift = slab.heights[0] - outer_c.bot_height();
+    slab.heights = [range[0] + shift, range[1] + shift];
+    slab.caps = [true, true];
+    let old_rims = rims_by_end(b, f, (c.rev.position, 0.5 * (lo + hi)), &[])?;
+    // One rim edge at each end, so each old rim's marks go to the one new rim that replaces it.
+    // A rim split into arcs (a coplanar face across the hole's mouth) moves the general way,
+    // which keeps each arc's marks on its own new arc.
+    if old_rims.iter().any(|rim| rim.len() != 1) {
+        return Ok(None);
+    }
+    let axis = (outer_c.rev.position, 0.5 * (range[0] + range[1]));
+    let (outer_s, inner_s) = if grows {
+        (new.copy(k)?, old.copy(k)?)
+    } else {
+        (old.copy(k)?, new.copy(k)?)
+    };
+    let adds = distance > 0.0;
+    b.with_rollback_untouched(
+        |b| {
+            let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+            let (mut tool, inner, outer) =
+                radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
+            // the wall at the new radius: the ring's outer wall where the wall grows
+            let wall = if grows { outer } else { inner };
+            let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
+            let new_rims = rims_by_end(&tool, wall, axis, &[])?;
+            for (from, onto) in old_rims.iter().zip(&new_rims) {
+                let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
+                    // the swept wall's rims are its two whole end circles
+                    return Err(SolidError::topology(
+                        OP,
+                        TopologyFailure::RadialRimWithoutEdge,
+                    ));
+                };
+                pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
+            }
+            crate::offset::offset_executive::p2::copy_local_sweep_attributes(
+                k, b, &pairs, &mut tool,
+            )?;
+            let mut result = if adds {
+                crate::boolean::api_brep::boolean_union(k, b.clone_standing_for_self()?, tool)?
+            } else {
+                crate::boolean::api_brep::boolean_difference(k, b.clone_standing_for_self()?, tool)?
+            };
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let moved = move_faces(k, b, &mut result);
+            b.set_editing_enabled(editing);
+            moved?;
+            b.refresh_cached_topology();
+            refuse_unsound(k, b, &input)
+        },
+        Result::is_ok,
+    )?;
+    // (counted here, and taken back by the caller's rollback where the call is not kept)
+    k.work_counters.add_cylinder_ring();
+    Ok(Some(()))
+}
+
+/// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`
+/// round: its one loop its seam (two straight trims across the whole turn, at the two ends of
+/// its UV box) and two rims at constant heights, each against plane faces square to the axis
+/// through it ([`fixed_rim_plane`]). `None` for any other wall, or where the face's natural
+/// heights are not the cylinder's own.
+fn wall_heights(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    c: &crate::surface::cone::Cone,
+) -> Result<Option<[f64; 2]>> {
+    use crate::topology::edgeuse::p1 as eu;
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    if eu::faceuse_loopuses(b, fu, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let Some(surface) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_if_built();
+    // the natural v is the height on the axis, as the cylinder's own heights bound it
+    if domain.min().y != c.bot_height() || domain.max().y != c.top_height() {
+        return Ok(None);
+    }
+    let (u_low, u_high) = (domain.min().x, domain.max().x);
+    let mut rims: Vec<(f64, EdgeId)> = Vec::new();
+    let mut seams = [false, false];
+    for u in eu::faceuse_edgeuses(b, fu, false, None)? {
+        let Some(edge) = eu::edge(b, u)? else {
+            return Ok(None);
+        };
+        let Some(curve) = eu::uv_trim_curve(b, u)?.0 else {
+            return Ok(None);
+        };
+        let Some(line) = uv_line(k, curve)? else {
+            return Ok(None);
+        };
+        let [a, z] = line.ends;
+        let along = |at: f64, in_u: bool| line.points.iter().all(|&p| coordinate(p, in_u) == at);
+        if along(a.y, false) && z.y == a.y {
+            rims.push((a.y, edge));
+        } else if a.x == u_low && along(u_low, true) {
+            seams[0] = true;
+        } else if a.x == u_high && along(u_high, true) {
+            seams[1] = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    let mut heights: Vec<f64> = rims.iter().map(|&(h, _)| h).collect();
+    heights.sort_by(f64::total_cmp);
+    heights.dedup();
+    let [low, high] = heights.as_slice() else {
+        return Ok(None);
+    };
+    if !(seams == [true, true] && low < high) {
+        return Ok(None);
+    }
+    let frame = c.rev.position;
+    for &(h, edge) in &rims {
+        let centre = frame.origin() + h * frame.z_axis();
+        for g in crate::topology::edge::faces(b, edge, None)? {
+            if g == f {
+                continue;
+            }
+            let Some(s) = face_ops::surface(b, g)? else {
+                return Ok(None);
+            };
+            if s.procedural_definition().is_some() {
+                return Ok(None);
+            }
+            let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(s) else {
+                return Ok(None);
+            };
+            if !fixed_rim_plane(&placement, c, centre) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some([*low, *high]))
 }
 
 /// The rims of `face`, a complete wall on a cone's slab (its boundary the two end circles and
@@ -993,7 +1249,8 @@ fn radial_sweep(
     new: &Surface,
     slab: &CoaxialSlab,
     tolerance: f64,
-) -> Result<(Brep, FaceId)> {
+    range: Option<[f64; 2]>,
+) -> Result<(Brep, FaceId, FaceId)> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     let (SurfaceKind::Cone(cylinder), SurfaceKind::Cone(target)) = (old.kind(), new.kind()) else {
@@ -1002,7 +1259,10 @@ fn radial_sweep(
             TopologyFailure::RadialSweepNeedsCones,
         ));
     };
-    let domain = old.natural_uv_domain_with_nurb(k)?;
+    let mut domain = old.natural_uv_domain_with_nurb(k)?;
+    if let Some([lo, hi]) = range {
+        domain.set_v_interval(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi));
+    }
     let mut tool = crate::topology::brep::p3::new_brep(
         k,
         crate::geom::tol::USE_DEFAULT,
@@ -1012,7 +1272,7 @@ fn radial_sweep(
     tool.set_editing_enabled(true);
     let outer_surface = old.copy(k)?;
     let inner_surface = new.copy(k)?;
-    crate::topology::brep::sheet::face_on(k, &mut tool, outer_surface, &domain)?;
+    let outer = crate::topology::brep::sheet::face_on(k, &mut tool, outer_surface, &domain)?;
     let inner = crate::topology::brep::sheet::face_on(k, &mut tool, inner_surface, &domain)?;
     // The slab is the old support's: each cap lies on its end plane, and both its circles
     // are drawn in the old support's frame there, the outer one of the old radius and the
@@ -1020,7 +1280,8 @@ fn radial_sweep(
     // (`slab.heights`). The target's own stored interval is not used: it is recovered from
     // its net and may differ by rounding from the plane its end row lies in, and its frame
     // may stand off the old one by rounding (`coaxial_slab`).
-    for ((height, target_height), cap) in [cylinder.bot_height(), cylinder.top_height()]
+    for ((height, target_height), cap) in range
+        .unwrap_or_else(|| [cylinder.bot_height(), cylinder.top_height()])
         .into_iter()
         .zip(slab.heights)
         .zip(slab.caps)
@@ -1131,7 +1392,7 @@ fn radial_sweep(
             TopologyFailure::RadialSweepNotOutward,
         ));
     }
-    Ok((tool, inner))
+    Ok((tool, inner, outer))
 }
 
 /// A defect ([`TopologyFailure::Defect`]) with the status `SM_ERR_NULL_POINTER` of the
@@ -4155,8 +4416,8 @@ mod tests {
             };
             let slab = coaxial_slab(c, d, b.tolerance()).unwrap().unwrap();
             assert_eq!(slab.caps, [neutral != 0.0, true]);
-            let (mut tool, inner) =
-                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance()).unwrap();
+            let (mut tool, inner, _) =
+                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance(), None).unwrap();
             crate::offset::offset_executive::p2::copy_local_sweep_attributes(
                 &mut k,
                 &b,

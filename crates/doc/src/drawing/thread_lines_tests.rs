@@ -1,5 +1,6 @@
 use super::*;
 use crate::thread_forms::{ThreadHand, ThreadItem};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, Scale, ViewFrame, basis_looking};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -123,12 +124,12 @@ fn a_thread_at_a_slant_draws_nothing() {
     let top = NamedView::Top.basis();
     assert!(matches!(thread_lines(&top, &off(1e-10)), Some(l) if l.limits.is_empty()));
     assert_eq!(thread_lines(&top, &off(1e-8)), None);
-    assert_eq!(thread_lines(&top, &off(1f64.to_radians().tan())), None);
+    assert_eq!(thread_lines(&top, &off(1f64.to_radians().det_tan())), None);
     let side = |tilt: f64| tapped(Vec3::ZERO, [false, true]).with_axis(Vec3::new(0.0, tilt, -1.0));
     let front = NamedView::Front.basis();
     assert!(matches!(thread_lines(&front, &side(1e-10)), Some(l) if l.limits.len() == 1));
     assert_eq!(thread_lines(&front, &side(1e-8)), None);
-    assert_eq!(thread_lines(&front, &side(1f64.to_radians().tan())), None);
+    assert_eq!(thread_lines(&front, &side(1f64.to_radians().det_tan())), None);
 }
 
 impl Thread {
@@ -189,7 +190,7 @@ fn seeded_threads_draw_finite_lines_along_their_axis() {
             unit(&mut rng)
         };
         let Some(axis) = UnitVec3::new(axis) else { continue };
-        let scale = 10f64.powf(rng.unit() * 6.0 - 2.0);
+        let scale = 10f64.det_powf(rng.unit() * 6.0 - 2.0);
         let (crest, root) = (scale * (0.1 + rng.unit()), scale * (0.1 + rng.unit()));
         let thread = Thread {
             axis_point: unit(&mut rng) * scale * 10.0,
