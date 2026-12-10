@@ -11,6 +11,7 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
@@ -403,9 +404,9 @@ fn point(v: &Value) -> Option<Vec3> {
 /// significant digits; never a signed zero.
 fn number_text(app: &SolveApp, x: f64) -> String {
     let decimals = i32::from(app.preferences.length_decimals.min(8));
-    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().log10().floor() as i32 };
+    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().det_log10().floor() as i32 };
     let digits = decimals.max(2 - lead).clamp(0, 12);
-    let x = if x.abs() < 0.5 * 10f64.powi(-digits) { 0.0 } else { x };
+    let x = if x.abs() < 0.5 * 10f64.det_powi(-digits) { 0.0 } else { x };
     format!("{x:.*}", digits as usize)
 }
 
