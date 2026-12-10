@@ -318,6 +318,7 @@ pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
 pub use body::PlanStats;
+pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;

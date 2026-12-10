@@ -3236,6 +3236,45 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
+    /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
+    /// add pick of another face ([`Dialog::add_thread_face`]). The face already in is regrouped
+    /// as a grouped pick takes it, with the other pieces of its surface.
+    fn group_thread_faces(&mut self, s: &Session) {
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) {
+            return;
+        }
+        let Some(inp) = self.inputs.first_mut() else { return };
+        if inp.multi {
+            return;
+        }
+        inp.multi = true;
+        let mut items: Vec<Sel> = Vec::new();
+        for item in std::mem::take(&mut inp.items) {
+            for piece in crate::viewport::picked_selection(s, &item) {
+                if !items.iter().any(|x| selection::same_item(x, &piece)) {
+                    items.push(piece);
+                }
+            }
+        }
+        inp.items = items;
+    }
+
+    /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
+    /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
+    /// replaces the face; so does an add pick of the first face or of the face already in, which
+    /// keeps a single-face thread, and a pick the input refuses changes nothing.
+    pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
+        let Some(inp) = self.inputs.first() else { return };
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
+            return;
+        }
+        let picked = crate::viewport::picked_selection(s, sel);
+        if inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p))) {
+            return;
+        }
+        self.group_thread_faces(s);
+    }
+
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
@@ -3280,11 +3319,10 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        let Some(inp) = self.inputs.get_mut(self.active) else { return };
-        // Only an explicit add opts into grouped Thread selection; a replacement keeps one face.
-        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && add {
-            inp.multi = true;
+        if add {
+            self.group_thread_faces(s);
         }
+        let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
             // A replacing marquee starts the chains afresh: each item it takes is a new pick,
