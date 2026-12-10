@@ -1837,6 +1837,9 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
     for k in 0..n {
+        if s.stop.is_stopped() {
+            return Err(EngineError::Other("the motion trace was stopped".into()));
+        }
         let want = plan(&mut t, k, n)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));

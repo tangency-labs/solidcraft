@@ -151,6 +151,7 @@ pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
 pub use features::feature_to_object_target;
+pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;
 pub use features::joinable_body;

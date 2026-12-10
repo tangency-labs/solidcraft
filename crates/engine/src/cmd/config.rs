@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
         .at("SOLID", "CONFIGURE")
@@ -227,9 +227,24 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
         let id = folder_id(s, value, cmd)?;
         return Ok(Column::SuppressFolder(id));
     }
+    if let Some(id) = p.get("feature").and_then(Value::as_u64) {
+        return s.doc.feature(id).map(|_| Column::Suppress(id)).ok_or_else(|| bad(cmd, format!("no feature {id}")));
+    }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
-    let id = s.doc.find_feature(f).map(|x| x.id).ok_or_else(|| bad(cmd, format!("no feature `{f}`")))?;
-    Ok(Column::Suppress(id))
+    feature_id(s, f, cmd).map(Column::Suppress)
+}
+
+/// The one feature the text `name` names (its name, else its id); several features with that
+/// name are refused, as for folders, instead of taking the first.
+fn feature_id(s: &Session, name: &str, cmd: &str) -> Result<u64> {
+    match s.doc.find_one_feature_in(name, None, |_| true) {
+        Ok(Some(f)) => Ok(f.id),
+        Ok(None) => Err(bad(cmd, format!("no feature `{name}`"))),
+        Err(ids) => {
+            let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("several features are named `{name}` (ids: {ids}); give the feature id")))
+        }
+    }
 }
 
 /// Add a column, filling existing rows with the design's current value.
@@ -258,7 +273,20 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         let c = column_of(s, &json!({ "param": n }), cmd)?;
         add_column(s, c, cmd)?;
     }
-    for n in string_list(cmd, p, "features")? {
+    // Each by name or id: a name two features share is refused, so an id picks out either.
+    let features = match p.get("features") {
+        Some(Value::Number(id)) => vec![Value::Number(id.clone())],
+        Some(Value::Array(list)) if list.len() <= crate::params::MAX_STRING_LIST => {
+            for (i, v) in list.iter().enumerate() {
+                if !v.is_string() && v.as_u64().is_none() {
+                    return Err(bad(cmd, format!("`features` must list names or ids; the entry {} is {}", i + 1, crate::params::json_brief(v))));
+                }
+            }
+            list.clone()
+        }
+        _ => string_list(cmd, p, "features")?.into_iter().map(Value::String).collect(),
+    };
+    for n in features {
         let c = column_of(s, &json!({ "feature": n }), cmd)?;
         add_column(s, c, cmd)?;
     }
@@ -462,7 +490,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 .or_else(|| {
                     s.doc.configs.columns.iter().position(|c| match c {
                         Column::Param(n) => n == k,
-                        Column::Suppress(id) => s.doc.feature(*id).is_some_and(|f| f.name == *k),
+                        Column::Suppress(id) => {
+                            *k == format!("suppress:{id}")
+                                || s.doc
+                                    .feature(*id)
+                                    .is_some_and(|f| f.name == *k && s.doc.features.iter().filter(|other| other.name == f.name).count() == 1)
+                        }
                         Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
                         Column::SuppressFolder(id) => s
                             .doc
@@ -596,13 +629,15 @@ fn resolve_feature_names(s: &Session, value: &mut Value, cmd: &str) -> Result<()
             for (key, v) in map.iter_mut() {
                 match (key.as_str(), &*v) {
                     ("feature", Value::String(name)) => {
-                        let id = s
-                            .doc
-                            .features
-                            .iter()
-                            .find(|f| f.name == *name)
-                            .map(|f| f.id)
-                            .ok_or_else(|| bad(cmd, format!("there is no feature named `{name}`")))?;
+                        let ids: Vec<u64> = s.doc.features.iter().filter(|f| f.name == *name).map(|f| f.id).collect();
+                        let id = match ids.as_slice() {
+                            [] => return Err(bad(cmd, format!("there is no feature named `{name}`"))),
+                            [id] => *id,
+                            many => {
+                                let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                                return Err(bad(cmd, format!("several features are named `{name}` (ids: {ids}); give the feature id")));
+                            }
+                        };
                         *v = Value::from(id);
                     }
                     _ => resolve_feature_names(s, v, cmd)?,
@@ -1039,7 +1074,7 @@ fn not_captured(s: &Session) -> Vec<String> {
             None => baseline.feature(feature.id).is_some_and(|before| before.suppressed != feature.suppressed),
         };
         if uncaptured {
-            out.push(format!("suppress:{}", feature.name));
+            out.push(s.doc.config_key(&Column::Suppress(feature.id)));
         }
     }
     for joint in &s.doc.assembly.joints {
@@ -1324,6 +1359,48 @@ mod tests {
         assert!(s.model.state().body("Nut (2)").is_some());
         assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut (2)"]);
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn two_features_with_one_name_get_a_column_each_keyed_by_id() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Plate", "body_name": "Plate", "length": 40, "width": 10, "height": 2, "operation": "new"}));
+        for (body, x) in [("A", 2), ("B", 20)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "Peg", "body_name": body, "corner": [x, 2, 2], "length": 2, "width": 2, "height": 4, "operation": "new"}),
+            );
+        }
+        let ids: Vec<u64> = s.doc.features.iter().filter(|f| f.name == "Peg").map(|f| f.id).collect();
+        let [first, second] = ids[..] else { panic!("two pegs: {ids:?}") };
+        let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+        // The shared name picks out neither peg: refused, naming both ids, not the first taken.
+        let shared = format!("several features are named `Peg` (ids: {first}, {second})");
+        assert!(refused(&mut s, "config.configure", json!({"features": ["Peg"]})).contains(&shared));
+        assert!(s.doc.configs.columns.is_empty());
+        run(&mut s, "config.configure", json!({"features": [second]}));
+        run(&mut s, "config.column", json!({"feature": first}));
+        let (first_key, second_key) = (format!("suppress:{first}"), format!("suppress:{second}"));
+        let table = run(&mut s, "config.table", json!({}));
+        assert_eq!(table["columns"], json!([second_key, first_key]));
+        assert_eq!(table["rows"][0]["values"], json!({&second_key: "false", &first_key: "false"}));
+        // Each peg's cell is set by its own key; the bare shared name is no column.
+        run(&mut s, "config.row", json!({"name": "No B", "values": {&second_key: true}}));
+        let row = &run(&mut s, "config.table", json!({}))["rows"][1]["values"];
+        assert_eq!(row, &json!({&second_key: "true", &first_key: "false"}));
+        assert!(refused(&mut s, "config.row", json!({"name": "X", "values": {"Peg": true}})).contains("`Peg` is not a column"));
+        let rule = json!({"id": "r1", "name": "r", "condition": {"type": "always"}, "effect": {"type": "drive_suppression", "feature": "Peg", "value": true}});
+        assert!(refused(&mut s, "config.rule", json!({ "rule": rule })).contains(&shared));
+        run(&mut s, "config.activate", json!({"row": "No B"}));
+        assert_eq!(s.doc.features.iter().filter(|f| f.name == "Peg").map(|f| f.suppressed).collect::<Vec<_>>(), [false, true]);
+        // A change no column holds is named by the same key.
+        run(&mut s, "config.column", json!({"feature": first, "delete": true}));
+        run(&mut s, "timeline.suppress", json!({"feature": first, "suppressed": true}));
+        assert_eq!(run(&mut s, "config.update_from_design", json!({"row": "No B"}))["not_captured"], json!([first_key]));
+        // Renamed apart, each peg is keyed by its own name again.
+        run(&mut s, "timeline.rename", json!({"feature": second, "name": "Pin"}));
+        assert_eq!(run(&mut s, "config.table", json!({}))["columns"], json!(["suppress:Pin"]));
     }
 
     #[test]
