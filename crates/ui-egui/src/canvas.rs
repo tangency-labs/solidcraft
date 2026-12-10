@@ -4016,8 +4016,11 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
     let plane = profile_plane(app, *sketch)?;
     let to_mode = d.inputs.iter().any(|input| input.label == "To Object");
     let to = if to_mode {
-        let point = crate::dialogs::object_point(&d.inputs, "To Object")?;
-        Some(Vec3::new(point.get(0)?.as_f64()?, point.get(1)?.as_f64()?, point.get(2)?.as_f64()?))
+        // A construction point is where it is; a plane gives no one point to show the sweep to.
+        match crate::dialogs::object_place(&app.session, &d.inputs, "To Object")? {
+            crate::dialogs::ObjectPlace::Point(point) => Some(point),
+            crate::dialogs::ObjectPlace::Plane(_) => return None,
+        }
     } else {
         None
     };

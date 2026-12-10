@@ -2717,6 +2717,9 @@ impl Dialog {
         if let Some(target) = self.extrude_target(s, h) {
             return Some(target);
         }
+        if let Some(target) = self.reference_target(h) {
+            return Some(target);
+        }
         // A plane while the profiles are still empty: a new sketch on it.
         if let Hit::Plane { name, feature, .. } = h
             && crate::command_sketch::plane_starts_sketch(self)
@@ -2879,6 +2882,20 @@ impl Dialog {
             _ => return None,
         };
         (from_active || object_target(s, &reference, &sel)).then_some(sel)
+    }
+
+    /// A Revolve's To Object takes an origin or construction plane, or a construction point, as
+    /// Extrude's does, and the revolve follows it (#8527). The command refuses a plane that does
+    /// not hold the axis.
+    fn reference_target(&self, h: &Hit) -> Option<Sel> {
+        if !matches!(self.kind, Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
+            return None;
+        }
+        match h {
+            Hit::Plane { name, feature, .. } => Some(Sel::Plane { name: name.clone(), feature: *feature }),
+            Hit::ConstructionPoint { name, feature } => Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature }),
+            _ => None,
+        }
     }
 
     /// Take a pick as the extrude's To Object (see [`Dialog::extrude_target`]): the extent turns to
@@ -12477,6 +12494,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             join_profile_arcs,
             join_profile_curves,
             to,
+            to_ref,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -12500,7 +12518,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(point) = to {
                 set_to_object(&mut d.inputs, &mut d.active, true);
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
-                    input.items = vec![Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) }];
+                    // A plane or construction point To Object shows as itself (#8527).
+                    let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();

@@ -445,3 +445,65 @@ fn angle_step_arrows_move_a_revolve_angle() {
     h.step(&json!({"click":{"handle":"dialog:Angle up"}})).unwrap();
     assert_eq!(shown(&h), "6.2 rad", "the up arrow stops past 360 deg written in radians");
 }
+
+/// Turn's To Object as the edit window opens it, with the reference under `hit` clicked as the
+/// view clicks it: the dialog's candidate, then its pick. The pick it holds, and the `to` OK
+/// sends.
+fn revolve_to(h: &mut Harness, hit: crate::viewport::Hit) -> (Option<solidcraft_engine::Sel>, Value) {
+    open(h);
+    h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type:To Object"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.active = d.inputs.iter().position(|input| input.label == "To Object").unwrap();
+    if let Some(sel) = d.candidate(&h.app.session, &hit) {
+        d.pick(&h.app.session, sel);
+    }
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    // An edit sends the command's parameters inside `timeline.redefine`.
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let to = commands[0].1["params"]["to"].clone();
+    h.app.dialog = Some(d);
+    h.frames(4);
+    (picked, to)
+}
+
+/// To Object takes a plane through the axis (#8527): YZ holds Y, and the profile on XY meets its
+/// half a quarter turn round, either way. Edit Feature shows the plane again.
+#[test]
+fn to_object_takes_a_plane_through_the_axis_and_edit_shows_it_again() {
+    let mut h = fixture(Harness::new(), json!({}));
+    let plane = solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None };
+    let (picked, to) =
+        revolve_to(&mut h, crate::viewport::Hit::Plane { name: "YZ".into(), point: cad_values::Vec3::new(0.0, 2.0, 12.0), feature: None });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": "YZ"}));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{}", volume(&h));
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
+/// To Object takes a construction point (#8527): the revolve turns to it, as to a picked point.
+#[test]
+fn to_object_takes_a_construction_point() {
+    let mut h = Harness::new();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [0, 2, 12]}, "name": "Stop"})).unwrap();
+    let mut h = fixture(h, json!({}));
+    let stop = h.app.session.doc.find_feature("Stop").unwrap().id;
+    let point = solidcraft_engine::Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) };
+    let (picked, to) = revolve_to(&mut h, crate::viewport::Hit::ConstructionPoint { name: "Stop".into(), feature: Some(stop) });
+    assert_eq!(picked.as_ref(), Some(&point));
+    assert_eq!(to, json!({"construct_point": stop.to_string()}));
+    // The window shows the sweep to the point, as to a picked point.
+    assert!(h.widget("Sweep 90.0°").is_some());
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{}", volume(&h));
+    // A point is saved by its name, so it shows with it, as for Extrude.
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let shown = solidcraft_engine::Sel::ConstructionPoint { name: "Stop".into(), feature: None };
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&shown));
+}
