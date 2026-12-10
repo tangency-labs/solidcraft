@@ -93,7 +93,9 @@ pub struct Snapped {
 /// the face): its outward normal, its corners and edge middles, and each round edge as its centre
 /// and a point on its rim. `None` for a face that is not flat (it has no face centre). The
 /// face centre itself, found from the face's triangles, is left out.
-pub(crate) fn flat_outline(found: &[(solidcraft_engine::snap::SnapPoint, solidcraft_engine::snap::SnapSource)]) -> Option<cad_geom::plane_geom::FlatOutline> {
+pub(crate) fn flat_outline(
+    found: &[(solidcraft_engine::snap::SnapPoint, solidcraft_engine::snap::SnapSource)],
+) -> Option<cad_geom::plane_geom::FlatOutline> {
     let normal = found.iter().find(|(p, _)| p.kind == SnapKind::FaceCentre).and_then(|(_, from)| from.normal)?;
     let mut outline = cad_geom::plane_geom::FlatOutline { normal, ..Default::default() };
     for (p, from) in found.iter().filter(|(_, from)| from.normal.is_some()) {
