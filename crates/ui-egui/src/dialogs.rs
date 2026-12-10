@@ -12442,7 +12442,10 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
     d.extra.remove(FIXED_FACE);
-    let refused = d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    let names_remedy = |error: Option<&String>| error.is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    // OK's refusal is for the picks as they are (a new pick clears it).
+    let refused_ok = names_remedy(d.error.as_ref());
+    let refused = refused_ok || names_remedy(app.preview.error.as_ref());
     let Some(face) = fixed_plane_face(d).filter(|_| refused) else {
         d.extra.remove(FIXED_OFFER);
         return;
@@ -12450,7 +12453,7 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
     // A live preview's refusal (Plane at Angle) can still be the one for the face picked before,
     // until the next frame previews the new pick: the button waits for a refusal that stands a
     // frame with this face.
-    if d.extra.insert(FIXED_OFFER.into(), face.clone()).as_ref() != Some(&face) {
+    if d.extra.insert(FIXED_OFFER.into(), face.clone()).as_ref() != Some(&face) && !refused_ok {
         host.request_repaint();
         return;
     }
