@@ -339,6 +339,9 @@ pub fn cancel() {
     PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
+    // A value drag under way ends with the tool: the press must not go on moving the value
+    // once Escape or another tool has taken it (#29994 review).
+    drag_end();
 }
 
 std::thread_local! {
@@ -1762,12 +1765,30 @@ pub(crate) fn value_drag_declined() -> bool {
     VALUE_DRAG_DECLINED.get()
 }
 
+thread_local! {
+    /// The window whose pointer holds the Dimension tool's value drag (see [`own_value_drag`]).
+    static VALUE_DRAG_OWNER: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
+}
+
+/// The Dimension tool's value drag just started in the window `viewport`: only that window's
+/// pointer moves or ends it, since each window has its own button state.
+pub(crate) fn own_value_drag(viewport: egui::ViewportId) {
+    VALUE_DRAG_OWNER.set(Some(viewport));
+}
+
+/// Whether the window `viewport` may move or end the value drag under way: the one it started
+/// in, or any window for a drag started elsewhere (with no tool on).
+pub(crate) fn value_drag_owned_by(viewport: egui::ViewportId) -> bool {
+    VALUE_DRAG_OWNER.get().is_none_or(|owner| owner == viewport)
+}
+
 /// The press was let go: the next one may start a value drag again.
 pub(crate) fn forget_declined_value_drag() {
     VALUE_DRAG_DECLINED.set(false);
 }
 
 pub fn drag_end() {
+    VALUE_DRAG_OWNER.set(None);
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 

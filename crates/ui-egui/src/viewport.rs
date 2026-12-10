@@ -12482,6 +12482,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let on_geometry =
             matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
         if crate::dim_view::drag_start(app, a, q, on_geometry) {
+            crate::dim_view::own_value_drag(ui.ctx().viewport_id());
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
             app.viewport.tool_click = false;
@@ -12493,9 +12494,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !ui.input(|i| i.pointer.primary_down()) {
         crate::dim_view::forget_declined_value_drag();
     }
-    if matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_))) {
+    // Only the window the drag started in reads its button: another Design window has its own
+    // pointer, whose Primary is up while this one's is held.
+    if matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_))) && crate::dim_view::value_drag_owned_by(ui.ctx().viewport_id())
+    {
         let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+        // (while the view is orbited or panned the value stays: the pointer then moves the
+        // camera, not the value)
         if dimension_tool
+            && primary_nav.is_none()
+            && mode.is_none()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
         {

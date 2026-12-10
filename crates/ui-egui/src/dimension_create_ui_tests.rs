@@ -556,6 +556,49 @@ fn automatic_placement_keeps_the_measurement_the_draft_showed() {
     }
 }
 
+/// #29994 review: Escape pressed while a value is being dragged in the Dimension tool ends the
+/// drag with the tool. The pointer then moves on with the button still down; the value stays
+/// where it was at the Escape. On the old code the drag stayed held after the tool closed and
+/// the value went on following the pointer until the release.
+#[test]
+fn escape_during_a_value_drag_ends_it_with_the_tool() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({ "dimension": "d1" })).unwrap();
+    let a = egui::pos2(from[0] as f32, from[1] as f32);
+    let none = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none });
+    h.frames(2);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(a + egui::vec2(40.0, -30.0) * (k as f32 / 6.0)));
+        h.frames(1);
+    }
+    h.frames(2);
+    let at_escape = h.at(&json!({ "dimension": "d1" })).unwrap();
+    assert!((at_escape[0] - from[0]).abs() > 20.0, "the drag moved the value first: {from:?} -> {at_escape:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::dragged().is_none(), "Escape ended the drag");
+    let b = a + egui::vec2(40.0, -30.0);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + egui::vec2(-60.0, 50.0) * (k as f32 / 6.0)));
+        h.frames(1);
+    }
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: b + egui::vec2(-60.0, 50.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: none,
+    });
+    h.frames(5);
+    let after = h.at(&json!({ "dimension": "d1" })).unwrap();
+    assert!(
+        (after[0] - at_escape[0]).abs() < 1.0 && (after[1] - at_escape[1]).abs() < 1.0,
+        "the value stayed where Escape left it: {at_escape:?} -> {after:?}"
+    );
+    crate::dim_view::cancel();
+}
+
 /// #29994: while a new dimension is under way (its first line picked), a drag on another
 /// dimension's value leaves that value where it is: the press belongs to the new dimension.
 #[test]
