@@ -5119,6 +5119,24 @@ fn iges_export_and_open() {
     let want: Vec<f64> = s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
     let p = std::env::temp_dir().join(format!("solidcraft-iges-{}.igs", std::process::id()));
     run(&mut s, "file.export", json!({"path": p.to_string_lossy()}));
+    // An empty string (the author and the organization of a design that names none) is a null
+    // field: a Hollerith count is at least one, so `0H` is not a string.
+    let text = std::fs::read_to_string(&p).unwrap();
+    let global: String = text.lines().filter(|l| l.get(72..73) == Some("G")).filter_map(|l| l.get(..72)).map(str::trim_end).collect();
+    // The global parameters, a Hollerith string taken whole (its text may hold a delimiter).
+    let mut fields = Vec::new();
+    let mut rest = global.as_str();
+    while !rest.is_empty() {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let end = match rest[digits..].starts_with('H') {
+            true if digits > 0 => digits + 1 + rest[..digits].parse::<usize>().unwrap(),
+            _ => rest.find([',', ';']).unwrap_or(rest.len()),
+        };
+        fields.push(&rest[..end]);
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    // The 21st and 22nd: the author and the organization.
+    assert_eq!((fields.len(), fields[20], fields[21]), (25, "", ""), "{global}");
     let mut s2 = Session::default();
     run(&mut s2, "doc.open", json!({"path": p.to_string_lossy()}));
     let _ = std::fs::remove_file(&p);
