@@ -6552,7 +6552,7 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
-/// #30007: a block's four sides drafted in about the bottom at atan 0.8 (38.6598... deg) lean in
+/// #30176: a block's four sides drafted in about the bottom at atan 0.8 (38.6598... deg) lean in
 /// 0.8 per unit of height. On a 40 × 40 × 25 block they meet in one point at the top, so the
 /// top closes to nothing and the block becomes a pyramid, 40² × 25 / 3 = 13333.333333333 with
 /// 5 faces, 8 edges and 5 vertices. Each edge of the top is cut by both its neighbours only at
