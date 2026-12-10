@@ -26,6 +26,8 @@
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
+use cad_geom::det::DetMath;
+
 mod detail_region;
 mod view_tools;
 
@@ -678,7 +680,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let ppp = f64::from(ui.ctx().pixels_per_point().max(0.1));
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
     let wanted = (TOLERANCE_PX / (at.scale * ppp)).max(1e-5);
-    let tolerance = 2f64.powi(wanted.log2().floor() as i32);
+    let tolerance = 2f64.det_powi(wanted.det_log2().floor() as i32);
     let detail = canvas.width() >= 160.0;
     if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance || m.detail != detail) {
         page.marks = Some(Marks::for_sheet(&view.scene, view.generation, tolerance, detail, page.marks.take()));
@@ -1691,7 +1693,7 @@ fn tile_mesh(at: &OnScreen, grid: &PixelGrid, tile: &Tile, shown: Aabb2, clip: O
 
 /// A circle as a polygon whose edges stray at most `tol` from it, counter-clockwise.
 fn circle(center: Vec2, radius: f64, tol: f64) -> Vec<Vec2> {
-    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).acos();
+    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).det_acos();
     let n = (std::f64::consts::TAU / step.max(1e-3)).ceil().clamp(16.0, 1024.0) as usize;
     (0..n).map(|i| center + Vec2::from_angle(std::f64::consts::TAU * i as f64 / n as f64) * radius).collect()
 }

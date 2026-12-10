@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1892,7 +1893,7 @@ fn an_upright_set_to_80_degrees_to_xy_and_on_plane_take_plane_names_either_case(
     let d = run(&mut s, "sketch.dimension", json!({"entities": [l, "xy"], "value": "80 deg"}));
     assert!((d["measured"].as_f64().unwrap() - 80.0).abs() < 1e-6, "{d}");
     let top = fit(&s, &l, 1);
-    assert!((top.z / top.len() - 80f64.to_radians().sin()).abs() < 1e-9, "{top:?}");
+    assert!((top.z / top.len() - 80f64.to_radians().det_sin()).abs() < 1e-9, "{top:?}");
     let q = run(&mut s, "sketch.point3d", json!({"point":[3,4,5]}))["point"].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": "XY"}));
     assert!(fit(&s, &q, 0).z.abs() < 1e-9);
@@ -2565,7 +2566,7 @@ fn cubic_length(p: [Vec3; 4]) -> f64 {
 const PARABOLA: [[f64; 3]; 3] = [[-20.0, 0.0, 20.0], [0.0, 0.0, -20.0], [20.0, 0.0, 20.0]];
 
 fn parabola_length() -> f64 {
-    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.asinh())
+    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.det_asinh())
 }
 
 #[test]

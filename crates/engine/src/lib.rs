@@ -929,6 +929,9 @@ pub(crate) struct SketchEntry {
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
     pub(crate) undo_len: usize,
     pub(crate) undo_top: Option<Arc<Document>>,
+    /// Set for a sketch opened with Edit Sketch: how many redo steps there were then, so Undo can tell
+    /// that nothing was done or undone in it since (#29572). None for a sketch just created.
+    pub(crate) edit_redo_len: Option<usize>,
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,

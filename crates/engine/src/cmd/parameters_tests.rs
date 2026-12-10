@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -138,7 +139,7 @@ fn unit_errors_and_cycles_are_refused() {
     assert_eq!(s.doc.param("tilt").map(|p| p.unit.as_str()), Some("deg"));
     assert_eq!(s.doc.param("n").map(|p| p.unit.as_str()), Some(""));
     let r = run(&mut s, "expr.evaluate", json!({"expression": "atan2(b; a) + tilt", "kind": "angle"}));
-    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
+    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.det_atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
     let r = run(&mut s, "expr.evaluate", json!({"expression": "a + tilt"}));
     assert_eq!(r["ok"], false);
     assert!(r["error"].as_str().unwrap_or("").contains("cannot add"), "{r}");
@@ -1927,14 +1928,14 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     // Editing upstream `w` updates `diag`, recomputes the extrude and updates `Sketch2`.
     let ch = run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     assert_eq!(ch["errors"], json!([]), "{ch}");
-    let expected_diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let expected_diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     let updated = run(&mut s, "parameters.list", json!({"filter": "driven"}));
     assert!((row(&updated, "diag")["value"].as_f64().unwrap_or_default() - expected_diag).abs() < 1e-3, "{updated}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
     let state = s.model.state();
     let ss2 = state.sketch(sketch2_id).unwrap();
     let (a, b) = (ss2.sketch.points[1].pos, ss2.sketch.points[2].pos);
-    assert!(((a.x - b.x).hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
+    assert!(((a.x - b.x).det_hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
 
     // Renaming the driven parameter updates downstream references without breaking geometry.
     let ren = run(&mut s, "parameters.rename", json!({"name": "diag", "new_name": "hyp"}));
@@ -1979,7 +1980,7 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     // `w` follows: 60 makes the diagonal 72.11, and the line takes it in the same rebuild.
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     let list = run(&mut s, "parameters.list", json!({}));
-    let diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - diag).abs() < 1e-6, "{list}");
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 

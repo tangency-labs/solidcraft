@@ -15,6 +15,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -1932,7 +1933,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).sin()))
+                .map(|i| {
+                    c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).det_cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).det_sin())
+                })
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }

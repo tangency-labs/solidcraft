@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -313,7 +314,7 @@ fn assert_transferred_bores(s: &Session, component: u64, centers_y: &[f64]) {
         let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(&plate.body, face) else { continue };
         assert!((radius - 2.0).abs() < 1e-6, "bore radius {radius}");
         assert!((axis.z.abs() - 1.0).abs() < 1e-9, "bore axis {axis:?}");
-        let at = centers_y.iter().position(|y| (origin.x - 9.0).hypot(origin.y - y) < 1e-6);
+        let at = centers_y.iter().position(|y| (origin.x - 9.0).det_hypot(origin.y - y) < 1e-6);
         found[at.unwrap_or_else(|| panic!("unexpected world bore axis at {origin:?}, expected y = {centers_y:?}"))] = true;
     }
     assert!(found.iter().all(|&present| present), "missing a world bore axis at y = {centers_y:?}: {found:?}");
@@ -958,7 +959,7 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
     let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
     assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {:?}", feature.kind);
     let bounds = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
-    let span = 10.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let span = 10.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     let (dx, dy, dz) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
     assert!(
         (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
@@ -1032,7 +1033,7 @@ fn a_box_turn_must_be_a_rotation() {
         _ => None,
     };
     let rot_x = |deg: f64| {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         json!([[1, 0, 0, 0], [0, cos, sin, 0], [0, -sin, cos, 0], [0, 0, 0, 1]])
     };
     let (mut s, component) = moved_bored_plate(Some(30.0), true);
@@ -1097,7 +1098,7 @@ fn a_box_turn_must_be_a_rotation() {
 }
 
 fn rot_x_matrix(deg: f64) -> solidcraft_doc::Mat {
-    let (sin, cos) = deg.to_radians().sin_cos();
+    let (sin, cos) = deg.to_radians().det_sin_cos();
     [[1.0, 0.0, 0.0, 0.0], [0.0, cos, sin, 0.0], [0.0, -sin, cos, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 

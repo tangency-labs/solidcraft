@@ -1,6 +1,7 @@
 //! Interactive sketch tools: click points on the sketch plane (or pick sketch entities) and the
 //! tool runs the matching command. Tools are UI state only; the work is done by commands.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
@@ -1832,7 +1833,7 @@ pub(crate) fn preview_curve(
         ("sketch.ellipse", [c, m]) => {
             let u = (*m - *c).normalized()?;
             let d = hover - *c;
-            let k = 1.0 - (d.dot(u) / c.dist(*m)).powi(2);
+            let k = 1.0 - (d.dot(u) / c.dist(*m)).det_powi(2);
             if !k.is_finite() || k <= 1e-12 {
                 return None;
             }
@@ -1902,10 +1903,10 @@ pub(crate) fn polygon_outline(t: &Tool, hover: Vec2, sides: f64) -> Option<Vec<V
     }
     let (centre, radius, start) = match t.cmd {
         "sketch.polygon.inscribed" => (a, distance, (hover - a).angle()),
-        "sketch.polygon.circumscribed" => (a, distance / half.cos(), (hover - a).angle() + half),
+        "sketch.polygon.circumscribed" => (a, distance / half.det_cos(), (hover - a).angle() + half),
         "sketch.polygon.edge" => {
-            let radius = distance / (2.0 * half.sin());
-            let centre = (a + hover) * 0.5 + (hover - a).normalized()?.perp() * (radius * half.cos());
+            let radius = distance / (2.0 * half.det_sin());
+            let centre = (a + hover) * 0.5 + (hover - a).normalized()?.perp() * (radius * half.det_cos());
             (centre, radius, (a - centre).angle())
         }
         _ => return None,

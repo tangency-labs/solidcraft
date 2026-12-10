@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -2065,7 +2066,7 @@ fn driving_a_joint_moves_parts_without_evaluating_them() {
         assert!(std::sync::Arc::ptr_eq(&model, &s.model.state()), "the parts' bodies are the ones they were");
     }
     // The head went round with the arm: 75° about Z through the origin.
-    let (sin, cos) = 75f64.to_radians().sin_cos();
+    let (sin, cos) = 75f64.to_radians().det_sin_cos();
     let want = Vec3::new(before.x * cos - before.y * sin, before.x * sin + before.y * cos, before.z);
     assert!(tip(&s).dist(want) < 1e-6, "{:?} vs {want:?}", tip(&s));
     same_bodies(&s.model.state(), &rebuilt(&s));
@@ -2193,7 +2194,7 @@ fn blob(rng: &mut Rng, centre: Vec3, r: f64, n: usize) -> solidcraft_geom::Mesh 
         for j in 0..n {
             let th = std::f64::consts::TAU * j as f64 / n as f64;
             let rr = r * rng.range(0.8, 1.2);
-            positions.push(centre + Vec3::new(rr * phi.sin() * th.cos(), rr * phi.sin() * th.sin(), rr * phi.cos()));
+            positions.push(centre + Vec3::new(rr * phi.det_sin() * th.det_cos(), rr * phi.det_sin() * th.det_sin(), rr * phi.det_cos()));
         }
     }
     let at = |i: usize, j: usize| (2 + (i - 1) * n + j % n) as u32;
@@ -2320,7 +2321,7 @@ fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
     let mut rng = Rng(0x5eed_1445_0001);
     let mut deep = 0;
     for case in 0..120 {
-        let scale = 10f64.powf(rng.range(-3.0, 3.0));
+        let scale = 10f64.det_powf(rng.range(-3.0, 3.0));
         let centre = rng.point(Vec3::ZERO, 100.0 * scale);
         let make = |rng: &mut Rng, c: Vec3| match rng.next() % 4 {
             0 | 1 => {
@@ -2370,7 +2371,7 @@ fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
     assert!(posts.len() == 2 && arms.len() == 2, "two bodies a part");
     let mut overlapping = 0;
     for deg in [0.0f64, 5.0, 10.92, 11.5, 20.0, 45.0, 180.0, 300.0, 332.6] {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         for (ma, sa) in &arms {
             let mut turned = ma.clone();
             for p in &mut turned.positions {
@@ -3467,7 +3468,7 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     // the route runs straight through, no turn. Where the arm points along y, the route turns
     // by the angle between its legs there: acos(15 / sqrt(325)) ≈ 33.69°. The route's length
     // runs from 20 mm (the anchors in line) to 40 mm (folded).
-    let across = (15.0f64 / (325.0f64).sqrt()).acos();
+    let across = (15.0f64 / (325.0f64).sqrt()).det_acos();
     assert_eq!(checked["turns"].as_array().map(Vec::len), Some(1));
     let turn = &checked["turns"][0];
     assert_eq!(turn["anchor"].as_u64(), Some(1));
@@ -3475,7 +3476,7 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
     assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 0 || k == 2 || k == 4));
     assert!((turn["radius_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
     assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * across).abs() < 1e-9, "{checked}");
-    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).cos())).abs() < 1e-9, "{checked}");
+    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).det_cos())).abs() < 1e-9, "{checked}");
     assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
     assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
 }
@@ -3744,7 +3745,7 @@ fn route_check_reports_the_tubes_clearance_to_a_part() {
         }),
     );
     let clearance = &checked["clearance"];
-    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).det_cos());
     assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
     assert!(clearance["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3), "{checked}");
     assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
@@ -3797,7 +3798,7 @@ fn route_check_clearance_is_not_refused_for_the_designs_other_placements() {
         }),
     );
     let clearance = &checked["clearance"];
-    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).cos());
+    let chord = 3.0 * (1.0 - (std::f64::consts::PI / 16.0).det_cos());
     assert!((clearance["min_mm"].as_f64().unwrap_or(f64::NAN) - (20.0 - chord)).abs() < 1e-9, "{checked}");
     assert_eq!(clearance["part"].as_str(), Some("Wall:1"), "{checked}");
     assert!(clearance["stopped_at"].is_null(), "{checked}");

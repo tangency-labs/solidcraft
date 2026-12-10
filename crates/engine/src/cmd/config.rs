@@ -950,6 +950,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -2367,7 +2368,7 @@ mod tests {
 
     fn arm_angle_deg(s: &Session, arm_occ: u64) -> f64 {
         let m = solidcraft_doc::joints::occurrence_world(&s.doc, arm_occ);
-        m[0][1].atan2(m[0][0]).to_degrees().rem_euclid(360.0)
+        m[0][1].det_atan2(m[0][0]).to_degrees().rem_euclid(360.0)
     }
 
     #[test]
