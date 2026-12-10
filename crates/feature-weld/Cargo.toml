@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 # det: the transcendental functions, the same bits on every platform (#13866).
+# weld_joints: runs of joint edges
 cad-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 thiserror = { workspace = true }
@@ -19,8 +20,6 @@ solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
 solidcraft-geom = { workspace = true }
-# weld_joints: runs of joint edges
-cad-geom = { workspace = true }
 # weld_stake: a stake path's crossings, as sheet metal routes them
 solidcraft-feature-sheet-metal = { workspace = true }
 # weld: the execution class reads a saved string or number
