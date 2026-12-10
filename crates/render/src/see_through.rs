@@ -81,7 +81,7 @@ fn lacks(opacity: f64, transmission: Option<Transmission>) -> bool {
 /// Whether any triangle is drawn with the body's own look: a face look replaces it on that
 /// face's triangles, so a body whose every face has one never shows its own.
 fn shows_own_look(body: &crate::ProductMesh) -> bool {
-    let triangles = body.mesh.triangles.len();
+    let triangles = body.mesh.triangle_count();
     if triangles == 0 {
         return false;
     }
