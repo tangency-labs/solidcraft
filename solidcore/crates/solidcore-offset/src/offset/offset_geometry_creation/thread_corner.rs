@@ -77,10 +77,16 @@ struct TangentCircle {
 
 /// The outer circle where an exact circular round meets its cylindrical land.
 fn tangent_circle(round: &Surface, land: &Cone, tolerance: f64) -> Result<Option<TangentCircle>> {
-    let Some((center, axis, major, minor)) = circle_round_torus(round)? else {
+    let Some((center, round_axis, major, minor)) = circle_round_torus(round)? else {
         return Ok(None);
     };
     if !(major > minor && minor > tolerance) {
+        return Ok(None);
+    }
+    // The round's recovered axis can carry a scale in its last bits. Use the
+    // cylindrical support's axis for the radial proof after proving parallelism.
+    let axis = land.canonical().origin.z_axis();
+    if round_axis.cross(axis) != Vec3::ZERO || round_axis.dot(axis) == 0.0 {
         return Ok(None);
     }
     let Some(band) = parallel_cylinder_band(land, center, axis, tolerance / 128.0)? else {
