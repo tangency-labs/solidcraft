@@ -572,11 +572,13 @@ impl Cone {
             net.number_control_points(SurfParamType::U),
             net.number_control_points(SurfParamType::V),
         );
-        let mut edit = net.edit_control_points(Some(&k.work_counters));
-        let form = ControlPointForm::EuclideanRational;
         for i in 0..nu {
             for j in 0..nv {
-                let (p, w) = match cone_edit(edit.control_point(form, i, j))? {
+                let (p, w) = match cone_edit(net.control_point(
+                    ControlPointForm::EuclideanRational,
+                    i,
+                    j,
+                ))? {
                     Ok(pw) => pw,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
@@ -587,7 +589,13 @@ impl Cone {
                 }
                 let foot = d.centre + pull * h;
                 let moved = foot + (p - foot) * (now / was);
-                if let Err(refusal) = cone_edit(edit.set_control_point(form, i, j, moved, w))? {
+                if let Err(refusal) = cone_edit(net.set_control_point(
+                    ControlPointForm::EuclideanRational,
+                    i,
+                    j,
+                    moved,
+                    w,
+                ))? {
                     return Ok(Err(refusal));
                 }
             }
