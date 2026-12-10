@@ -25787,10 +25787,10 @@ fn replay_planned(
                             let mut nearest: Option<(usize, f64)> = None;
                             for edge in boxes.candidates(copy_pick.into(), sd + 1e-6) {
                                 count_edge_solves(1);
-                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())? {
-                                    if nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e)) {
-                                        nearest = Some((edge, hit.distance));
-                                    }
+                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
+                                    && nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e))
+                                {
+                                    nearest = Some((edge, hit.distance));
                                 }
                             }
                             let Some((ce, cd)) = nearest else {
