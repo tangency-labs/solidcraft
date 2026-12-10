@@ -277,6 +277,9 @@ pub struct TextMetrics<'a> {
     /// The font's bytes and face index, for shaping a right-to-left line.
     bytes: &'a [u8],
     index: u32,
+    /// The weight a variable face is set to (its `wght` axis), which shaping sets too, so a shaped line advances as
+    /// its outlines are drawn.
+    weight: Option<f32>,
     /// What shaping needs from the font, read the first time a right-to-left line asks (None: the font cannot be shaped).
     shaper: std::cell::OnceCell<Option<harfrust::ShaperData>>,
 }
@@ -339,6 +342,7 @@ impl<'a> TextMetrics<'a> {
             line_spacing: style.line_spacing,
             bytes: font.bytes(),
             index: font.index,
+            weight: font.weight,
             shaper: std::cell::OnceCell::new(),
             face,
         })
@@ -480,10 +484,12 @@ impl<'a> TextMetrics<'a> {
         face: usize,
         laying: &mut Laying,
     ) -> Option<()> {
-        use harfrust::{Direction, Feature, ShapeOptions, Tag, UnicodeBuffer};
+        use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer};
         let font = harfrust::FontRef::from_index(self.bytes, self.index).ok()?;
         let data = self.shaper.get_or_init(|| Some(harfrust::ShaperData::new(&font))).as_ref()?;
-        let shaper = data.shaper(&font).build();
+        // A variable face set Bold is shaped at that weight: its advances are the bold outlines' own.
+        let instance = self.weight.map(|weight| ShaperInstance::from_variations(&font, [(Tag::new(b"wght"), weight)]));
+        let shaper = data.shaper(&font).instance(instance.as_ref()).build();
         let kerning_off = [Feature::new(Tag::new(b"kern"), 0, ..)];
         let first = laying.glyphs.len();
         let mut buffer = UnicodeBuffer::new();
