@@ -374,10 +374,18 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
         // A body its feature failed to build is named by the feature's error, not as unknown
-        // (a Cable body at a pose its sweep failed at, #30248).
+        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
+        // body's own or, for a component placed more than once, its name in a placement
+        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
+        let placements = s.doc.placements();
+        let names = |f: &solidcraft_doc::Feature, name: &str| {
+            f.body_names.iter().any(|own| {
+                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+            })
+        };
         let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
         let failed = missing.into_iter().find_map(|name| {
-            s.doc.features.iter().filter(|f| !f.suppressed && f.body_names.contains(name)).find_map(|f| {
+            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
                 let error = s.model.result(f.id)?.error.as_ref()?;
                 Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
             })
