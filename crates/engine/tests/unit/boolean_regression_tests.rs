@@ -109,7 +109,7 @@ fn a_thin_post_beside_a_pad_stays_solid_in_a_closed_shell() {
         ],
     };
     let pad = |corner: [f64; 3]| json!({"command": "solid.box", "params": {"length": 4.8, "width": 4.8, "height": 4.8, "corner": corner, "operation": "join", "targets": ["Part"]}});
-    let post = vec![
+    let post = [
         json!({"command": "sketch.create", "params": {"name": "Sketch1", "plane": {"origin": [0, 0, 60], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}}),
         json!({"command": "sketch.rectangle.two_point", "params": {"p0": [-2, -2], "p1": [2, 2]}}),
         json!({"command": "sketch.finish", "params": {}}),
