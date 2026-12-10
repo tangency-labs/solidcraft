@@ -51,12 +51,8 @@ fn net_prune(
     curve: &Curve,
     uv: Extent2d,
     iv: Extent1d,
-    tol: f64,
+    zone: f64,
 ) -> Option<Result<Kept>> {
-    let sweep = s.kept_sweep()?;
-    if sweep.normal_offset_source().is_none() || !tol.is_finite() || tol <= 0.0 {
-        return None;
-    }
     let shape = match curve.certified_bounding_box(k, &iv) {
         Ok(Some(shape)) => shape,
         Err(error) if error.is_unported_or_cancelled() => return Some(Err(error)),
@@ -64,7 +60,7 @@ fn net_prune(
     };
     let low = shape.min();
     let high = shape.max();
-    let zone = Ivl::new(-tol, tol);
+    let zone = Ivl::new(-zone, zone);
     let bounds = [
         Ivl::new(low.x, high.x) + zone,
         Ivl::new(low.y, high.y) + zone,
@@ -302,10 +298,21 @@ pub(super) fn solve<O: SolutionObject>(
     if c.is_line(k, 10, EFF_ZERO)?.is_none() {
         return Ok(None);
     }
-    let Some(kept) = net_prune(k, s, c, uv, iv, tol).transpose()? else {
+    let Some(sweep) = s.procedural_sweep() else {
         return Ok(None);
     };
-    if kept.cells.len() > 1 && !(0..3).any(|axis| separated_footprints(s, &kept.cells, axis, tol)) {
+    let bound = sweep.bound();
+    if !(tol.is_finite() && tol > 0.0 && bound.is_finite() && bound >= 0.0) {
+        return Ok(None);
+    }
+    // A discarded cell must miss even after accounting for the difference
+    // between its stored controls and the exact screw at the same parameters.
+    let zone = (Ivl::from(tol) + Ivl::from(bound)).hi;
+    let Some(kept) = net_prune(k, s, c, uv, iv, zone).transpose()? else {
+        return Ok(None);
+    };
+    if kept.cells.len() > 1 && !(0..3).any(|axis| separated_footprints(s, &kept.cells, axis, zone))
+    {
         return Ok(None);
     }
     if kept.total < MIN_CELL_COUNT {
@@ -317,7 +324,7 @@ pub(super) fn solve<O: SolutionObject>(
     let SurfaceKind::BSpline(parent) = s.kind() else {
         return Ok(None);
     };
-    let mut template = s.clone();
+    let mut template = s.clone_for_evaluation()?;
     template.clear_definition();
     *template.kind_mut() = SurfaceKind::BSpline(BSplineSurface::new());
     if template.net_is_fitted() != s.net_is_fitted() {
@@ -359,7 +366,14 @@ pub(super) fn solve<O: SolutionObject>(
             return Ok(None);
         }
         let pos = c.evaluate_point(k, t)?;
-        let actual = s.evaluate_point(k, Point2::new(u, v))?;
+        let actual = match sweep
+            .definition()
+            .evaluate_definition_point(Point2::new(u, v))
+        {
+            Ok(point) => point,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Err(_) => return Ok(None),
+        };
         let residual = (actual - pos).length();
         if !residual.is_finite() || residual > tol {
             return Ok(None);
@@ -511,6 +525,38 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn line_close_to_a_fitted_net_remains_a_definition_candidate() {
+        use crate::curve::line::Line;
+        use crate::math::Point3;
+
+        let surface = Surface::from(sheet());
+        let k = Kernel::default();
+        let uv = Extent2d::from_bounds(0.0, 0.0, 4.0, 3.0);
+        let tolerance = 0.01;
+        let bound = 0.10;
+        let zone = (Ivl::from(tolerance) + Ivl::from(bound)).hi;
+        let candidates = |distance, margin| {
+            let line = Curve::from(
+                Line::create_line_segment(
+                    3,
+                    Point3::new(1.25, 1.25, distance),
+                    Point3::new(1.75, 1.75, distance),
+                    None,
+                )
+                .unwrap(),
+            );
+            net_prune(&k, &surface, &line, uv, line.natural_interval(), margin)
+                .unwrap()
+                .unwrap()
+                .cells
+        };
+        assert!(candidates(0.05, tolerance).is_empty());
+        assert!(!candidates(0.05, zone).is_empty());
+        assert!(!candidates(0.11, zone).is_empty());
+        assert!(candidates(0.12, zone).is_empty());
+    }
+
     #[test]
     fn filter_intersects_the_requested_domain_and_checks_its_ends() {
         let s = sheet();

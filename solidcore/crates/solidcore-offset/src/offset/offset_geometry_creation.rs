@@ -1548,20 +1548,22 @@ fn surface_global_curve_intersect<O: ClassObject + SolutionObject>(
     tol: f64,
 ) -> Result<SolutionArray<O>> {
     let c = curve_of(geometry, curve)?.clone_for_evaluation()?;
-    let s = surface_of(geometry, surface)?.clone_for_evaluation()?;
+    let source = surface_of(geometry, surface)?;
+    let s = source.clone_for_evaluation()?;
 
     if geometry.is_new_support(surface)
         && s.owner().is_none()
         && s.face()?.is_none()
         && !s.has_trim_cache()
         && !s.trim_cache_in_use()
-        && s.kept_sweep()
-            .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+        && source
+            .procedural_sweep()
+            .is_some_and(|sweep| sweep.definition().normal_offset_source().is_some())
         && !c.is_degenerate(k, EFF_ZERO, Some(interval))?
     {
         if let Some(result) = net_cells::solve(
             k,
-            &s,
+            source,
             &c,
             *domain,
             *interval,

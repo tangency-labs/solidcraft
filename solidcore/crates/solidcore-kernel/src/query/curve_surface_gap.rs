@@ -3865,7 +3865,7 @@ fn structured_trim_gap_bound_as(
         }
     }
     if net.p == 1 || same_parameter {
-        if let Some((swapped, sw)) = swapped_uv(net, wn) {
+        if let Some((swapped, sw)) = swapped_uv(k, net, wn)? {
             if let Some(bound) = iso_row_gap_bound(cn, &sw, &swapped, [lo, hi], same_parameter) {
                 return Ok(Some(bound));
             }
@@ -12987,7 +12987,7 @@ mod tests {
             let trim = iso_trim(u0, end, v1);
             let (cn, wn, probed) = trim_data(&k, &s, &curve, &trim, [0.0, 1.0]);
             let g = structured_trim_gap_bound(&cn, &wn, &probed, [0.0, 1.0]).unwrap();
-            let (swapped, sw) = swapped_uv(&probed, &wn).unwrap();
+            let (swapped, sw) = swapped_uv(&k, &probed, &wn).unwrap().unwrap();
             assert_eq!((swapped.p, swapped.q), (probed.q, probed.p));
             let h = structured_trim_gap_bound(&cn, &sw, &swapped, [0.0, 1.0]).unwrap();
             assert_eq!(g.to_bits(), h.to_bits());
@@ -13759,7 +13759,9 @@ mod tests {
         );
 
         // Swapped `(u, v)` net (`net.p == 1`) with matching swapped trim gives the same bound.
-        let (swap_net, swap_wn) = swapped_uv(&cylinder_net, &wn).unwrap();
+        let (swap_net, swap_wn) = swapped_uv(&Kernel::default(), &cylinder_net, &wn)
+            .unwrap()
+            .unwrap();
         let g_swap = structured_trim_gap_bound(&cn_off, &swap_wn, &swap_net, [0.0, 1.0]).unwrap();
         assert!(
             g_swap >= delta && g_swap <= delta + 1.0e-11,

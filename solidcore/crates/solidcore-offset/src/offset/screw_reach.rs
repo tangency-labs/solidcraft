@@ -544,6 +544,11 @@ pub fn thread_extension_reach(
     }
     for &(id, radius) in &outside {
         if !(lower.stays_above(radius, family) || radius.stays_above(upper, family)) {
+            // The face-box check reads the old body, so it only proves
+            // clearance for a cylinder that remains fixed during the edit.
+            if moved.contains(&id) {
+                return Ok(None);
+            }
             outside_faces.push(id);
         }
     }

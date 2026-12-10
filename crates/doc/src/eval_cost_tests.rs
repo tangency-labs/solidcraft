@@ -14508,8 +14508,11 @@ fn ok_checks_its_previewed_face_offset_without_building_it_again() {
     let work = counted(|| apply.evaluate(&after));
     apply.unprime();
     assert_eq!((work.unchecked_builds_taken, work.detached_checks, apply.last_recomputed), (1, 1, 0));
-    assert!(apply.result(offset).unwrap().error.is_none());
-    assert!(apply.result(offset).unwrap().unchecked.is_none());
+    let applied = apply.result(offset).unwrap();
+    assert!(applied.error.is_none());
+    assert!(applied.unchecked.is_none());
+    assert!(built.results.is_some());
+    assert_eq!(applied.results, built.results);
     assert_eq!(apply.state().digest(), fresh.state().digest());
     let state = apply.state();
     let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;

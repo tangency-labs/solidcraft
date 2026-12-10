@@ -25,7 +25,8 @@ use super::{Motion, ProceduralSweep};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::{BoundedLineOptions, Line};
-use crate::error::{ignored, Result};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -36,6 +37,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::surface::cone::Cone;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::exact_pieces::certified_lift;
@@ -280,6 +282,7 @@ fn wall_iso_trim(
     turn: Extent1d,
     reversed: bool,
     interval: Extent1d,
+    matching: Option<&BSplineCurve>,
 ) -> Result<Curve> {
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 
@@ -294,17 +297,59 @@ fn wall_iso_trim(
         [turn.min(), turn.max()]
     };
     let points = ends.map(|angle| origin + direction * angle);
-    let net = BSplineCurve::create_canonical(&CanonicalData {
-        dim: 2,
-        degree: 1,
-        control_points: &points,
-        form: BSplineCurveForm::PolylineForm,
-        knot_multiplicities: &[2, 2],
-        knots: &[interval.min(), interval.max()],
-        knot_type: KnotType::Unspecified,
-        weights: None,
-        trim: None,
-    })?;
+    let net = if let Some(curve) = matching {
+        let invalid = || {
+            SolidError::surface(
+                "surface::cylinder_section::wall_iso_trim",
+                SurfaceFailure::InvalidValue("wall trim requires a finite space curve knot vector"),
+            )
+        };
+        let original = curve.gw_nurb().ok_or_else(invalid)?;
+        let degree = original.degree();
+        let knots = original.knots();
+        let length = interval.length();
+        if degree == 0 || !length.is_finite() || length <= 0.0 {
+            return Err(invalid());
+        }
+        let (first, last) = (interval.min(), interval.max());
+        if knots.get(degree) != Some(&first) || knots.get(original.n() + 1) != Some(&last) {
+            return Err(invalid());
+        }
+        // A B-spline represents an affine function with its values at the
+        // Greville abscissae as controls. Keep the 3D rail's degree, knots and
+        // parameter direction. Set the two endpoints directly.
+        let mut shape = original.clone();
+        let end = original.n();
+        let width = f64::from(u32::try_from(degree).map_err(|_| invalid())?);
+        for (i, control) in shape.cpts_mut().iter_mut().enumerate() {
+            let point = if i == 0 {
+                points[0]
+            } else if i == end {
+                points[1]
+            } else {
+                let support = knots.get(i + 1..=i + degree).ok_or_else(invalid)?;
+                let fraction = support.iter().map(|t| (*t - first) / length).sum::<f64>() / width;
+                if !(0.0..=1.0).contains(&fraction) {
+                    return Err(invalid());
+                }
+                (1.0 - fraction) * points[0] + fraction * points[1]
+            };
+            *control = CPoint::new(point.x, point.y, NOZ, NOW);
+        }
+        BSplineCurve::from_nurb(shape, 2, true)
+    } else {
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::PolylineForm,
+            knot_multiplicities: &[2, 2],
+            knots: &[interval.min(), interval.max()],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?
+    };
     Ok(Curve::from(Line::bounded(
         origin,
         direction,
@@ -592,12 +637,16 @@ pub(crate) fn intersect(
                     return Ok(None);
                 }
                 let turn = Extent1d::from_min_max(qa, qb);
+                let CurveKind::BSpline(rail) = curve_3d.kind() else {
+                    return Ok(None);
+                };
                 let Some(trim) = ignored(wall_iso_trim(
                     swapped,
                     p0,
                     turn,
                     reversed,
                     curve_3d.natural_interval(),
+                    Some(rail),
                 ))?
                 else {
                     return Ok(None);
@@ -1195,8 +1244,15 @@ mod tests {
             )
         };
         let tolerance = 1e-6;
-        let aligned =
-            wall_iso_trim(true, 0.5, Extent1d::from_min_max(0.0, 1.0), true, interval).unwrap();
+        let aligned = wall_iso_trim(
+            true,
+            0.5,
+            Extent1d::from_min_max(0.0, 1.0),
+            true,
+            interval,
+            None,
+        )
+        .unwrap();
         assert_eq!(aligned.natural_interval(), interval);
         let lift = |height| {
             ignored(certified_lift(
@@ -1304,6 +1360,14 @@ mod tests {
             let interval = curve.natural_interval();
             assert_eq!(on_wall.natural_interval(), interval);
             assert_eq!(on_cylinder.natural_interval(), interval);
+            let (CurveKind::BSpline(rail), CurveKind::Line(trim)) = (curve.kind(), on_wall.kind())
+            else {
+                panic!("expected a spline rail and its bounded linear wall trim");
+            };
+            assert_eq!(
+                rail.gw_nurb().unwrap().knots(),
+                trim.base().gw_nurb().unwrap().knots(),
+            );
             for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let t = interval.evaluate(fraction);
                 let p = curve.evaluate_point(&k, t).unwrap();
@@ -1348,6 +1412,7 @@ mod tests {
                 Extent1d::from_min_max(domain.min.y.next_down(), domain.max.y),
                 reversed,
                 interval,
+                None,
             )
             .unwrap();
             assert!(certified_lift(&k, &chart, &outside, curve, interval, tolerance).is_ok());

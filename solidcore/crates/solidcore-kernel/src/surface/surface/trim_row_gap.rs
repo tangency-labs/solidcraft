@@ -39,7 +39,15 @@ pub(crate) fn affine_row_trim_gap_bound(
         u: vec![lo, lo, hi, hi],
         pw: vec![a.x, a.y, 0.0, 1.0, b.x, b.y, 0.0, 1.0],
     };
+    let Some(stored) = surface.gw_nurb() else {
+        return Ok(None);
+    };
     let net = NurbsMemo::of(k, surface)?;
+    // The memo's knot reader groups close but distinct values. Only use
+    // this proof when it still describes the stored surface exactly.
+    if stored.u_knots() != net.u.as_slice() || stored.v_knots() != net.v.as_slice() {
+        return Ok(None);
+    }
     row_piece_trim_gap_bound(k, &cn, &wn, &net, range)
 }
 
@@ -67,7 +75,7 @@ pub(crate) fn row_piece_trim_gap_bound(
     if let Some(bound) = row_piece_gap_bound(k, cn, wn, net, [lo, hi]).transpose()? {
         return Ok(Some(bound));
     }
-    let Some((net, wn)) = swapped_uv(net, wn) else {
+    let Some((net, wn)) = swapped_uv(k, net, wn)? else {
         return Ok(None);
     };
     row_piece_gap_bound(k, cn, &wn, &net, [lo, hi]).transpose()
@@ -394,15 +402,23 @@ fn blend4([a0, a1, a2, a3]: [Ivl; 4], [b0, b1, b2, b3]: [Ivl; 4], s: Ivl, t: Ivl
 /// two coordinates swapped, `W'(s) = (v(s), u(s))`, so that `S'(W'(s)) = S(W(s))` at every
 /// `s` (the data copied, nothing computed), for a trim-gap proof. `None` for
 /// data whose sizes do not agree.
-pub(crate) fn swapped_uv(net: &Nurbs, wn: &NurbsCurve) -> Option<(Nurbs, NurbsCurve)> {
+pub(crate) fn swapped_uv(
+    k: &Kernel,
+    net: &Nurbs,
+    wn: &NurbsCurve,
+) -> Result<Option<(Nurbs, NurbsCurve)>> {
     if net.pw.len() != 4 * net.nu * net.nv || wn.pw.len() != 4 * wn.n {
-        return None;
+        return Ok(None);
     }
     let mut pw = Vec::new();
     for j in 0..net.nv {
+        k.check_cancelled(OP)?;
         for i in 0..net.nu {
-            let k = 4 * (i * net.nv + j);
-            pw.extend_from_slice(net.pw.get(k..k + 4)?);
+            let offset = 4 * (i * net.nv + j);
+            let Some(point) = net.pw.get(offset..offset + 4) else {
+                return Ok(None);
+            };
+            pw.extend_from_slice(point);
         }
     }
     let mut tw = Vec::new();
@@ -424,7 +440,7 @@ pub(crate) fn swapped_uv(net: &Nurbs, wn: &NurbsCurve) -> Option<(Nurbs, NurbsCu
         pw: tw,
         ..wn.clone()
     };
-    Some((net, wn))
+    Ok(Some((net, wn)))
 }
 
 /// Not upstream (#22034, #22820): the indices in `net.pw` of the net's row of control points

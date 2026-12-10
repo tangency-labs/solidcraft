@@ -4,9 +4,9 @@ use super::{boxed, dot, Kernel, Result, Vec3};
 use crate::geom::{extent1d::Extent1d, extent2d::Extent2d, extent3d::Extent3d, vector2d::Point2};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::query::face::p2::{face_vertices, point_classify, PointClassifyOptions};
+use crate::surface::offset_definition::OffsetDefinition;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::BlendNet;
-use crate::surface::procedural_sweep::SweepRef;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, face::p2 as face_query, topology_traverser, vertex, Brep, FaceId};
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
@@ -81,14 +81,23 @@ impl ThreadExtent {
         face: FaceId,
         scratch: &mut Option<Brep>,
     ) -> Result<bool> {
-        if crate::query::face::p1::proved_bounding_box(k, body, face, scratch)?
-            .is_some_and(|extent| self.clears(&extent, 0.0))
-        {
-            return Ok(true);
-        }
         let Some(surface) = face_query::surface(body, face)? else {
             return Ok(false);
         };
+        let bound = surface.certified_bound();
+        if !(bound.is_finite() && bound >= 0.0)
+            || (bound == 0.0 && surface.net_is_fitted())
+            || surface
+                .offset_definition()
+                .is_some_and(OffsetDefinition::is_uncertified)
+        {
+            return Ok(false);
+        }
+        if crate::query::face::p1::proved_bounding_box(k, body, face, scratch)?
+            .is_some_and(|extent| self.clears(&extent, bound))
+        {
+            return Ok(true);
+        }
         let edges = topology_traverser::face_edges(body, face)?;
         let mut tolerance = body.tolerance().max(face_query::tolerance(body, face)?);
         for id in face_vertices(body, face, false, None)? {
@@ -111,7 +120,7 @@ impl ThreadExtent {
                     zone,
                 ))
             }
-            _ => self.clears_surface(k, surface, zone),
+            _ => self.clears_surface(k, surface, (Ivl::from(zone) + Ivl::from(bound)).hi),
         }
     }
 
@@ -209,14 +218,6 @@ impl ThreadExtent {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let blend = surface.procedural_blend();
         let sweep = surface.procedural_sweep();
-        let bound = blend.as_ref().map_or_else(
-            || sweep.as_ref().map_or(0.0, SweepRef::bound),
-            crate::surface::procedural_blend::BlendRef::bound,
-        );
-        if !bound.is_finite() || bound < 0.0 {
-            return Ok(false);
-        }
-        let zone = (Ivl::from(zone) + Ivl::from(bound)).hi;
         let net = blend.map(|blend| blend.net());
         let mut cells = vec![(domain, 0)];
         while let Some((cell, depth)) = cells.pop() {

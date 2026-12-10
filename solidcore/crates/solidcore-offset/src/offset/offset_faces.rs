@@ -1950,10 +1950,14 @@ impl OffsetFacesExecutive {
                     );
                     match rejoined {
                         Ok(true) => return Ok(true),
-                        Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                        _ => {
+                        Ok(false) => {
                             self.refusal = refusal;
                             self.reason.clone_from(&reason);
+                        }
+                        Err(error) => {
+                            self.refusal = refusal;
+                            self.reason = reason;
+                            return Err(error);
                         }
                     }
                 }
@@ -1986,6 +1990,9 @@ impl OffsetFacesExecutive {
         tol: f64,
     ) -> Result<bool> {
         const PICKED: i64 = -6;
+        let Some(&first_moved) = moved.first() else {
+            return Ok(false);
+        };
         for &face in moved {
             FollowedBlendMark::add(body, Some(EntityRef::Face(face)), PICKED)?;
         }
@@ -2015,7 +2022,9 @@ impl OffsetFacesExecutive {
                 ordinary_face_offset(k, body, &geometry, id, distance)
             })?
         else {
-            return Ok(false);
+            return Err(failed(OffsetFailure::ReachUncertified {
+                face: first_moved,
+            }));
         };
         self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
         Ok(true)

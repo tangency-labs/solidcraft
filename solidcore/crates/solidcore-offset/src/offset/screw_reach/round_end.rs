@@ -62,7 +62,7 @@ pub(in crate::offset) fn cap_contact(
 /// The exact round has one terminal planar support and one cylindrical support.
 /// Its planar support is not necessarily the face left at the end of the screw:
 /// the thread may have cut or split the face after the fillet was created.
-fn stored_cap(k: &Kernel, surface: &Surface) -> Result<Option<Axis2Placement>> {
+fn stored_supports(k: &Kernel, surface: &Surface) -> Result<Option<(Axis2Placement, f64)>> {
     let Some(BlendRef::Exact { round, .. }) = surface.procedural_blend() else {
         return Ok(None);
     };
@@ -74,7 +74,7 @@ fn stored_cap(k: &Kernel, surface: &Surface) -> Result<Option<Axis2Placement>> {
         | (SurfaceKind::Cone(cone), SurfaceKind::Plane(plane))
             if cone.is_cylinder() =>
         {
-            Some(*plane.position())
+            Some((*plane.position(), cone.canonical().radius))
         }
         _ => None,
     })
@@ -98,8 +98,8 @@ pub(super) fn offset_on_cap(
     if ![Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis) {
         return Ok(None);
     }
-    let (Some((centre, round_axis, major, minor)), Some(stored)) =
-        (circle_round_torus(round)?, stored_cap(k, round)?)
+    let (Some((centre, round_axis, major, minor)), Some((stored, _))) =
+        (circle_round_torus(round)?, stored_supports(k, round)?)
     else {
         return Ok(None);
     };
@@ -174,8 +174,8 @@ pub(super) fn terminal_round(
     let Some(initial) = body.face(start)?.surface.as_ref() else {
         return Ok(None);
     };
-    let (Some((centre, round_axis, major, minor)), Some(stored)) =
-        (circle_round_torus(initial)?, stored_cap(k, initial)?)
+    let (Some((centre, round_axis, major, minor)), Some((stored, _))) =
+        (circle_round_torus(initial)?, stored_supports(k, initial)?)
     else {
         return Ok(None);
     };
@@ -236,13 +236,27 @@ pub(super) struct RoundMotion {
     minor: Affine,
     shift: Ivl,
     transverse_travel: Ivl,
-    side: f64,
+    axial_side: f64,
+    inner_rail: bool,
 }
 
 fn between(before: Ivl, after: Ivl) -> Affine {
     Affine {
         origin: before,
         rate: after - before,
+    }
+}
+
+/// A quarter-round ends at one of its two concentric cylinder rails.
+fn inner_rail(cylinder: f64, major: f64, minor: f64, tolerance: f64) -> Option<bool> {
+    let difference = Ivl::from(cylinder) - Ivl::from(major);
+    let minor = Ivl::from(minor);
+    if difference.lo > 0.0 && (difference - minor).mag() < tolerance {
+        Some(false)
+    } else if difference.hi < 0.0 && (difference + minor).mag() < tolerance {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -263,7 +277,9 @@ impl RoundMotion {
         else {
             return Ok(None);
         };
-        let (Some(ca), Some(cb)) = (stored_cap(k, old)?, stored_cap(k, new)?) else {
+        let (Some((ca, cylinder_a)), Some((cb, cylinder_b))) =
+            (stored_supports(k, old)?, stored_supports(k, new)?)
+        else {
             return Ok(None);
         };
         if [ka, kb]
@@ -289,21 +305,31 @@ impl RoundMotion {
         if !(shift.hi < tolerance && ra > tolerance && rb > tolerance && ma > ra && mb > rb) {
             return Ok(None);
         }
+        let (Some(inner_a), Some(inner_b)) = (
+            inner_rail(cylinder_a, ma, ra, tolerance),
+            inner_rail(cylinder_b, mb, rb, tolerance),
+        ) else {
+            return Ok(None);
+        };
+        if inner_a != inner_b {
+            return Ok(None);
+        }
         Ok(Some(Self {
             height: between(dot(qa, axis_box), dot(qb, axis_box)),
             major: between(Ivl::from(ma), Ivl::from(mb)),
             minor: between(Ivl::from(ra), Ivl::from(rb)),
             shift: Ivl::from(shift.hi),
             transverse_travel: Ivl::from(transverse_travel.hi),
-            side,
+            axial_side: side,
+            inner_rail: inner_a,
         }))
     }
 
-    /// Height bounds for the outside quadrant of a rounded shaft end. The
+    /// Height bounds for the occupied quadrant of a rounded thread end. The
     /// adjacent crest land and disk have to be proved at its two tangent rails.
     pub(super) fn slab(&self) -> Ivl {
         let family = Ivl::new(0.0, 1.0);
-        self.height.at(family) + self.minor.at(family) * Ivl::new(0.0, 1.0).mul_f64(self.side)
+        self.height.at(family) + self.minor.at(family) * Ivl::new(0.0, 1.0).mul_f64(self.axial_side)
     }
 
     /// Bound the traced intersection in each meridian cell. At a fixed
@@ -319,8 +345,13 @@ impl RoundMotion {
         for cell in 0..32_u32 {
             let theta = Ivl::new(f64::from(cell), f64::from(cell + 1)) * quarter / Ivl::from(32.0);
             let (sin, cos) = sin_cos_certified(theta);
-            let initial = self.major.origin + self.minor.origin * cos;
-            let circle_rate = self.major.rate + self.minor.rate * cos;
+            let radial = if self.inner_rail {
+                Ivl::new(-cos.hi, -cos.lo)
+            } else {
+                cos
+            };
+            let initial = self.major.origin + self.minor.origin * radial;
+            let circle_rate = self.major.rate + self.minor.rate * radial;
             let circle = initial + circle_rate * family;
             let min_radius = Ivl::from(circle.lo);
             if circle.lo <= self.shift.hi || !circle.hi.is_finite() {
@@ -346,11 +377,25 @@ impl RoundMotion {
                     "rounded screw end crossing is not proved transverse",
                 ));
             }
-            let z_rate = (self.height.rate + self.minor.rate * sin.mul_f64(self.side)).mag();
+            let z_rate = (self.height.rate + self.minor.rate * sin.mul_f64(self.axial_side)).mag();
             let angle = (Ivl::from(z_rate) + Ivl::from(root.height_rate.mag())) / lower;
             travel_axial = travel_axial.max(z_rate);
             travel_turn = travel_turn.max(angle.hi);
         }
         Ok((travel_axial, travel_turn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inner_rail;
+
+    #[test]
+    fn rounded_thread_uses_the_cylinder_on_the_occupied_side() {
+        let tolerance = 1e-8;
+        assert_eq!(inner_rail(7.0, 5.0, 2.0, tolerance), Some(false));
+        assert_eq!(inner_rail(3.0, 5.0, 2.0, tolerance), Some(true));
+        assert_eq!(inner_rail(5.0, 5.0, 2.0, tolerance), None);
+        assert_eq!(inner_rail(7.0 + 2.0 * tolerance, 5.0, 2.0, tolerance), None);
     }
 }
