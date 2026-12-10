@@ -7457,7 +7457,11 @@ fn body_with_face_at(
 ///
 /// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
 /// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
-fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
+///
+/// `face::face_at_state` measures with `point_triangle_dist`, whose inside test is absolute: a
+/// sliver triangle can call a point far past its ends inside it, so nearer than its box. A body
+/// skipped here gives no such distance.
+pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
         return false;
