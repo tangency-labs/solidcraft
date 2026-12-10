@@ -2,7 +2,7 @@
 
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
-use solidcraft_derive::json;
+use serde_json::json;
 
 use super::types::present;
 

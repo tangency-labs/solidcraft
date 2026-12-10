@@ -88,9 +88,9 @@ fn ascii_stl_coordinates(bytes: &[u8], prefix: &str) -> Vec<f64> {
 
 fn assert_stl_normals(triangles: &[[[f32; 3]; 3]], normals: &[f64]) {
     assert_eq!(normals.len(), 3 * triangles.len());
-    for (facet, (triangle, normal)) in triangles.iter().zip(normals.chunks_exact(3)).enumerate() {
+    for (facet, (triangle, &[x, y, z])) in triangles.iter().zip(normals.as_chunks::<3>().0).enumerate() {
         let [a, b, c] = triangle.map(|point| Vec3::from(point.map(f64::from)));
-        let normal = Vec3::new(normal[0], normal[1], normal[2]);
+        let normal = Vec3::new(x, y, z);
         let winding = (b - a).cross(c - a);
         assert!((normal.len() - 1.0).abs() < 1e-6, "facet {facet} must have a unit normal");
         assert!(normal.dot(winding) > (1.0 - 1e-6) * winding.len(), "facet {facet} normal must follow the winding");
@@ -119,8 +119,10 @@ fn stl_keeps_every_certified_facet_in_all_three_encodings() {
         let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Cell").unwrap();
         assert_eq!(solidcraft_io::read_stl(&bytes).unwrap(), expected);
         let normals: Vec<_> = bytes[84..]
-            .chunks_exact(50)
-            .flat_map(|facet| facet[..12].chunks_exact(4).map(|word| f64::from(f32::from_le_bytes(word.try_into().unwrap()))))
+            .as_chunks::<50>()
+            .0
+            .iter()
+            .flat_map(|facet| facet[..12].as_chunks::<4>().0.iter().map(|&word| f64::from(f32::from_le_bytes(word))))
             .collect();
         assert_stl_normals(&expected, &normals);
         let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlAscii, "Cell").unwrap();

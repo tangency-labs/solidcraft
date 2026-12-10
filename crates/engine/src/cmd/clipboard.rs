@@ -329,10 +329,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
-        if moved {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
-                explicit_planes(plane);
-            }
+        if moved && let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
+            explicit_planes(plane);
         }
         if moved || matches!(kind, FeatureKind::Lattice { .. }) {
             kind.transform_geometry(&m)?;
