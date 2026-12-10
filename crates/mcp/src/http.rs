@@ -227,6 +227,7 @@ mod tests {
 
     #[test]
     fn two_http_clients_share_one_warm_headless_design_and_delete_is_isolated() {
+        solidcraft_engine_app::install();
         let (token, source) = resolve_token(None, None).unwrap();
         assert_eq!(source, TokenSource::Generated);
         assert_eq!(token.len(), 64);
@@ -283,6 +284,7 @@ mod tests {
 
     #[test]
     fn concurrent_clients_mutating_shared_headless_session_serialize_cleanly() {
+        solidcraft_engine_app::install();
         let token = "concurrent-headless-token-0123456789";
         let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let addr = listener.local_addr().unwrap();

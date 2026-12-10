@@ -67,6 +67,7 @@ fn schemas_and_the_key_check_agree() {
             "profile_sketch",
             "profiles",
             "sketch",
+            "turns",
             "up",
         ],
     );
@@ -79,7 +80,7 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn strict_keeps_todays_errors() {
     let sketch = {
-        let mut s = Session::default();
+        let mut s = crate::session();
         sketch_rectangle(&mut s);
         first_sketch(&s)
     };

@@ -51,6 +51,28 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// The chamfer of a thread's end, as the thread knows it: the cone through the circle
+/// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
+/// circle `depth` down the crest's wall. Millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndChamfer {
+    /// The crest's circle's centre, on the end's flat face.
+    pub centre: Vec3,
+    /// The end face's outward normal: the way out of the part along the thread's axis.
+    pub axis: Vec3,
+    /// The crest's radius at the end: a shaft's major, a hole's minor.
+    pub radius: f64,
+    /// How far the chamfer's foot on the end face lies in from the crest (out from it in a bore).
+    pub distance: f64,
+    /// How far down the crest's wall the chamfer reaches from the end face.
+    pub depth: f64,
+    /// Whether the thread is a hole's (the material outside the crest), not a shaft's.
+    pub bore: bool,
+    /// How far the crest's wall runs on from the end face, along the axis (`f64::INFINITY` where
+    /// it does not matter): the cone's cut stays within it, short of a shallow hole's bottom.
+    pub wall: f64,
+}
+
 /// A primitive solid, in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Primitive {
@@ -377,6 +399,10 @@ pub trait Modelling: Backend {
     /// An unequal chamfer: `d1` along the first face (the one facing up most, the other with
     /// `flip`), the second side by distance or angle.
     fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Self::Form, Self::Error>;
+    /// A thread's end chamfered ([`EndChamfer`]): the same construction as an equal chamfer of a
+    /// rim a modelled thread's groove crosses, so a thread's chamfered end and a chamfer of its
+    /// rim after it are one result.
+    fn chamfer_end(&self, body: &Self::Form, end: &EndChamfer) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer_sides`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
     fn chamfer_sides_carrying_face(
         &self,
