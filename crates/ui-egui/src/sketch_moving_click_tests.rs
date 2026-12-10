@@ -1088,7 +1088,7 @@ fn pen_wiggle_ordinary_strokes_jitter_loops_and_other_sources_do_not_switch() {
     let mut circle = crate::sketch_line_arc::PenWiggle::default();
     for i in 0..=80 {
         let angle = i as f32 * std::f32::consts::TAU / 80.0;
-        let p = egui::pos2(6.0 * angle.cos(), 6.0 * angle.sin());
+        let p = egui::pos2(6.0 * cad_geom::det::DetMath::det_cos(angle), 6.0 * cad_geom::det::DetMath::det_sin(angle));
         assert!(
             !circle.event(&wiggle_event(Source::Pen, if i == 0 { Phase::Down } else { Phase::Move }, p, i as f64 * 0.003)),
             "a smooth circle is not a side-to-side shake: sample {i}"
