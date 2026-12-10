@@ -8046,6 +8046,21 @@ fn shell_faces_picked_on_two_bodies_name_both_bodies() {
             assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
         }
     }
+    // Every face of Body1 and a face of Body2, with Tangent Chain on: Body1's chain alone covers
+    // every face of Body1, and the refusal still names both bodies in either order, rather than
+    // asking to turn Tangent Chain off.
+    let body1_faces = [[0, 15, 10], [40, 15, 10], [20, 0, 10], [20, 30, 10], [20, 15, 0], [20, 15, 20]];
+    for body2_first in [false, true] {
+        let mut faces = body1_faces.to_vec();
+        if body2_first {
+            faces.insert(0, [120, 15, 20]);
+        } else {
+            faces.push([120, 15, 20]);
+        }
+        let error = s.execute("solid.shell", &json!({"faces": faces, "thickness": 3, "tangent_chain": true})).unwrap_err().to_string();
+        assert!(error.contains("more than one body (Body1 and Body2)") && !error.contains("Tangent Chain"), "{faces:?}: {error}");
+        assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+    }
     // A pick on no body at all keeps the selection error.
     let error = s.execute("solid.shell", &json!({"faces": [[20, 15, 20], [300, 15, 20]], "thickness": 3})).unwrap_err().to_string();
     assert!(error.contains("no face at"), "{error}");

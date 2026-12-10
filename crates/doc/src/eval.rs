@@ -13983,8 +13983,9 @@ fn shell_pick_reach(b: &ModelBody) -> f64 {
 
 /// Shell's refusal when its picks lie on faces of more than one body, naming those bodies in
 /// model order (#29460). Shell hollows body `i` only, so a face of another body is a face it does
-/// not have, and the build's own error names that pick's point as if it had missed. `None` when
-/// the picks are all on one body, or when a pick lies on no body: that pick's own error is right.
+/// not have: the build's own error names that pick's point as if it had missed, and Tangent
+/// Chain's refusal blames the chain. `None` when the picks are all on one body, or when a pick
+/// lies on no body: that pick's own error is right.
 fn shell_picks_on_several_bodies(st: &ModelState, i: usize, picks: &[Vec3]) -> Option<DocError> {
     let on = |b: &ModelBody, p: Vec3| !b.body.is_mesh() && matches!(b.body.face_within(p, shell_pick_reach(b)), Ok(Some(_)));
     let shelled = st.bodies.get(i)?;
@@ -28935,6 +28936,11 @@ fn eval_feature_kind(
             let open = if *tangent_chain {
                 let chain = tangent_face_chain(&mb, &picks);
                 if !chain.is_empty() && chain.len() == mb.body.face_count() {
+                    // A pick on another body adds nothing to this body's chain: name the bodies,
+                    // as a build would, rather than blame Tangent Chain (#29460).
+                    if let Some(several) = shell_picks_on_several_bodies(st, i, &picks) {
+                        return Err(several);
+                    }
                     return Err(DocError::Invalid(
                         "Tangent Chain opens every face of this body, leaving no walls; turn off Tangent Chain to remove only the picked faces"
                             .into(),
