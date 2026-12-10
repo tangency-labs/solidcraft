@@ -1,1 +1,0 @@
-offset: shell a blind bore that crosses the seam of a periodic spline wall (#29686)

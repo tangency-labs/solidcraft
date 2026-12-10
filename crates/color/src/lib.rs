@@ -8,10 +8,14 @@
 
 mod analysis;
 pub mod hex;
+mod identification;
+mod kernel_kinds;
 mod sheet_lines;
 pub mod srgb;
 
 pub use analysis::AnalysisColors;
+pub use identification::PALETTE as IDENTIFICATION_PALETTE;
+pub use kernel_kinds::KernelKindColors;
 pub use sheet_lines::SheetLines;
 
 /// Shared compile-time input: `crates/color/inputs/palette.toml`.
