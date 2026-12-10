@@ -346,6 +346,29 @@ fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
     assert!(!warning.contains("a joint"), "{warning}");
 }
 
+/// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
+/// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
+/// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
+/// the floor's pair and the rib's, with why, never left out nor said `not_joined`. The reply fits
+/// its schema.
+#[test]
+fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
+        ("solid.fillet", json!({"edges": [[50, 50, 2], [-50, 50, 2], [-50, -50, 2], [50, -50, 2]], "radius": 5})),
+        ("solid.box", json!({"length": 40, "width": 3, "height": 24, "corner": [-20, -1.5, 0], "operation": "join", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &analysis), "{analysis}");
+    let unread = joints_of(&analysis, "unread");
+    assert_eq!(unread.len(), 1, "{analysis}");
+    let pairs = unread[0].get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
+    let why = unread[0].get("why").and_then(Value::as_str).unwrap_or_default();
+    assert!(pairs == 2 && why.contains("has curved edges in its outline"), "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "t").is_empty(), "{analysis}");
+}
+
 #[test]
 fn replies_match_the_output_schemas() {
     let check = |schema: schemars::Schema, reply: &Value| {

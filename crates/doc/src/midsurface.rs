@@ -342,8 +342,9 @@ pub struct FlatJoint {
     /// The pairs, as indices into the analysis's pairs. For a joint made: every pair with a sheet
     /// on the joint line (a wall split by the others is several pairs), in increasing order. For
     /// one not made: two pairs; when the build names it in its warning, the pair whose sheet it
-    /// names first, then the pair it meets; when the build would fail, the joints cannot be read,
-    /// or the two sheets share no stretch of the line, the lower index first.
+    /// names first, then the pair it meets; when the build would fail, or the two sheets share no
+    /// stretch of the line, the lower index first. For one not read: two pairs, the lower index
+    /// first.
     pub pairs: Vec<usize>,
     /// How their sheets meet.
     pub kind: FlatJointKind,
@@ -364,6 +365,11 @@ pub enum FlatJointKind {
     /// Not joined: why, in words (when the build's warning names it, it does on the first pair's
     /// sheet).
     Open(String),
+    /// Not known: the survey could not read how the build joins these walls, why in words (a
+    /// sheet whose outline has curved edges, which the joint lines are not read from yet, or a
+    /// reading of the joint lines that was refused). The build may still join them; nothing is
+    /// said either way.
+    Unread(String),
 }
 
 /// A round sheet's end at a [`JointKind::Circle`] joint: the round pair and the flat one (indices
@@ -610,7 +616,29 @@ fn frame_of(p: &Plane) -> Frame {
 }
 
 fn ops_err(what: &str) -> impl Fn(solidcraft_kernel::services::Error) -> DocError + '_ {
-    move |e| DocError::Invalid(format!("midsurface: {what}: {e}"))
+    move |e| ops_error(what, e)
+}
+
+/// Whether the ops error `e` stopped the work (cancelled, out of fuel, or a call made inside
+/// another) rather than refused the input.
+fn stops(e: &solidcraft_kernel::services::Error) -> bool {
+    use solidcraft_kernel::services::Error;
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. } | Error::Reentered)
+}
+
+/// The doc error for the ops error `e`, met at `what`. Work that was stopped ([`stops`]) is the
+/// kernel's failure, [`DocError::Kernel`]; a refusal of the input is [`DocError::Invalid`]. Every
+/// ops error here is mapped through this, so the survey [`flat_joints`] reads tells the two apart
+/// ([`stopped`]) and passes a stop on rather than listing it as a joint not made.
+fn ops_error(what: impl std::fmt::Display, e: solidcraft_kernel::services::Error) -> DocError {
+    let words = format!("midsurface: {what}: {e}");
+    if stops(&e) { DocError::Kernel(solidcraft_kernel::KernelError::Failed(words)) } else { DocError::Invalid(words) }
+}
+
+/// Whether `e`, from the sheets' construction, is work that was stopped ([`ops_error`]): the only
+/// kernel failure it gives. Its refusals of the geometry are [`DocError::Invalid`].
+fn stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(_))
 }
 
 /// The faces' edges of face `f`, in its loops' order.
@@ -2443,7 +2471,7 @@ struct Joined {
 fn joined(p: &Pair, circles: &[(usize, JointCircle)], tol: f64) -> Result<Joined> {
     let only: Vec<JointCircle> = circles.iter().map(|(_, c)| *c).collect();
     let made = join_on_circles(&p.shared, &p.filled, p.filled_over, &only, tol)
-        .map_err(|e| DocError::Invalid(format!("midsurface: the joints of the sheet of faces {:?}: {e}", p.faces)))?;
+        .map_err(|e| ops_error(format_args!("the joints of the sheet of faces {:?}", p.faces), e))?;
     let rounds_of = |at: &[usize]| at.iter().filter_map(|k| circles.get(*k).map(|(r, _)| *r)).collect();
     Ok(Joined { rounds: rounds_of(&made.joined), partial: rounds_of(&made.partial), shared: made.shared, filled_over: made.filled_over })
 }
@@ -2978,14 +3006,13 @@ struct FlatPass {
 /// Edge `k` of the sheet `sheet` (its corners `before` any joint moved it) moved onto `joint`,
 /// unless an earlier joint closed the sheet up; whether the sheet is joined there.
 fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, joint: &Line, matching: f64) -> Result<bool> {
-    let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     // A sheet its earlier joints already closed up (a rib as tall as the plate) has no edge left
     // to move: it is absorbed, and needs no more joints.
     if sheet.corners != *before && ms::polygon_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
         return Ok(true);
     }
     let moved =
-        move_edge_onto_line(&sheet.corners, k, joint).map_err(|e| bad(format!("moving an edge of the sheet of faces {:?}: {e}", sheet.faces)))?;
+        move_edge_onto_line(&sheet.corners, k, joint).map_err(|e| ops_error(format!("moving an edge of the sheet of faces {:?}", sheet.faces), e))?;
     Ok(match moved {
         Some(moved) => {
             sheet.corners = moved;
@@ -3000,9 +3027,8 @@ fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, joint: &Line, mat
 /// where three walls meet, the first joint moves the corner the second's edge ends at); the move
 /// is made on the corners as they are now, at the same place (a move keeps the number of
 /// corners). In a `survey` a joint the kernel refuses is recorded and the others are made; in a
-/// build the refusal is the error.
+/// build the refusal is the error. Work that was stopped ([`stopped`]) is the error in both.
 fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)], matching: f64, survey: bool) -> Result<FlatPass> {
-    let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     let mut out = FlatJoining::default();
     for e in 0..body.edge_count() {
@@ -3040,11 +3066,12 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
             }
             let joint = match planes_meeting(&pa.mid, &pb.mid) {
                 Ok(joint) => joint,
-                Err(e) if survey => {
+                // A survey records the refusal and goes on; work that was stopped stops it.
+                Err(e) if survey && !stops(&e) => {
                     out.refused(ia, ib, format!("where their halfway planes meet could not be read: {e}"));
                     continue;
                 }
-                Err(e) => return Err(bad(format!("joint of pairs {ia} and {ib}: {e}"))),
+                Err(e) => return Err(ops_error(format_args!("joint of pairs {ia} and {ib}"), e)),
             };
             let Some(joint) = joint else { continue };
             let Some((p0, p1)) = ends else { continue };
@@ -3062,7 +3089,7 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
                         let Some(k) = edge_along(before, e0, e1, matching) else { continue };
                         match join_side(sheet, before, k, &joint, matching) {
                             Ok(made) => joined |= made,
-                            Err(e) if survey => out.refused(ia, ib, e.to_string()),
+                            Err(e) if survey && !stopped(&e) => out.refused(ia, ib, e.to_string()),
                             Err(e) => return Err(e),
                         }
                     }
@@ -3090,48 +3117,58 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
 /// the warning of every joint made that holds both its pairs. Two standing sheets the build
 /// moved onto a line but that share no stretch of it are listed not made. A build of fewer pairs makes only the
 /// joints between the pairs it builds, and their ends may then lie elsewhere.
-pub fn flat_joints(body: &Body, analysis: &Analysis) -> Vec<FlatJoint> {
+///
+/// What the survey cannot read is listed unread ([`FlatJointKind::Unread`]), never not made: two
+/// walls the build tried to join where a sheet's outline has curved edges (the joint lines are
+/// read from straight outlines only), each two pairs once with the lower index first, and every
+/// two flat walls meeting when the kernel refuses to read the joint lines (too many meetings).
+///
+/// # Errors
+/// The work stopped while the survey ran (cancelled, out of fuel, or a call made inside another):
+/// no joint is listed, made or not, from a survey that did not finish.
+pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
     let pairs = &analysis.pairs;
     let (built, joining) = match make_sheets(body, pairs, &Build::default(), Run::Survey) {
         Ok(made) => made,
+        Err(e) if stopped(&e) => return Err(e),
         Err(e) => {
-            return meeting_anywhere(body, pairs, &format!("the build fails before it joins flat walls ({e}), so no joint between them is made"));
+            let why = format!("the build fails before it joins flat walls ({e}), so no joint between them is made");
+            return Ok(meeting_anywhere(body, pairs, &FlatJointKind::Open(why)));
         }
     };
     // A joint not made, `a` and `b` in the order given. Walls not square to each other: the build
     // does not make every joint of walls meeting at a slant yet (#24285), and the entry says so.
-    let open = |a: usize, b: usize, why: String| {
+    let open = |a: usize, b: usize, why: String| -> Result<FlatJoint> {
         let slant = pairs.get(a).zip(pairs.get(b)).map(|(pa, pb)| planes_angle(&pa.mid, &pb.mid));
         let why = match slant {
             Some(Ok(angle)) if !angle.square => format!(
                 "the walls meet at a slant ({:.1} degrees, not square), where the build does not make every joint yet (issue #24285); {why}",
                 angle.angle.to_degrees()
             ),
+            Some(Err(e)) if stops(&e) => return Err(ops_error("the angle between the walls", e)),
             Some(Err(e)) => format!("the angle between the walls could not be read ({e}); {why}"),
             _ => why,
         };
-        FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Open(why) }
+        Ok(FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Open(why) })
     };
     // The build stops at the first joint the kernel refuses: no joint is made at all. Each two
     // pairs once, the lower index first; the first holds the build's error.
     if let Some((fa, fb, _)) = joining.failed.first() {
-        let stops = format!("not made: the build fails at the joint of pairs {fa} and {fb}, so no joint is made");
-        let mut out: Vec<FlatJoint> = joining
-            .failed
-            .iter()
-            .enumerate()
-            .map(|(n, (a, b, why))| match n {
-                0 => open(*a, *b, format!("the build fails here: {why}")),
-                _ => open(*a, *b, format!("{stops} (this joint is refused too: {why})")),
-            })
-            .collect();
+        let fails = format!("not made: the build fails at the joint of pairs {fa} and {fb}, so no joint is made");
+        let mut out: Vec<FlatJoint> = Vec::new();
+        for (n, (a, b, why)) in joining.failed.iter().enumerate() {
+            out.push(match n {
+                0 => open(*a, *b, format!("the build fails here: {why}"))?,
+                _ => open(*a, *b, format!("{fails} (this joint is refused too: {why})"))?,
+            });
+        }
         for (_, a, b) in &joining.tried {
             let (lo, hi) = (*a.min(b), *a.max(b));
             if !out.iter().any(|j| j.pairs == [lo, hi]) {
-                out.push(open(lo, hi, stops.clone()));
+                out.push(open(lo, hi, fails.clone())?);
             }
         }
-        return out;
+        return Ok(out);
     }
     // The flat sheets the joints left standing, each with its pair, as the kernel reads them.
     let mut on: Vec<SheetOnPlane> = Vec::new();
@@ -3157,7 +3194,7 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Vec<FlatJoint> {
         .collect();
     let lines = match joint_lines(&on, &meetings) {
         Ok(lines) => lines,
-        Err(e) => return meeting_anywhere(body, pairs, &format!("where the sheets meet could not be read ({e})")),
+        Err(e) => return lines_unread(body, pairs, e),
     };
     let mut out: Vec<FlatJoint> = lines
         .into_iter()
@@ -3176,20 +3213,64 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Vec<FlatJoint> {
             owner,
             other,
             "no edge of the first pair's sheet lies along the second's, so the build leaves it its own edge there and says the joint was not made (the two sheets may not meet)".to_string(),
-        ));
+        )?);
     }
     // Two walls the build joined on both sides whose sheets share no stretch of the line: not
     // joined, though the build says nothing.
     for (a, b) in unlisted(&joining.tried, &out, |i| standing(&built, i)) {
-        out.push(open(a, b, NO_STRETCH.to_string()));
+        out.push(open(a, b, NO_STRETCH.to_string())?);
+    }
+    // Two walls the build tried to join where a sheet has curved edges: the joint lines are not
+    // read from it, so how the walls meet there is not known.
+    for (a, b) in curved_meetings(&joining.tried, &out, |i| curved_flat(&built, i)) {
+        let faces = [a, b].into_iter().filter(|i| curved_flat(&built, *i)).filter_map(|i| pairs.get(i).map(|p| p.faces)).collect::<Vec<_>>();
+        out.push(FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Unread(curved_why(&faces)) });
+    }
+    Ok(out)
+}
+
+/// What [`flat_joints`] gives when the kernel does not read the joint lines (`e`): work that was
+/// stopped is the error; a refusal (too many meetings to read) lists every two flat walls
+/// meeting unread, as the build itself never reads the lines and its joints are not known.
+fn lines_unread(body: &Body, pairs: &[Pair], e: solidcraft_kernel::services::Error) -> Result<Vec<FlatJoint>> {
+    if stops(&e) {
+        return Err(ops_error("where the sheets meet", e));
+    }
+    let why = format!("where the sheets meet could not be read ({e}), so whether the build joins these walls is not known");
+    Ok(meeting_anywhere(body, pairs, &FlatJointKind::Unread(why)))
+}
+
+/// Why [`flat_joints`] lists two flat walls unread when a sheet of `faces` has curved edges.
+fn curved_why(faces: &[[usize; 2]]) -> String {
+    format!(
+        "the sheet of faces {faces:?} has curved edges in its outline, and joint lines are read from straight outlines only: how the build joins these walls is not known (it does not extend or trim a sheet with curved edges)"
+    )
+}
+
+/// Whether pair `i` has a flat sheet among `built` whose outline has curved edges (a survey makes
+/// no round sheet, so every curved sheet it leaves is one of these).
+fn curved_flat(built: &[(usize, Sheet)], i: usize) -> bool {
+    built.iter().any(|(j, s)| *j == i && s.curved && !s.collapsed && s.body.is_none())
+}
+
+/// The two pairs of each joint in `tried`, the lower index first, each two once, where a sheet of
+/// either has curved edges (`curved`) and no entry of `listed` holds both.
+fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (_, a, b) in tried {
+        let (lo, hi) = ((*a).min(*b), (*a).max(*b));
+        if (curved(lo) || curved(hi)) && !out.contains(&(lo, hi)) && !listed.iter().any(|j| j.pairs.contains(&lo) && j.pairs.contains(&hi)) {
+            out.push((lo, hi));
+        }
     }
     out
 }
 
 /// Every two flat pairs of `pairs` whose faces meet on an edge of `body` (pairs sharing a face
-/// are one wall split by others, not two meeting), each once, lower index first, not joined for
-/// `why`: what [`flat_joints`] lists when it cannot read the build's joints.
-fn meeting_anywhere(body: &Body, pairs: &[Pair], why: &str) -> Vec<FlatJoint> {
+/// are one wall split by others, not two meeting), each once, lower index first, each with
+/// `kind`: what [`flat_joints`] lists when the build fails before it joins them, or when the
+/// joint lines it makes cannot be read.
+fn meeting_anywhere(body: &Body, pairs: &[Pair], kind: &FlatJointKind) -> Vec<FlatJoint> {
     let q = Query::new(body.record());
     let mut out: Vec<FlatJoint> = Vec::new();
     for e in 0..body.edge_count() {
@@ -3201,7 +3282,7 @@ fn meeting_anywhere(body: &Body, pairs: &[Pair], why: &str) -> Vec<FlatJoint> {
                 if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) || out.iter().any(|j| j.pairs == key) {
                     continue;
                 }
-                out.push(FlatJoint { pairs: key, kind: FlatJointKind::Open(why.to_string()) });
+                out.push(FlatJoint { pairs: key, kind: kind.clone() });
             }
         }
     }
@@ -5590,7 +5671,7 @@ mod tests {
     /// lists every joint not made, each two pairs once with the lower index first, exactly one of
     /// them where the build fails, with its own error.
     fn flat_joints_as_built(part: &Body, a: &Analysis) -> Vec<FlatJoint> {
-        let listed = flat_joints(part, a);
+        let listed = flat_joints(part, a).unwrap();
         let built = match sheets(part, &a.pairs) {
             Ok(s) => s,
             Err(e) => {
@@ -5668,6 +5749,13 @@ mod tests {
                     let [owner, other] = j.pairs[..] else { panic!("{j:?}") };
                     assert!(says_not_made(owner, other), "{j:?}");
                 }
+                // Not read: two pairs, the lower index first, one with a sheet of curved edges,
+                // which the build leaves as it is.
+                FlatJointKind::Unread(why) => {
+                    let [lo, hi] = j.pairs[..] else { panic!("{j:?}") };
+                    let curved = |i: usize| built.iter().any(|s| s.faces == a.pairs[i].faces && s.curved && s.body.is_none());
+                    assert!(lo < hi && (curved(lo) || curved(hi)) && why.contains("has curved edges"), "{j:?}");
+                }
             }
         }
         for s in &built {
@@ -5676,6 +5764,7 @@ mod tests {
                 let other = a.pairs.iter().position(|p| n.starts_with(&format!("a joint with the sheet of faces {:?} ", p.faces))).unwrap();
                 let listed_so = listed.iter().any(|j| match &j.kind {
                     FlatJointKind::Open(_) => j.pairs == [owner, other],
+                    FlatJointKind::Unread(_) => false,
                     FlatJointKind::Made { warning, .. } => j.pairs.contains(&owner) && j.pairs.contains(&other) && warning.is_some(),
                 });
                 assert!(listed_so, "{n}: {listed:?}");
@@ -5853,7 +5942,7 @@ mod tests {
             .iter()
             .map(|j| match &j.kind {
                 FlatJointKind::Made { warning, .. } => warning.as_deref(),
-                FlatJointKind::Open(_) => None,
+                FlatJointKind::Open(_) | FlatJointKind::Unread(_) => None,
             })
             .collect();
         assert_eq!(warnings, vec![Some(note), Some(note), None]);
@@ -5867,6 +5956,59 @@ mod tests {
                 "{note}; on the sheet of faces [2, 3]: a joint with the sheet of faces [0, 1] was not made: no edge of this sheet lies along it, so the two sheets may not meet"
             )
         );
+    }
+
+    #[test]
+    fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread_not_left_out() {
+        // The rib of `a_rib_standing_inside_a_floor_is_a_tee_whose_warning_the_build_still_gives`
+        // on a floor whose four outer corners are rounded (radius 5), far from the rib. The
+        // floor's sheet has curved edges in its outline: the build leaves it as it is, and the
+        // joint lines are read from straight outlines only. The meeting is listed, the two pairs
+        // unread with why, rather than left out.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let arc = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: p(cx, cy), radius: 5.0, start, sweep: FRAC_PI_2 };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let outline = Loop2 {
+            segs: vec![
+                line(p(-45.0, -50.0), p(45.0, -50.0)),
+                arc(45.0, -45.0, -FRAC_PI_2),
+                line(p(50.0, -45.0), p(50.0, 45.0)),
+                arc(45.0, 45.0, 0.0),
+                line(p(45.0, 50.0), p(-45.0, 50.0)),
+                arc(-45.0, 45.0, FRAC_PI_2),
+                line(p(-50.0, 45.0), p(-50.0, -45.0)),
+                arc(-45.0, -45.0, PI),
+            ],
+        };
+        let floor = extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+        let part = union(&floor, &cuboid([-20.0, -1.5, 0.0], [20.0, 1.5, 24.0]));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 2, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
+        assert_eq!(listed[0], FlatJoint { pairs: vec![0, 1], kind: FlatJointKind::Unread(curved_why(&[a.pairs[floor].faces])) });
+    }
+
+    #[test]
+    fn a_stopped_survey_is_an_error_and_a_refused_reading_lists_the_joints_unread() {
+        // Stopped work (cancelled, out of fuel, a call inside another) is the kernel's failure,
+        // which the survey passes on; a refusal of the input is invalid input.
+        use solidcraft_kernel::services::Error;
+        let refused = || Error::Refused { operation: "surface::mid_joint::joint_lines", reason: "too many sheets or meetings" };
+        for e in [Error::Cancelled, Error::OutOfFuel { op: "mid_joint::joint_lines", spent: 10, limit: 10 }, Error::Reentered] {
+            assert!(stopped(&ops_error("x", e)));
+        }
+        assert!(!stopped(&ops_error("x", refused())));
+        // The crossing ribs on a floor: read with the joint lines refused, every two flat walls
+        // that meet are listed unread (the build makes its joints whether or not they are read),
+        // never not made; stopped, the survey is an error.
+        let part = floor_with(&[([-50.0, -1.5, 0.0], [50.0, 1.5, 24.0]), ([-1.5, -50.0, 0.0], [1.5, 50.0, 24.0])]);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let listed = lines_unread(&part, &a.pairs, refused()).unwrap();
+        assert!(!listed.is_empty(), "{listed:?}");
+        assert!(listed.iter().all(|j| matches!(&j.kind, FlatJointKind::Unread(why) if why.contains("too many sheets or meetings"))), "{listed:?}");
+        assert!(matches!(lines_unread(&part, &a.pairs, Error::Cancelled), Err(DocError::Kernel(_))));
     }
 
     #[test]
