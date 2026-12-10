@@ -6555,7 +6555,17 @@ impl OffsetGeometryCreation {
             // other crossing with the same neighbours, on the far side of the face), and an
             // edge to it would run across the face. The edge is not mated: it is noted, and
             // the gap search squeezes it out where it stands (`squeeze_edges_closed_at_points`).
-            if found && open_second && executive.is_local_operation() && again_dist < found_dist {
+            // (#30007) So is one whose second end has no other candidate: every neighbour cuts
+            // it only at the first trim point (a block's top, its four sides drafted to meet
+            // at an apex, each edge of the top cut by both its neighbours there). Left
+            // unmated, every edge of such a face keeps its old curve and the face its old
+            // loop, which no gap shows; squeezed, the face is left with no edge and closes to
+            // nothing.
+            if open_second
+                && executive.is_local_operation()
+                && again_dist < BIG_DOUBLE
+                && (!found || again_dist < found_dist)
+            {
                 let point = curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?;
                 executive.note_closed_edgeuse(base_edgeuse, point);
                 return Ok(None);
