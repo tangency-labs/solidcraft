@@ -94,6 +94,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.sphere", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.combine", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -1806,6 +1807,24 @@ impl Dialog {
                 },
                 crate::hole_refs::cylinder_inputs("solid.cone"),
             ),
+            "solid.wedge" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.wedge",
+                    fields: vec![
+                        ("length", length_default(s, "20")),
+                        ("width", length_default(s, "20")),
+                        ("height", length_default(s, "20")),
+                        ("top_x_min", length_default(s, "0")),
+                        ("top_x_max", length_default(s, "20")),
+                        ("top_z_min", length_default(s, "0")),
+                        ("top_z_max", length_default(s, "0")),
+                    ],
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.wedge"),
+            ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
                     cmd: "solid.coil",
@@ -2067,7 +2086,7 @@ impl Dialog {
             *at = s.selection.iter().find_map(|sel| match sel {
                 Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
                 Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } if sketch_points => {
+                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
                     crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
                 }
                 _ => None,
@@ -3486,6 +3505,10 @@ impl Dialog {
             }
             gone.extend(seeds);
         }
+        // As a pick does, a removed row replaces the saved references of an edit.
+        if let Some(key) = stored_input_reference_key(self, i) {
+            self.extra.remove(key);
+        }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, i);
         clear_hole_saved_targets(self, i);
         let Some(inp) = self.inputs.get_mut(i) else { return };
@@ -4475,6 +4498,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.sphere" => "SPHERE",
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
+            "solid.wedge" => "ui.wedge_title",
             _ => "TORUS",
         },
         Kind::Combine { .. } => "COMBINE",
@@ -4934,6 +4958,55 @@ pub(crate) fn body_placement_path(s: &Session, body: &str) -> Option<Vec<u64>> {
     (!path.is_empty()).then_some(path)
 }
 
+/// [`occurrence_path_of_body`] for many bodies of one frame: the placed bodies are listed once, on
+/// the first body of a component, not once per body. Nothing outlives the value, so it never
+/// goes stale.
+pub(crate) struct PlacementPaths<'a> {
+    s: &'a Session,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    /// World body name to its first row's full placement path (as `find` takes the first row).
+    rows: Option<std::collections::HashMap<String, Vec<u64>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many tables [`PlacementPaths`] built on this thread.
+    pub(crate) static PLACEMENT_TABLES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> PlacementPaths<'a> {
+    pub(crate) fn new(s: &'a Session) -> Self {
+        Self { s, world: crate::open_meshing::session_world(s), rows: None }
+    }
+
+    /// Same answer as [`body_placement_path`].
+    pub(crate) fn full_path(&mut self, body: &str) -> Option<Vec<u64>> {
+        let b = self.world.body(body)?;
+        if self.s.doc.model_body_component(b) == 0 {
+            return None;
+        }
+        let s = self.s;
+        let rows = self.rows.get_or_insert_with(|| {
+            #[cfg(test)]
+            PLACEMENT_TABLES_BUILT.with(|n| n.set(n.get() + 1));
+            let mut rows = std::collections::HashMap::new();
+            for (world, _, _, path, _) in s.placed_document().body_frames_with_source(&s.model.state()) {
+                rows.entry(world).or_insert(path);
+            }
+            rows
+        });
+        rows.get(body).filter(|path| !path.is_empty()).cloned()
+    }
+
+    /// Same answer as [`occurrence_path_of_body`].
+    pub(crate) fn occurrence_path_of_body(&mut self, body: &str) -> Option<Vec<u64>> {
+        let path = self.full_path(body)?;
+        let depth = pick_depth(self.s, &path);
+        let path: Vec<u64> = path.into_iter().take(depth).collect();
+        (!path.is_empty()).then_some(path)
+    }
+}
+
 /// How many ids of a body's full placement `path` a component pick keeps (see
 /// [`occurrence_path_of_body`]).
 pub(crate) fn pick_depth(s: &Session, path: &[u64]) -> usize {
@@ -5091,7 +5164,13 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
+            | "construct.point.vertex"
+            | "construct.point.two_edges"
+            | "construct.point.three_planes"
+            | "construct.point.center"
+            | "construct.point.edge_plane"
             | "construct.point.along_path"
+            | "construct.point.average"
             | "construct.axis.through_cylinder"
             | "construct.axis.normal_to_face"
             | "construct.axis.two_planes"
@@ -7769,10 +7848,7 @@ fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     if !input.items.is_empty() {
         return false;
     }
-    // A list parameter takes everything picked: `feature_commands` never falls back for it.
-    if input.multi {
-        return true;
-    }
+    // Otherwise a list parameter takes everything picked.
     let Kind::Construct { keys, .. } = &d.kind else { return true };
     !keys.get(index).is_some_and(|key| d.extra.contains_key(*key))
 }
@@ -10181,6 +10257,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             for (i, key) in keys.iter().enumerate() {
                 let input = d.inputs.get(i).map_or("", |inp| inp.label);
                 if d.inputs.get(i).is_some_and(|inp| inp.multi) {
+                    // An edited list keeps its saved references until its picks change.
+                    if let Some(saved) = d.extra.get(*key) {
+                        p.insert((*key).to_string(), saved.clone());
+                        continue;
+                    }
                     // A list parameter takes everything picked: two points or twenty, in any order.
                     let picked = sels(d, i);
                     if picked.len() < 2 {
@@ -10916,7 +10997,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if let Some((point, normal)) = *at {
                 match *cmd {
-                    "solid.box" => {
+                    "solid.box" | "solid.wedge" => {
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
                     }
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
@@ -13212,6 +13293,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.extra.insert(if *centred { "center" } else { "corner" }.into(), pt_expr(corner));
             d
         }
+        FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
+            let mut d = start("solid.wedge")?;
+            d.kind = Kind::Primitive {
+                cmd: "solid.wedge",
+                fields: vec![
+                    ("length", stored_length(s, length)),
+                    ("width", stored_length(s, width)),
+                    ("height", stored_length(s, height)),
+                    ("top_x_min", stored_length(s, top_x_min)),
+                    ("top_x_max", stored_length(s, top_x_max)),
+                    ("top_z_min", stored_length(s, top_z_min)),
+                    ("top_z_max", stored_length(s, top_z_max)),
+                ],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("corner".into(), pt_expr(corner));
+            d
+        }
         FeatureKind::Cylinder { base, axis, radius, height, operation, references } => {
             let mut d = start("solid.cylinder")?;
             d.kind = Kind::Primitive {
@@ -13882,6 +13983,44 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     let _world = WorldRefill::start();
                     saved_pick(s, reference)
                 };
+                if let Some(pick) = pick {
+                    input.items = vec![pick];
+                }
+                d.extra.insert(key.into(), saved);
+            }
+            d
+        }
+        // The other points are made of picks too, and come back as the axes do. A point at the
+        // average of points keeps its whole saved list until its picks change.
+        FeatureKind::ConstructionPoint { .. } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def } = &world else { return None };
+            let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
+            let mut d = start(command)?;
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            let keys = match &d.kind {
+                Kind::Construct { keys, .. } => keys.clone(),
+                _ => return None,
+            };
+            for (key, reference) in refs {
+                let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
+                let Ok(saved) = serde_json::to_value(reference) else { continue };
+                let pick = {
+                    let _world = WorldRefill::start();
+                    saved_pick(s, reference)
+                };
+                if input.multi {
+                    input.items.extend(pick);
+                    if let Some(Value::Array(list)) = d.extra.get_mut(key) {
+                        list.push(saved);
+                    } else {
+                        d.extra.insert(key.into(), Value::Array(vec![saved]));
+                    }
+                    continue;
+                }
                 if let Some(pick) = pick {
                     input.items = vec![pick];
                 }

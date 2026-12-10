@@ -518,6 +518,42 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
 }
 
 #[test]
+fn every_point_kind_reports_its_command_and_reference_parameters() {
+    use solidcraft_doc::construct::{GeoRef, PointDef};
+    let mut s = part();
+    for (command, params) in [
+        ("construct.point.vertex", json!({"point": {"vertex": [39, 29, 19]}})),
+        ("construct.point.two_edges", json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [40, 15, 0]}})),
+        ("construct.point.three_planes", json!({"a": {"face": [40, 15, 10]}, "b": {"face": [20, 30, 10]}, "c": {"face": [20, 15, 20]}})),
+        ("construct.point.center", json!({"of": {"edge": [65, 0, 10]}})),
+        ("construct.point.edge_plane", json!({"edge": {"edge": [20, 0, 0]}, "plane": {"plane": "YZ"}})),
+        ("construct.point.average", json!({"points": [{"vertex": [0.5, 0.5, 0.5]}, {"point": [30, 30, 30]}, {"vertex": [39, 29, 19]}]})),
+    ] {
+        let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(id).unwrap().kind else {
+            panic!("{command}: not a construction point");
+        };
+        let (found, refs) = crate::cmd::picked_point_refs(def).unwrap();
+        assert_eq!(found, command);
+        let (keys, saved): (Vec<&str>, Vec<&GeoRef>) = match def {
+            PointDef::At { point } => (vec!["point"], vec![point]),
+            PointDef::TwoEdges { a, b } => (vec!["a", "b"], vec![a, b]),
+            PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
+            PointDef::Center { of } => (vec!["of"], vec![of]),
+            PointDef::EdgeAndPlane { edge, plane } => (vec!["edge", "plane"], vec![edge, plane]),
+            PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
+            PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
+        };
+        assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
+        assert!(refs.iter().zip(&saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
+    }
+    // A point along a path has its own form, with its position.
+    let along = run(&mut s, "construct.point.along_path", json!({"path": {"edge": [20, 0, 0]}, "t": 0.25}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(along).unwrap().kind else { panic!("not a point") };
+    assert!(crate::cmd::picked_point_refs(def).is_none());
+}
+
+#[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
     // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the

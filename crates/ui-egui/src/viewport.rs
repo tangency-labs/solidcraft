@@ -13128,8 +13128,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.edit_feature_of_face(&body, index, point);
         }
-        // Double-click a construction plane or axis: open its editor, as its row in the History
-        // does. The origin planes and axes have none. A sketch open in any view keeps it from
+        // Double-click a construction plane, axis or point: open its editor, as its row in the
+        // History does. The origin planes, axes and points have none. A sketch open in any view keeps it from
         // opening: the editor would finish that sketch.
         if resp.double_clicked()
             && !pen_select
@@ -13139,7 +13139,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_none()
             && app.dialog.is_none()
             && app.session.active_sketch.is_none()
-            && let Some(Hit::Plane { feature: Some(id), .. } | Hit::Axis { feature: Some(id), .. }) = app.viewport.hover.clone()
+            && let Some(Hit::Plane { feature: Some(id), .. } | Hit::Axis { feature: Some(id), .. } | Hit::ConstructionPoint { feature: Some(id), .. }) =
+                app.viewport.hover.clone()
         {
             app.edit_construction(id);
         }
