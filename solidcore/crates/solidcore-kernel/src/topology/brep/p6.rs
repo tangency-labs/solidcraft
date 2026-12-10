@@ -1632,13 +1632,16 @@ fn split_vertex_joined_pieces(
         let result = if tr::has_lamina_edge(brep, split_link(seed.face)?)? {
             Ok(())
         } else {
+            // (not upstream, #29713) which side the split starts from is the side the
+            // new region gets: it has to be the one that encloses it
+            let start = enclosing_side(k, brep, fu, mate)?;
             split_closed(
                 k,
                 brep,
                 marks,
                 env,
                 infinite_half,
-                fu,
+                start,
                 &lock,
                 &mut attempt,
                 &mut nested,
@@ -1679,6 +1682,23 @@ fn split_vertex_joined_pieces(
         split_vertex_joined_pieces(k, brep, marks, env, infinite_half, &nested, depth + 1)?;
     }
     Ok(())
+}
+
+/// (not upstream, #29713) Of the two sides of a closed set of faces, given by a face use of
+/// each, the one whose face uses look into the volume they close off. The region a split
+/// makes is that volume and gets the face uses of the side it starts from; started from the
+/// other side, the void would hold the material's face uses and the hollow would come out
+/// inside out. `fu` where the rays cannot tell.
+fn enclosing_side(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    fu: FaceuseId,
+    mate: FaceuseId,
+) -> Result<FaceuseId> {
+    let mut side = vec![fu];
+    eu::faceuse_collect_adjacent(k, brep, fu, &mut side, None)?;
+    let encloses = native(tr::is_inner_shell(k, brep, &side))?.unwrap_or(true);
+    Ok(if encloses { fu } else { mate })
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
