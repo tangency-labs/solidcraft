@@ -12307,7 +12307,7 @@ fn absorb_sheet_cuts(
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
         let (mut sk, built) = match absorbed {
-            crate::sheet_surface_cuts::Absorbed::Read(sk, built) => (*sk, built),
+            crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)

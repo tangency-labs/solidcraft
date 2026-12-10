@@ -1676,7 +1676,7 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<SurfaceSheet>, Body),
+    Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
 }
 
@@ -1724,7 +1724,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
                 }
             }
             Err(e) => {
