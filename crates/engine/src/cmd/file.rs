@@ -1130,10 +1130,12 @@ fn add_rebuilt(
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created: Vec<String> = s.model.state().bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| b.name.clone()).collect();
     let feature = *ids.first().ok_or_else(|| EngineError::Other(format!("{path}: the rebuilt history made no feature")))?;
+    // `name` is the feature's, as `feature` gives it; the component's is `component_name`.
+    let name = s.doc.feature(feature).map(|f| f.name.clone()).unwrap_or_default();
     let reply = StepInserted {
         path: path.to_string(),
         feature,
-        name: placed.name.clone(),
+        name,
         bodies: created.clone(),
         created_bodies: created,
         warnings: design.warnings.clone(),
