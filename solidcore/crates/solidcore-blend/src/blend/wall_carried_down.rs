@@ -46,6 +46,8 @@
 //!
 //! Anything else gets no plan, and the refusal stands.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_executive::session::fit_size::{support_of, Support};
 use crate::error::Result;
@@ -57,6 +59,9 @@ use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+
+/// The operation the plan's cancel polls name.
+const OP: &str = "wall_carried_down";
 
 /// How far a direction may lean off what the plan asks of it (square or parallel), in the
 /// sine of the angle: the walls of a part drawn on a sketch and extruded agree to within
@@ -180,7 +185,8 @@ pub struct WallCarriedDown {
 /// into the material; `None` where the construction does not apply (see the module's note).
 ///
 /// # Errors
-/// The kernel's errors from the topology walks, the evaluations and the bounding box.
+/// The kernel's errors from the topology walks, the evaluations and the bounding box; a
+/// cancellation.
 pub fn plan(
     k: &Kernel,
     b: &mut Brep,
@@ -199,46 +205,42 @@ pub fn plan(
     let Some(ground) = ground_of(k, b, edges, tol)? else {
         return Ok(None);
     };
-    // the chain's ends: the vertices one picked edge ends at
-    let mut at_vertices: Vec<(VertexId, usize, usize)> = Vec::new();
-    for (index, &e) in edges.iter().enumerate() {
-        let (start, end) = edge::start_end_vertices(b, e)?;
-        let (Some(start), Some(end)) = (start, end) else {
-            return Ok(None);
-        };
-        if start == end {
-            continue;
-        }
-        for v in [start, end] {
-            match at_vertices.iter_mut().find(|(seen, _, _)| *seen == v) {
-                Some((_, count, _)) => *count += 1,
-                None => at_vertices.push((v, 1, index)),
-            }
-        }
-    }
+    let Some(chain) = chain_of(k, b, edges)? else {
+        return Ok(None);
+    };
     let mut ends = Vec::new();
     let mut carried_on = Vec::new();
-    for &(v, count, index) in &at_vertices {
-        if count != 1 {
-            continue;
-        }
+    for &(v, index) in &chain.ends {
+        k.check_cancelled(OP)?;
         let (Some(&e), Some(&(top, side))) = (edges.get(index), ground.sides.get(index)) else {
             return Ok(None);
         };
-        if let Some((end, _)) = tangent_end(k, b, &ground, edges, v, e, top, side, size, tol)? {
+        if let Some((end, _)) =
+            tangent_end(k, b, &ground, &chain.picked, v, e, top, side, size, tol)?
+        {
             ends.push(end);
             continue;
         }
         // a smooth vertex one edge short of a touch point, the face narrower there than the
         // radius: carried on to the touch point
-        let Some((next, far, next_side)) = goes_on(k, b, &ground, edges, v, e, top)? else {
+        let Some((next, far, next_side)) = goes_on(k, b, &ground, &chain.picked, v, e, top)? else {
             continue;
         };
-        if at_vertices.iter().any(|&(seen, _, _)| seen == far) {
+        if chain.vertices.contains(&far) {
             continue;
         }
-        let Some((end, wall)) =
-            tangent_end(k, b, &ground, edges, far, next, top, next_side, size, tol)?
+        let Some((end, wall)) = tangent_end(
+            k,
+            b,
+            &ground,
+            &chain.picked,
+            far,
+            next,
+            top,
+            next_side,
+            size,
+            tol,
+        )?
         else {
             continue;
         };
@@ -373,6 +375,59 @@ pub fn stands_upright(b: &Brep, up: Vec3, level: Point3, height: f64, tol: f64) 
         }
     }
     Ok(true)
+}
+
+/// The picked edges' chain: the vertices of its ends (each the end of one picked edge), with the
+/// index of that edge, in the order the edges reach them; every vertex a picked edge ends at;
+/// and the picked edges. Closed edges have no end. `None` where an edge lacks a vertex.
+struct Chain {
+    ends: Vec<(VertexId, usize)>,
+    vertices: BTreeSet<VertexId>,
+    picked: BTreeSet<EdgeId>,
+}
+
+/// The [`Chain`] of `edges`, each vertex counted by a lookup.
+fn chain_of(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Option<Chain>> {
+    // each vertex: how many picked edges end at it, and the first of them
+    let mut counted: BTreeMap<VertexId, (usize, usize)> = BTreeMap::new();
+    let mut order = Vec::new();
+    for (index, &e) in edges.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let (Some(start), Some(end)) = (start, end) else {
+            return Ok(None);
+        };
+        if start == end {
+            continue;
+        }
+        for v in [start, end] {
+            counted
+                .entry(v)
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert_with(|| {
+                    order.push(v);
+                    (1, index)
+                });
+        }
+    }
+    let ends = order
+        .iter()
+        .filter_map(|v| match counted.get(v) {
+            Some(&(1, index)) => Some((*v, index)),
+            _ => None,
+        })
+        .collect();
+    Ok(Some(Chain {
+        ends,
+        vertices: counted.into_keys().collect(),
+        picked: edges.iter().copied().collect(),
+    }))
+}
+
+/// Whether the unit directions `a` and `b` are one, to within [`LEAN`] in the sine of the angle
+/// between them.
+fn same_way(a: Vec3, b: Vec3) -> bool {
+    a.dot(b) > 0.0 && a.cross(b).length() <= LEAN
 }
 
 /// The face the rounds roll on: its unit outward normal, a point of its plane and, for each
@@ -588,7 +643,7 @@ fn tangent_end(
     k: &Kernel,
     b: &mut Brep,
     ground: &Ground,
-    edges: &[EdgeId],
+    picked: &BTreeSet<EdgeId>,
     v: VertexId,
     e: EdgeId,
     top: FaceId,
@@ -617,7 +672,7 @@ fn tangent_end(
     // facing as the side face does
     let mut found = None;
     for g in vertex::edges(b, v, Some(top))? {
-        if g == e || edges.contains(&g) {
+        if g == e || picked.contains(&g) {
             continue;
         }
         let faces = faces_of(b, g)?;
@@ -630,13 +685,13 @@ fn tangent_end(
         let Some((at_g, along)) = leaves(k, b, g, touch)? else {
             continue;
         };
-        if along.dot(ahead) < 1.0 - LEAN {
+        if !same_way(along, ahead) {
             continue;
         }
         let Some(out_g) = outward_at(k, b, g, wall, at_g)? else {
             continue;
         };
-        if out_g.dot(out) < 1.0 - LEAN {
+        if !same_way(out_g, out) {
             continue;
         }
         let Some(far) = far_vertex(b, g, v)? else {
@@ -766,7 +821,7 @@ fn goes_on(
     k: &Kernel,
     b: &mut Brep,
     ground: &Ground,
-    edges: &[EdgeId],
+    picked: &BTreeSet<EdgeId>,
     v: VertexId,
     e: EdgeId,
     top: FaceId,
@@ -776,7 +831,7 @@ fn goes_on(
         return Ok(None);
     };
     for g in vertex::edges(b, v, Some(top))? {
-        if g == e || edges.contains(&g) {
+        if g == e || picked.contains(&g) {
             continue;
         }
         let faces = faces_of(b, g)?;
@@ -789,7 +844,7 @@ fn goes_on(
         let Some((_, along)) = leaves(k, b, g, at)? else {
             continue;
         };
-        if along.dot(back) > LEAN - 1.0 {
+        if !same_way(along, -back) {
             continue;
         }
         let Some(far) = far_vertex(b, g, v)? else {
@@ -982,5 +1037,23 @@ mod tests {
         let far = Point3::new(5.001, 0.0, 20.0);
         assert!(Trace::of(&post, side, far, up, 1e-4)?.is_none());
         Ok(())
+    }
+
+    /// Two directions are one only within [`LEAN`] in the sine of the angle between them, the
+    /// bound the plan states: 0.01 rad apart (a dot product 5e-5 short of 1, which a bound of
+    /// [`LEAN`] on the dot product's shortfall let through) they are not, nor are opposite
+    /// ones; three-point arcs' 1e-5 rad off tangency is one direction.
+    #[test]
+    fn one_direction_is_within_lean_in_the_sine() {
+        let a = Vec3::new(1.0, 0.0, 0.0);
+        let turned = |angle: f64| Vec3::new(det::cos(angle), det::sin(angle), 0.0);
+        assert!(same_way(a, a));
+        assert!(same_way(a, turned(1e-5)));
+        assert!(same_way(a, turned(-0.99e-4)));
+        assert!(!same_way(a, turned(1.01e-4)));
+        assert!(!same_way(a, turned(0.01)));
+        assert!(!same_way(a, turned(-0.01)));
+        assert!(!same_way(a, -a));
+        assert!(!same_way(a, turned(std::f64::consts::PI - 1e-5)));
     }
 }
