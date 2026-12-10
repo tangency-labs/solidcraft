@@ -9922,6 +9922,12 @@ impl Model {
                         .filter(current)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
+                        // A failed feature's error may name the components it reaches
+                        // (`empty_boolean_targets`): it stands only while they are as they were, as
+                        // a cached, rolled back or primed result does.
+                        .filter(|old| {
+                            old.error.is_none() || self.component_keys.get(&f.id) == Some(&component_digests.reachable_digest(eval_doc, f, &state))
+                        })
                 {
                     let before_reuse = stepper.is_some().then(|| state.clone());
                     if let Some(&k) = self.component_keys.get(&f.id) {
