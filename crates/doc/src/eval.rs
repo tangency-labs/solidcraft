@@ -720,6 +720,12 @@ impl ModelBody {
         if placed_mesh::same_triangles(body, &self.body) { points.clone() } else { work() }
     }
 
+    /// Whether [`ModelBody::running_on`] has been worked out for this geometry yet (it reads the
+    /// body's exact faces, so pickers ask for it only where it changes the answer).
+    pub fn running_on_ready(&self) -> bool {
+        self.running_on.get().is_some_and(|(body, _)| placed_mesh::same_triangles(body, &self.body))
+    }
+
     /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
     /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
     /// them. Worked out once and shared by the snapshots of this geometry.
@@ -3776,6 +3782,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Emboss { .. }) {
+        // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
+        "emboss-newell-local".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
@@ -4361,6 +4371,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         touching,
         keep_removed,
         kept_names,
+        requested_kept_names: _,
         profile_frame,
         plate_face_history,
         kind,
@@ -4427,12 +4438,13 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
     let definition;
-    let f = if f.requested_body_names.is_empty() {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
+            feature.requested_kept_names.clear();
             feature
         };
         &definition
@@ -6201,8 +6213,8 @@ impl Feature {
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
-    /// component's bodies (no To / From Object or taper; Through All with no target bodies reads
-    /// every body), a pipe along curves of a sketch of its component on the same bodies, a
+    /// component's bodies (no To / From Object, To Next or taper; Through All with no target bodies
+    /// reads every body), a pipe along curves of a sketch of its component on the same bodies, a
     /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
     /// model), a boundary surface through curves of a sketch of its component, a hole at points of
@@ -6353,6 +6365,7 @@ impl Feature {
                                 && extent.to2.is_none()
                                 && extent.taper.is_none()
                                 && extent.taper2.is_none()
+                                && !extent.to_next
                                 && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
                             let (op, targets, scope) = copy_targets(st, self, src);
@@ -6485,7 +6498,13 @@ impl Feature {
                 Some(read)
             }
             FeatureKind::Extrude { sketch: s, extent, targets, .. }
-                if extent.to.is_none() && extent.from.is_none() && extent.to2.is_none() && extent.taper.is_none() && extent.taper2.is_none() =>
+                // To Next reads every body in its way, which the bodies it operates on don't say.
+                if extent.to.is_none()
+                    && extent.from.is_none()
+                    && extent.to2.is_none()
+                    && extent.taper.is_none()
+                    && extent.taper2.is_none()
+                    && !extent.to_next =>
             {
                 let mut read_bodies = operated(self, feature_op(self))?;
                 if extent.through_all || extent.through_all2 {
@@ -9404,6 +9423,10 @@ impl Model {
     pub fn adopt_solved_sketches(&mut self, doc: &mut Document) -> usize {
         let solved: Vec<SolvedSketch> = self.edited_sketches(doc).cloned().collect();
         let Some(first) = solved.iter().filter_map(|s| doc.features.iter().position(|f| f.id == s.feature)).min() else { return 0 };
+        // A Pattern or Mirror of features before the sketch reads its definition wherever it is
+        // in the timeline: fingerprint from the first one that replays an adopted sketch.
+        let adopted: Vec<u64> = solved.iter().map(|s| s.feature).collect();
+        let first = Self::first_replaying_before(doc, first, &adopted);
         self.placement_inputs = None;
         for s in &solved {
             if let Ok(stored) = doc.sketch_mut(s.feature) {
@@ -9462,6 +9485,17 @@ impl Model {
             }
         }
         solved.len()
+    }
+
+    /// [`Self::adopt_solved_sketches`] on a shared document, keeping the proof that the results
+    /// are this document's: the stored points are exactly what the model built, so nothing after
+    /// them needs evaluating again.
+    pub fn adopt_solved_sketches_shared(&mut self, doc: &mut Arc<Document>) -> usize {
+        let adopted = self.adopt_solved_sketches(Arc::make_mut(doc));
+        if adopted > 0 {
+            self.mark_fingerprinted(doc);
+        }
+        adopted
     }
 
     /// The sketches the last evaluation solved for driving values other than the ones `doc`
@@ -11645,6 +11679,23 @@ impl Model {
         self.fingerprinted.is_some_and(|(of, digest)| of == Arc::as_ptr(doc) as usize && digest == fingerprints_digest(&self.results))
     }
 
+    /// The first feature before `before` that replays one of `sources` as a Pattern or Mirror of
+    /// features (not of bodies), or `before` when none does. Its fingerprint reads its sources'
+    /// definitions wherever they are in the timeline, so it must be fingerprinted too when one of
+    /// them changes.
+    fn first_replaying_before(doc: &Document, before: usize, sources: &[u64]) -> usize {
+        doc.features
+            .iter()
+            .take(before)
+            .position(|f| match &f.kind {
+                FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } => {
+                    bodies.is_empty() && !features.is_empty() && replayed_sources(doc, features).iter().any(|g| sources.contains(&g.id))
+                }
+                _ => false,
+            })
+            .unwrap_or(before)
+    }
+
     /// How many leading results keep their fingerprints when `doc` has the body names of the
     /// features `renamed` pinned, and nothing else changed (see [`Model::refingerprint_shared`]).
     /// Every command pins, and fingerprinting the whole timeline again for it cost as much as
@@ -11658,13 +11709,7 @@ impl Model {
             return 0;
         }
         let Some(first) = doc.features.iter().position(|f| renamed.contains(&f.id)) else { return doc.features.len() };
-        let replays_renamed = |f: &Feature| match &f.kind {
-            FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } => {
-                bodies.is_empty() && !features.is_empty() && replayed_sources(doc, features).iter().any(|g| renamed.contains(&g.id))
-            }
-            _ => false,
-        };
-        doc.features.iter().take(first).position(replays_renamed).unwrap_or(first)
+        Self::first_replaying_before(doc, first, renamed)
     }
 
     /// Drop the proof [`Model::pinned_prefix`] reads: the document at that address is about to
@@ -23297,6 +23342,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
         };
+        // New copies are placed through one batch, gathered at the first: placing each with
+        // `add_occurrence` looked through the whole design, so the first placing of a pattern of
+        // many copies took minutes. A copy kept from before may move to another parent, which the
+        // batch does not follow, so keeping one drops the batch and the next new copy gathers again.
+        let mut batch = None;
         let mut made = Vec::new();
         let mut leftover = std::collections::BTreeSet::new();
         let mut full = Vec::new();
@@ -23354,13 +23404,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                                     o.parent = src.parent;
                                     o.transform = transform;
                                 }
+                                batch = None;
                                 id
                             }
                             Some(id) => {
                                 leftover.insert(id);
-                                doc.add_occurrence(component, src.parent, transform)?
+                                add_pattern_copy(&mut batch, doc, component, src.parent, transform)?
                             }
-                            None => doc.add_occurrence(component, src.parent, transform)?,
+                            None => add_pattern_copy(&mut batch, doc, component, src.parent, transform)?,
                         };
                         made.push(id);
                         if seen_full.insert(id) {
@@ -23408,9 +23459,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                                 o.parent = src.parent;
                                 o.transform = transform;
                             }
+                            batch = None;
                             id
                         } else {
-                            doc.add_occurrence(src.component, src.parent, transform)?
+                            add_pattern_copy(&mut batch, doc, src.component, src.parent, transform)?
                         };
                         made.push(id);
                         if seen_full.insert(id) {
@@ -23430,6 +23482,12 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         pattern_all_occurrences.insert(feature_id, full);
     }
     Ok(())
+}
+
+/// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
+/// from the design for the first copy placed through it.
+fn add_pattern_copy(batch: &mut Option<crate::OccurrenceBatch>, doc: &mut Document, component: u64, parent: u64, transform: Mat) -> Result<u64> {
+    batch.get_or_insert_with(|| crate::OccurrenceBatch::new(doc)).add(doc, component, parent, transform)
 }
 
 /// Where the patterned bodies sit, shared by replay and the viewport markers.
