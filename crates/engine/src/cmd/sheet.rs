@@ -1,6 +1,7 @@
 //! Sheet metal: rules, Flange (base, edge, contour), Path Flange, Tab, Hem, Unfold/Refold, Convert to Sheet Metal,
 //! the flat pattern (outline, bend lines, bend table) and its DXF export.
 
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
@@ -14,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, profiles, sketch_id};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
@@ -602,6 +603,18 @@ fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<O
     Ok(Some(name))
 }
 
+/// A length or an angle under `key` that may be left out: `None` when absent, null or blank (a
+/// dialog sends an empty field). A value given that is no number or expression (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out, which would build the rule's
+/// value or the default angle instead.
+fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -647,7 +660,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
         FlangeType::Base => {
             let sketch = feature_sketch(s, p, cmd)?;
             let rule = rule_param(s, p, cmd)?;
-            let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+            let profiles =
+                if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { super::feature_sketch_profiles(s, p, sketch, cmd)? };
             add_feature(s, p, FeatureKind::SheetBase { sketch: SketchId(sketch), profiles, rule, flip: bool_(p, "flip").unwrap_or(false) })
         }
         FlangeType::Contour => {
@@ -658,7 +672,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let distance = req_expr(cmd, p, "distance")?;
             check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-            let radius = expr(p, "radius");
+            let radius = optional_expr(p, "radius", cmd)?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -702,9 +716,9 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let height = req_expr(cmd, p, "height")?;
             check_expr(s, &height, Kind::Length, cmd, "height")?;
-            let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+            let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
             check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-            let radius = expr(p, "radius");
+            let radius = optional_expr(p, "radius", cmd)?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -740,16 +754,17 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
                 None => None,
             };
-            let corner_relief = expr(p, "corner_relief");
+            let corner_relief = optional_expr(p, "corner_relief", cmd)?;
             if let Some(c) = &corner_relief {
                 check_expr(s, c, Kind::Length, cmd, "corner_relief")?;
             }
             // How far the bends move out past their position; none is saved as nothing.
-            let offset = expr(p, "offset");
+            let offset = optional_expr(p, "offset", cmd)?;
             if let Some(o) = &offset {
                 check_expr(s, o, Kind::Length, cmd, "offset")?;
             }
-            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| expr(p, key));
+            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| optional_expr(p, key, cmd));
+            let (start_setback, end_setback, start_extension, end_extension) = (start_setback?, end_setback?, start_extension?, end_extension?);
             for (key, value) in SET_BACKS.iter().zip([&start_setback, &end_setback, &start_extension, &end_extension]) {
                 if let Some(v) = value {
                     check_expr(s, v, Kind::Length, cmd, key)?;
@@ -1006,7 +1021,7 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     let pitch = req_expr(cmd, p, "pitch")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
-    let margin = expr(p, "margin");
+    let margin = optional_expr(p, "margin", cmd)?;
     if let Some(m) = &margin {
         check_expr(s, m, Kind::Length, cmd, "margin")?;
     }
@@ -1018,7 +1033,10 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         None if p.get("profiles").is_some() => return Err(bad(cmd, "`profiles` picks the outline's profiles: it needs `sketch`")),
         None => None,
     };
-    let profiles = p.get("profiles").map(|_| profiles(p, cmd)).transpose()?;
+    let profiles = match sketch {
+        Some(SketchId(id)) if p.get("profiles").is_some() => Some(super::feature_sketch_profiles(s, p, id, cmd)?),
+        _ => None,
+    };
     add_feature(
         s,
         p,
@@ -1068,7 +1086,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         bad(cmd, format!("the table has no {} in `{thread}`: its sizes are {} (docs/hardware-catalogue.md)", kind.label(), hardware_sizes_text(kind)))
     })?;
     // A stud's or a standoff's length is saved with the hardware; a nut has none.
-    let length = match (kind.has_length(), expr(p, "length")) {
+    let length = match (kind.has_length(), optional_expr(p, "length", cmd)?) {
         (true, None) => return Err(bad(cmd, format!("a {} needs its `length`", kind.label()))),
         (false, Some(_)) => return Err(bad(cmd, format!("a {} has no `length`", kind.label()))),
         (false, None) => None,
@@ -1084,7 +1102,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     // The mounting hole: the table's size, or another within the makers' tolerance over it.
-    let diameter = match expr(p, "diameter") {
+    let diameter = match optional_expr(p, "diameter", cmd)? {
         None => format!("{} mm", size.hole),
         Some(e) => {
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
@@ -1163,7 +1181,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     let edges = points(p, "edges", cmd)?;
     let length = req_expr(cmd, p, "length")?;
     check_expr(s, &length, Kind::Length, cmd, "length")?;
-    let gap = expr(p, "gap");
+    let gap = optional_expr(p, "gap", cmd)?;
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
@@ -1210,9 +1228,9 @@ fn bend_line(s: &Session, p: &Value, cmd: &str) -> Result<(Option<SketchId>, Opt
 fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.fold";
     let (sketch, curve, a, b) = bend_line(s, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1312,13 +1330,13 @@ fn bead(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &depth, Kind::Length, cmd, "depth")?;
     let width = req_expr(cmd, p, "width")?;
     check_expr(s, &width, Kind::Length, cmd, "width")?;
-    let angle = expr(p, "angle");
+    let angle = optional_expr(p, "angle", cmd)?;
     if let Some(e) = &angle {
         check_expr(s, e, Kind::Angle, cmd, "angle")?;
     }
     let mut lengths = Vec::new();
     for key in ["crown_width", "base_radius", "crown_radius", "end_length", "margin"] {
-        let e = expr(p, key);
+        let e = optional_expr(p, key, cmd)?;
         if let Some(x) = &e {
             check_expr(s, x, Kind::Length, cmd, key)?;
         }
@@ -1359,7 +1377,7 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
         return Err(bad(cmd, format!("`curves` must list the path's lines (1…{})", sheet::MAX_PATH_LINES)));
     }
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1377,9 +1395,9 @@ fn jog(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => "outside".to_string(),
         Some(v) => v.as_str().and_then(jog_measure).ok_or_else(|| bad(cmd, "`measure` must be outside, inside or faces"))?,
     };
-    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1416,7 +1434,7 @@ fn jog(s: &mut Session, p: &Value) -> Result<Value> {
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.tab";
     let sketch = feature_sketch(s, p, cmd)?;
-    let profiles = profiles(p, cmd)?;
+    let profiles = super::feature_sketch_profiles(s, p, sketch, cmd)?;
     add_feature(s, p, FeatureKind::SheetTab { sketch: SketchId(sketch), profiles, body: str_(p, "body").map(BodyName::from) })
 }
 
@@ -1876,10 +1894,14 @@ fn surfaces_of(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Surf
 
 /// The sheet metal body `body`, else the last one.
 fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
-    let st = s.model.state();
+    sheet_named(&s.model.state(), body, cmd).cloned()
+}
+
+/// [`surfaces_named`]'s sheet in `st`, read where it is.
+fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).cloned().ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
-        None => st.surface_sheets.last().cloned().ok_or_else(|| no_sheet_body(cmd)),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(b))),
+        None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }
 
@@ -1912,7 +1934,21 @@ fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
     surface_flat_json_with_summary(sk, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many flats [`surface_flat_json_with_summary`] has worked out on this thread, for the perf tests.
+    static FLATS_WORKED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many flats this thread has worked out so far (outlines, bends, pockets and all), for the perf tests.
+#[cfg(test)]
+pub(crate) fn flats_worked_out() -> u64 {
+    FLATS_WORKED_OUT.with(std::cell::Cell::get)
+}
+
 fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+    #[cfg(test)]
+    FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
     let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
@@ -1962,7 +1998,7 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
             let n = sk.perforation_holes(p).len();
             json!({"feature": p.feature, "diameter": p.diameter, "pitch": p.pitch, "margin": p.margin,
                 "pattern": if p.square { "square" } else { "staggered" }, "count": n,
-                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).powi(2)})
+                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).det_powi(2)})
         })
         .collect();
     let roll_table: Vec<Value> = sk
@@ -2109,6 +2145,22 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
+/// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
+/// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
+/// when `flat_reply` is, and only then: its reply never fails once the body is read, as only the summary's
+/// outline fits can fail. Its `hardware` is this same list of the shown sheet's [`hardware_copies`], each
+/// written with its feature and copy as integers, which read back as they were; with none, it has no
+/// `hardware`, which reads as none.
+///
+/// [`hardware_copies`]: solidcraft_doc::SurfaceSheet::hardware_copies
+pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(u64, u32)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown().hardware_copies().into_iter().map(|(h, copy)| (h.feature, copy)).collect()))
 }
 
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the

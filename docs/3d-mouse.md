@@ -13,17 +13,18 @@ versions. Two preferences opt into holding the model:
 - Preferences › Input › 3D mouse › **Orbit** defaults to **Classic**. Choose **Traced**
   (`space_mouse_model_pivot: true`) to turn around the model point in the middle of the view when
   the turn begins. A faint ball marks that point until the cap is back at rest. Over empty space,
-  the pivot is the middle of the bodies in view. The navigation bridge uses the same preference.
-  A device app's `motion` keeps the point until rest, as the cap does; its drag-like messages
-  carry no rest, so they pick the point each frame.
+  the pivot is the middle of the bodies in view. Device apps use the same preference, and keep
+  the point until rest as the cap does.
+- With **Classic** (the default), the cap turns around what **Orbit around** names, as a drag does:
+  the view's centre, the world origin, or the model point under the pointer when the turn begins
+  (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target
 camera** (`space_mouse_motion: "target_camera"`) moves the camera that way instead, around the
 point the view turns about, so the model moves the other way along every axis. Each axis's
-**Invert** still reverses that axis in either model. A device app's `motion` follows the motion
-model as the cap does; its drag-like messages (`axis`, `zoom`, `roll`) are view motion and are not
-affected.
+**Invert** still reverses that axis in either model. Every device app's motion follows the motion
+model as the cap does.
 
 While editing a sketch, the cap pans and zooms without changing the sketch's initial view. After you
 adjust the view with the view navigator, the cap can rotate it too. Turn on **Turn sketches with
@@ -123,6 +124,12 @@ Preferences › Input › 3D mouse (off by default) and set the port the program
 retries every second while nothing answers, and shows **Connected** with the program's name once it
 is. Only the window with focus moves, and not on the start page or while a file dialog is open.
 
+Every device app goes through the same 3D mouse settings as a 3D mouse on USB: whatever a program
+sends, over this bridge or over OpenAxis (below), reaches the view as a 3D mouse's reading, so the
+Motion model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall
+speed, Keep the horizon level, Turn sketches with the 3D mouse and **Navigate with the 3D mouse**
+apply to it, and its standard views are the ones a 3D mouse key shows.
+
 The program is the server; SolidCraft connects and first sends one line,
 `{"t":"hello","app":"solidcraft","version":"<version>"}`. Then the program sends one JSON object per
 line (UTF-8, `\n`-terminated, at most 4096 bytes); anything else, and any message SolidCraft doesn't
@@ -131,14 +138,37 @@ know, is ignored:
 | Message | Meaning |
 |---|---|
 | `{"t":"hello","server":"MAKMOUSE","device":"MAKMOUSE"}` | The program's name (shown in Preferences) and, optionally, a name in the device's USB manufacturer or product string. A 3D mouse with that name is then left to the program, so its motion doesn't reach the view twice. |
-| `{"t":"axis","x":4.0,"y":-2.5}` | Motion since the last message, in points: it orbits as a drag of that many points would (the model follows), or pans or zooms in the current mode. Where the view can't turn (a sketch being edited and seen square on, unless **Turn sketches with the 3D mouse** is on; a flat page) an orbit pans. |
-| `{"t":"zoom","d":1.0}` | Zoom steps (8 % of the distance each); positive zooms in, as a wheel turned forward. Reverse zoom direction applies. Stops at the model only when **Stop zoom at the model** is on. |
-| `{"t":"roll","d":12.0}` | Turns the view about the line of sight, in points of a drag round the middle of the view; positive turns the model clockwise on the screen. Ignored where the view can't turn, and with **Keep the horizon level with the 3D mouse** on. |
+| `{"t":"axis","x":4.0,"y":-2.5}` | Motion since the last message, in points: it orbits as a drag of that many points would (the model follows), or pans or zooms in the current mode. Where the view can't turn (a sketch being edited and seen square on, unless **Turn sketches with the 3D mouse** is on; a flat page) an orbit does nothing, as a cap's tilt does. |
+| `{"t":"zoom","d":1.0}` | Zoom steps (8 % of the distance each); positive zooms in, as a wheel turned forward. Stops at the model only when **Stop zoom at the model** is on. |
+| `{"t":"roll","d":12.0}` | Turns the view about the line of sight, in points of a drag round the middle of the view; positive turns the model clockwise on the screen. Ignored where the view can't turn; with **Keep the horizon level with the 3D mouse** on it spins the view about the up axis instead, as a cap's roll does. |
 | `{"t":"mode","mode":"pan","on":true}` | What `axis` drives: `orbit` (the default), `pan` or `zoom` (up zooms in, 8 points a step). `"on":false` goes back to orbit. |
 | `{"t":"view","name":"iso"}` | A standard view: `front`, `back`, `left`, `right`, `top`, `bottom`, `iso`, or `fit` to frame everything. |
 
-Values that aren't finite numbers count as none, and each is limited to ±10 000 per message and per
-frame. The protocol is the one the MAKMOUSE driver app uses for its add-ins.
+Values that aren't finite numbers count as none, and each is limited to ±10 000 per message. The
+protocol is the one the MAKMOUSE driver app uses for its add-ins.
+
+`axis`, `zoom` and `roll` are distances, not a cap's deflection. SolidCraft turns each into the
+time a cap held at full deflection on one of its axes takes to move the view as far (at 1× speed,
+with the axis's speed at 1 and the Object motion model), and hands that on as the cap's reading, a
+frame at a time. A move larger than the cap covers in one frame carries over to the next frames,
+so the view goes as far as the program said but no faster than a cap can move it; at most a second
+of full deflection waits per axis, and the rest of a flood is dropped. The device then reads as a 3D
+mouse named `bridge <name>` while it moves, and **Invert** and the speed of the axis it rides on
+apply to it:
+
+| Message | Cap axis | Full deflection for one second moves |
+|---|---|---|
+| `axis` `x`, orbit mode | `rz`, reversed | 250 points of orbit drag (2 radians) |
+| `axis` `y`, orbit mode | `rx` | 250 points of orbit drag (2 radians) |
+| `axis` `x`, pan mode | `tx` | 0.6 of the view's height |
+| `axis` `y`, pan mode | `tz` | 0.6 of the view's height |
+| `axis` `y`, zoom mode | `ty`, as `-y / 8` zoom steps | e^1.5, about 18.75 steps of 8 % |
+| `zoom` `d` | `ty` | e^1.5, about 18.75 steps of 8 % |
+| `roll` `d` | `ry`, reversed | 2 radians, 250 points of roll |
+
+`rz` and `ry` are reversed so that, once the object mode swaps and reverses them (below), the view
+turns the way the message says. Reverse zoom direction is a wheel
+setting and no longer applies to `zoom`; invert the `ty` axis instead.
 
 ### A device app as a 3D mouse
 

@@ -44,7 +44,7 @@ fn record() -> String {
 /// feature and body renamed rewrites (`remap_refs`: sketches and features; `remap_bodies`).
 fn ref_record() -> String {
     let sketches: BTreeMap<u64, u64> = (1..=8).map(|i| (i, i + 100)).collect();
-    let names = BTreeMap::from([("F".to_string(), "F2".to_string()), ("CP".to_string(), "CP2".to_string())]);
+    let names = BTreeMap::from([("F".to_string(), "F2".to_string())]);
     let bodies = BTreeMap::from([("B".to_string(), "B2".to_string())]);
     let mut out = String::new();
     for (name, v) in fixtures() {
@@ -204,13 +204,13 @@ fn surface_trim_whole_sheet_tool_is_remapped_without_a_face_pick() {
 }
 
 #[test]
-fn construction_names_follow_renames_in_every_definition() {
+fn construction_ids_follow_copies_in_every_definition() {
     use crate::walk::{Ref, Walk};
     use serde_json::json;
 
-    let axis = json!({"type": "axis", "name": "Old"});
-    let point = json!({"type": "construct_point", "name": "Old"});
-    // Construction plane references are keyed by id (#1134): a rename leaves them alone.
+    // Construction references are kept by id (#1134, #28953): a copy maps them through its id map.
+    let axis = json!({"type": "axis", "feature": 5});
+    let point = json!({"type": "construct_point", "feature": 5});
     let plane = json!({"type": "plane", "plane": {"type": "construction", "feature": 7}});
     let definitions = [
         json!({"type": "construction_axis", "def": {"type": "through_face", "face": axis}}),
@@ -239,19 +239,21 @@ fn construction_names_follow_renames_in_every_definition() {
             "type": "offset", "distance": "10", "base": {"type": "at_angle", "angle": "20 deg",
             "axis_origin": [0, 0, 0], "axis_dir": [1, 0, 0], "base": plane}}}})
     });
-    let names = BTreeMap::from([("Old".into(), "New".into()), ("New".into(), "Wrong".into())]);
+    let ids = BTreeMap::from([(5, 6), (6, 9)]);
     for definition in definitions.into_iter().chain(wrapped) {
         let mut kind: FeatureKind = serde_json::from_value(definition.clone()).unwrap();
-        let expected_count = definition.to_string().matches("\"Old\"").count();
-        let mut seen = Vec::new();
+        let expected_count = definition.to_string().matches("\"feature\":5").count();
+        let mut seen = 0;
         kind.walk_refs(&mut |r| {
-            if let Ref::FeatureName(name) = r {
-                seen.push(name.to_string());
+            if let Ref::Feature(id) = r
+                && id.0 == 5
+            {
+                seen += 1;
             }
         });
-        assert_eq!(seen, vec!["Old"; expected_count], "{definition}");
-        kind.remap_refs(&BTreeMap::new(), &names);
-        let expected: serde_json::Value = serde_json::from_str(&definition.to_string().replace("\"Old\"", "\"New\"")).unwrap();
+        assert_eq!(seen, expected_count, "{definition}");
+        kind.remap_refs(&ids, &BTreeMap::new());
+        let expected: serde_json::Value = serde_json::from_str(&definition.to_string().replace("\"feature\":5", "\"feature\":6")).unwrap();
         assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::to_value(serde_json::from_value::<FeatureKind>(expected).unwrap()).unwrap());
     }
 }
@@ -263,21 +265,26 @@ fn construction_reference_walk_keeps_its_depth_limit_across_geometry() {
 
     let mut plane = crate::PlaneRef::Construction { feature: crate::FeatureId(7), placement: None };
     for _ in 0..80 {
-        plane = crate::PlaneRef::Perpendicular { plane: Box::new(GeoRef::Plane { plane }), line: Box::new(GeoRef::Axis { name: "Side".into() }) };
+        plane = crate::PlaneRef::Perpendicular {
+            plane: Box::new(GeoRef::Plane { plane }),
+            line: Box::new(GeoRef::Axis { feature: crate::FeatureId(9) }),
+        };
     }
     let mut seen = Vec::new();
     plane.walk_refs(&mut |r| {
-        if let Ref::FeatureName(name) = r {
-            seen.push(name.to_string());
+        if let Ref::Feature(id) = r
+            && id.0 == 9
+        {
+            seen.push(id.0);
         }
     });
     assert!(!seen.is_empty() && seen.len() < 64);
-    assert!(seen.iter().all(|name| name == "Side"));
     let mut changed = 0;
     plane.walk_refs_mut(&mut |r| {
-        if let Ref::FeatureName(name) = r {
-            assert_eq!(name.as_ref(), "Side");
-            *name = "Renamed".into();
+        if let Ref::Feature(id) = r
+            && id.0 == 9
+        {
+            *id = crate::FeatureId(10);
             changed += 1;
         }
     });
@@ -314,4 +321,28 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
         let kind: FeatureKind = serde_json::from_value(v).unwrap();
         assert_eq!(kind.face_points().len(), 2, "bends {bends}: both picked faces are face picks");
     }
+}
+
+/// A Morph's projection direction is a direction of the model: moved into a turned frame (a
+/// component placed turned, or made while one is active), it turns with the bodies it projects,
+/// and the frame's shift does not move it. A mirror reverses it across the mirror plane.
+#[test]
+fn a_morphs_projection_direction_turns_with_its_frame() {
+    let v = serde_json::json!({"type": "surface_morph", "body": "B", "base": "B", "control": "B",
+        "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]}, "scale": "1", "tolerance": "0.01 mm"});
+    let turned = |m: crate::Mat| -> Vec<f64> {
+        let mut kind: FeatureKind = serde_json::from_value(v.clone()).unwrap();
+        kind.transform_geometry(&m);
+        let saved = serde_json::to_value(&kind).unwrap();
+        saved["projection"]["dir"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect()
+    };
+    let near = |got: &[f64], want: [f64; 3]| got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12);
+    // A quarter turn about Z, then a shift of (5, 6, 7): x goes to y, and the shift is ignored.
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let got = turned(quarter);
+    assert!(near(&got, [0.0, 1.0, 0.0]), "quarter turn: {got:?}, want (0, 1, 0)");
+    // A mirror in the plane x = 0 reverses it.
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let got = turned(mirror);
+    assert!(near(&got, [-1.0, 0.0, 0.0]), "mirror: {got:?}, want (-1, 0, 0)");
 }

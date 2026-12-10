@@ -1,5 +1,6 @@
 //! `sketch.spline.control_point` at the degree it is given (#12323): open, and closed into a loop.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -18,7 +19,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -98,7 +99,7 @@ fn a_closed_control_point_spline_takes_its_degree() {
         .map(|i| {
             let a = i as f64 * std::f64::consts::TAU / 9.0;
             let r = if i % 2 == 0 { 20.0 } else { 12.0 };
-            [r * a.cos(), r * a.sin()]
+            [r * a.det_cos(), r * a.det_sin()]
         })
         .collect();
     let mut s = new_sketch();

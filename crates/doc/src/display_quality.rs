@@ -3,6 +3,7 @@
 //! plan ([`crate::ModelBody::display_plan`]) the viewport draws. The reference mesh the model
 //! reads (picks, holes, measuring) and exports keep their own tolerances.
 
+use cad_geom::det::DetMath;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display quality level.
@@ -101,7 +102,7 @@ impl DisplayQuality {
     /// Facet angle (radians) `k` steps past this level: an arc's sag goes with the square of its
     /// angle, so the angle shrinks by √2 per step, keeping pace with the chord.
     pub fn refined_angle(self, k: u8) -> f64 {
-        self.angle() / std::f64::consts::SQRT_2.powi(i32::from(k.min(MAX_REFINE)))
+        self.angle() / std::f64::consts::SQRT_2.det_powi(i32::from(k.min(MAX_REFINE)))
     }
 }
 
@@ -144,6 +145,7 @@ pub fn set_current(q: DisplayQuality) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel::api::DisplayPlan as _;
 
     #[test]
     fn normal_is_the_application_tolerance_and_levels_get_finer() {

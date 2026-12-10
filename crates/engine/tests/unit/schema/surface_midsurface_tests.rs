@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -119,7 +120,7 @@ fn unreadable_limits_and_an_empty_pair_list_are_refused_not_defaulted() {
 /// so its rebuild judges by the same limit, and the warning asks for no decision.
 #[test]
 fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let reply =
         s.execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "11 mm", "min_aspect": 0})).unwrap_or_else(|e| panic!("{e}"));
@@ -148,7 +149,7 @@ fn the_aspect_limit_asked_for_is_stored_and_the_warning_asks_no_decision() {
         .cloned()
         .unwrap_or_else(|| panic!("{analysis}"));
     for (aspect, asks) in [(5.0, true), (0.0, false)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
         let reply = s
             .execute("surface.midsurface", &json!({"body": "Plate", "max_thickness": "41 mm", "min_aspect": aspect, "pairs": [wall]}))
@@ -166,7 +167,7 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
     use cad_values::Vec3;
     use solidcraft_geom::MeshGeom;
     // A body's own placement applies within a component (a part), as an inserted part's does.
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     s.doc_mut().body_offsets.insert("Plate".into(), solidcraft_doc::rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
@@ -192,7 +193,7 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
 
 /// A session that ran `commands`, each a command and its parameters.
 fn design(commands: &[(&str, Value)]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (cmd, p) in commands {
         s.execute(cmd, p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
     }
@@ -274,7 +275,7 @@ fn a_plates_round_and_slanted_holes_are_carried_exactly() {
     let (area, _) = midsurface_area(&mut s, "Plate", json!({}));
     let expected = 1200.0 - 25.0 * std::f64::consts::PI;
     assert!((area - expected).abs() < 0.05, "{area} against {expected}");
-    let (sin, cos) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+    let (sin, cos) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
     let mut s = design(&[
         plate(),
         (
@@ -345,7 +346,7 @@ fn replies_match_the_output_schemas() {
 /// form, and the midsurface builds its sheet.
 #[test]
 fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 3, "width": 30, "height": 40, "body_name": "Wall"})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("solid.draft", &json!({"body": "Wall", "faces": [[3, 15, 20]], "angle": "2 deg", "neutral": "XY"})).unwrap_or_else(|e| panic!("{e}"));
     let reply = s.execute("surface.midsurface_analyze", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
@@ -361,8 +362,8 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
     // (0, 0) of the face x = 0, which stands 3 cos 2 degrees in front of the drafted face; its top
     // end from the drafted face's top corner, 3 - 40 tan 2 degrees from x = 0.
     let (d, half) = (2.0_f64.to_radians(), 1.0_f64.to_radians());
-    assert!((num("thickest") - 3.0 * d.cos() / half.cos()).abs() < 1e-6, "{p}");
-    assert!((num("thinnest") - (3.0 - 40.0 * d.tan()) / half.cos()).abs() < 1e-6, "{p}");
+    assert!((num("thickest") - 3.0 * d.det_cos() / half.det_cos()).abs() < 1e-6, "{p}");
+    assert!((num("thinnest") - (3.0 - 40.0 * d.det_tan()) / half.det_cos()).abs() < 1e-6, "{p}");
     assert!(num("thinnest") < num("thickness") && num("thickness") < num("thickest"), "{p}");
     assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
     let built = s.execute("surface.midsurface", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
@@ -376,7 +377,7 @@ fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
 /// the decisions that are real for review; the confident pairs build.
 #[test]
 fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_stiffened_panel.json")))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -400,7 +401,7 @@ fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts(
     assert_eq!(ribs.len(), 8, "{a}");
     assert!(ribs.iter().all(|p| high(p) && num(p, "thinnest") > 1.8 && num(p, "thickest") < 3.0), "{ribs:?}");
     // The joggle's ramp, 2 to 3 thick over 10: drafted atan(1 / 10), one pair for each bay it crosses.
-    let ramp = with_draft(0.1_f64.atan().to_degrees());
+    let ramp = with_draft(0.1_f64.det_atan().to_degrees());
     assert_eq!(ramp.len(), 3, "{a}");
     assert!(ramp.iter().all(|p| high(p) && (num(p, "thinnest") - 2.0).abs() < 0.01 && (num(p, "thickest") - 3.0).abs() < 0.01), "{ramp:?}");
     // Flat walls: the web at 2 and 3 thick, the flange at 2.5, the reinforced hole's pad at 4.
@@ -460,7 +461,7 @@ fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts(
 /// that runs along the joint line): the build says so.
 #[test]
 fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_isogrid_drafted.json")))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -480,7 +481,7 @@ fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
     assert!(floor.len() == 4 && floor.iter().all(|p| (num(p, "thickness") - 4.0).abs() < 1e-9 && vec3(p, "thickness_gradient") == [0.0; 3]), "{a}");
     // The ribs: four drafted pairs (each rib split by the other), 6 degrees between their faces,
     // 1.952 to 4.048 thick: 3 + 2 tan 3 x 10 at the floor, 3 - 2 tan 3 x 10 at the top.
-    let k = 3.0_f64.to_radians().tan();
+    let k = 3.0_f64.to_radians().det_tan();
     let ribs: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") > 0.0).collect();
     assert_eq!(ribs.len(), 4, "{a}");
     // Each pair's half-rib, from its face picks (points inside its two faces): +x, -x, +y or -y

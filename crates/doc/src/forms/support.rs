@@ -1,6 +1,7 @@
 //! Exact closed support boundaries, sampled only to choose an arc-length parameter.
 use super::{Definition, Placement, association::domain_layout};
 use crate::{DocError, Result, kernel};
+use cad_geom::det::DetMath;
 use solidcraft_feature_forms::{
     Cage,
     matching::{self, Config, Domain, Solution, Target, Tolerances},
@@ -380,7 +381,7 @@ impl BoundarySupport {
             let coordinates = distances.iter().map(|d| (phase + sign * d / length).rem_euclid(1.0)).collect::<Vec<_>>();
             let mut error = 0.0;
             for (point, &fraction) in points.iter().zip(&coordinates) {
-                error += point.dist(self.at(fraction)?.0).powi(2);
+                error += point.dist(self.at(fraction)?.0).det_powi(2);
             }
             if best.as_ref().is_none_or(|(old, _, _)| error < *old) {
                 best = Some((error, reverse, coordinates));
@@ -504,7 +505,7 @@ impl BoundarySupport {
                 let mut score = 0.0;
                 for (k, &i) in corners.iter().enumerate() {
                     let target = if reverse { (offset + count - k) % count } else { (offset + k) % count };
-                    score += points.get(i)?.dist(self.corners.get(target)?.1).powi(2);
+                    score += points.get(i)?.dist(self.corners.get(target)?.1).det_powi(2);
                 }
                 if best.as_ref().is_none_or(|&(old, _, _)| score < old) {
                     best = Some((score, offset, reverse));
