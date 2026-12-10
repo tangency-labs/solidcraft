@@ -434,6 +434,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -1991,6 +1992,7 @@ fn a_cams_profile_is_meshed_once() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
@@ -2047,7 +2049,7 @@ fn a_coil_cut_recipe_requires_a_numeric_axis() {
 
     let mut referenced = feature.clone();
     let FeatureKind::Coil { axis_ref, .. } = &mut referenced.kind else { panic!("expected a Coil") };
-    *axis_ref = Some(AxisRef::Construction { name: "Spine".into() });
+    *axis_ref = Some(AxisRef::Construction { feature: 1.into() });
     assert!(super::tool_recipe(&doc, &referenced, &vals).is_none());
 }
 
@@ -3870,6 +3872,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         modeled: modelled,
         ease_out: None,
         face_as_drawn: false,
+        half_turn_flanks: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4486,6 +4489,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         modeled: false,
         ease_out: None,
         face_as_drawn: false,
+        half_turn_flanks: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4641,6 +4645,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         modeled: false,
         ease_out: None,
         face_as_drawn: false,
+        half_turn_flanks: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -9363,6 +9368,7 @@ fn saved_model_states_share_origin_frames() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
     model.evaluate(&doc);
@@ -9565,6 +9571,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         captured: Some(vec![15.0]),
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -9596,7 +9603,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
     )
     .unwrap();
@@ -9790,6 +9797,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -9863,6 +9871,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: Some(Constraint::Center),
     });
 
@@ -9960,6 +9969,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         captured: Some(vec![angle]),
         base_values: Some(vec![0.0]),
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -9979,7 +9989,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
     sk.add_line_pts(p0, p1, None).unwrap();
     sk.add_link(
         solidcraft_sketch::LinkKind::Project,
-        solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+        solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
         &[solidcraft_sketch::LinkGeom::Line(Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0))],
     )
     .unwrap();
@@ -10041,7 +10051,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
     sk_flush
         .add_link(
             solidcraft_sketch::LinkKind::Project,
-            solidcraft_sketch::LinkSource::Plane { name: "PlaneA".into() },
+            solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane_a },
             &[solidcraft_sketch::LinkGeom::Line(Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0))],
         )
         .unwrap();
@@ -10073,6 +10083,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -10210,6 +10221,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
     });
 
@@ -10720,6 +10732,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 from_position: false,
                 position_in_component: false,
                 face_as_drawn: false,
+                half_turn_flanks: false,
                 far: None,
             },
             Some("ArmHole"),
@@ -10831,6 +10844,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -11924,6 +11938,7 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
                     side: ThinSide::Center,
                     thickness2: None,
                     whole_curves: false,
+                    outline: false,
                 }),
             },
             None,
@@ -12598,6 +12613,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });
@@ -12730,6 +12746,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     from_position: false,
                     position_in_component: false,
                     face_as_drawn: false,
+                    half_turn_flanks: false,
                     far: None,
                 },
                 Some("Hole1"),
@@ -12830,6 +12847,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     });
@@ -12928,7 +12946,7 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
 
     // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
     //    coil's frame through its part's placement) is not local.
-    for axis in [AxisRef::Construction { name: "Spine".into() }, AxisRef::World { axis: "Z".into() }] {
+    for axis in [AxisRef::Construction { feature: 1.into() }, AxisRef::World { axis: "Z".into() }] {
         let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
         let coil = add_named(
             &mut doc,

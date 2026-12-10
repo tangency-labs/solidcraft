@@ -5865,7 +5865,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
                     link
                 }
             };
-            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the origin axis does not resolve to a straight line"))?
+            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the axis does not resolve to a straight line"))?
         } else {
             line_or_axis_ref(sk, p.get("line"), cmd, "line")?
         };

@@ -1816,6 +1816,22 @@ fn island_endpoints(sk: &Sketch, curves: &[usize]) -> Vec<(usize, usize)> {
     out
 }
 
+/// A conic whose apex is within `tol` of the chord through its ends. A positive weight keeps
+/// the curve inside the triangle of those three points, so the whole curve is within `tol` of
+/// the chord: it is that line, not a bow. A bow of a few millionths (the flat cubic beside its
+/// chord) stays a region of its own.
+fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
+    let Some(curve) = sk.curves.get(ci) else { return false };
+    let CurveKind::Conic { a, b, apex, rho } = curve.kind else { return false };
+    if !(rho > 0.0 && rho < 1.0) {
+        return false;
+    }
+    let (Some(a), Some(apex), Some(b)) = (sk.point(a), sk.point(apex), sk.point(b)) else { return false };
+    // The same sideways distance a line already uses. The chord is long enough to be a line,
+    // and the apex sits within `tol` of it.
+    a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let tol = MERGE_TOL * 10.0;
     let mut incomplete = false;
@@ -1823,9 +1839,24 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let curve_endpoints = island_endpoints(sk, curves);
     incomplete |= !merge_nearby_endpoints(sk, &curve_endpoints, &mut endpoint_groups, max_edges);
     let endpoint_groups: Vec<usize> = (0..endpoint_groups.len()).map(|p| find(&mut endpoint_groups, p)).collect();
-    // Lines, arcs and circles (free-form curves take part as sampled pieces).
-    let analytic =
-        |ci: usize| sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }));
+    // A straight conic is the line through its ends. Its sampled chords then share a carrier
+    // with a line drawn on them, as two lines do (#635). Left as free-form chords, the line and
+    // the chords both stay, and the turns at their ends disagree, so the outline beside them
+    // is lost (#28810).
+    let mut straight_conic = vec![false; sk.curves.len()];
+    for &ci in curves {
+        if conic_lies_on_its_chord(sk, ci, MERGE_TOL)
+            && let Some(flag) = straight_conic.get_mut(ci)
+        {
+            *flag = true;
+        }
+    }
+    // Lines, arcs and circles (free-form curves take part as sampled pieces, unless the curve
+    // is a straight conic).
+    let analytic = |ci: usize| {
+        straight_conic.get(ci).copied().unwrap_or(false)
+            || sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+    };
     // Analytic shapes of the profile curves.
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
@@ -1849,7 +1880,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         if c.construction || c.centerline || c.infinite {
             continue;
         }
-        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }) {
+        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. })
+            || straight_conic.get(ci).copied().unwrap_or(false)
+        {
             expected.insert(ci, vec![1]);
         }
         match c.kind {
@@ -1868,6 +1901,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             CurveKind::Arc { .. } => {
                 if let Some(Seg2::Arc { center, radius, start, sweep }) = sk.segs(ci).into_iter().next() {
                     shapes.push((ci, Shape::Round { c: center, r: radius, start, sweep }));
+                }
+            }
+            // A straight conic is one line, the chord. Sampled chords of it would run beside
+            // that line (and beside a side drawn on it) without sharing its nodes, so the
+            // outline there is lost (#28810).
+            CurveKind::Conic { a, b, .. } if straight_conic.get(ci).copied().unwrap_or(false) => {
+                if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
+                    && a.dist(b) > MERGE_TOL
+                {
+                    shapes.push((ci, Shape::Line { a, b }));
                 }
             }
             // Free-form curves take part as polylines of their exact segments; loops that use

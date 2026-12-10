@@ -1967,6 +1967,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         align: None,
         branches: Vec::new(),
         hardware: None,
+        format: false,
     })]);
     drawing.validate().unwrap();
     let index = drawing.notes.index_of(note).unwrap();
