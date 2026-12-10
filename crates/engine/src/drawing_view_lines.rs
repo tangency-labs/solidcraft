@@ -5,6 +5,7 @@
 //! on paper. There, an edge that is a circle, or part of one, in a plane parallel to the view is
 //! drawn as its exact arc ([`exact_arcs`]), cut where the mesh says its visibility changes.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -67,6 +68,17 @@ pub struct Lines {
     pub model_chord_mm: f64,
     pub stats: Stats,
     pub made: Made,
+}
+
+impl Lines {
+    /// Breaks clip model edges in the unbroken view plane. A chord of a curved source is a paper
+    /// line too, so checking the rendered segment kind alone cannot establish its exact geometry.
+    pub(crate) fn exact_break_strokes(&self) -> bool {
+        self.lines.iter().flat_map(|line| &line.pieces).all(|piece| {
+            piece.path.is_empty()
+                || (piece.accuracy == CurveAccuracy::Analytic && piece.path.iter().all(|seg| matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. })))
+        }) && self.threads.iter().flat_map(|thread| &thread.pieces).all(|piece| matches!(piece.seg, Seg2::Line { .. } | Seg2::Arc { .. }))
+    }
 }
 
 /// How a view's lines were made: how many shown bodies were drawn exact, and why the others came
@@ -595,7 +607,7 @@ pub(super) fn on_arc(arc: &Seg2, points: &[Vec2], only: bool, near: impl Fn(f64)
     let full = std::f64::consts::TAU;
     let sense = sweep.signum();
     // How far round from the arc's start, in its own sense: 0 up to a full turn.
-    let along = |p: Vec2| (((p.y - center.y).atan2(p.x - center.x) - start) * sense).rem_euclid(full);
+    let along = |p: Vec2| (((p.y - center.y).det_atan2(p.x - center.x) - start) * sense).rem_euclid(full);
     if only && points.len() > 2 && first.dist(last) <= near(radius) {
         // One closed run: the whole circle.
         return ((sweep.abs() - full).abs() <= 1e-9).then_some((*arc, true));
@@ -691,6 +703,7 @@ fn refused(e: Refused) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]
@@ -725,6 +738,34 @@ mod tests {
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
         Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+    }
+
+    #[test]
+    fn a_break_requires_the_source_to_prove_its_paper_line_is_straight() {
+        let line = Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) };
+        for (accuracy, accepted) in [
+            (CurveAccuracy::Analytic, true),
+            (CurveAccuracy::Bounded { max_deviation_mm: 0.01 }, false),
+            (CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, false),
+        ] {
+            let lines = lines_of(vec![Piece { visibility: Visibility::Visible, path: vec![line], accuracy }]);
+            assert_eq!(lines.exact_break_strokes(), accepted);
+        }
+    }
+
+    #[test]
+    fn breaks_accept_only_analytic_lines_and_circular_arcs() {
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep: std::f64::consts::TAU };
+        let cubic = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 0.0), p2: Vec2::new(1.0, 1.0), p3: Vec2::new(2.0, 1.0) };
+        for (path, accuracy, accepted) in [
+            (vec![arc], CurveAccuracy::Analytic, true),
+            (vec![arc], CurveAccuracy::Bounded { max_deviation_mm: 0.01 }, false),
+            (vec![arc], CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, false),
+            (vec![cubic], CurveAccuracy::Analytic, false),
+        ] {
+            let lines = lines_of(vec![Piece { visibility: Visibility::Visible, path, accuracy }]);
+            assert_eq!(lines.exact_break_strokes(), accepted);
+        }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run
@@ -929,7 +970,7 @@ mod tests {
 
     fn at(degrees: f64) -> Vec2 {
         let a = degrees.to_radians();
-        Vec2::new(5.0 * a.cos(), 5.0 * a.sin())
+        Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())
     }
 
     fn near(_: f64) -> f64 {
@@ -1124,7 +1165,7 @@ mod tests {
         run(&mut split, "solid.split_face", json!({"body": "Block", "faces": [[50, 0, 10]], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
         let mut creased = Session::default();
         run(&mut creased, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-        let rise = 50.0 * 0.2_f64.to_radians().tan();
+        let rise = 50.0 * 0.2_f64.to_radians().det_tan();
         run(&mut creased, "sketch.line", json!({"points": [[0, 0], [50, 0], [100, rise], [100, 30], [0, 30]], "closed": true, "infer": false}));
         run(&mut creased, "sketch.finish", json!({}));
         run(&mut creased, "solid.extrude", json!({"distance": 20, "operation": "new"}));

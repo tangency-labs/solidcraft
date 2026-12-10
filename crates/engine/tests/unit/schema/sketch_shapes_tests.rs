@@ -445,7 +445,7 @@ fn sorted_keys(v: &Value) -> Option<Vec<&str>> {
 /// not as one of too few (10 000 points read "a line needs 2 or more points").
 #[test]
 fn a_line_of_too_many_points_says_how_many() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
     let points: Vec<[f64; 2]> = (0..10_001).map(|i| [f64::from(i), 0.0]).collect();
     let e = s.execute("sketch.line", &json!({"points": points})).unwrap_err().to_string();

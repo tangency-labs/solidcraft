@@ -1,6 +1,7 @@
 //! Dimensions on drawing views found again in the model (W19b, #4896): an 80 x 40 x 30 box from
 //! the origin (length along X, width along Y, height along Z), every value worked by hand.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
@@ -47,7 +48,7 @@ struct Fixture {
 }
 
 fn boxed() -> Fixture {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     let feature = s.doc.features.last().unwrap().id;
     let mut ids = IdSource::seeded(4896);
@@ -69,6 +70,7 @@ fn boxed() -> Fixture {
             settings: half,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         }),
@@ -80,6 +82,7 @@ fn boxed() -> Fixture {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         }),
@@ -529,7 +532,7 @@ fn a_filleted_edge_is_lost_with_its_blend_and_never_measured() {
     };
     let lines: Vec<&Vec<Vec3>> = leads.iter().skip(1).map_while(edge).collect();
     let along = |y: f64, z: f64| lines.iter().any(|l| l.iter().all(|p| (p.y - y).abs() < 1e-6 && (p.z - z).abs() < 1e-6));
-    let on_arc = |p: &Vec3| ((p.y - 5.0).hypot(p.z - 25.0) - 5.0).abs() < 1e-6;
+    let on_arc = |p: &Vec3| ((p.y - 5.0).det_hypot(p.z - 25.0) - 5.0).abs() < 1e-6;
     let round = |x: f64| lines.iter().any(|l| l.iter().all(|p| (p.x - x).abs() < 1e-6 && on_arc(p)));
     assert!(along(0.0, 25.0) && along(5.0, 30.0) && round(0.0) && round(80.0), "the blend's edges next: {leads:?}");
     let faces: Vec<usize> = leads[1 + lines.len()..]
@@ -732,7 +735,7 @@ fn a_cylinders_diameter_is_found_through_all_its_faces() {
     let mut f = boxed();
     run(&mut f.s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [80, 20, 15], "axis": "X", "operation": "join", "targets": ["Box"]}));
     let boss = f.s.doc.features.last().unwrap().name.clone();
-    let face = f.face([90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().cos()]);
+    let face = f.face([90.0, 22.5, 15.0 + 5.0 * 30f64.to_radians().det_cos()]);
     let (front, right) =
         (f.add(f.front, DimensionKind::Cylinder { face: face.clone() }, None), f.add(f.right, DimensionKind::Cylinder { face }, None));
     let r = f.resolve(front);
@@ -756,7 +759,7 @@ fn a_cylinders_diameter_is_found_through_all_its_faces() {
 
 /// The point `degrees` from the top of the sphere at `centre` of `radius`, off its seams.
 fn on_sphere(centre: [f64; 3], radius: f64, degrees: f64) -> [f64; 3] {
-    let (up, out) = (degrees.to_radians().cos(), degrees.to_radians().sin() * FRAC_1_SQRT_2);
+    let (up, out) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin() * FRAC_1_SQRT_2);
     [centre[0] + radius * out, centre[1] - radius * out, centre[2] + radius * up]
 }
 
@@ -819,6 +822,7 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -837,14 +841,14 @@ fn a_spheres_narrow_cap_reads_on_an_arc_as_wide_as_it() {
     for degrees in [11.0f64, 12.0] {
         let mut f = boxed();
         let half = (degrees / 2.0).to_radians();
-        let centre = [40.0, 20.0, 30.0 - 12.0 * half.cos()];
+        let centre = [40.0, 20.0, 30.0 - 12.0 * half.det_cos()];
         run(&mut f.s, "solid.sphere", json!({"radius": 12, "center": centre, "operation": "join", "targets": ["Box"]}));
         let cap = f.face(on_sphere(centre, 12.0, degrees / 4.0));
         let id = f.add(f.front, DimensionKind::Sphere { face: cap }, None);
         let r = f.resolve(id);
         assert_eq!(r.text.as_deref(), Some("SR12.00"), "{degrees}°: {r:?}");
         let [c, start, _, stop] = r.points.as_slice() else { panic!("{r:?}") };
-        let spans = (*start - *c).normalized().unwrap().dot((*stop - *c).normalized().unwrap()).acos();
+        let spans = (*start - *c).normalized().unwrap().dot((*stop - *c).normalized().unwrap()).det_acos();
         assert!((spans - degrees.to_radians()).abs() < 1e-6, "{degrees}°: spans {}°", spans.to_degrees());
     }
 }
@@ -865,7 +869,7 @@ fn two_cylinders_silhouettes_are_found_on_their_faces() {
         );
     }
     let small = f.s.doc.features.last().unwrap().name.clone();
-    let below = |r: f64, z: f64| [90.0, 20.0 - r * 0.5, z - r * 30f64.to_radians().cos()];
+    let below = |r: f64, z: f64| [90.0, 20.0 - r * 0.5, z - r * 30f64.to_radians().det_cos()];
     let a = Silhouette { face: f.face(below(5.0, 15.0)), side: SilhouetteSide::Near };
     let b = Silhouette { face: f.face(below(3.0, 25.0)), side: SilhouetteSide::Far };
     let kind = DimensionKind::Silhouettes { a, b, direction: LinearDirection::Aligned };
@@ -945,7 +949,7 @@ fn a_cones_angle_reads_between_its_silhouettes_where_its_faces_are() {
     let on_cone = [40.0 + 5.0 * FRAC_1_SQRT_2, 20.0 - 5.0 * FRAC_1_SQRT_2, 40.0];
     let face = f.face(on_cone);
     let kind = || DimensionKind::Cone { face: face.clone() };
-    let angle = 2.0 * 0.5f64.atan();
+    let angle = 2.0 * 0.5f64.det_atan();
     // A new dimension of `kind` in `view`, read.
     let added = |f: &mut Fixture, view: u64, kind: DimensionKind| {
         let id = f.add(view, kind, None);
@@ -1008,6 +1012,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -1089,7 +1094,7 @@ fn auto_mark_candidate_scan_rejects_invalid_paths_and_view_basis() {
 
 #[test]
 fn auto_mark_rule_commands_preserve_exclusions_and_undo() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"}));
     run(&mut s, "solid.cylinder", json!({"radius":6,"height":52,"base":[40,-1,10],"axis":"Y","operation":"cut","targets":["Block"],"name":"Hole"}));
     let drawing = run(&mut s, "drawing.create", json!({}));
@@ -1155,7 +1160,7 @@ fn auto_mark_candidates_group_a_real_counterbore_by_connected_faces() {
 
 #[test]
 fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let pin_reply = run(&mut s, "component.create", json!({"name": "Pin"}));
     let comp = pin_reply["component"].as_u64().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": "Y", "operation": "new"}));
@@ -1169,7 +1174,7 @@ fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
         )
         .unwrap();
     }
-    let mut s = Session::new(doc);
+    let mut s = crate::session_new(doc);
     let drawing = run(&mut s, "drawing.create", json!({}));
     let sheet = drawing["sheets"][0]["id"].clone();
     let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
@@ -1188,4 +1193,104 @@ fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
     let unset_result = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": false}));
     assert_eq!(unset_result["enabled"], false);
     assert!(unset_result.get("reason").is_none());
+}
+
+/// #28793: picking a face by a point on it must not be refused as "on 2 faces" when another
+/// body merely has a face within its 5 % pick reach. Genuine ties (touching coplanar faces,
+/// shared edges) remain refused, and the 5 % fallback stays for points off every face.
+#[test]
+fn face_dimension_point_pick_prefers_exact_face_over_nearby_body() {
+    let front_view = |s: &mut Session| -> Value {
+        let drawing = run(s, "drawing.create", json!({"standard_views": true}));
+        let views = drawing["sheets"][0]["views"].as_array().unwrap();
+        let front = views.iter().find(|v| v["name"] == "Front" || v["label"] == "Front" || v["direction"] == "front").unwrap_or(&views[0]);
+        front["id"].clone()
+    };
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "Plate", "length": 650, "width": 600, "height": 18}));
+    run(&mut s, "solid.box", json!({"operation": "new", "name": "Plate 2", "length": 650, "width": 600, "height": 18, "corner": [0, 0, 22]}));
+    let front = front_view(&mut s);
+
+    // Exact repro from #28793: top and bottom of Plate with Plate 2 4 mm above (well inside 5 % ≈ 44 mm).
+    let r = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 18], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((r["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{r}");
+
+    // Gap between the two parallel panels: each pick lies exactly on its own panel's face.
+    let gap = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 22], "b": [325, 300, 18], "direction": "vertical"}}}),
+    );
+    assert!((gap["value"].as_f64().unwrap() - 4.0).abs() < 1e-6, "{gap}");
+
+    // Slightly rounded point (0.01 mm off Plate's top face, 3.99 mm from Plate 2) still picks Plate.
+    let near = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 18.01], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((near["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{near}");
+
+    // Shared edge on one body is genuinely on 2 faces and stays refused.
+    let edge_err = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [0, 300, 18], "b": [325, 300, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(edge_err.contains("is on 2 faces"), "{edge_err}");
+
+    // Far-away point is refused as "no face".
+    let far_err = s
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 200], "b": [325, 300, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(far_err.contains("no face at"), "{far_err}");
+
+    // Genuine coplanar touch between two bodies stays refused as ambiguous.
+    let mut s_touch = Session::default();
+    run(&mut s_touch, "solid.box", json!({"name": "Bottom", "length": 100, "width": 100, "height": 18}));
+    run(&mut s_touch, "solid.box", json!({"operation": "new", "name": "Top", "length": 100, "width": 100, "height": 18, "corner": [0, 0, 18]}));
+    let front = front_view(&mut s_touch);
+    let touch_err = s_touch
+        .execute(
+            "drawing.dimension.add",
+            &json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [50, 50, 18], "b": [50, 50, 0], "direction": "vertical"}}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(touch_err.contains("is on 2 faces"), "{touch_err}");
+
+    // Single body: 5 % pick reach still catches a rough pick off every face.
+    let mut s_one = Session::default();
+    run(&mut s_one, "solid.box", json!({"name": "Plate", "length": 650, "width": 600, "height": 18}));
+    let front = front_view(&mut s_one);
+    let rough = run(
+        &mut s_one,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [325, 300, 19.0], "b": [325, 300, 0], "direction": "vertical"}}}),
+    );
+    assert!((rough["value"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{rough}");
+
+    // Small body 0.1 mm above a much larger slab: a pick 0.005 mm off the small body's face
+    // resolves to the small body rather than being stolen by the slab's larger relative tier.
+    let mut s_scale = Session::default();
+    run(&mut s_scale, "solid.box", json!({"name": "Slab", "length": 1000, "width": 1000, "height": 20}));
+    run(&mut s_scale, "solid.box", json!({"operation": "new", "name": "Pin", "length": 10, "width": 10, "height": 10, "corner": [500, 500, 20.1]}));
+    let front = front_view(&mut s_scale);
+    let small = run(
+        &mut s_scale,
+        "drawing.dimension.add",
+        json!({"view": front, "dry_run": true, "kind": {"faces": {"a": [505, 505, 20.095], "b": [505, 505, 30.1], "direction": "vertical"}}}),
+    );
+    assert!((small["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{small}");
 }

@@ -19,9 +19,9 @@ const GRAB_PX: f32 = 8.0;
 const MIN_SIDE: f64 = 1.0;
 
 /// A handle: which side it moves in x and y (-1 the low side, 1 the high side, 0 neither).
-type Side = (i8, i8);
+pub(crate) type Side = (i8, i8);
 
-const HANDLES: [Side; 8] = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
+pub(crate) const HANDLES: [Side; 8] = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
 
 #[derive(Clone, Debug)]
 struct Drag {
@@ -57,14 +57,15 @@ fn target(app: &SolveApp) -> Option<(u64, String, Plane)> {
     if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return None;
     }
-    let [Sel::Plane { name }] = app.session.selection.as_slice() else { return None };
+    let [Sel::Plane { name, feature }] = app.session.selection.as_slice() else { return None };
     if !app.session.construction_visible(name) {
         return None;
     }
-    solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == name)
+    // The picked plane by its id when the pick carries one: another can share its name (#28984).
+    solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
 }
 
-fn handle_at(e: [f64; 4], (sx, sy): Side) -> Vec2 {
+pub(crate) fn handle_at(e: [f64; 4], (sx, sy): Side) -> Vec2 {
     let pick = |s: i8, lo: f64, hi: f64| match s {
         -1 => lo,
         1 => hi,
@@ -114,22 +115,27 @@ pub(crate) fn dragging() -> bool {
 }
 
 /// `e` with `side`'s sides brought to `to`, at least [`MIN_SIDE`]; `symmetric` keeps the middle.
-fn follow(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool) -> [f64; 4] {
+fn follow(e: [f64; 4], side: Side, to: Vec2, symmetric: bool) -> [f64; 4] {
+    follow_at_least(e, side, to, symmetric, MIN_SIDE)
+}
+
+/// [`follow`] with its own least side, `least`, for shapes smaller than a plane.
+pub(crate) fn follow_at_least(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool, least: f64) -> [f64; 4] {
     let mut out = e;
     let mut axis = |s: i8, lo: usize, hi: usize, v: f64| {
         let mid = (e[lo] + e[hi]) * 0.5;
         match s {
             -1 => {
-                out[lo] = v.min(e[hi] - MIN_SIDE);
+                out[lo] = v.min(e[hi] - least);
                 if symmetric {
-                    out[lo] = v.min(mid - MIN_SIDE * 0.5);
+                    out[lo] = v.min(mid - least * 0.5);
                     out[hi] = 2.0 * mid - out[lo];
                 }
             }
             1 => {
-                out[hi] = v.max(e[lo] + MIN_SIDE);
+                out[hi] = v.max(e[lo] + least);
                 if symmetric {
-                    out[hi] = v.max(mid + MIN_SIDE * 0.5);
+                    out[hi] = v.max(mid + least * 0.5);
                     out[lo] = 2.0 * mid - out[hi];
                 }
             }
@@ -209,7 +215,7 @@ mod tests {
         let drag = |one_frame: bool| {
             let mut h = crate::scenario::Harness::new();
             h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Lid"})).unwrap();
-            h.app.session.selection = vec![Sel::Plane { name: "Lid".into() }];
+            h.app.session.selection = vec![Sel::Plane { name: "Lid".into(), feature: None }];
             h.frames(3);
             let at = h.at(&json!({"handle": "plane_size_1_0"})).unwrap();
             let pos = |dx: f64| egui::pos2((at[0] + dx) as f32, at[1] as f32);

@@ -303,7 +303,12 @@ fn each_sheet_reports_its_records_against_the_limit() {
     let limit = solidcraft_geom::paper::MAX_RECORDS as u64;
     assert!(sheets.iter().all(|sheet| sheet["limit"] == json!(limit)), "{reply}");
     let views = sheets[0]["views"].as_array().unwrap();
-    assert_eq!(views.iter().map(|v| &v["view"]).collect::<Vec<_>>(), [&front, &left], "{reply}");
+    // A sheet's views come in id order, and ids are random, so the two views are compared as a set.
+    let mut listed: Vec<_> = views.iter().map(|v| v["view"].as_str().unwrap()).collect();
+    let mut placed = [front.as_str().unwrap(), left.as_str().unwrap()];
+    listed.sort_unstable();
+    placed.sort_unstable();
+    assert_eq!(listed, placed, "{reply}");
     let of = |v: &Value| v["records"].as_u64().unwrap();
     // A view's group, and at least the four lines of the plate's outline with their stroke.
     assert!(views.iter().all(|v| of(v) >= 6), "{reply}");

@@ -10,6 +10,7 @@
 mod checks;
 pub mod p21;
 mod parallel;
+mod pmi;
 pub mod records;
 mod store;
 mod tessellated;
@@ -28,6 +29,7 @@ pub use checks::ImportCheckStage;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
+pub use pmi::{ReadPmi, step_read_pmi};
 pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
@@ -2669,7 +2671,18 @@ impl LiveReading {
             checks::ImportChecks::start(jobs, heals, rd.workers, over)
         };
         if rd.bodies.is_empty() {
-            let why = warnings.first().cloned().unwrap_or_else(|| "the file has no solids".into());
+            // Warnings are sorted by text, so a property note can precede every failed solid.
+            let failures: Vec<_> = report
+                .issues
+                .iter()
+                .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
+                .map(|issue| issue.detail.as_str())
+                .collect();
+            let why = if failures.is_empty() {
+                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+            } else {
+                failures.join("; ")
+            };
             return Err(KernelError::Failed(match self.body_index {
                 Some(index) => format!("STEP body_index {index} could not be imported ({why})"),
                 None => format!("STEP import: no bodies ({why})"),

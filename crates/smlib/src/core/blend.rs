@@ -130,6 +130,21 @@ fn corner_miss(m: Miss) -> Error {
     }
 }
 
+/// A blend's result judged as the application keeps it ([`solidcore_ops::body::FinishJudge`]):
+/// its record ([`crate::Brep::to_native_ordered`]) imported as every later operation imports
+/// it ([`crate::Brep::from_record_unchecked`], trusted, its uncertified blend faces marked),
+/// and that body checked ([`crate::Brep::check_owned`]), the check the document makes of the
+/// body it keeps. That check then finds every face, edge and vertex this one passed in the
+/// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
+/// level-2 check of the result decides then.
+fn judged_as_kept(result: Body) -> Option<bool> {
+    let made = crate::Brep::made_core(result);
+    let (record, order) = made.to_native_ordered().ok()?;
+    let uncertified = made.unchecked_faces(&order).ok()?;
+    let kept = crate::Brep::from_record_unchecked(&record, true, &uncertified).ok()?;
+    kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
+}
+
 /// The capi's statuses for a pick that is near nothing, and for one equally near to two.
 const ERR_PICK_NONE: i32 = -1101;
 const ERR_PICK_AMBIGUOUS: i32 = -1102;
@@ -187,6 +202,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::EdgeNotBlendable { .. }
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
+        | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::RoundsCross { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),
@@ -481,7 +497,11 @@ fn blend_call(
         Blend::Chord => solidcore_ops::Blend::Chord,
         Blend::Chamfer => solidcore_ops::Blend::Chamfer,
     };
-    let options = solidcore_ops::BlendOptions { turn: map_turn(turn), ..solidcore_ops::BlendOptions::default() };
+    let options = solidcore_ops::BlendOptions {
+        turn: map_turn(turn),
+        judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
+        ..solidcore_ops::BlendOptions::default()
+    };
     let corners_made = match open {
         Corners::Filled => solidcore_ops::Corners::Filled,
         Corners::Open => solidcore_ops::Corners::Open,
@@ -512,23 +532,47 @@ fn blend_call(
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`solidcore_ops::chamfer_sides_facing`], on a copy of the body).
 pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first)
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, &[first])
 }
 
 /// [`chamfer_sides`] taking SMLib edge indices directly instead of picking by 3D points.
 pub(crate) fn chamfer_sides_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
-    chamfer_sides_with(body, Edges::Native(edges), distance, second, first)
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, &[first])
 }
 
-fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+/// [`chamfer_sides`] with each edge's own `firsts` direction, one per point
+/// ([`solidcore_ops::chamfer_sides_facing_each`]).
+pub(crate) fn chamfer_sides_firsts(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    distance: f64,
+    second: ChamferSecond,
+    firsts: &[[f64; 3]],
+) -> Result<Body> {
+    if firsts.len() != points.len() {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, firsts)
+}
+
+/// [`chamfer_sides_firsts`] taking SMLib edge indices directly, one direction per edge.
+pub(crate) fn chamfer_sides_firsts_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Body> {
+    if firsts.len() != edges.len() {
+        return Err(Error::Argument);
+    }
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, firsts)
+}
+
+/// The chamfer with the first distance along the face facing `firsts` most: one direction for
+/// every edge, or one per edge.
+fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, firsts: &[[f64; 3]]) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
-    if !edges.is_ok() || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
-        return Err(Error::Argument);
-    }
-    if first.iter().all(|&x| x == 0.0) {
+    let first_ok = |first: &[f64; 3]| first.iter().all(|x| x.is_finite()) && first.iter().any(|&x| x != 0.0);
+    if !edges.is_ok() || !size_ok(distance) || !second_ok || firsts.is_empty() || !firsts.iter().all(first_ok) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_chamfer_sides";
@@ -538,7 +582,41 @@ fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: Cham
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
     };
-    ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, first))?;
+    match firsts {
+        [first] => ops(CALL, &w, || solidcore_ops::chamfer_sides_facing(&w, &picked.entities, distance, second, *first))?,
+        _ => {
+            // an edge picked twice keeps its first pick's direction
+            let each: Vec<[f64; 3]> = picked.first.iter().filter_map(|&i| firsts.get(i).copied()).collect();
+            ops(CALL, &w, || solidcore_ops::chamfer_sides_facing_each(&w, &picked.entities, distance, second, &each))?
+        }
+    }
+    Ok(w)
+}
+
+/// `smlib_chamfer_end`: a thread's end chamfered by the cut of its cone, the construction a
+/// chamfer of a threaded rim takes ([`solidcore_ops::blend::chamfer_end_by_cone`], on a copy of
+/// the body): the crest's circle about `axis` (the end face's outward normal) through `centre`,
+/// of `radius`, the chamfer's foot `distance` in from it along the face (out from it in a
+/// `bore`) and `depth` down the crest's wall, which runs on `wall` from the end face.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chamfer_end(
+    body: &Body,
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    distance: f64,
+    depth: f64,
+    bore: bool,
+    wall: f64,
+) -> Result<Body> {
+    if !centre.iter().chain(&axis).all(|x| x.is_finite()) || !size_ok(radius) || !size_ok(distance) || !size_ok(depth) || wall.is_nan() {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_chamfer_end";
+    let w = copy(CALL, body)?;
+    ops(CALL, &w, || {
+        solidcore_ops::blend::chamfer_end_by_cone(&w, centre, axis, radius, distance, depth, bore, wall, solidcore_ops::Contract::Closed)
+    })?;
     Ok(w)
 }
 
