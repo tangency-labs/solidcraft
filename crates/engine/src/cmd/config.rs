@@ -10,8 +10,9 @@ use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace}
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::config::{
-    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRowEditParams, ConfigRowParams, ConfigRowReply, ConfigRuleParams, ConfigTable,
-    ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate, ConfigUpdateParams,
+    ConfigActivation, ConfigColumnParams, ConfigConfigureParams, ConfigRebuildAll, ConfigRebuildAllParams, ConfigRowEditParams, ConfigRowParams,
+    ConfigRowReply, ConfigRuleParams, ConfigTable, ConfigTableParams, ConfigTableReply, ConfigTableRow, ConfigTarget, ConfigUpdate,
+    ConfigUpdateParams, RowProblems,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -23,6 +24,7 @@ const COLUMN_CONTRACT: TypedContract<ConfigColumnParams> = TypedContract::new();
 const ROW_EDIT_CONTRACT: TypedContract<ConfigRowEditParams> = TypedContract::new();
 const RULE_CONTRACT: TypedContract<ConfigRuleParams> = TypedContract::new();
 const UPDATE_CONTRACT: TypedContract<ConfigUpdateParams> = TypedContract::new();
+const REBUILD_ALL_CONTRACT: TypedContract<ConfigRebuildAllParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.configure", "Configure", crate::checked!("config.configure", configure))
@@ -70,6 +72,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ROW_CONTRACT)
         .output(output_schema_for::<ConfigActivation>)
         .params("row: a row's name, or its id from config.table — validates a rebuild without changing the design or history"),
+    CommandSpec::new("config.rebuild_all", "Rebuild All Configurations", crate::checked!("config.rebuild_all", rebuild_all))
+        .icon("compute")
+        .noundo()
+        .contract(&REBUILD_ALL_CONTRACT)
+        .output(output_schema_for::<ConfigRebuildAll>)
+        .params("→ the table, each row with what fails to rebuild in it (failures), features built with warnings (warnings) and unsolved sketches (sketches), how many rows fail (failed) and how many only warn (warned); the design and history are unchanged"),
     CommandSpec::new("config.rule", "Configuration Rule", crate::checked!("config.rule", rule))
         .icon("configuration_table")
         .contract(&RULE_CONTRACT)
@@ -297,10 +305,22 @@ fn to_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
     let t = &s.doc.configs;
     let keys: Vec<String> = t.columns.iter().map(|c| s.doc.config_key(c)).collect();
+    let styles = s.doc.configuration_style_status(&s.model.state());
+    let matches = s.doc.configuration_matches() && styles.is_ok();
     let rows = t
         .rows
         .iter()
-        .map(|r| ConfigTableRow { id: r.id, name: r.name.clone(), values: keys.iter().cloned().zip(r.cells.iter().cloned()).collect() })
+        .map(|r| ConfigTableRow {
+            id: r.id,
+            name: r.name.clone(),
+            values: keys.iter().cloned().zip(r.cells.iter().cloned()).collect(),
+            // The active row's as the design builds now, while the design is the row's.
+            problems: if matches && t.active.as_deref() == Some(r.name.as_str()) {
+                problems_now(s)
+            } else {
+                s.row_failures.get(&r.id).cloned().unwrap_or_default()
+            },
+        })
         .collect();
     let targets = t
         .columns
@@ -330,14 +350,13 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
         })
         .collect::<Result<Vec<_>>>()?;
     let rules = t.rules.iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
-    let styles = s.doc.configuration_style_status(&s.model.state());
     Ok(ConfigTable {
         columns: keys,
         targets,
         rows,
         rules,
         active: t.active.clone(),
-        matches: s.doc.configuration_matches() && styles.is_ok(),
+        matches,
         style_error: styles.as_ref().err().map(|error| error.to_string()),
         style_status: styles.ok(),
     })
@@ -664,6 +683,64 @@ fn rule(s: &mut Session, p: &Value) -> Result<Value> {
     show(s, p)
 }
 
+/// The features and sketches that fail in the design as it builds now, `<name>: <error>` each,
+/// so the user can find them (#28994).
+fn failing_now(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| Some(format!("{}: {}", r.name, crate::schema::parameters::FailedFeature::message(r)?))).collect()
+}
+
+/// What is wrong in the design as it builds now, sorted (#28994): a feature or sketch with an
+/// error built nothing (`failures`); a sketch that couldn't be solved kept its last shape, and a
+/// sketch's warning (`sketches`); a feature that built with a warning (`warnings`).
+fn problems_now(s: &Session) -> RowProblems {
+    let mut problems = RowProblems::default();
+    for r in s.model.results.iter().filter(|r| !r.skipped && !r.stale) {
+        let named = |message: &str| format!("{}: {message}", r.name);
+        if let Some(error) = &r.error {
+            problems.failures.push(named(error));
+        } else if let Some(sketch) = r.state.sketch(r.id) {
+            if !sketch.report.ok() {
+                let why = r.warning.clone().unwrap_or_else(|| sketch.report.failure(|f| format!("sketch constraints could not be satisfied ({f})")));
+                problems.sketches.push(named(&why));
+            } else if let Some(warning) = &r.warning {
+                problems.sketches.push(named(warning));
+            }
+        } else if let Some(warning) = &r.warning {
+            problems.warnings.push(named(warning));
+        }
+    }
+    problems
+}
+
+/// Remember what row `id` had wrong when it was last built; a row that built without problems
+/// is taken off, the only way it is.
+fn remember(s: &mut Session, id: u64, problems: RowProblems) {
+    if problems.is_empty() {
+        s.row_failures.remove(&id);
+    } else {
+        s.row_failures.insert(id, problems);
+    }
+}
+
+/// Builds each row on a copy of the design, as switching to it would, and remembers what fails
+/// in it. A row refused outright (it would break assembly joints) is remembered with why.
+fn rebuild_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    let cmd = "config.rebuild_all";
+    let ids: Vec<u64> = s.doc.configs.rows.iter().map(|r| r.id).collect();
+    for id in ids {
+        let mut trial = s.scratch();
+        let built = match activation(&mut trial, &json!({"row": id}), Failures::Report) {
+            Ok(_) => problems_now(&trial),
+            Err(e) => RowProblems { failures: vec![e.to_string()], ..RowProblems::default() },
+        };
+        remember(s, id, built);
+    }
+    let table = table(s, cmd)?;
+    let failed = table.rows.iter().filter(|r| !r.problems.failures.is_empty()).count();
+    let warned = table.rows.iter().filter(|r| r.problems.failures.is_empty() && !r.problems.is_empty()).count();
+    to_reply(cmd, ConfigRebuildAll { table, failed, warned, param_warnings: Vec::new() })
+}
+
 /// Switches to a row even when some of its features fail to build (#28994): the row opens with
 /// those features marked, as any failing feature is, and the reply's `errors` names them, so the
 /// user can go to the failing feature and fix it in that configuration.
@@ -694,6 +771,8 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
         m.unprime();
         (id, m)
     });
+    // What the row being left builds now, while the design is still that row's.
+    let left_failures = left.as_ref().filter(|_| s.doc.configuration_matches()).map(|(id, _)| (*id, problems_now(s)));
     let mut trial = s.scratch();
     // Rows built before (the one activated first): a feature on the same inputs as in one of
     // them takes its result there, in the trial and in the session's own evaluation (results
@@ -719,7 +798,7 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     for m in &built {
         s.model.prime_also(m);
     }
-    let settled = s.settle_value_edit(&solved);
+    let settled = s.settle_row_values(&solved).map(|_| ());
     s.model.unprime_after(offered);
     settled?;
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
@@ -730,8 +809,13 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
         s.row_models.truncate(2);
     }
     // Each named by its feature, so the user can go to it (#28994).
-    let errors: Vec<String> =
-        s.model.results.iter().filter_map(|r| Some(format!("{}: {}", r.name, crate::schema::parameters::FailedFeature::message(r)?))).collect();
+    let errors = failing_now(s);
+    if let Some((id, left_failures)) = left_failures {
+        remember(s, id, left_failures);
+    }
+    if let Some(id) = s.doc.configs.active_row().map(|r| r.id) {
+        remember(s, id, problems_now(s));
+    }
     let trace = put.trace.iter().map(|t| serde_json::to_value(t).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(ConfigActivation { table: table(s, cmd)?, errors, trace, styles, preview: None, parameters: None, param_warnings: Vec::new() })
 }
@@ -757,7 +841,7 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<Put
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
     let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
-    let joint_solution = s.settle_value_edit_with_joints(&solved_before)?;
+    let joint_solution = s.settle_row_values(&solved_before)?;
     if let Some(sol) = joint_solution
         && (!sol.errors.is_empty() || !sol.conflicts.is_empty())
     {
@@ -958,6 +1042,10 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.preview";
     let mut trial = s.scratch();
     let mut out = activation(&mut trial, p, Failures::Report)?;
+    // The preview built the row: it is remembered as built.
+    if let Some(id) = trial.doc.configs.active_row().map(|r| r.id) {
+        remember(s, id, problems_now(&trial));
+    }
     out.preview = Some(true);
     out.parameters =
         Some(trial.doc.param_rows().iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?);
@@ -1647,6 +1735,85 @@ mod tests {
         // A row the table hasn't got is refused as the command names it.
         let e = super::put_row(&mut s.scratch(), super::RowKey::Id(999_999), "config.activate").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("config.activate") && e.contains("999999"), "{e}");
+    }
+
+    /// A row remembers what it failed to rebuild on (#28994), after it is left too, and is taken
+    /// off only by building it without failures: switched to, previewed, `config.rebuild_all`, or
+    /// as the active row once the design is the row's again.
+    #[test]
+    fn a_row_remembers_what_it_failed_on_until_it_builds() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "radius", "expression": "10 mm"}));
+        run(&mut s, "solid.sphere", json!({"radius": "radius", "name": "Ball"}));
+        run(&mut s, "config.configure", json!({"params": ["radius"]}));
+        run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "-1 mm"}}));
+        let failing = |s: &mut Session, name: &str| -> Vec<Value> {
+            let t = run(s, "config.table", json!({}));
+            t["rows"].as_array().into_iter().flatten().find(|r| r["name"] == name).and_then(|r| r["failures"].as_array().cloned()).unwrap_or_default()
+        };
+        assert!(failing(&mut s, "Inside out").is_empty(), "not built yet");
+        run(&mut s, "config.activate", json!({"row": "Inside out"}));
+        assert_eq!(failing(&mut s, "Inside out"), vec![json!("Ball: invalid input: radius must be positive")]);
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(failing(&mut s, "Inside out").len(), 1, "remembered after it is left");
+        assert!(failing(&mut s, "Default").is_empty());
+        // Fixed but not rebuilt: still marked. Rebuild All builds it, changing nothing.
+        run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "4 mm"}}));
+        assert_eq!(failing(&mut s, "Inside out").len(), 1);
+        let before = s.doc.clone();
+        let all = run(&mut s, "config.rebuild_all", json!({}));
+        assert_eq!(all["failed"], 0, "{all}");
+        assert!(failing(&mut s, "Inside out").is_empty());
+        assert_eq!(s.doc, before, "Rebuild All leaves the design as it was");
+        run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "-1 mm"}}));
+        let all = run(&mut s, "config.rebuild_all", json!({}));
+        assert_eq!(all["failed"], 1, "{all}");
+        // A preview builds the row too.
+        run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "4 mm"}}));
+        run(&mut s, "config.preview", json!({"row": "Inside out"}));
+        assert!(failing(&mut s, "Inside out").is_empty());
+        // The active row: fixed by hand, it stays marked until the design is the row's again.
+        run(&mut s, "config.row", json!({"name": "Inside out", "values": {"radius": "-1 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Inside out"}));
+        run(&mut s, "parameters.change", json!({"name": "radius", "expression": "4 mm"}));
+        assert_eq!(failing(&mut s, "Inside out").len(), 1, "the row still says -1 mm");
+        run(&mut s, "config.update_from_design", json!({}));
+        assert!(failing(&mut s, "Inside out").is_empty(), "the row now builds");
+    }
+
+    /// A row whose values make a sketch's constraints conflict is switched to (#28994): the
+    /// sketch keeps its last solved shape, and the row lists it under `sketches`, not `failures`.
+    /// A plain parameter edit to the same value is still refused, and going back solves again.
+    #[test]
+    fn a_row_that_leaves_a_sketch_unsolved_opens_with_the_sketch_listed() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": "10 mm"}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tangent circle"}));
+        run(&mut s, "sketch.line", json!({"points": [["0*h-20", "h"], ["0*h+20", "h"]]}));
+        run(&mut s, "sketch.circle.center", json!({"center": ["0*h", "0*h"], "radius": "r"}));
+        run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = s.doc.features[0].id;
+        let stored = s.doc.sketch(sketch).unwrap().clone();
+        run(&mut s, "config.configure", json!({"params": ["r"]}));
+        run(&mut s, "config.row", json!({"name": "Small circle", "values": {"r": "5 mm"}}));
+        // A parameter edit still refuses what can't be solved.
+        let e = s.execute("parameters.change", &json!({"name": "r", "expression": "5 mm"})).unwrap_err().to_string();
+        assert!(e.contains("would conflict"), "{e}");
+        // A switch goes ahead.
+        let reply = run(&mut s, "config.activate", json!({"row": "Small circle"}));
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Small circle"));
+        let row = |t: &Value, name: &str| t["rows"].as_array().unwrap().iter().find(|r| r["name"] == name).cloned().unwrap();
+        let small = row(&reply, "Small circle");
+        assert!(small["failures"].is_null(), "{small}");
+        assert!(small["sketches"][0].as_str().is_some_and(|m| m.starts_with("Tangent circle: ")), "{small}");
+        assert_eq!(s.doc.sketch(sketch).unwrap().points, stored.points, "the sketch keeps its shape");
+        // Back to a row it solves in, it is taken off when it was left as the active row's.
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert!(s.model.result(sketch).is_some_and(|r| r.state.sketch(sketch).is_some_and(|k| k.report.ok())));
+        let all = run(&mut s, "config.rebuild_all", json!({}));
+        assert_eq!((all["failed"].as_u64(), all["warned"].as_u64()), (Some(0), Some(1)), "{all}");
     }
 
     #[test]

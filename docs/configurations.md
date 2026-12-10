@@ -177,6 +177,14 @@ skipped rules. Driven and restricted values identify the rule responsible. It le
 current geometry, active row, and undo history unchanged. **Apply** or **Activate** publishes
 the validated variant as one undoable action.
 
+A configuration whose features or sketches fail to rebuild can still be activated, so it can
+be opened and fixed: the failing features are marked in the Browser, and a line under the
+configuration's **Activate** button names them (hover it for each error). The line stays,
+after switching to another configuration too, until that configuration rebuilds without
+failures: when it is activated or previewed again, or with **Rebuild All**, which rebuilds
+every configuration without changing the design (`config.rebuild_all`). `config.table` lists
+each row's `failures`; they belong to the session and are not saved.
+
 Rules execute in list order. Each condition sees earlier drives; restrictions from matched
 rules all apply to the final values. A range includes its endpoints. Allowed values compare
 numeric values with matching dimensions, so `1 cm` equals `10 mm`. An angle never equals a

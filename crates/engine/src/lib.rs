@@ -1479,6 +1479,11 @@ pub struct Session {
     /// ([`solidcraft_doc::Model::prime`]), which takes each whose feature has the same inputs,
     /// instead of computing what the cache has dropped meanwhile. The session's only, never saved.
     pub(crate) row_models: Vec<(u64, Model)>,
+    /// What each configuration row's rebuild left wrong, by row id, from the last time the row
+    /// was built (switched to, previewed, or `config.rebuild_all`; the active row's whenever the
+    /// design matches it). A row is taken off only by building it without problems (#28994). The
+    /// session's only, never saved.
+    pub(crate) row_failures: std::collections::BTreeMap<u64, crate::schema::config::RowProblems>,
     /// A joint drag's frame, drawn before the drag applies it (#6325): see [`DragPreview`].
     pub drag_preview: Option<DragPreview>,
     /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
@@ -2437,6 +2442,7 @@ impl Session {
             config_baseline: None,
             study_model_baseline: None,
             row_models: Vec::new(),
+            row_failures: std::collections::BTreeMap::new(),
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
@@ -4541,6 +4547,13 @@ impl Session {
         self.settle_value_edit_with_joints(solved_before).map(|_| ())
     }
 
+    /// [`Session::settle_value_edit`] for switching to a configuration row: a sketch whose
+    /// constraints the row's values make conflict keeps its shape instead of refusing the switch
+    /// (#28994), so the row can be opened and the sketch fixed in it.
+    pub(crate) fn settle_row_values(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        self.settle_value_edit_as(solved_before, Unsolvable::Keep)
+    }
+
     /// Snapshot the current `(copy -> source)` pairs (when active) and pre-rebuild `body_names` of
     /// each existing body-copying feature before a rebuild, without bumping `self.doc`'s `Arc`
     /// reference count, so newly added copies (e.g. when a pattern count parameter increases) can
@@ -4663,6 +4676,16 @@ impl Session {
 
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        self.settle_value_edit_as(solved_before, Unsolvable::Refuse)
+    }
+
+    /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
+    /// sketch whose constraints the new values make conflict.
+    pub(crate) fn settle_value_edit_as(
+        &mut self,
+        solved_before: &SketchValues,
+        unsolvable: Unsolvable,
+    ) -> Result<Option<solidcraft_doc::joints::Solution>> {
         let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         let previous_copies = self.snapshot_copy_bodies();
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
@@ -4754,6 +4777,12 @@ impl Session {
                 continue;
             }
             if !k.report.keeps_orientation() {
+                // A configuration is switched to anyway (#28994): the sketch keeps the shape it
+                // had, since a sketch that didn't solve is never stored as solved
+                // (`Model::edited_sketches`), and is reported as not solved.
+                if unsolvable == Unsolvable::Keep {
+                    continue;
+                }
                 let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
@@ -5735,6 +5764,7 @@ impl Session {
             config_baseline: self.config_baseline.clone(),
             study_model_baseline: None,
             row_models: self.row_models.clone(),
+            row_failures: self.row_failures.clone(),
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
@@ -5963,6 +5993,7 @@ impl Session {
             config_baseline: None,
             study_model_baseline: None,
             row_models: Vec::new(),
+            row_failures: std::collections::BTreeMap::new(),
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
@@ -6878,6 +6909,7 @@ impl Session {
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
+        self.row_failures = computed.row_failures;
         // Joints the computation hid (an import's rigid group) stay hidden.
         for j in computed.visibility.hidden_joints {
             if !self.visibility.hidden_joints.contains(&j) {
@@ -7223,6 +7255,16 @@ mod world_placement_cache_tests;
 
 /// Per sketch feature: its parameter-driven dimensions' values (see [`own_values`]).
 pub(crate) type SketchValues = std::collections::BTreeMap<u64, std::collections::BTreeMap<String, f64>>;
+
+/// What a value edit does with a sketch whose constraints the new values make conflict
+/// ([`Session::settle_value_edit_as`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unsolvable {
+    /// Refuse the edit, leaving the values as they were: a parameter edit.
+    Refuse,
+    /// Go ahead; the sketch keeps its last solved shape: a configuration switch (#28994).
+    Keep,
+}
 
 /// What each drawing dimension last read, by drawing and dimension.
 pub(crate) type DimensionValues = std::collections::BTreeMap<(u64, u64), f64>;

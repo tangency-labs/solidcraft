@@ -265,6 +265,8 @@ pub(super) fn show(ui: &mut Ui, app: &mut SolveApp, error: &mut Option<String>, 
                         editor.preview = Some(result);
                         editor.preview_revision = app.session.revision;
                         *error = None;
+                        // The preview built the row: the table reads again what it failed on (#28994).
+                        editor.table = None;
                     }
                     Err(e) => {
                         editor.preview = None;
