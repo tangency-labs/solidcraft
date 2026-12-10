@@ -6212,6 +6212,11 @@ pub struct Feature {
     /// kept body takes its name again when it is turned back on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_names: Vec<String>,
+    /// Explicit user requests, indexed like `kept_names`, as `requested_body_names` are for
+    /// `body_names`: a kept body that took another name while its request was in use gets it back
+    /// when a configuration suppresses the feature using it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_kept_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -6223,18 +6228,38 @@ pub struct Feature {
     pub kind: FeatureKind,
 }
 
+/// Record `name` as the request in `slot` of `requests`; an empty name clears it.
+fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
+    if !name.is_empty() && requests.len() <= slot {
+        requests.resize(slot + 1, String::new());
+    }
+    if let Some(request) = requests.get_mut(slot) {
+        *request = name.to_string();
+    }
+    while requests.last().is_some_and(String::is_empty) {
+        requests.pop();
+    }
+}
+
 impl Feature {
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
-        if !name.is_empty() && self.requested_body_names.len() <= slot {
-            self.requested_body_names.resize(slot + 1, String::new());
+        set_request(&mut self.requested_body_names, slot, name);
+    }
+
+    /// [`Self::set_requested_body_name`] for a body of the material a cut keeps (#29393).
+    pub fn set_requested_kept_name(&mut self, slot: usize, name: &str) {
+        set_request(&mut self.requested_kept_names, slot, name);
+    }
+
+    /// The names an edit or a new feature asks for, as requests: without trailing empty slots.
+    #[must_use]
+    pub fn requests(names: &[String]) -> Vec<String> {
+        let mut requests = names.to_vec();
+        while requests.last().is_some_and(String::is_empty) {
+            requests.pop();
         }
-        if let Some(request) = self.requested_body_names.get_mut(slot) {
-            *request = name.to_string();
-        }
-        while self.requested_body_names.last().is_some_and(String::is_empty) {
-            self.requested_body_names.pop();
-        }
+        requests
     }
 
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
@@ -7545,6 +7570,7 @@ impl Document {
             f.body_names.clone_from(&g.body_names);
             // The recorded request is naming provenance, just like the evaluated pin.
             f.requested_body_names.clone_from(&g.requested_body_names);
+            f.requested_kept_names.clone_from(&g.requested_kept_names);
             // Updating references to the renamed body changes no feature input other than its
             // name (#6287). Keep the full comparison below: geometry, expressions, sketch links
             // and face anchors must still agree before the model may reuse its geometry.
@@ -8425,6 +8451,7 @@ impl Document {
             touching: Touching::Separate,
             keep_removed: false,
             kept_names: Vec::new(),
+            requested_kept_names: Vec::new(),
             profile_frame: None,
             kind,
         };

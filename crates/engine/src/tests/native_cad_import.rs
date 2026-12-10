@@ -79,6 +79,20 @@ fn freecad_and_rhino_files_come_in_as_a_component_named_after_the_file() {
     }
 }
 
+/// A FreeCAD file whose history is rebuilt replies with the name of the feature its `feature`
+/// gives, as every insert does; the component's name is `component_name`.
+#[test]
+fn a_rebuilt_freecad_history_replies_with_its_first_features_name() {
+    let (dir, path) = file("fcname", "block.FCStd", BLOCK_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["history"], "features", "{r}");
+    let feature = r["feature"].as_u64().unwrap();
+    assert_eq!(r["name"].as_str(), s.doc.feature(feature).map(|f| f.name.as_str()), "{r}");
+    assert_eq!(r["component_name"], "block", "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A broken file is refused with a message naming it, and the design is left as it was.
 #[test]
 fn a_broken_freecad_or_rhino_file_is_refused_cleanly() {
@@ -290,6 +304,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         touching: solidcraft_doc::Touching::Separate,
         keep_removed: false,
         kept_names: Vec::new(),
+        requested_kept_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },

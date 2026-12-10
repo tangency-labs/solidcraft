@@ -2870,6 +2870,7 @@ fn apply_feature_body_renames(
             if let Some(stored) = f.kept_names.get_mut(k) {
                 *stored = target.to_string();
             }
+            f.set_requested_kept_name(k, target);
         }
     }
     if indexed.is_empty() && !kept_renames.is_empty() {
