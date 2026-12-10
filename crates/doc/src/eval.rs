@@ -23092,7 +23092,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     let start = ci.saturating_mul(old_per);
                     let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
                     let mut old = block.iter().copied();
-                    for m in &mats {
+                    // The copies are made in the pattern's component; the seed may sit in a
+                    // subassembly placed and turned inside it, as a chained pattern's may.
+                    let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
+                    for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
                         let id = match old.next() {
                             Some(id) if doc.occurrences.iter().any(|o| o.id == id && o.component == component) => {

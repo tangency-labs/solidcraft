@@ -1192,6 +1192,44 @@ fn patterns_of_components_place_occurrences() {
     assert!(s.execute("solid.pattern.circular", &json!({"components": ["Nope"], "axis": "Z", "count": 2})).is_err());
 }
 
+/// A component inside a subassembly that is turned in the design is patterned along the
+/// direction given, in the design's axes: its copies are not laid out along the subassembly's
+/// own turned axes instead.
+#[test]
+fn a_pattern_of_a_component_in_a_turned_subassembly_follows_the_designs_axes() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let sub = s.doc.occurrences.iter().find(|o| o.name == "Sub:1").map(|o| o.id).unwrap();
+    // Sub turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": sub, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    // A 10 mm cube at Peg's origin: in the world it spans x 90..100, y 0..10.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+    let mut corners: Vec<[f64; 2]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let min = b.mesh().bounds().min;
+            [min.x, min.y]
+        })
+        .collect();
+    corners.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let want = [[90.0, 0.0], [140.0, 0.0], [190.0, 0.0]];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "copies at {corners:?}, want {want:?}");
+    }
+}
+
 /// #12116: a Pattern of a component keeps its count expression, so changing the parameter
 /// adds or removes placements the way a body or feature pattern does. Survivors keep their ids.
 #[test]
