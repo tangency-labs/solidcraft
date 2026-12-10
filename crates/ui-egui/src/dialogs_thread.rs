@@ -1597,6 +1597,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         // Kept by the edit itself (`timeline.redefine`), not dialog options.
         old_auto_size: _,
         cone_tip: _,
+        start_on_face: _,
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,

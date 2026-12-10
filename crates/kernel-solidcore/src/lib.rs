@@ -822,6 +822,7 @@ pub use topo::cylinder_between_rims;
 pub use topo::cylinder_end_at;
 pub use topo::cylinder_face;
 pub use topo::cylinder_face_at;
+pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;

@@ -3660,6 +3660,7 @@ fn marking(p: Vec3) -> FeatureKind {
         steep_flank: Default::default(),
         continuous_flanks: false,
         cone_tip: false,
+        start_on_face: false,
         old_auto_size: false,
         face_as_drawn: false,
         series_from_designation: false,

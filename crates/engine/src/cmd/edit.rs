@@ -4329,13 +4329,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
-    if let FeatureKind::Thread { continuous_flanks, cone_tip, .. } = &old.kind
+    if let FeatureKind::Thread { continuous_flanks, cone_tip, start_on_face, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
         // An older thread keeps its ends' ring cut, and so the names saved on its faces.
         parameters.entry("cone_tip").or_insert_with(|| json!(cone_tip));
+        // An older thread keeps its groove started on the world axes (#16875).
+        parameters.entry("start_on_face").or_insert_with(|| json!(start_on_face));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
     // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's

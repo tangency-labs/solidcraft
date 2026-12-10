@@ -836,6 +836,35 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
 }
 
+/// Where a thread starts round the axis on the cylinder of radius `radius` that `b` has at `p`:
+/// the y axis of the frame the cylinder was built on, a unit direction square to the axis. A
+/// cylinder or hole built as a primitive starts its circle, and so its seam and its record frame's
+/// x axis, [`crate::build::SEAM_ANGLE`] round from that frame's x axis, so its y axis lies a quarter
+/// turn less `SEAM_ANGLE` round from the record frame's x axis
+/// ([`cad_geom::cylinder::direction_at`]). It moves and turns with the body: a thread started from
+/// it lands at the same place on the part however the part is placed (#16875). On a primitive
+/// along a world axis it is the direction threads started at before, the axis crossed with world
+/// X, clear of the seam's edge. The face is the nearest cylinder of that radius by exact distance,
+/// within the reach [`cylinder_face_at`] takes (5 % of the body's size). `None` for a mesh body, or
+/// where no such cylinder of the record lies (one held as a spline, or by another kernel).
+pub fn cylinder_start_at(b: &Body, p: Vec3, radius: f64) -> Option<Vec3> {
+    if b.is_mesh() {
+        return None;
+    }
+    let built_y = std::f64::consts::FRAC_PI_2 - crate::build::SEAM_ANGLE;
+    let near = b.faces_within(p, b.size() * 0.05).ok()?;
+    near.into_iter()
+        .filter_map(|(face, d)| match &b.record().faces.get(face)?.surface {
+            solidcore_record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= 1e-9 * (1.0 + radius) => {
+                let [x, y, z] = cad_geom::cylinder::direction_at(frame.x_axis, frame.y_axis, built_y);
+                Some((d, Vec3::new(x, y, z)))
+            }
+            _ => None,
+        })
+        .min_by(|a, c| a.0.total_cmp(&c.0))
+        .map(|(_, y)| y)
+}
+
 /// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
 /// into the cone (`axis`), extent along the axis (`start`, `end`), larger-end radius (`radius`),
 /// side (`internal`), and half-angle in radians. `None` when the face is not a cone, is a mesh

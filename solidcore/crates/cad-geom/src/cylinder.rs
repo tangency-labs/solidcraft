@@ -1,4 +1,4 @@
-//! Points on a cylinder's wall, on `[x, y, z]` points.
+//! Points on a cylinder's wall, and directions round its axis, on `[x, y, z]` points.
 
 use crate::vector::{add, dot, scaled, sub};
 
@@ -36,6 +36,16 @@ pub fn wall_point(
     ))
 }
 
+/// The unit direction square to the axis of the cylinder `origin + v z + r (cos u x + sin u y)` at
+/// the angle `u` round it, from the cylinder frame's unit `x` and `y` axes: `cos u x + sin u y`.
+/// A record cylinder is framed so (`solidcore_record::brep::Surface::Cylinder`), its seam at
+/// `u = 0`.
+#[must_use]
+pub fn direction_at(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
+    let (s, c) = crate::det::sin_cos(u);
+    add(scaled(x, c), scaled(y, s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +73,27 @@ mod tests {
             wall_point([1.0, 0.0, 0.0], [0.0; 3], Z, 1.0, 0.0, 0.5),
             Some([1.0, 0.0, 0.05])
         );
+    }
+
+    #[test]
+    fn a_direction_round_the_axis_turns_from_x_towards_y() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15);
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(direction_at(x, y, 0.0), x);
+        assert!(near(direction_at(x, y, std::f64::consts::FRAC_PI_2), y));
+        assert!(near(
+            direction_at(x, y, std::f64::consts::PI),
+            [-1.0, 0.0, 0.0]
+        ));
+        // A frame turned by `s` about z (its seam at `s` from world x): a quarter turn less `s` on
+        // from its x axis is world y, cos(pi/2 - s) x + sin(pi/2 - s) y = (sin s cos s - cos s sin s,
+        // sin² s + cos² s, 0).
+        let (sn, cs) = crate::det::sin_cos(0.6131);
+        let (xs, ys) = ([cs, sn, 0.0], [-sn, cs, 0.0]);
+        assert!(near(
+            direction_at(xs, ys, std::f64::consts::FRAC_PI_2 - 0.6131),
+            y
+        ));
     }
 
     #[test]

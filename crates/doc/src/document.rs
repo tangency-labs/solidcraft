@@ -1891,6 +1891,12 @@ pub enum FeatureKind {
         /// thread cut its ends with, and so their faces and the names saved on them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cone_tip: bool,
+        /// A modelled thread's groove starts round the axis on the y axis of the frame the face's
+        /// cylinder was built on (`solidcraft_kernel::cylinder_start_at`), which moves and turns
+        /// with the part (#16875). Missing in older designs: their groove starts where the thread's
+        /// axis crossed with world X (world Y for an axis near X) points, as it was made.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_on_face: bool,
         /// A point near the end of the face the thread starts at; `None`: the face's only free
         /// end (no material past it), or the end the pick at `face` lies near.
         #[serde(default, skip_serializing_if = "Option::is_none")]

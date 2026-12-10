@@ -668,6 +668,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             modeled: _,
             continuous_flanks: _,
             cone_tip: _,
+            start_on_face: _,
             from: _,
             up_to,
             series: _,

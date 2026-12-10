@@ -4319,6 +4319,67 @@ fn a_plain_move_carries_the_bodys_thread_record() {
     }
 }
 
+/// #16875: a modelled thread starts its groove where the face's own cylinder starts its angle, so
+/// the groove turns with the part. A shaft threaded and then turned 90° about its own axis, and the
+/// same shaft turned and then threaded (its pick turned with it), are one solid: the same volume,
+/// and the same centre of mass, which the groove moves off the axis. A thread saved without
+/// `start_on_face` (an older design's) keeps its groove on the world axes, as it was made: turned
+/// and then threaded, the shaft's groove lands where an unturned shaft's does.
+#[test]
+fn a_modelled_threads_groove_turns_with_the_part() {
+    // The `start_on_face` the design's one Thread is saved with, if any.
+    fn saved_start_on_face(saved: &str) -> Option<bool> {
+        fn find(v: &Value) -> Option<bool> {
+            match v {
+                Value::Object(m) => m.get("start_on_face").and_then(Value::as_bool).or_else(|| m.values().find_map(find)),
+                Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&serde_json::from_str(saved).unwrap())
+    }
+    // Volume and centre of mass of the M10 shaft (radius 5, 8 long on z), turned 90° about z
+    // before the thread (`turn_first`), after it, or not at all.
+    let thread = |turn: Option<bool>, start_on_face: Option<bool>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "operation": "new", "body_name": "T"}));
+        let turn_shaft = |s: &mut Session| {
+            run(s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "angle": "90 deg"}));
+        };
+        let mut p = json!({"face": [5, 0, 4], "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if turn == Some(true) {
+            turn_shaft(&mut s);
+            p["face"] = json!([0, 5, 4]);
+        }
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(&mut s, "solid.thread", p);
+        if turn == Some(false) {
+            turn_shaft(&mut s);
+        }
+        let saved = s.doc.to_json();
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)), saved)
+    };
+    let same = |a: &(f64, Vec3, String), b: &(f64, Vec3, String), what: &str| {
+        assert!((a.0 - b.0).abs() <= 1e-9 * a.0 && a.1.dist(b.1) <= 1e-8, "{what}: {} {:?} vs {} {:?}", a.0, a.1, b.0, b.1);
+    };
+    let after = thread(Some(false), None);
+    let before = thread(Some(true), None);
+    // The groove moves the centre of mass off the axis, so equal centres say where it lies.
+    assert!(after.1.x.det_hypot(after.1.y) > 1e-3, "{:?}", after.1);
+    same(&after, &before, "threaded then turned, and turned then threaded");
+    assert_eq!(saved_start_on_face(&after.2), Some(true), "a new thread saves start_on_face");
+    // An older design's thread: its groove stays on the world axes, whichever way the shaft was turned.
+    let old_turned = thread(Some(true), Some(false));
+    let old_unturned = thread(None, Some(false));
+    same(&old_turned, &old_unturned, "an older thread on a turned shaft and on an unturned one");
+    assert_eq!(saved_start_on_face(&old_turned.2), None, "an older thread saves no start_on_face");
+}
+
 /// #310: a plain `solid.move` (no copy) that lists the same body more than once applies that
 /// one rigid motion once per listing, to the body and to each of that body's thread records.
 /// The record ends where the body ends. Hand, feature id, designation, class, start and end

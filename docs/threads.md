@@ -206,6 +206,17 @@ face along the thread, not one per half turn. A hole saved before opens with its
 (`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
 keeps them.
 
+A Thread's modelled groove starts round the axis on the y axis of the frame the face's cylinder
+was built on (`solidcraft_kernel::cylinder_start_at`), and a taper thread's crest cone has its seam
+there too. A cylinder or hole built as a primitive puts its seam a little over a third of a right
+angle round from that frame's x axis (`SEAM_ANGLE`), so the groove starts clear of the seam's edge.
+The frame moves and turns with the part, so a shaft threaded and then turned is the same solid as
+the shaft turned and then threaded (#16875). On a cylinder or hole built along a world axis the
+groove starts where threads started before. A Thread saved before has no `start_on_face` and keeps
+its groove started on the world axes, where the thread's axis crossed with world X (world Y for an
+axis near X) points (`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit keeps it.
+A tapped hole's groove still starts on the world axes.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
