@@ -2386,39 +2386,23 @@ type Judged = (f64, [Option<f64>; 2]);
 ///
 /// Those of [`patch_proof`].
 fn prove_patches(
-    k: &Kernel,
     jobs: &[ProofJob<'_>],
     d: f64,
     tol: f64,
     b: &Binomials,
 ) -> Result<Vec<PatchProof>> {
-    judge_patches(k, jobs, |j| {
+    judge_patches(jobs, |j| {
         patch_proof(j.spatch, j.sub, j.gpatch, d, tol, b, j.mid)
     })
 }
 
-/// `judge` of every job, in the jobs' order, worked out beside each other on the kernel's
-/// workers ([`crate::beside::work_beside`]), or one after another where that helper declines.
-/// `judge` must be a function of its job alone (no kernel, no shared state): then the results
-/// are the same bit for bit on any number of threads. An error is the first in the jobs' order,
-/// the one a loop over them meets. A panic in a judgement is raised on this thread, as a loop
-/// would raise it: the helper gives the items back to the caller, which judges them again.
+/// `judge` of every job, in the jobs' order, one after another: library code starts no threads
+/// (`solidcore/AGENTS.md`). An error is the first in the jobs' order.
 ///
 /// # Errors
 ///
 /// Those of `judge`.
-fn judge_patches<T: Send>(
-    k: &Kernel,
-    jobs: &[ProofJob<'_>],
-    judge: impl Fn(&ProofJob<'_>) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    if let Some(made) = crate::beside::work_beside(k, jobs.len(), |_, i| jobs.get(i).map(&judge)) {
-        // (`judge` reads no kernel, so the work each item counted is empty)
-        return made
-            .into_iter()
-            .map(|(judged, _)| judged.unwrap_or_else(|| Err(invalid("a patch was not judged"))))
-            .collect();
-    }
+fn judge_patches<T>(jobs: &[ProofJob<'_>], judge: impl Fn(&ProofJob<'_>) -> Result<T>) -> Result<Vec<T>> {
     jobs.iter().map(judge).collect()
 }
 
@@ -2950,20 +2934,20 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         }
         let (proofs, judged): (Vec<PatchProof>, Vec<Judged>) = match judge {
             Judge::Proved => {
-                let proofs = prove_patches(k, &jobs, d, tol, &b)?;
+                let proofs = prove_patches(&jobs, d, tol, &b)?;
                 let judged = proofs.iter().map(|p| (p.bound, p.splits)).collect();
                 (proofs, judged)
             }
             Judge::Sampled => {
-                let judged = judge_patches(k, &jobs, |j| {
+                let judged = judge_patches(&jobs, |j| {
                     sampled_patch_bound(&ub, &vb, &evals, j.sub, j.gpatch, d, tol, j.mid)
                 })?;
                 (Vec::new(), judged)
             }
         };
         walk?;
-        // the judgements take no kernel (their bits are the same on any number of threads), so a
-        // cancel that came while they ran is met here, before their net is accepted
+        // the judgements take no kernel, so a cancel that came while they ran is met here, before
+        // their net is accepted
         k.check_cancelled(OP)?;
         let mut worst: f64 = 0.0;
         let mut split_u: Vec<f64> = Vec::new();
