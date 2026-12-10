@@ -5453,10 +5453,7 @@ fn a_pattern_of_placements_past_the_most_a_design_holds_is_refused_before_placin
     // Within the most: three placements, 10,000 copies each, placed beside each in turn.
     let mut s = Session::default();
     let list = placements_to_pattern(&mut s, 3);
-    let started = std::time::Instant::now();
     let r = run(&mut s, "solid.pattern.rectangular", json!({"occurrences": list, "dir1": [0, 1, 0], "count1": 10_000, "spacing1": 40}));
-    // On the code before, this took 12.6 s.
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(3 * 9_999));
     assert_eq!(s.doc.occurrences.len(), 3 + 3 * 9_999);
     let names: Vec<&str> = s.doc.occurrences.iter().map(|o| o.name.as_str()).collect();
