@@ -2931,7 +2931,11 @@ fn bodies_know_their_product_and_instance() {
 fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     let usual = two_instance_assembly();
     let usage = |k: u64| format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','Block:{k}'");
-    let with = |first: &str, second: &str| usual.replace(&usage(0), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({first}")).replace(&usage(1), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({second}"));
+    let with = |first: &str, second: &str| {
+        usual
+            .replace(&usage(0), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({first}"))
+            .replace(&usage(1), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({second}"))
+    };
     for (first, second, expected) in [
         // The names.
         ("'1','R1'", "'2','C7'", [Some("R1"), Some("C7")]),

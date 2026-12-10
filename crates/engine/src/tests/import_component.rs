@@ -297,7 +297,8 @@ fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
     assert_eq!(bodies, ["Res", "Res (board:1/C7)", "Res (board:1/R2)"]);
 
     let labelled = dir.join("labelled.step");
-    std::fs::write(&labelled, text.replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('C7','C7',", "NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','=>[0:1:1:9]',")).unwrap();
+    std::fs::write(&labelled, text.replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('C7','C7',", "NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','=>[0:1:1:9]',"))
+        .unwrap();
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": labelled.to_string_lossy()}));
     assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "resistor:3"]);
@@ -440,8 +441,8 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let rig = occurrence_named(&s, "rig:1");
     let inside: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.id != rig).map(|o| o.id).collect();
     assert_eq!(inside.len(), 6);
-    let pin = corner_of(&s, "Pin:2");
-    let arm = corner_of(&s, "Arm:1");
+    let pin = corner_of(&s, "Pin-3");
+    let arm = corner_of(&s, "Arm-1");
 
     // The whole import is one rigid body: no part of it moves against the others. One rigid
     // group holds it, not a joint per placement.
@@ -461,14 +462,14 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
 
     // Moving the import's component moves everything in it.
     run(&mut s, "occurrence.move", json!({"occurrence": "rig:1", "translate": [0, 0, 50]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)));
     // A part inside doesn't move on its own; the refusal says what to move instead.
-    for part in ["Pin:2", "Pin:1"] {
+    for part in ["Pin-3", "Pin-1"] {
         let e = s.execute("occurrence.move", &json!({"occurrence": part, "translate": [30, 0, 0]})).unwrap_err().to_string();
         assert!(e.contains("move rig"), "{e}");
     }
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)));
 
     // Next to a grounded part of mine the import is still one rigid body.
     run(&mut s, "component.create", json!({"name": "Mine"}));
@@ -482,18 +483,18 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     assert!(r["conflicts"].as_array().unwrap().is_empty(), "{r}");
 
     // A joint from my part to a part inside the import moves the whole import there.
-    let arm_now = corner_of(&s, "Arm:1");
-    let pin_now = corner_of(&s, "Pin:2");
+    let arm_now = corner_of(&s, "Arm-1");
+    let pin_now = corner_of(&s, "Pin-3");
     let mine = occurrence_named(&s, "Mine:1");
-    let pin1 = occurrence_named(&s, "Pin:1");
+    let pin1 = occurrence_named(&s, "Pin-1");
     let slider = run(&mut s, "joint.as_built", json!({"type": "slider", "a": mine, "b": pin1, "name": "Slide"}));
     run(&mut s, "joint.drive", json!({"joint": slider["joint"], "value": 7}));
-    let shift = corner_of(&s, "Pin:2") - pin_now;
+    let shift = corner_of(&s, "Pin-3") - pin_now;
     assert!(shift.dist(Vec3::ZERO) > 1e-6, "the import moved");
-    assert!(close(corner_of(&s, "Arm:1"), arm_now + shift), "the arm moved with the pin: {:?} {:?}", corner_of(&s, "Arm:1"), arm_now + shift);
+    assert!(close(corner_of(&s, "Arm-1"), arm_now + shift), "the arm moved with the pin: {:?} {:?}", corner_of(&s, "Arm-1"), arm_now + shift);
     run(&mut s, "joint.delete", json!({"joint": slider["joint"]}));
-    let pin = corner_of(&s, "Pin:2") - Vec3::new(0.0, 0.0, 50.0);
-    let arm = corner_of(&s, "Arm:1") - Vec3::new(0.0, 0.0, 50.0);
+    let pin = corner_of(&s, "Pin-3") - Vec3::new(0.0, 0.0, 50.0);
+    let arm = corner_of(&s, "Arm-1") - Vec3::new(0.0, 0.0, 50.0);
 
     // A component inside the import is held by the import's group: unlocking it says so.
     let e = s.execute("component.unlock", &json!({"component": "Pin"})).unwrap_err().to_string();
@@ -504,9 +505,9 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let r = run(&mut s, "component.unlock", json!({"component": "rig"}));
     assert!(r["rigid_group"].is_u64() && s.doc.assembly.rigid_groups.is_empty(), "{r}");
     assert_eq!(s.undo.len(), undo + 1);
-    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:2", "translate": [30, 0, 0]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [30, 0, 0]}));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.rigid_groups.len(), 1, "undo locks it again");
@@ -558,7 +559,7 @@ fn an_import_with_an_envelope_keeps_a_hidden_box_around_its_parts() {
     assert_eq!(moved[2], envelope[2] + 50_000, "{moved:?}");
 
     run(&mut s, "component.unlock", json!({"component": "rig"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:2", "translate": [0, 0, 30]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [0, 0, 30]}));
     let (grown, parts) = envelope_and_parts(&s, "rig Envelope");
     assert_eq!(grown, parts);
     assert_ne!(grown, moved, "the pin left the old box");
@@ -614,7 +615,7 @@ fn an_imports_rigid_group_holds_the_parts_it_placed() {
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 0]}));
     let mine = occurrence_named(&s, "Mine:1");
     assert!(s.held_by_rigid_group(mine).is_none(), "my own part moves on its own");
-    assert!(s.held_by_rigid_group(occurrence_named(&s, "Pin:2")).is_some(), "the import's parts are still held");
+    assert!(s.held_by_rigid_group(occurrence_named(&s, "Pin-3")).is_some(), "the import's parts are still held");
 
     // A second assembly imported inside the first: unlocking it releases its parts, not the first's.
     run(&mut s, "component.activate", json!({"component": "rig"}));
@@ -981,7 +982,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // A pin jointed into B's hole, picked on its wall.
-    let on_b = occurrence_named(&s, "B:1");
+    let on_b = occurrence_named(&s, "B-1");
     let pin = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [0, -40, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -991,7 +992,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let st = s.model.state();
     // A's hole has the very name B's has (the case this is about).
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(name), .. } = &o.snap else { panic!("{:?}", o.snap) };
-    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A:1")).unwrap().component;
+    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A-1")).unwrap().component;
     let a_body = st.bodies.iter().find(|x| s.doc.model_body_component(x) == a_comp).unwrap();
     assert!(solidcraft_doc::naming::face_names(a_body).iter().any(|n| n == name), "{name}");
     let f = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &o).unwrap();
