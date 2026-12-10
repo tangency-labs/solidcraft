@@ -3944,6 +3944,19 @@ fn press_pull() {
     assert!(rel(volume(&mut s), 24000.0 - (9.0 - PI * 9.0 / 4.0) * 20.0) < 2e-4);
 }
 
+/// Press Pull takes a distance typed as a formula (`=-w`, #4681) when it pushes a face in, as it
+/// does when it pulls one out: the cut it makes reads the same expression without the `=`.
+#[test]
+fn press_pull_pushes_in_by_a_formula() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "4", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": "=-w"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 16.0) < 1e-6);
+    run(&mut s, "solid.press_pull", json!({"face": [20, 15, 16], "distance": "= w / 2"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
+}
+
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
 #[test]
 fn extrude_a_body_face() {
