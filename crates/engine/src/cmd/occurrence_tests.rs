@@ -2221,6 +2221,23 @@ fn placed(s: &mut Session, occurrence: u64) -> (Value, Value) {
     (r["total"]["bbox"].clone(), r["total"]["center_of_mass"].clone())
 }
 
+/// A component name two components share is refused as ambiguous, with their ids, as other
+/// component commands refuse it; it used to say no component had that name.
+#[test]
+fn a_mirror_of_a_shared_component_name_says_it_is_shared() {
+    let (mut s, plate, _) = mirror_parts();
+    for c in s.doc_mut().components.iter_mut().filter(|c| c.name == "Bracket") {
+        c.name = "Plate".into();
+    }
+    let mut ids: Vec<u64> = s.doc.components.iter().filter(|c| c.name == "Plate").map(|c| c.id).collect();
+    ids.sort_unstable();
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    let e = s.execute("component.mirror", &json!({"components": ["Plate"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("ambiguous component `Plate`; matching IDs: {}", ids.join(", "))), "{e}");
+    // The plate's own placement still names one of them.
+    run(&mut s, "component.mirror", json!({"components": [plate.to_string()], "plane": "YZ"}));
+}
+
 #[test]
 fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
     let (mut s, plate, _) = mirror_parts();
