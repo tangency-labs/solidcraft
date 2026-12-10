@@ -439,9 +439,21 @@ fn shareable(s: &Session, c: u64) -> bool {
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
 fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = before.bodies.iter().filter(|b| after.body(&b.name).is_none()).map(|b| b.name.clone()).collect();
+    // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
+    // search along the state for every body made each call cost the square of the bodies.
+    fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
+        let mut named = std::collections::HashMap::new();
+        for b in &state.bodies {
+            named.entry(b.name.as_str()).or_insert(b);
+        }
+        named
+    }
+    #[cfg(test)]
+    tests::BODIES_INDEXED.with(|n| n.set(n.get() + before.bodies.len() + after.bodies.len()));
+    let (was, now) = (by_name(before), by_name(after));
+    let mut out: BTreeSet<String> = before.bodies.iter().filter(|b| !now.contains_key(b.name.as_str())).map(|b| b.name.clone()).collect();
     for b in &after.bodies {
-        let same = before.body(&b.name).is_some_and(|old| old.body.same(&b.body) && doc.model_body_component(old) == doc.model_body_component(b));
+        let same = was.get(b.name.as_str()).is_some_and(|old| old.body.same(&b.body) && doc.model_body_component(old) == doc.model_body_component(b));
         if !same {
             out.insert(b.name.clone());
         }
@@ -3500,6 +3512,11 @@ mod tests {
         pub(super) static PART_DESIGNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    // Bodies `touched` read on this thread to find bodies by name.
+    thread_local! {
+        pub(super) static BODIES_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// `n` boxes, each in a component of its own, moved apart: all alike, or each one taller.
     fn alike_boxes(n: usize, alike: bool) -> Session {
         let mut s = Session::default();
@@ -3569,6 +3586,80 @@ mod tests {
                 assert_eq!(built_before, n);
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// `touched` as it was before #29891: each name searched for along the state, the bodies it
+    /// read added to `read`.
+    fn touched_by_search(doc: &Document, before: &ModelState, after: &ModelState, read: &mut usize) -> BTreeSet<String> {
+        fn find<'a>(state: &'a ModelState, name: &str, read: &mut usize) -> Option<&'a ModelBody> {
+            let mut seen = 0;
+            let found = state.bodies.iter().find(|b| {
+                seen += 1;
+                b.name == name
+            });
+            *read += seen;
+            found
+        }
+        let mut out = BTreeSet::new();
+        for b in &before.bodies {
+            if find(after, &b.name, read).is_none() {
+                out.insert(b.name.clone());
+            }
+        }
+        for b in &after.bodies {
+            let same =
+                find(before, &b.name, read).is_some_and(|old| old.body.same(&b.body) && doc.model_body_component(old) == doc.model_body_component(b));
+            if !same {
+                out.insert(b.name.clone());
+            }
+        }
+        out
+    }
+
+    /// `n` boxes built at the root, then each moved into a component of its own: checking a
+    /// component goes back over the whole timeline for the feature that built its body.
+    fn parts_from_bodies(n: usize) -> Session {
+        let mut s = Session::default();
+        for k in 0..n {
+            run(&mut s, "solid.box", json!({"length": 8 + k, "width": 8, "height": 8, "corner": [12 * k, 0, 0], "body_name": format!("B{k}")}));
+        }
+        let bodies: Vec<String> = (0..n).map(|k| format!("B{k}")).collect();
+        run(&mut s, "component.from_bodies", json!({"bodies": bodies}));
+        s
+    }
+
+    /// Bodies found by name in one index per state are those the search along the state found:
+    /// the same bodies touched along the timeline, between states out of order, and with two
+    /// bodies of one name (the first counts); each body read once per call, not once per name.
+    #[test]
+    fn touched_finds_bodies_by_name_as_the_search_did_reading_each_once() {
+        let n = 40;
+        let s = parts_from_bodies(n);
+        let empty = ModelState::default();
+        let states: Vec<&ModelState> = std::iter::once(&empty).chain(s.model.results.iter().map(|r| &*r.state)).collect();
+        let last = *states.last().unwrap();
+        let mut twice = last.clone();
+        twice.bodies.get_mut(1).unwrap().name = "B0".into();
+        let along: Vec<(&ModelState, &ModelState)> = states.windows(2).map(|w| (w[0], w[1])).collect();
+
+        // Along the timeline, as `history_from_outside` goes.
+        let (mut searched, mut indexed) = (0, 0);
+        for (before, after) in &along {
+            BODIES_INDEXED.with(|c| c.set(0));
+            assert_eq!(touched(&s.doc, before, after), touched_by_search(&s.doc, before, after, &mut searched));
+            indexed += BODIES_INDEXED.with(std::cell::Cell::get);
+        }
+        assert!(searched >= 8 * indexed, "{searched} bodies read searching, {indexed} indexed");
+
+        let mut others: Vec<(&ModelState, &ModelState)> = along.iter().map(|(a, b)| (*b, *a)).collect();
+        others.extend([(last, &twice), (&twice, last), (&twice, &twice), (&empty, &twice), (&twice, &empty), (states[n / 2], last)]);
+        for (before, after) in others {
+            assert_eq!(touched(&s.doc, before, after), touched_by_search(&s.doc, before, after, &mut 0));
+        }
+        // Every part can go, as before.
+        for c in s.doc.components.iter().filter(|c| c.id != 0) {
+            assert_eq!(s.extract_refusal(c.id), None, "{}", c.name);
         }
     }
 }
