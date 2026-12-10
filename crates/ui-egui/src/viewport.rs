@@ -12464,7 +12464,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !held
     {
         // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
-        // face's axis); a part that can't turn says why, as a plain drag does.
+        // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
+        // that starts on a part draws no selection box.
         if resp.drag_started_by(egui::PointerButton::Primary)
             && app.session.assembling()
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
@@ -12473,8 +12474,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
             && !crate::occurrence_rotate::start(app, &proj, a, about_face)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
+            && crate::occurrence_drag::grabbed(app, &proj, a).is_some()
         {
-            crate::occurrence_drag::refuse(app, &proj, a);
+            app.viewport.refused_press = true;
         }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must

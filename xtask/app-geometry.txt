@@ -2446,7 +2446,7 @@ crates/ui-egui/src/place_gizmo.rs:input_frame normalized=1
 crates/ui-egui/src/place_gizmo.rs:on_plane dot=1
 crates/ui-egui/src/place_gizmo.rs:rect cross=1
 crates/ui-egui/src/place_gizmo.rs:ring_radius dot=1
-crates/ui-egui/src/place_gizmo.rs:show atan2=1,distance=2,dot=2
+crates/ui-egui/src/place_gizmo.rs:show distance=2
 crates/ui-egui/src/place_gizmo.rs:yield_box_to components=4
 crates/ui-egui/src/place_gizmo/emboss.rs:Picked::land components=1,sin_cos=1
 crates/ui-egui/src/place_gizmo/emboss.rs:Picked::lift components=1
