@@ -683,7 +683,10 @@ mod tests {
         assert!(!s.contains_key("scalar"));
         assert_eq!(s["det_turn"], ops(&[("components", 2), ("powi", 1), ("sin", 1)]), "DetMath methods count as the std method they replace");
         assert!(!s.contains_key("det_scalar"), "det_cos of a plain angle is not on coordinates");
-        assert!(!s.contains_key("det_angle") && !s.contains_key("det_len"), "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not");
+        assert!(
+            !s.contains_key("det_angle") && !s.contains_key("det_len"),
+            "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not"
+        );
     }
 
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];
