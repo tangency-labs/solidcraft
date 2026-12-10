@@ -5304,6 +5304,10 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let is_circle = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. }));
         let is_round = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
         let far = |c: usize| far_ids.iter().any(|id| sk.curve_index(id) == Some(c));
+        // Every id `far` names is a circle or arc: a line or a point has no far edge.
+        if let Some(id) = far_ids.iter().find(|id| !sk.curve_index(id).is_some_and(is_round)) {
+            return Err(bad(cmd, format!("`far` names `{id}`, which is not a circle or arc")));
+        }
         // Whether the dimension chosen below goes to a far edge `far` names.
         let mut far_taken = false;
         // The other reading of an angle between two lines (see below).
@@ -5517,6 +5521,10 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let d = ca.dist(cb);
                 let (far_a, far_b) = (far(a), far(b));
                 far_taken = far_a || far_b;
+                // One inside the other, a far edge measures nothing their gap does not.
+                if far_taken && d + ra.min(rb) <= ra.max(rb) {
+                    return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other"));
+                }
                 let caps = (ty == "auto" || ty == "distance") && slot_caps(sk, a, b);
                 // A slot's two arc caps, both to their outer edges: the slot's overall length.
                 if caps && far_a && far_b {

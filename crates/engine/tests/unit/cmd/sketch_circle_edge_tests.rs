@@ -343,4 +343,14 @@ fn far_is_refused_where_it_means_nothing() {
     let mut s = circle_and_point([32.0, 15.0]);
     let err = s.execute("sketch.dimension", &json!({"entities": ["pt", "c1"], "far": ["c1"]})).unwrap_err().to_string();
     assert!(err.contains("`far` takes a circle or arc"), "{err}");
+    // A line has no far edge, even beside a circle that does.
+    let mut s = line_and_circle(15.0);
+    let err = s.execute("sketch.dimension", &json!({"entities": ["l1", "c1"], "far": ["l1", "c1"]})).unwrap_err().to_string();
+    assert!(err.contains("`far` names `l1`, which is not a circle or arc"), "{err}");
+    // One circle inside the other (radii 1 and 10, centres 2 apart): no far edge.
+    let mut s = two_circles(1.0, 2.0, 10.0);
+    for far in [json!(["c1"]), json!(["c2"]), json!(["c1", "c2"])] {
+        let err = s.execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": far})).unwrap_err().to_string();
+        assert!(err.contains("do not lie one inside the other"), "{err}");
+    }
 }

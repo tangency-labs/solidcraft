@@ -105,42 +105,27 @@ fn line_ends(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
 }
 
 /// Whether a click at `at` on circle or arc `c` lies on its far side from `other`, a line or
-/// another circle or arc: in the half of the circle that faces away from it (#26202). A dimension
-/// between them then goes to the far edge of `c`. False for any other pair, and when the side
-/// cannot be told (`other` passes through the centre of `c`, or the centres coincide).
+/// another circle or arc: clearly in the half of the circle that faces away from it (#26202). A
+/// dimension between them then goes to the far edge of `c`. False for any other pair, when the
+/// side cannot be told (`other` passes through the centre of `c`, or the centres coincide) and
+/// when one circle lies inside the other. The maths is `cad_geom::sketch`'s.
 pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
     let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
     if c == other || !round(c) {
         return false;
     }
-    let Some(centre) = sk.center(c) else { return false };
-    // Towards `other` from the centre of `c`: to the nearest point of the line, or to the other
-    // centre.
-    let toward = if let Some((a, b)) = line_ends(sk, other) {
-        let d = (b - a).normalized().unwrap_or(Vec2::X);
-        a + d * (centre - a).dot(d) - centre
+    let (Some(centre), Some(radius)) = (sk.center(c), sk.radius(c)) else { return false };
+    if let Some((a, b)) = line_ends(sk, other) {
+        cad_geom::sketch::far_half_from_line(centre, radius, a, b, at)
     } else if round(other) {
-        match sk.center(other) {
-            Some(o) => o - centre,
-            None => return false,
+        match (sk.center(other), sk.radius(other)) {
+            (Some(o), Some(r)) => cad_geom::sketch::far_half_from_circle(centre, radius, o, r, at),
+            _ => false,
         }
     } else {
-        return false;
-    };
-    let reach = toward.len();
-    if !reach.is_finite() || reach <= 1e-9 * (1.0 + centre.len()) {
-        return false;
+        false
     }
-    // A click near the side, square to `toward`, stays on the near edge: only one clearly on the
-    // half facing away (more than about 15 degrees past the side) picks the far edge, so a
-    // click that lands on the side, rounded either way, keeps the gap.
-    let off = at - centre;
-    toward.dot(off) < -FAR_SIDE_MARGIN * reach * off.len()
 }
-
-/// The sine of how far past the side, square to the other entity, a click on a circle or arc
-/// must be to pick its far edge: about 15 degrees.
-const FAR_SIDE_MARGIN: f64 = 0.25;
 
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
