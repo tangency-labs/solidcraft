@@ -1,6 +1,7 @@
 //! Dragging sketch geometry in the viewport: live frames re-solve the sketch only, letting go
 //! brings the model up to date in the drag's one undo step, and the grab stays on the geometry.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -905,7 +906,7 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
     }
 
     fn signed_angle(from: Vec2, to: Vec2) -> f64 {
-        from.x.mul_add(to.y, -from.y * to.x).atan2(from.dot(to))
+        from.x.mul_add(to.y, -from.y * to.x).det_atan2(from.dot(to))
     }
 
     for mode in [None, Some("horizontal"), Some("vertical")] {
@@ -957,7 +958,10 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                             let theta: f64 = 0.12;
                             let vector = start - initial_fit;
                             let end = initial_fit
-                                + Vec2::new(vector.x * theta.cos() - vector.y * theta.sin(), vector.x * theta.sin() + vector.y * theta.cos());
+                                + Vec2::new(
+                                    vector.x * theta.det_cos() - vector.y * theta.det_sin(),
+                                    vector.x * theta.det_sin() + vector.y * theta.det_cos(),
+                                );
                             let (tangent_mode, _, _) = drag(&mut h, start, end, true, mirrored);
                             assert_eq!(tangent_mode, Some(true), "arm was not classified as a rotation drag: {mode:?}, mirrored={mirrored}");
                             let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);

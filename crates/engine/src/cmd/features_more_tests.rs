@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -922,7 +923,7 @@ fn shallow_cylinder_wrap_emboss_and_deboss_keep_distinct_face_names_and_appearan
         let faces = run(&mut s, "model.faces", json!({"body": "Drum"}))["faces"].as_array().unwrap().clone();
         let radius_of = |f: &Value| {
             let p = f["point"].as_array().unwrap();
-            p[0].as_f64().unwrap().hypot(p[1].as_f64().unwrap())
+            p[0].as_f64().unwrap().det_hypot(p[1].as_f64().unwrap())
         };
         let wall = faces.iter().find(|f| f["surface_type"] == "cylinder" && (radius_of(f) - 15.0).abs() < 2e-4).expect("surviving cylinder wall");
         let cap = faces
@@ -1122,7 +1123,7 @@ fn emboss_on_a_face_picked_elsewhere_on_a_tangent_ring_takes_the_face_under_the_
         // The saved face is the back half cylinder under the text (axis x = 0, y = 15, radius
         // 10), not the front one, which has the same radius and would give the same volume.
         let at = saved_emboss_face(&s, "E");
-        assert!(((at.x * at.x + (at.y - 15.0).powi(2)).sqrt() - 10.0).abs() < 1e-9 && at.y > 15.0 + 1e-6, "{face:?}: saved {at:?}");
+        assert!(((at.x * at.x + (at.y - 15.0).det_powi(2)).sqrt() - 10.0).abs() < 1e-9 && at.y > 15.0 + 1e-6, "{face:?}: saved {at:?}");
         let state = s.model.state();
         let body = &state.body("b").unwrap().body;
         assert!(body.validity().is_empty(), "{face:?}: {:?}", body.validity());
@@ -1294,7 +1295,7 @@ fn in_body(s: &Session, name: &str, p: [f64; 3]) -> bool {
 /// The point at `radius` from the Z axis and height `z`, `theta` radians round from +Y towards
 /// -X: where the tests probe a mark wrapped round a wall about Z.
 fn round_z(radius: f64, theta: f64, z: f64) -> [f64; 3] {
-    [-radius * theta.sin(), radius * theta.cos(), z]
+    [-radius * theta.det_sin(), radius * theta.det_cos(), z]
 }
 
 /// `Block`, 40 x 30 x 10, and `Logo`, a sketch on its top (x along X, y along Y) with one
@@ -1471,7 +1472,7 @@ fn cylinder_emboss_persists_selection_and_replays_radial_depth() {
     let body = &state.body("Sleeve").unwrap().body;
     assert_eq!(body.shell_count(), 1);
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap();
-    assert!(mesh.contains(Vec3::new(-10.5 * 0.15_f64.sin(), 10.5 * 0.15_f64.cos(), 7.5)));
+    assert!(mesh.contains(Vec3::new(-10.5 * 0.15_f64.det_sin(), 10.5 * 0.15_f64.det_cos(), 7.5)));
     let feature = s.doc.find_feature("Raised Badge").unwrap();
     assert!(
         matches!(&feature.kind,solidcraft_doc::FeatureKind::Emboss{face:Some(face),..} if face.body=="Sleeve"&&face.at.dist(Vec3::new(0.,10.,7.5))<1e-10)
@@ -2499,7 +2500,7 @@ fn coil_and_loft_to_a_point() {
     // the outer pair's lens lies inside the middle disc. Pappus over the turns: 2π · 20 · (3·4π − 2·lens).
     let mut s = Session::default();
     run(&mut s, "solid.coil", json!({"diameter": 40, "pitch": 1, "revolutions": 3, "section_size": 4}));
-    let want = std::f64::consts::TAU * 20.0 * (12.0 * std::f64::consts::PI - 16.0 * 0.25f64.acos() + 15f64.sqrt());
+    let want = std::f64::consts::TAU * 20.0 * (12.0 * std::f64::consts::PI - 16.0 * 0.25f64.det_acos() + 15f64.sqrt());
     assert!(rel(volume(&mut s), want) < 1e-9, "{}", volume(&mut s));
     assert!(s.execute("solid.coil", &json!({"diameter": 40, "section_size": 4, "pitch": 8})).is_err(), "two of three");
     // Pyramid: a square lofted to a point.
@@ -2788,7 +2789,7 @@ fn cylinder_auto_inference_saves_a_profile_anchor_and_replays_both_depth_signs()
         assert_eq!(targets, &["Sleeve"]);
         assert_eq!(face.body, "Sleeve");
         assert!(face.at.z > 0. && face.at.z < 20.);
-        assert!((face.at.x.hypot(face.at.y) - 10.).abs() < 1e-10);
+        assert!((face.at.x.det_hypot(face.at.y) - 10.).abs() < 1e-10);
         assert!(!feature.face_names.first().unwrap().is_empty());
         let expected = if mode == "emboss" { 21. } else { -19. };
         assert!((exact_cylinder_volume(&s) - before - expected).abs() < 0.02);
@@ -2866,7 +2867,10 @@ fn cylinder_auto_inference_retains_selected_holes_and_nested_islands() {
         for (s, raised) in [(0., true), (0.75, false), (1.5, true)] {
             let theta = s / 10.0_f64;
             let radius = if mode == "emboss" { 10.5 } else { 9.5 };
-            assert_eq!(mesh.contains(Vec3::new(-radius * theta.sin(), radius * theta.cos(), 7.5)), if mode == "emboss" { raised } else { !raised });
+            assert_eq!(
+                mesh.contains(Vec3::new(-radius * theta.det_sin(), radius * theta.det_cos(), 7.5)),
+                if mode == "emboss" { raised } else { !raised }
+            );
         }
     }
 }
@@ -3306,9 +3310,9 @@ fn steiner(regions: &[&cad_values::Region2]) -> (f64, f64, f64) {
             c += half_turning;
             for (s, n) in l.joints() {
                 let (u, v) = (s.end_tangent(), n.start_tangent());
-                let t = -u.cross(v).atan2(u.dot(v));
+                let t = -u.cross(v).det_atan2(u.dot(v));
                 if t > 0.0 {
-                    c -= (t / 2.0).tan() - t / 2.0;
+                    c -= (t / 2.0).det_tan() - t / 2.0;
                 }
             }
         }
@@ -3351,8 +3355,8 @@ fn a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge() {
         let (a, p, c) = steiner(&regions.iter().collect::<Vec<_>>());
         run(&mut s, "sketch.finish", json!({}));
         for &deg in degs {
-            let k = deg.to_radians().tan();
-            let exact = a * h + p * k * h * h / 2.0 + c * k * k * h.powi(3) / 3.0;
+            let k = deg.to_radians().det_tan();
+            let exact = a * h + p * k * h * h / 2.0 + c * k * k * h.det_powi(3) / 3.0;
             let mut t = s.scratch();
             run(&mut t, "solid.extrude", json!({"distance":h,"taper":format!("{deg} deg"),"corner":"round"}));
             let v = volume(&mut t);
@@ -3411,7 +3415,7 @@ fn a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge() {
 fn a_tapered_cut_that_widens_cuts_from_small_corners() {
     let (w, h, r, depth) = (282.0, 176.0, 2.0, 5.0);
     for deg in [20.0f64, 30.0, 45.0] {
-        let k = deg.to_radians().tan();
+        let k = deg.to_radians().det_tan();
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane":"XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-159,-106],"p1":[159,106]}));
@@ -3424,7 +3428,8 @@ fn a_tapered_cut_that_widens_cuts_from_small_corners() {
         run(&mut s, "solid.extrude", cut);
         // The pocket: a rounded rectangle grown by k·t at depth t.
         let (l, c) = (depth, 4.0 - std::f64::consts::PI);
-        let pocket = w * h * l + k * (w + h) * l * l + 4.0 / 3.0 * k * k * l.powi(3) - c * (r * r * l + r * k * l * l + k * k * l.powi(3) / 3.0);
+        let pocket =
+            w * h * l + k * (w + h) * l * l + 4.0 / 3.0 * k * k * l.det_powi(3) - c * (r * r * l + r * k * l * l + k * k * l.det_powi(3) / 3.0);
         let v = volume(&mut s);
         assert!((v - (318.0 * 212.0 * 20.0 - pocket)).abs() < 1e-3 * pocket, "{deg}°: {v}, a {pocket} mm³ pocket");
         assert_eq!(s.world_state().unwrap().bodies.len(), 1);
@@ -3442,7 +3447,7 @@ fn a_tapered_foot_under_a_part_joins_as_drawn() {
     // (round, the foot's half width: the whole face, or just inside its edge)
     for (round, half) in [(false, 15.0), (true, 15.0), (false, 14.9)] {
         for taper in [-20.0f64, 20.0] {
-            let t = taper.to_radians().tan();
+            let t = taper.to_radians().det_tan();
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane":"XY"}));
             if round {
@@ -3478,7 +3483,7 @@ fn a_tapered_foot_under_a_part_joins_as_drawn() {
             let state = s.model.state();
             let mesh = state.body("B").unwrap().mesh();
             // Beside the part, above the foot's start: nothing.
-            let out = |x: f64, y: f64| if round { x.hypot(y) } else { x.abs().max(y.abs()) } > 15.0 + 1e-6;
+            let out = |x: f64, y: f64| if round { x.det_hypot(y) } else { x.abs().max(y.abs()) } > 15.0 + 1e-6;
             let beside = mesh.positions.iter().filter(|p| p.z > 1e-6 && out(p.x, p.y)).count();
             assert_eq!(beside, 0, "round {round}, half {half}, taper {taper}: {:?}", mesh.bounds());
         }
@@ -3512,12 +3517,12 @@ fn a_drafted_extrude_starts_at_an_offset() {
     let frustum = |t: f64| w * d * h + (w + d) * t * h * h + 4.0 / 3.0 * t * t * h * h * h;
     // The two caps plus four trapezoid walls, each (base + top)/2 by the slant height h/cos a.
     let area_of = |a: f64| {
-        let t = a.tan();
-        w * d + (w + 2.0 * h * t) * (d + 2.0 * h * t) + 2.0 * h / a.cos() * ((w + h * t) + (d + h * t))
+        let t = a.det_tan();
+        w * d + (w + 2.0 * h * t) * (d + 2.0 * h * t) + 2.0 * h / a.det_cos() * ((w + h * t) + (d + h * t))
     };
 
     // Control: the taper alone, from the sketch plane.
-    let want = frustum(6f64.to_radians().tan());
+    let want = frustum(6f64.to_radians().det_tan());
     let mut s = part(json!({"distance":h,"taper":"6 deg","body_name":"B"}));
     let v = volume(&mut s);
     assert!(rel(v, want) < 1e-9, "taper alone: {v} mm3 for {want}");
@@ -3534,7 +3539,7 @@ fn a_drafted_extrude_starts_at_an_offset() {
     // normal and drafted either outward or inward.
     for deg in [6.0f64, -6.0] {
         for (dir, sign) in [("positive", 1.0f64), ("negative", -1.0)] {
-            let (ang, t) = (deg.to_radians(), deg.to_radians().tan());
+            let (ang, t) = (deg.to_radians(), deg.to_radians().det_tan());
             let (v_want, a_want) = (frustum(t), area_of(ang));
             let at = format!("{deg} deg {dir}");
             let mut s = part(json!({"distance":h,"direction":dir,"start_offset":off,"taper":format!("{deg} deg"),"body_name":"B"}));
@@ -3569,7 +3574,7 @@ fn a_drafted_extrude_starts_at_an_offset() {
                     }
                     Some(FaceSurface::Plane { normal, .. }) => {
                         walls += 1;
-                        assert!((normal.z + sign * ang.sin()).abs() < 1e-9, "{at}: a wall leaning {}, not {}", normal.z, -sign * ang.sin());
+                        assert!((normal.z + sign * ang.det_sin()).abs() < 1e-9, "{at}: a wall leaning {}, not {}", normal.z, -sign * ang.det_sin());
                     }
                     other => panic!("{at}: face {i} is {other:?}"),
                 }
@@ -3625,14 +3630,14 @@ fn drafted_solid(s: &mut Session, (w, d): (f64, f64), (z0, z1): (f64, f64), wall
 /// V = w d (s1 - s0) + (w + d) t (s1^2 - s0^2) + 4/3 t^2 (s1^3 - s0^3) (exact: A is quadratic).
 /// The frustum of height h is `drafted_volume(w, d, 0, h, t)`.
 fn drafted_volume(w: f64, d: f64, s0: f64, s1: f64, t: f64) -> f64 {
-    w * d * (s1 - s0) + (w + d) * t * (s1 * s1 - s0 * s0) + 4.0 / 3.0 * t * t * (s1.powi(3) - s0.powi(3))
+    w * d * (s1 - s0) + (w + d) * t * (s1 * s1 - s0 * s0) + 4.0 / 3.0 * t * t * (s1.det_powi(3) - s0.det_powi(3))
 }
 
 /// Area of the walls of that rectangle's frustum of height `h` drafted `a` radians: four
 /// trapezoids, each (base + top)/2 by the slant height h / cos a.
 fn drafted_walls(w: f64, d: f64, h: f64, a: f64) -> f64 {
-    let t = a.tan();
-    2.0 * h / a.cos() * ((w + h * t) + (d + h * t))
+    let t = a.det_tan();
+    2.0 * h / a.det_cos() * ((w + h * t) + (d + h * t))
 }
 
 /// A symmetric extrude with a taper (#22419): each half is drafted by the taper from the start
@@ -3643,7 +3648,7 @@ fn drafted_walls(w: f64, d: f64, h: f64, a: f64) -> f64 {
 fn a_symmetric_taper_drafts_both_halves_from_the_start() {
     let (w, d, h) = (30.0, 20.0, 12.0);
     let a = 6f64.to_radians();
-    let t = a.tan();
+    let t = a.det_tan();
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[w,d]}));
@@ -3666,7 +3671,7 @@ fn a_symmetric_taper_drafts_both_halves_from_the_start() {
 #[test]
 fn a_two_sided_taper_drafts_each_side_by_its_own_taper() {
     let (w, d) = (30.0, 20.0);
-    let tan = |deg: f64| deg.to_radians().tan();
+    let tan = |deg: f64| deg.to_radians().det_tan();
     // (taper2, wall faces, the volume: side 1 over 0..12 at 6 deg, side 2 over 0..5 at its taper)
     let f = |s0: f64, s1: f64, deg: f64| drafted_volume(w, d, s0, s1, tan(deg));
     for (taper2, walls, v_want) in [
@@ -3698,7 +3703,7 @@ fn a_two_sided_taper_drafts_each_side_by_its_own_taper() {
 #[test]
 fn a_two_sided_drafted_cut_removes_both_frusta() {
     let (w, d) = (30.0, 20.0);
-    let tan = |deg: f64| deg.to_radians().tan();
+    let tan = |deg: f64| deg.to_radians().det_tan();
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":50,"width":40,"height":40,"corner":[-10,-10,-20],"body_name":"Block"}));
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
@@ -3790,7 +3795,7 @@ fn a_taper_with_the_second_side_through_all_or_to_object_is_refused() {
 fn a_drafted_offset_cut_into_a_body_with_history() {
     use solidcraft_kernel::{FaceSurface, face_surface, measure as measure_body};
     let (w, d, h, off) = (30.0, 20.0, 12.0, 18.0);
-    let (ang, t) = (6f64.to_radians(), 6f64.to_radians().tan());
+    let (ang, t) = (6f64.to_radians(), 6f64.to_radians().det_tan());
     let frustum = w * d * h + (w + d) * t * h * h + 4.0 / 3.0 * t * t * h * h * h;
     let unnamed = |b: &solidcraft_kernel::Body| (0..b.face_count()).filter(|i| face_surface(b, *i).is_none()).count();
 
@@ -3829,7 +3834,7 @@ fn a_drafted_offset_cut_into_a_body_with_history() {
     let (mut walls, mut floor) = (0, 0);
     for i in 0..b.face_count() {
         let Some(FaceSurface::Plane { normal, point }) = face_surface(b, i) else { continue };
-        if (normal.z - ang.sin()).abs() < 1e-9 {
+        if (normal.z - ang.det_sin()).abs() < 1e-9 {
             walls += 1;
         } else if normal.z > 1.0 - 1e-9 && (point.z - off).abs() < 1e-9 {
             floor += 1;
@@ -3899,7 +3904,7 @@ fn fillet_an_arc_that_runs_into_a_knife_edge_tip() {
     let [x, y] = KNIFE_ARC_MID;
     run(&mut s, "solid.fillet", json!({"edges": [[x, y, 0.0]], "radius": 2}));
     run(&mut s, "solid.fillet", json!({"edges": [[x, y, 10.0]], "radius": 2}));
-    let removed = round_along(|rho| rho * (21.0 / rho).asin());
+    let removed = round_along(|rho| rho * (21.0 / rho).det_asin());
     let after = planned(&s);
     assert!(rel(before - after, 2.0 * removed) < 2e-3, "removed {} vs {}", before - after, 2.0 * removed);
 }
@@ -3917,11 +3922,11 @@ fn fillet_a_run_over_a_corner_rounded_with_the_same_radius() {
     let [x, y] = KNIFE_ARC_MID;
     // The corner round: about (62.17 - √(23² - 2²), -19), its arc's middle 2 from there.
     let cx = 62.166666666666664 - (23.0f64 * 23.0 - 4.0).sqrt();
-    let joint = 2.0f64.atan2((23.0f64 * 23.0 - 4.0).sqrt());
+    let joint = 2.0f64.det_atan2((23.0f64 * 23.0 - 4.0).sqrt());
     let theta = std::f64::consts::FRAC_PI_2 - joint;
-    let corner_mid = [cx + 2.0 * (theta / 2.0).sin(), -19.0 - 2.0 * (theta / 2.0).cos()];
+    let corner_mid = [cx + 2.0 * (theta / 2.0).det_sin(), -19.0 - 2.0 * (theta / 2.0).det_cos()];
     run(&mut s, "solid.fillet", json!({"edges": [[x, y, 0.0], [corner_mid[0], corner_mid[1], 0.0], [20.0, -21.0, 0.0]], "radius": 2}));
-    let removed = (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * cx + theta * 8.0 / 6.0 + round_along(|rho| rho * ((21.0 / rho).asin() - joint));
+    let removed = (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * cx + theta * 8.0 / 6.0 + round_along(|rho| rho * ((21.0 / rho).det_asin() - joint));
     let after = planned(&s);
     assert!(rel(before - after, removed) < 1e-3, "removed {} vs {removed}", before - after);
 }
@@ -4353,8 +4358,8 @@ fn coil_ends(end_cut: Option<&str>, clockwise: bool) -> (Session, Vec<(cad_value
     }
     run(&mut s, "solid.coil", p);
     let turn = if clockwise { -1.0 } else { 1.0 };
-    let at = |a: f64| Vec3::new(10.0 * a.cos(), turn * 10.0 * a.sin(), 7.0 * a / TAU);
-    let tangent = |a: f64| Vec3::new(-10.0 * a.sin(), turn * 10.0 * a.cos(), 7.0 / TAU).normalized().unwrap_or(Vec3::ZERO);
+    let at = |a: f64| Vec3::new(10.0 * a.det_cos(), turn * 10.0 * a.det_sin(), 7.0 * a / TAU);
+    let tangent = |a: f64| Vec3::new(-10.0 * a.det_sin(), turn * 10.0 * a.det_cos(), 7.0 / TAU).normalized().unwrap_or(Vec3::ZERO);
     let faces = s.model.state().bodies[0].body.faces(1e-4).unwrap();
     let ends: Vec<_> = faces
         .iter()
@@ -4378,7 +4383,7 @@ fn a_coil_cut_square_ends_its_wire_square_to_the_helix() {
             assert!(n.dot(t).abs() > 1.0 - 1e-6, "clockwise {clockwise}: normal {n:?}, tangent {t:?}");
         }
         // A wire of round section 2 as long as the helix.
-        let length = 3.25 * (TAU * 10.0).hypot(7.0);
+        let length = 3.25 * (TAU * 10.0).det_hypot(7.0);
         assert!(rel(volume(&mut s), PI * length) < 1e-3, "{}", volume(&mut s));
     }
 }
@@ -4572,7 +4577,9 @@ fn a_coil_follows_its_named_axis_after_redefinition_and_save() {
     let loaded: solidcraft_doc::Document = serde_json::from_value(value).unwrap();
     match &loaded.find_feature("Spring").unwrap().kind {
         FeatureKind::Coil { axis_ref, reversed, .. } => {
-            assert!(matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { name }) if name.as_ref() == "RenamedSpin"));
+            assert!(
+                matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { feature }) if *feature == loaded.find_feature("RenamedSpin").unwrap().id)
+            );
             assert!(*reversed);
         }
         other => panic!("expected coil: {other:?}"),
@@ -4773,7 +4780,7 @@ fn coil_cuts_from_end_face_sectors_make_helical_flutes() {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     for i in 0..8 {
         let a = PI / 4.0 * f64::from(i);
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], [5.0 * a.cos(), 5.0 * a.sin()]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [5.0 * a.det_cos(), 5.0 * a.det_sin()]]}));
     }
     run(&mut s, "sketch.finish", json!({}));
     for i in [0, 2, 4, 6] {
@@ -4781,7 +4788,7 @@ fn coil_cuts_from_end_face_sectors_make_helical_flutes() {
         run(
             &mut s,
             "solid.coil",
-            json!({"sketch": "Sectors", "profiles": [{"point": [3.0 * a.cos(), 3.0 * a.sin()]}], "turns": 2, "pitch": 50, "operation": "cut"}),
+            json!({"sketch": "Sectors", "profiles": [{"point": [3.0 * a.det_cos(), 3.0 * a.det_sin()]}], "turns": 2, "pitch": 50, "operation": "cut"}),
         );
     }
     let feature_errs: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
@@ -5582,6 +5589,53 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     assert!(err.contains("edges meet"), "{err}");
 }
 
+/// A two-sided chamfer refused for a bad size names that size: a second distance of 0, or a first
+/// distance of 0 beside a good angle, is not "the angle within 0°…180°". An angle out of range
+/// says the range. The 10 mm cube is left as it was.
+#[test]
+fn a_two_sided_chamfer_refusal_names_the_size_that_is_wrong() {
+    let cases = [
+        (json!({"distance": 2, "distance2": 0}), "the chamfer's second distance must be positive"),
+        (json!({"distance": 2, "distance2": -1}), "the chamfer's second distance must be positive"),
+        (json!({"distance": 0, "angle": "45 deg"}), "chamfer size must be positive"),
+        (json!({"distance": 0, "distance2": 2}), "chamfer size must be positive"),
+        (json!({"distance": 2, "angle": "0 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+        (json!({"distance": 2, "angle": "-10 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+        (json!({"distance": 2, "angle": "180 deg"}), "the chamfer angle must be more than 0° and less than 180°"),
+    ];
+    for (sizes, said) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        let mut params = json!({"edges": [[10, 5, 10]]});
+        for (k, v) in sizes.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        let err = s.execute("solid.chamfer", &params).unwrap_err().to_string();
+        assert!(err.contains(said), "{sizes}: {err}");
+        assert!(!err.contains("0°…180°"), "{sizes}: {err}");
+        assert!((body_volume(&s, "Cube") - 1000.0).abs() < 1e-9, "{sizes}: {}", body_volume(&s, "Cube"));
+    }
+}
+
+/// #12906: a pick as near to two edges that do not meet there was refused as a point "where 2
+/// edges meet". Here the two long top edges of a window through a wall 3 mm thick, picked from
+/// the middle of the wall 5 mm below them: 1.5 mm across and 5 mm up to each, √27.25 = 5.220 mm.
+/// The refusal says how far the edges are, and a pick on the window's corner still says that
+/// edges meet there.
+#[test]
+fn a_pick_equally_near_two_edges_that_do_not_meet_there_says_how_far_they_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 3, "height": 180}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 150, "corner": [35, -1, 15], "operation": "cut"}));
+    for (cmd, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+        let err = s.execute(cmd, &json!({"edges": [[50, 1.5, 160]], size: 1})).unwrap_err().to_string();
+        assert!(!err.contains("edges meet"), "{cmd}: {err}");
+        assert!(err.contains("[50, 1.5, 160] is equally near 2 edges, 5.220 mm from each: give a point on one of them"), "{cmd}: {err}");
+        let err = s.execute(cmd, &json!({"edges": [[35, 0, 165]], size: 1})).unwrap_err().to_string();
+        assert!(err.contains("edges meet"), "{cmd}: {err}");
+    }
+}
+
 /// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
 /// the user), however coarsely the body's size lets its edges be drawn. A ball (radius 12.5,
 /// revolved, its seam in the +X half of the XZ plane) with a 10 mm slot down from z = 15: the
@@ -6179,7 +6233,7 @@ fn a_spline_sides_draft_narrows_each_section_by_its_inward_offset() {
     let before = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap();
     let a0 = before.volume / h;
     let l = (before.area - 2.0 * a0) / h;
-    let t = 3.0_f64.to_radians().tan();
+    let t = 3.0_f64.to_radians().det_tan();
     let expected = a0 * h - l * t * h * h / 2.0 + std::f64::consts::PI * t * t * h * h * h / 3.0;
     assert!((expected - 36140.077).abs() < 1e-3, "{expected}");
     run(&mut s, "solid.draft", json!({"faces": [[30, 0, 10]], "angle": "3 deg", "neutral": "XY", "body": "Part"}));
@@ -6213,7 +6267,7 @@ fn a_spline_plates_side_drafts_under_two_bosses_that_nearly_touch() {
             json!({"radius": r, "height": hb, "base": [300.0, y, 1.0], "axis": "Z", "operation": "join", "targets": ["Part"]}),
         );
     }
-    let t = 3.0_f64.to_radians().tan();
+    let t = 3.0_f64.to_radians().det_tan();
     let expected = a0 * h - l * t * h * h / 2.0 + std::f64::consts::PI * t * t * h * h * h / 3.0 + 2.0 * std::f64::consts::PI * r * r * hb;
     assert!((expected - 160507.272948).abs() < 1e-5, "{expected}");
     run(&mut s, "solid.draft", json!({"faces": [[0.0, -110.0, 0.5]], "angle": "3 deg", "neutral": "XY"}));
@@ -6234,13 +6288,13 @@ fn a_cylinders_side_drafts_under_its_rounded_top_edge() {
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, -20, 60]], "radius": 2}));
     run(&mut s, "solid.draft", json!({"faces": [[0, -20, 30]], "angle": "3 deg", "neutral": "XY"}));
-    let t = 3.0_f64.to_radians().tan();
+    let t = 3.0_f64.to_radians().det_tan();
     let q = (1.0 + t * t).sqrt();
     let rho_c = 20.0 - 58.0 * t - 2.0 * q;
     let (z_s, a) = (58.0 + 2.0 * t / q, 2.0 * t / q);
     let rho_s = 20.0 - t * z_s;
     let frustum = std::f64::consts::PI * z_s * (400.0 + 20.0 * rho_s + rho_s * rho_s) / 3.0;
-    let f = |u: f64| rho_c * rho_c * u + rho_c * (u * (4.0 - u * u).sqrt() + 4.0 * (u / 2.0).asin()) + 4.0 * u - u * u * u / 3.0;
+    let f = |u: f64| rho_c * rho_c * u + rho_c * (u * (4.0 - u * u).sqrt() + 4.0 * (u / 2.0).det_asin()) + 4.0 * u - u * u * u / 3.0;
     let want = frustum + std::f64::consts::PI * (f(2.0) - f(a));
     assert!((want - 64086.644031).abs() < 1e-5, "closed form {want}");
     let got = body_volume(&s, "Part");
@@ -6278,6 +6332,28 @@ fn draft_invalid_neutral_errors_name_neutral() {
         let err = s.execute("solid.draft", &json!({"faces": [[0, 10, 10]], "angle": 3, "neutral": neutral})).unwrap_err().to_string();
         assert!(err.contains("`neutral`"), "neutral={neutral}: {err}");
         assert!(!err.contains("`plane`"), "neutral={neutral}: {err}");
+    }
+}
+
+/// A draft angle of 0, however it is written, tilts nothing: it is refused naming the angles a
+/// draft takes, as 90° is, instead of SMLib's "invalid argument for SMLib". The smallest angle
+/// either side of 0 still drafts the 20 mm block's side wall.
+#[test]
+fn a_draft_angle_of_zero_is_refused_naming_the_angles_a_draft_takes() {
+    for angle in [json!(0), json!("0 deg"), json!("-0 deg"), json!("5 deg - 5 deg"), json!("90 deg")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        let err = s.execute("solid.draft", &json!({"faces": [[0, 10, 10]], "angle": angle, "neutral": "XY"})).unwrap_err().to_string();
+        assert!(err.contains("draft angle must be between −90° and 90°, and not 0°"), "angle={angle}: {err}");
+        assert!(!err.contains("SMLib"), "angle={angle}: {err}");
+        assert!((body_volume(&s, "Block") - 8000.0).abs() < 1e-9, "angle={angle}: {}", body_volume(&s, "Block"));
+    }
+    for angle in ["0.0001 deg", "-0.0001 deg"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.draft", json!({"faces": [[0, 10, 10]], "angle": angle, "neutral": "XY"}));
+        // The wall at x 0 leans 1.7e-6 mm per mm over its 20 mm: 0.007 mm3 in or out.
+        assert!((body_volume(&s, "Block") - 8000.0).abs() > 1e-3, "angle={angle}: {}", body_volume(&s, "Block"));
     }
 }
 
@@ -6375,7 +6451,7 @@ fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
             "neutral": {"origin": [0, 0, -4], "normal": [0, 0, 1]}
         }),
     );
-    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().tan());
+    let (h, r, l, t) = (8.0_f64, 5.0_f64, 20.0_f64, 1.0_f64.to_radians().det_tan());
     let want = 2.0 * l * h * (r - 0.5 * h * t) + std::f64::consts::PI * h * (r * r - r * h * t + h * h * t * t / 3.0);
     let vol = body_volume(&s, "Pad");
     assert!((vol - want).abs() < 1e-3, "got {vol}, want {want}");
@@ -6710,7 +6786,7 @@ fn a_badge_across_a_slanted_flats_edge_is_refused_with_its_reason_and_leaves_the
     // The cut's edge runs at 60 degrees round at z = 10 (cos = 0.5), through this badge.
     let mut s = slanted_flat_sleeve();
     let theta = 66.0_f64.to_radians();
-    let (c, n) = (theta.cos(), theta.sin());
+    let (c, n) = (theta.det_cos(), theta.det_sin());
     run(&mut s, "sketch.create", json!({"plane": {"origin": [10.0 * c, 10.0 * n, 0], "x_dir": [-n, c, 0], "y_dir": [0, 0, 1]}, "name": "Across"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, 8], "p1": [2, 12]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -6809,8 +6885,8 @@ fn wrapped_round_pocket_takes_a_chamfer_as_deep_as_the_pocket() {
                 failures.push(format!("{case}: invalid body: {validity:?}"));
             }
             let added = exact_cylinder_volume(&s) - before;
-            let flat = std::f64::consts::PI * (rho * distance * distance - distance.powi(3) / 3.0);
-            let bound = (rho + distance) / radius + (rho / radius).powi(2);
+            let flat = std::f64::consts::PI * (rho * distance * distance - distance.det_powi(3) / 3.0);
+            let bound = (rho + distance) / radius + (rho / radius).det_powi(2);
             if (added - flat).abs() > bound * flat {
                 failures.push(format!("{case}: added {added}, flat ring {flat}, bound {bound}"));
             }
@@ -6963,7 +7039,7 @@ fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
 /// analysis's own foot-point precision on the cylinder, not the loft), and the next one above it.
 #[test]
 fn a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked() {
-    let crease = (5.0_f64 / 20.0).atan().to_degrees();
+    let crease = (5.0_f64 / 20.0).det_atan().to_degrees();
     let mut seen = Vec::new();
     for g in ["g0", "g1", "g2", "g3"] {
         let mut s = stock_and_small_circle();
@@ -7066,8 +7142,8 @@ fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
     }
     // Drafted walls: the rim point the seam is measured at, on the top face's edge (a positive
     // taper grows the profile away from the start).
-    let grown = 10.0 * (1.0 + 5.0_f64.to_radians().tan());
-    let shrunk = 10.0 * (1.0 - 5.0_f64.to_radians().tan());
+    let grown = 10.0 * (1.0 + 5.0_f64.to_radians().det_tan());
+    let shrunk = 10.0 * (1.0 - 5.0_f64.to_radians().det_tan());
     let h = std::f64::consts::FRAC_1_SQRT_2;
     let mut seen = Vec::new();
     // (the last entry lofts to the face, so its last end follows the walls)
@@ -7376,8 +7452,8 @@ impl Rng {
 /// The placement turning by `ax` about x, then by `az` about z, then moving by `t`, as a
 /// column-major matrix.
 fn placement(ax: f64, az: f64, t: [f64; 3]) -> [[f64; 4]; 4] {
-    let (sa, ca) = ax.sin_cos();
-    let (sz, cz) = az.sin_cos();
+    let (sa, ca) = ax.det_sin_cos();
+    let (sz, cz) = az.det_sin_cos();
     let rz = |v: [f64; 3]| [cz * v[0] - sz * v[1], sz * v[0] + cz * v[1], v[2]];
     let [x, y, z] = [rz([1.0, 0.0, 0.0]), rz([0.0, ca, sa]), rz([0.0, -sa, ca])];
     [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [t[0], t[1], t[2], 1.0]]

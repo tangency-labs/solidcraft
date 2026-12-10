@@ -2,6 +2,10 @@
 //! face and edge origin checked against the geometry of the operands (in tests only: the history
 //! itself is recorded, never sampled), and the exact origins asserted where the outcome is known.
 
+use cad_geom::det::DetMath;
+
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
@@ -404,11 +408,11 @@ fn offsetting_the_outer_wall_of_a_thin_ring_moves_the_wall_and_not_the_bottom() 
         let ring = thin_ring(h);
         let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
         let r = crate::offset_faces(&ring, &[outer], d).unwrap();
-        let want = pi * ((50.0 + d).powi(2) - 25.0f64.powi(2)) * h;
+        let want = pi * ((50.0 + d).det_powi(2) - 25.0f64.det_powi(2)) * h;
         assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
         assert!(r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(), "h {h}: the outer wall did not move");
         let r = crate::offset_faces(&ring, &[outer, bore], d).unwrap();
-        let want = pi * ((50.0 + d).powi(2) - (25.0 - d).powi(2)) * h;
+        let want = pi * ((50.0 + d).det_powi(2) - (25.0 - d).det_powi(2)) * h;
         assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
     }
 }
@@ -421,12 +425,12 @@ fn shell_and_draft_on_a_thin_ring_take_the_outer_wall_and_not_the_bottom() {
     // Open at the outer wall, the skins of the top, bottom and bore are left, joined at the bore.
     let t = 0.02;
     let r = crate::shell(&ring, &[outer], t).unwrap();
-    let want = pi * (50.0f64.powi(2) - 25.0f64.powi(2)) * h - pi * (50.0f64.powi(2) - (25.0 + t).powi(2)) * (h - 2.0 * t);
+    let want = pi * (50.0f64.det_powi(2) - 25.0f64.det_powi(2)) * h - pi * (50.0f64.det_powi(2) - (25.0 + t).det_powi(2)) * (h - 2.0 * t);
     assert!((volume(&r) - want).abs() < want * 1e-6, "shell: {} vs {want}", volume(&r));
     // The outer wall leans in to radius 50 - h tan 5 deg at the top: a frustum less the bore.
     let a = 5f64.to_radians();
     let r = crate::draft(&ring, &[outer], &Plane::XY, Vec3::Z, a).unwrap();
-    let top = 50.0 - h * a.tan();
+    let top = 50.0 - h * a.det_tan();
     let want = pi * h * (2500.0 + 50.0 * top + top * top) / 3.0 - pi * 625.0 * h;
     assert!((volume(&r) - want).abs() < want * 1e-6, "draft: {} vs {want}", volume(&r));
 }
@@ -643,6 +647,7 @@ fn chamfer_after_box_cuts() {
 mod smlib {
     use super::*;
     use crate::offset_backend;
+    use cad_geom::det::DetMath;
 
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15
@@ -917,7 +922,7 @@ mod smlib {
     fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
-        let start = top.atan2(1.0);
+        let start = top.det_atan2(1.0);
         let section = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
@@ -952,7 +957,7 @@ mod smlib {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
-        let start = top.atan2(1.0);
+        let start = top.det_atan2(1.0);
         let section = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
@@ -1013,7 +1018,7 @@ mod smlib {
         let rim: Vec<Vec2> = (0..96)
             .map(|i| {
                 let a = std::f64::consts::TAU * f64::from(i) / 96.0;
-                Vec2::new(8.0 * a.cos(), 8.0 * a.sin())
+                Vec2::new(8.0 * a.det_cos(), 8.0 * a.det_sin())
             })
             .collect();
         let plate = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&rim), holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
@@ -1058,7 +1063,7 @@ mod smlib {
         let deg = std::f64::consts::PI / 180.0;
         let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
         // The side leans in 20 tan 5 deg at the top: a wedge of 20 x 20 tan 5 deg / 2 x 30 comes off.
-        let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).tan() * 30.0;
+        let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).det_tan() * 30.0;
         assert!((volume(&r) - (24000.0 - wedge)).abs() < 1e-3, "{}", volume(&r));
         let h = verified(&r, &b, Reach { made: 0.0, moved: 2.0 });
         assert_eq!(h.faces.len(), 6);
@@ -1069,7 +1074,7 @@ mod smlib {
         // 5 at the neutral plane and 5 - 10 tan 5 deg at the top. The top isn't parallel to the pull.
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         let frustum = offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
-        let top = 5.0 - 10.0 * (5.0 * deg).tan();
+        let top = 5.0 - 10.0 * (5.0 * deg).det_tan();
         let exact = std::f64::consts::PI * 10.0 * (25.0 + 5.0 * top + top * top) / 3.0;
         assert!((volume(&frustum) - exact).abs() < 1e-3, "{} vs {exact}", volume(&frustum));
         let e = offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap_err();

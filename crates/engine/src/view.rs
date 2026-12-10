@@ -2,6 +2,7 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -478,7 +479,7 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
     if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.powf((minor.log10() + 1e-9).floor());
+    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
     let mantissa = (minor / p).round();
     // The neighbouring steps of the 1, 2, 5 sequence.
     let (finer, coarser) = if mantissa < 1.5 {
@@ -489,17 +490,17 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
         (minor * 0.4, minor * 2.0)
     };
     let half = GRID_LEVEL_BLEND * 0.5;
-    let l = raw.log10();
+    let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
-    let (lo, hi) = if coarser.log10() - l < half {
+    let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
         (finer, minor)
     } else {
         return None;
     };
-    let s = ((l - hi.log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
+    let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
     // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
     // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
     // same zooms as before; its two halves are each as long as half a nested cross-fade.

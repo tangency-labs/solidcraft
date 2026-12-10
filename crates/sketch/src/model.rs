@@ -1,3 +1,5 @@
+use cad_geom::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
@@ -120,10 +122,68 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::add_line`].
+    pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.sketch.add_line_with(p0, p1, a, b, id, Some(&mut self.taken))
+    }
+
     /// [`Sketch::fresh`]: the same id, asked of the ids the batch keeps. As there, the sketch
     /// does not hold the id until the entity that takes it is added.
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
         self.sketch.next_id(prefix, Some(&self.taken))
+    }
+
+    /// [`SketchBatch::add_point`] for a point of link `link`: fixed, and held by the link.
+    pub(crate) fn add_link_point(&mut self, p: Vec2, link: &str) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        if let Some(sp) = self.sketch.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(link.to_string());
+        }
+        Ok(i)
+    }
+
+    /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
+    pub(crate) fn push_curve(&mut self, curve: Curve) {
+        self.taken.insert(curve.id.clone());
+        self.sketch.curves.push(curve);
+    }
+
+    /// Adds a curve projected from a link and gives fit-point splines their fixed derivative
+    /// handles. Handles are added through this batch so their ids remain reserved as the link is
+    /// built.
+    pub(crate) fn push_link_curve(&mut self, curve: Curve) -> Result<()> {
+        self.push_curve(curve);
+        let index = self.sketch.curves.len().saturating_sub(1);
+        if !matches!(self.sketch.curves.get(index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, .. })) {
+            return Ok(());
+        }
+        let Some(tips) = self.sketch.spline_derivative_handle_tips(index)? else {
+            return Ok(());
+        };
+        let total = tips.iter().fold(0usize, |count, row| count.saturating_add(row.len()));
+        if self.sketch.points.len().saturating_add(total) > crate::limits::max_points() {
+            return Err(SketchError::TooLarge);
+        }
+        let mut rows = Vec::with_capacity(tips.len());
+        for row_tips in tips {
+            let mut row = Vec::with_capacity(row_tips.len());
+            for tip in row_tips {
+                row.push(self.add_point(tip, None)?);
+            }
+            rows.push(row);
+        }
+        for handle in rows.iter().flatten() {
+            if let Some(point) = self.sketch.points.get_mut(*handle) {
+                point.fixed = true;
+            }
+        }
+        if let Some(CurveKind::Spline { handles, .. }) = self.sketch.curves.get_mut(index).map(|curve| &mut curve.kind) {
+            *handles = rows;
+            Ok(())
+        } else {
+            Err(SketchError::Invalid("the linked fit-point spline disappeared".into()))
+        }
     }
 
     /// The sketch as the batch has left it so far.
@@ -651,7 +711,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }
@@ -1708,9 +1768,10 @@ impl Sketch {
 
     /// The id of a curve about to be added, refused once the sketch holds the most curves it
     /// may ([`crate::limits::max_curves`]; past the ceiling a design file is not opened).
-    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str) -> Result<String> {
+    /// `taken`: as [`Sketch::new_id`].
+    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         self.curve_room()?;
-        self.new_id(id, prefix, None)
+        self.new_id(id, prefix, taken)
     }
 
     /// Room for one more curve under the limit in force.
@@ -1732,21 +1793,32 @@ impl Sketch {
         }
     }
 
-    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`.
-    fn own_point(&mut self, curve: &str, role: &str, p: Vec2) -> Result<usize> {
+    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`. `taken`, when
+    /// given, holds every id the sketch has (a [`SketchBatch`]'s) and gets the new point's.
+    fn own_point(&mut self, curve: &str, role: &str, p: Vec2, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         let id = format!("{curve}.{role}");
-        if self.id_taken(&id) {
-            return self.add_point(p, None);
+        let free = !taken.as_deref().map_or_else(|| self.id_taken(&id), |t| t.contains(&id));
+        let i = self.add_point_with(p, free.then_some(id.as_str()), taken.as_deref())?;
+        if let (Some(t), Some(p)) = (taken, self.points.get(i)) {
+            t.insert(p.id.clone());
         }
-        self.add_point(p, Some(&id))
+        Ok(i)
     }
 
     /// Line between existing points `a` and `b`.
     pub fn add_line_pts(&mut self, a: usize, b: usize, id: Option<&str>) -> Result<usize> {
+        self.add_line_pts_with(a, b, id, None)
+    }
+
+    /// [`Sketch::add_line_pts`]; `taken` as in [`Sketch::own_point`].
+    fn add_line_pts_with(&mut self, a: usize, b: usize, id: Option<&str>, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         if a >= self.points.len() || b >= self.points.len() || a == b {
             return Err(SketchError::Invalid("line needs two distinct points".into()));
         }
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
+        if let Some(t) = taken {
+            t.insert(id.clone());
+        }
         self.curves.push(Curve {
             id,
             kind: CurveKind::Line { a, b },
@@ -1767,28 +1839,42 @@ impl Sketch {
 
     /// Line from `p0` to `p1`, reusing given point indices when provided.
     pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.add_line_with(p0, p1, a, b, id, None)
+    }
+
+    /// [`Sketch::add_line`]; `taken` as in [`Sketch::own_point`], kept up to date with each id
+    /// made here as its entity joins the sketch.
+    fn add_line_with(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        a: Option<usize>,
+        b: Option<usize>,
+        id: Option<&str>,
+        mut taken: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         Self::check_pos(p0)?;
         Self::check_pos(p1)?;
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
         let a = match a {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, taken.as_deref_mut())?,
         };
         let b = match b {
             Some(i) if i < self.points.len() && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, taken.as_deref_mut())?,
         };
-        self.add_line_pts(a, b, Some(&id))
+        self.add_line_pts_with(a, b, Some(&id), taken)
     }
 
     pub fn add_circle(&mut self, center: Vec2, r: f64, c: Option<usize>, id: Option<&str>) -> Result<usize> {
         if !radius_in_range(r) {
             return Err(SketchError::Invalid(format!("radius {r}")));
         }
-        let id = self.curve_id(id, "c")?;
+        let id = self.curve_id(id, "c", None)?;
         let c = match c {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1816,19 +1902,19 @@ impl Sketch {
             return Err(SketchError::Invalid("degenerate arc".into()));
         }
         let p1 = center + (p1 - center).normalized().ok_or_else(|| SketchError::Invalid("degenerate arc".into()))? * r;
-        let id = self.curve_id(id, "a")?;
+        let id = self.curve_id(id, "a", None)?;
         let n = self.points.len();
         let c = match pts[0] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         let a = match pts[1] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, None)?,
         };
         let b = match pts[2] {
             Some(i) if i < n && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -2012,6 +2098,8 @@ impl Sketch {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
+            // A line perpendicular to a circle or arc is normal to it: through its centre (#29416).
+            Perpendicular { a, b } if is_line(a) && is_round(b) || is_round(a) && is_line(b) => {}
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;
@@ -3261,7 +3349,7 @@ impl Sketch {
         Ok(index)
     }
 
-    pub(crate) fn add_spline_derivative_rows_in_place(&mut self, curve: usize, taken: Option<&HashSet<String>>) -> Result<()> {
+    fn spline_derivative_handle_tips(&self, curve: usize) -> Result<Option<Vec<Vec<Vec2>>>> {
         let (points, degree, periodic, existing, polynomial) = match self.curves.get(curve) {
             Some(spline @ Curve { kind: CurveKind::Spline { pts, control: false, degree, periodic, handles, .. }, .. }) => {
                 (pts.clone(), *degree, *periodic, handles.clone(), spline.is_polynomial_fit_point_spline())
@@ -3270,7 +3358,7 @@ impl Sketch {
             None => return Err(SketchError::Invalid("unknown spline".into())),
         };
         if !existing.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let fit: Vec<Vec2> = points
             .iter()
@@ -3280,6 +3368,13 @@ impl Sketch {
             crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, degree, periodic)?
         } else {
             crate::curves::default_fit_point_spline_handle_tips(&fit, degree, periodic)?
+        };
+        Ok(Some(tips))
+    }
+
+    pub(crate) fn add_spline_derivative_rows_in_place(&mut self, curve: usize, taken: Option<&HashSet<String>>) -> Result<()> {
+        let Some(tips) = self.spline_derivative_handle_tips(curve)? else {
+            return Ok(());
         };
         let total = tips.iter().fold(0usize, |count, row| count.saturating_add(row.len()));
         if self.points.len().saturating_add(total) > crate::limits::max_points() {

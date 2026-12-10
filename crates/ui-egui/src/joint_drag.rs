@@ -22,6 +22,7 @@
 //! at least the part's size. The point alone leaves the part free to spin about the line through
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -141,7 +142,7 @@ fn pivot(app: &SolveApp, occurrence: u64, fixed: &[u64]) -> Option<Pivot> {
 
 /// `v` turned by `angle` (radians) about the unit axis `k`.
 fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos))
 }
 
@@ -525,6 +526,7 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_engine::Sel;
@@ -535,7 +537,7 @@ mod tests {
     use crate::test_support::play;
 
     fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-        h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+        crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     }
 
     fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -677,14 +679,14 @@ mod tests {
         assert!(h.app.viewport.joint_drag.is_some());
         release(&mut h, b);
         // Seen from the top, screen y runs along world -Y.
-        let want = (-(b.y - hinge.y) as f64).atan2((b.x - hinge.x) as f64);
+        let want = (-(b.y - hinge.y) as f64).det_atan2((b.x - hinge.x) as f64);
         let got = arm_at(&h, end);
-        assert!((got.y.atan2(got.x) - want).abs() < 0.02, "arm end {got:?}, want angle {want}");
+        assert!((got.y.det_atan2(got.x) - want).abs() < 0.02, "arm end {got:?}, want angle {want}");
     }
 
     /// #15648: a grounded cover over the arm's far end hides that end from above. With nothing
-    /// selected, a drag there draws a selection box; with the arm selected in the Browser, the
-    /// same drag turns the arm.
+    /// selected, a drag there grabs the cover, which stays and says it is grounded; with the arm
+    /// selected in the Browser, the same drag turns the arm.
     #[test]
     fn a_selected_jointed_part_turns_where_a_grounded_part_is_in_front() {
         let (mut h, end, a, b) = hinged_arm();
@@ -695,7 +697,9 @@ mod tests {
         run(&mut h, "select.set", json!({"items": []}));
         h.frames(2);
         press_and_move(&mut h, a, b);
-        assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_some(), "with nothing selected, the cover in front takes the drag");
+        assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_none(), "with nothing selected, the cover in front takes the drag");
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("grounded"), "{status:?}");
         release(&mut h, b);
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
         let arm = h.app.session.doc.find_component("Arm").and_then(|c| h.app.session.doc.occurrence_of(c)).map(|o| o.id).expect("the arm");
@@ -774,7 +778,7 @@ mod tests {
         play(h);
         let turn = |p: &[Vec3; 3], q: &[Vec3; 3]| {
             let trace: f64 = p.iter().zip(q).map(|(u, v)| u.dot(*v)).sum();
-            ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+            ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos().to_degrees()
         };
         let mut worst = 0.0f64;
         for k in 2..=40 {
@@ -1048,7 +1052,7 @@ mod tests {
                 })
                 .expect("the viewport draws the route")
         };
-        let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+        let (sin, cos) = 20.0_f64.to_radians().det_sin_cos();
         assert!(drawn_end(&h).dist(Vec3::new(end.x * cos, end.x * sin, end.z)) < 1e-4);
         assert!(arm_at(&h, end).dist(end) < 1e-9, "a control preview has not moved the saved arm");
         drive(&mut h, json!({"action": "cancel", "movement": movement}));

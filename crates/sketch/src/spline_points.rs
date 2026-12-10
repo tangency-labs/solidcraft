@@ -61,7 +61,8 @@ fn segment_derivatives(segment: &Seg2, order_count: usize, at_end: bool, interva
         .map_err(|error| SketchError::Invalid(error.to_string()))?;
     values.resize(order_count, Vec2::ZERO);
     for (index, derivative) in values.iter_mut().enumerate() {
-        let divisor = interval.powi(i32::try_from(index + 1).map_err(|_| SketchError::Invalid("derivative order is out of range".into()))?);
+        let divisor =
+            cad_geom::det::powi(interval, i32::try_from(index + 1).map_err(|_| SketchError::Invalid("derivative order is out of range".into()))?);
         *derivative = *derivative / divisor;
         if !derivative.is_finite() {
             return Err(SketchError::Invalid("spline derivative is outside the supported range".into()));
@@ -1044,8 +1045,11 @@ impl Sketch {
             let mut tips = Vec::with_capacity(order_count);
             for (slot, derivative) in derivatives.iter().enumerate() {
                 let order = slot + 1;
-                let parameter_derivative =
-                    *derivative / interval.powi(i32::try_from(order).map_err(|_| SketchError::Invalid("derivative order is out of range".into()))?);
+                let parameter_derivative = *derivative
+                    / cad_geom::det::powi(
+                        interval,
+                        i32::try_from(order).map_err(|_| SketchError::Invalid("derivative order is out of range".into()))?,
+                    );
                 tips.push(derivative_handle_tip(new, parameter_derivative, order, false)?);
             }
             let inserted_parameter = start + interval * local_parameter;

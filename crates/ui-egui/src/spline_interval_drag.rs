@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
+use cad_geom::det::DetMath;
 use egui::Pos2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{FitSplineCursorHit, FitSplineIntervalPreview};
@@ -85,7 +86,7 @@ impl IntervalSearch {
         for level in [2, 4, 8, 16] {
             for i in (1..level).step_by(2) {
                 let f = f64::from(i) / f64::from(level);
-                coarse.push((min.ln() + (max.ln() - min.ln()) * f).exp());
+                coarse.push((min.det_ln() + (max.det_ln() - min.det_ln()) * f).det_exp());
                 coarse.push(min + (max - min) * f);
             }
         }
@@ -136,7 +137,7 @@ impl IntervalSearch {
             // Fill the gaps in the broad search before refining the final pointer position.
             for i in (1..32).step_by(2) {
                 let f = f64::from(i) / 32.0;
-                cursor.queue.push_back((self.min.ln() + (self.max.ln() - self.min.ln()) * f).exp());
+                cursor.queue.push_back((self.min.det_ln() + (self.max.det_ln() - self.min.det_ln()) * f).det_exp());
                 cursor.queue.push_back(self.min + (self.max - self.min) * f);
             }
         }
@@ -344,7 +345,7 @@ impl IntervalSearch {
             let a = f64::from_bits(left).max(self.min);
             let b = f64::from_bits(right);
             if b > a * (1.0 + 1e-8) {
-                let center = (a.ln().midpoint(b.ln())).exp().clamp(self.min, self.max);
+                let center = (a.det_ln().midpoint(b.det_ln())).det_exp().clamp(self.min, self.max);
                 let key = center.to_bits();
                 if left < key && key < right && !cursor.samples.contains_key(&key) {
                     cursor.queue.push_back(center);
@@ -374,7 +375,7 @@ impl IntervalSearch {
     }
 
     fn best_trial(&self, cursor: &CursorSearch) -> Option<u64> {
-        let change = |h| (f64::from_bits(h) / cursor.reference).ln().abs();
+        let change = |h| (f64::from_bits(h) / cursor.reference).det_ln().abs();
         let ranked = cursor.contenders();
         let measured = ranked.clone().filter_map(|(&key, _)| {
             let trial = self.trials.get(&key)?.as_ref()?;

@@ -4,6 +4,7 @@
 //! distance from a round item's centre or axis (see [`super::measure_shape`]) and, where both
 //! have a direction (planar faces, straight edges), the angle.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::mesh_distance::TriangleSet;
@@ -152,7 +153,7 @@ fn arc_points(center: Vec3, axis: UnitVec3, start: Vec3, angle: f64) -> Vec<Vec3
     (0..=n)
         .map(|i| {
             let t = angle * f64::from(i) / f64::from(n);
-            center + x * t.cos() + y * t.sin()
+            center + x * t.det_cos() + y * t.det_sin()
         })
         .collect()
 }
@@ -191,7 +192,7 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
             let (center, a, b) = (at(c)?, at(a)?, at(b)?);
             let radius = center.dist(a);
             let (x, y) = ((a - center).normalized()?, normal.cross((a - center).normalized()?));
-            let mut angle = (b - center).dot(y).atan2((b - center).dot(x));
+            let mut angle = (b - center).dot(y).det_atan2((b - center).dot(x));
             if angle <= 0.0 {
                 angle += std::f64::consts::TAU;
             }
@@ -229,7 +230,7 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
     if let Some(arc) = w.arc {
         let axis = arc.normal.unit()?;
         let (x, y) = ((arc.start - arc.center).normalized()?, axis.cross((arc.start - arc.center).normalized()?));
-        let mut angle = (arc.end - arc.center).dot(y).atan2((arc.end - arc.center).dot(x));
+        let mut angle = (arc.end - arc.center).dot(y).det_atan2((arc.end - arc.center).dot(x));
         if angle <= 0.0 {
             angle += std::f64::consts::TAU;
         }
@@ -934,7 +935,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
-            out.angle_deg = Some(json!(cos.clamp(-1.0, 1.0).acos().to_degrees()));
+            out.angle_deg = Some(json!(cos.clamp(-1.0, 1.0).det_acos().to_degrees()));
         }
     }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))

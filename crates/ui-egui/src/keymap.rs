@@ -487,7 +487,13 @@ pub(crate) fn user_key_holder_in(keymap: &Keymap, id: &str, key: &str) -> Option
 /// The keys a command has with no keyboard profile: its registered shortcut, and for Redo also
 /// Ctrl+Shift+Z (#12902).
 pub(crate) fn default_keys(id: &str, shortcut: Option<&'static str>) -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = shortcut.filter(|k| !k.is_empty()).into_iter().collect();
+    default_keys_in(id, shortcut, cfg!(target_arch = "wasm32"))
+}
+
+/// [`default_keys`] where `in_browser` says the app runs in a browser: a key the browser owns in
+/// its own window never reaches the app, so it is not one of the command's keys there (#26128).
+pub(crate) fn default_keys_in(id: &str, shortcut: Option<&'static str>, in_browser: bool) -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = shortcut.filter(|k| !k.is_empty() && crate::ui_kit::key_reaches_the_app(k, in_browser)).into_iter().collect();
     if id == "edit.redo" {
         keys.push("Ctrl+Shift+Z");
     }
@@ -2063,6 +2069,26 @@ mod tests {
         assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
     }
 
+    /// New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma. A Shift chord on those keys
+    /// that the user bound runs its command, as a bound Ctrl+Shift+W does; unbound, it acts as before.
+    #[test]
+    fn a_bound_ctrl_shift_chord_on_new_open_or_preferences_runs_its_command() {
+        for key in ["N", "O", "Comma"] {
+            let mut h = box_harness();
+            bind(&mut h.app, "edit.undo", &format!("Ctrl+Shift+{key}"), true).unwrap();
+            let done = h.app.session.undo.len();
+            h.step(&json!({"key": key, "cmd": true, "shift": true})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), done - 1, "Ctrl+Shift+{key} runs the command bound to it");
+            assert_eq!(h.app.docs.count(), 1, "Ctrl+Shift+{key} makes no new design");
+            assert!(!h.app.prefs_window.shell.open, "Ctrl+Shift+{key} doesn't open Preferences");
+        }
+        let mut h = box_harness();
+        h.step(&json!({"key": "N", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
+    }
+
     /// A key press, the text the layout typed with it, and its release, in one frame's order as
     /// winit sends them (the harness's `ui.key` puts text after a release into the next frame).
     fn typed_key(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers, text: &str) {
@@ -3185,6 +3211,16 @@ mod tests {
         h.step(&json!({"click": {"handle": "keymap:reset:view.fit"}})).unwrap();
         assert_eq!(keys(&h.app, "view.fit"), ["Ctrl+F"], "Reset restores the profile, not the registered End key");
         assert!(crate::scenario::handle_at("keymap:reset:view.fit").is_none());
+    }
+
+    #[test]
+    fn clean_window_has_no_registered_key_in_a_browser_and_keeps_f11_on_the_desktop() {
+        // F11 toggles the browser's own fullscreen and never reaches the app, so it is not one of
+        // Clean Window's keys there (#26128). The command search, the tooltips and the Shortcuts
+        // page all read a command's keys from here.
+        assert!(default_keys_in("tab.window.clean", Some("F11"), true).is_empty());
+        assert_eq!(default_keys_in("tab.window.clean", Some("F11"), false), ["F11"], "the desktop keeps it");
+        assert_eq!(default_keys_in("edit.redo", Some("Ctrl+Y"), true), ["Ctrl+Y", "Ctrl+Shift+Z"], "only F11 is the browser's own");
     }
 }
 
