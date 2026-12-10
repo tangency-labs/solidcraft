@@ -3985,6 +3985,24 @@ fn a_spline_top_split_by_an_edge_with_a_trim_past_4096_points_imports_closed() {
     }
 }
 
+/// #28105: a solid whose B-spline top is split by a rational cubic B-spline edge of 5,185 control
+/// points (more than 4,096, within `MAX_SPLINE_CONTROLS = 131,072`) imports whole and closed.
+/// Before the fix, `smlib::export::long_spline` rejected any rational edge spline over 4,096
+/// control points when building the top faces' SMLib pcurves, dropping the solid.
+#[test]
+fn a_spline_top_split_by_a_rational_edge_past_4096_points_imports_closed() {
+    let mut w = Synthetic::default();
+    let block = w.rational_split_top_block(1_728);
+    let imp = step_import(&w.file(&[block])).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("not imported") || m.contains("as surfaces")), "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface(), "{:?}", imp.warnings);
+    assert_eq!(body.body.face_count(), 7);
+    let m = measure(&body.body).unwrap();
+    assert!(rel(m.volume, 100_000.0) < 1e-9, "volume {} vs 100000", m.volume);
+}
+
 /// Times importing a block whose top is one B-spline surface of 4,400 x 2 control points (cubic
 /// along its length, a gentle wave; [`Synthetic::spline_lid_block`]), and prints its faces,
 /// volume and warnings. `SPLINE_LID_POLES` and `SPLINE_LID_DEGREE` change the net. Run by hand:
@@ -5159,7 +5177,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .faces
         .iter()
         .filter_map(|face| {
-            let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
             domain.period[0].map(|period| (domain.range[0], period))
         })
         .collect();
@@ -5190,7 +5208,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
     let record = body.record();
     let mut seams = 0;
     for (fi, face) in record.faces.iter().enumerate() {
-        let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+        let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
@@ -9931,6 +9949,90 @@ impl Synthetic {
         let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
         let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
         self.add(format_args!("MANIFOLD_SOLID_BREP('split top',#{shell})"))
+    }
+
+    /// Like [`Self::split_top_block`], but the splitting edge is a rational cubic B-spline of
+    /// `3 * spans + 1` control points (C0 Bézier spans with alternating Möbius weights
+    /// `[1, α, α², α³]` / `[α³, α², α, 1]`, which reparameterise each span without moving it off
+    /// the top surface z = 10 + 0.003 x²). `spans = 1_728` gives 5,185 control points (#28105).
+    fn rational_split_top_block(&mut self, spans: usize) -> u64 {
+        let (l, w, h, c) = (100.0_f64, 50.0_f64, 10.0_f64, 0.003_f64);
+        let top = |x: f64| h + c * x * x;
+        let alpha = 1.2_f64;
+        let even_w = [1.0, alpha, alpha * alpha, alpha * alpha * alpha];
+        let odd_w = [even_w[3], even_w[2], even_w[1], even_w[0]];
+        let mut poles = Vec::with_capacity(3 * spans + 1);
+        let mut weights = Vec::with_capacity(3 * spans + 1);
+        for k in 0..spans {
+            let (a, b) = (l * k as f64 / spans as f64, l * (k + 1) as f64 / spans as f64);
+            let xs = [a, (2.0 * a + b) / 3.0, (a + 2.0 * b) / 3.0, b];
+            let x2s = [a * a, (a * a + 2.0 * a * b) / 3.0, (2.0 * a * b + b * b) / 3.0, b * b];
+            let ws = if k % 2 == 0 { even_w } else { odd_w };
+            let start = usize::from(k > 0);
+            for j in start..4 {
+                let x = xs[j];
+                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2s[j]]);
+                weights.push(ws[j]);
+            }
+        }
+        let (p, q) = ([0.0, poles[0][1], top(0.0)], [l, poles[poles.len() - 1][1], top(l)]);
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, w, 0.0],
+            [0.0, w, 0.0],
+            [0.0, 0.0, top(0.0)],
+            [l, 0.0, top(l)],
+            [l, w, top(l)],
+            [0.0, w, top(0.0)],
+            p,
+            q,
+        ];
+        let v: Vec<(u64, [f64; 3])> = pts.iter().map(|p| (self.vertex(*p), *p)).collect();
+        let [a0, b0, c0, d0, a, b, cc, d, p, q] = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]];
+        let (a0b0, b0c0, c0d0, d0a0) = (self.line_edge(a0, b0), self.line_edge(b0, c0), self.line_edge(c0, d0), self.line_edge(d0, a0));
+        let (a0a, b0b, c0c, d0d) = (self.line_edge(a0, a), self.line_edge(b0, b), self.line_edge(c0, cc), self.line_edge(d0, d));
+        let (bq, qc, dp, pa) = (self.line_edge(b, q), self.line_edge(q, cc), self.line_edge(d, p), self.line_edge(p, a));
+        let parabola = |s: &mut Self, (va, pa): (u64, [f64; 3]), (vb, _): (u64, [f64; 3])| {
+            let y = pa[1];
+            let curve = s.spline_of_degree(&[[0.0, y, h], [l / 2.0, y, h], [l, y, top(l)]], 2);
+            s.add(format_args!("EDGE_CURVE('',#{va},#{vb},#{curve},.T.)"))
+        };
+        let (ab, dc) = (parabola(self, a, b), parabola(self, d, cc));
+        let ps: Vec<String> = poles.iter().map(|pt| format!("#{}", self.point(*pt))).collect();
+        let mults: Vec<String> = (0..=spans).map(|i| if i == 0 || i == spans { "4" } else { "3" }.to_string()).collect();
+        let knots: Vec<String> = (0..=spans).map(|i| format!("{i}.")).collect();
+        let ws: Vec<String> = weights.iter().map(|weight| format!("{weight:.16}")).collect();
+        let wavy_curve = self.add(format_args!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(3,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            ps.join(","),
+            mults.join(","),
+            knots.join(","),
+            ws.join(","),
+        ));
+        let pq = self.add(format_args!("EDGE_CURVE('',#{},#{},#{wavy_curve},.T.)", p.0, q.0));
+        let net = [[0.0, 0.0, h], [0.0, w, h], [l / 2.0, 0.0, h], [l / 2.0, w, h], [l, 0.0, top(l)], [l, w, top(l)]].map(|p| self.point(p));
+        let lid = self.add(format_args!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#{},#{}),(#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            net[0], net[1], net[2], net[3], net[4], net[5]
+        ));
+        let mut faces = vec![
+            self.face(&[(bq, true), (pq, false), (pa, true), (ab, true)], lid),
+            self.face(&[(dp, true), (pq, true), (qc, true), (dc, false)], lid),
+        ];
+        let floor = self.plane(a0.1, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0a0, false), (c0d0, false), (b0c0, false), (a0b0, false)], floor));
+        let front = self.plane(a0.1, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(a0b0, true), (b0b, true), (ab, false), (a0a, false)], front));
+        let back = self.plane(d0.1, [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
+        faces.push(self.face(&[(d0d, true), (dc, true), (c0c, false), (c0d0, true)], back));
+        let left = self.plane(a0.1, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        faces.push(self.face(&[(a0a, true), (pa, false), (dp, false), (d0d, false), (d0a0, true)], left));
+        let right = self.plane(b0.1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(self.face(&[(b0c0, true), (c0c, true), (qc, false), (bq, false), (b0b, false)], right));
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = self.add(format_args!("CLOSED_SHELL('',({}))", list.join(",")));
+        self.add(format_args!("MANIFOLD_SOLID_BREP('rational split top',#{shell})"))
     }
 
     /// The file: every item in one shape representation, in millimetres.

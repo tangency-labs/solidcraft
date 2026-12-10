@@ -4950,6 +4950,32 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
 }
 
+/// #27509: a Hole feature with several spots, one over a bore whose wall cannot take the thread,
+/// says how many of its holes are left unthreaded, not that the whole feature is.
+#[test]
+fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+    // The right half is a step only 3 mm thick.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, p) in [("a", [10, 15]), ("b", [30, 15])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    // A bore through the 12 mm part and one through the 3 mm step.
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's does not.
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Tapped"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
+    assert!(!r.to_string().contains("the hole is not threaded"), "{r}");
+}
+
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
 #[test]
 fn separate_body_pattern_copies_tapped_hole_markings() {

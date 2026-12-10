@@ -1,4 +1,5 @@
 use super::*;
+use crate::prelude::*;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 fn normal_map(angle: f64, scale: Scale, bands: &[Band]) -> Result<BreakMap> {

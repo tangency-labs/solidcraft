@@ -1209,7 +1209,8 @@ pub enum BlendFailure {
     },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
-    /// (#15256): the worst distance measured was `reached` (infinite where a span's section
+    /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
+    /// worst distance measured was `reached` (infinite where a span's section
     /// could not be placed on the skin to be measured), with `stations` stations after
     /// `rounds` rounds. Not within the tolerance ([`ErrorKind::NotWithinTolerance`]): no
     /// tolerance is loosened and the skin is not kept.

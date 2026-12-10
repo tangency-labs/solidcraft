@@ -348,6 +348,12 @@ pub trait Modelling: Backend {
         whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Self::Form>, Self::Error>;
+    /// Whether the material of the solids `parts`, placed in one frame, is its own mirror image
+    /// in the plane through `origin` square to `normal`, decided on their faces and edges.
+    /// `None` from a kernel that does not decide this.
+    fn mirror_symmetric(&self, _parts: &[&Self::Form], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
@@ -430,7 +436,7 @@ pub trait Modelling: Backend {
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A loft through regions with matching hole counts: the hole walls share the end caps.
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
-    /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
+    /// A solid from a planar loop to an apex off its plane, following 0 to 16 guide `rails`.
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
