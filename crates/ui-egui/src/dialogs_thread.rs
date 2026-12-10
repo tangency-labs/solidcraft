@@ -1241,7 +1241,7 @@ pub(crate) fn rows(
         // A modelled thread's clearance moves its profile away from the material, so printed
         // parts fit (#4087).
         if *modeled {
-            enter |= render(host, [Field::expr("clearance", "Clearance", &mut o.clearance, "")]);
+            enter |= render(host, [Field::expr("clearance", "ui.thread_clearance", &mut o.clearance, "")]);
         }
     }
     data_section(host, doc, &evaluated_designation(doc, designation), internal.unwrap_or(false));

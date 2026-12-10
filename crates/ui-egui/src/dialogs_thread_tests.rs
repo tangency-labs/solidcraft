@@ -1212,7 +1212,7 @@ fn a_clearance_typed_in_an_inch_design_is_inches() {
     h.app.run("document.units", json!({ "units": "in" })).unwrap();
     h.frames(2);
     click(&mut h, &["dialog:Modeled"]);
-    type_in(&mut h, "Clearance", "0.01");
+    type_in(&mut h, "ui.thread_clearance", "0.01");
     assert_eq!(params(&h)["clearance"], "0.01 in");
 }
 
