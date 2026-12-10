@@ -87,7 +87,7 @@ impl SolveApp {
         true
     }
 
-    /// Construction plane or axis `id` double-clicked in the view: its editor opens, as a
+    /// Construction plane, axis or point `id` double-clicked in the view: its editor opens, as a
     /// double-click on its History row does. One of a component other than the active one, or
     /// another kind of feature, leaves everything as it was. Whether an editor was started.
     pub(crate) fn edit_construction(&mut self, id: u64) -> bool {
@@ -97,7 +97,7 @@ impl SolveApp {
         }
         let Some(f) = self.session.doc.feature(id) else { return false };
         if f.component != self.session.active_component
-            || !matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. })
+            || !matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
         {
             return false;
         }
