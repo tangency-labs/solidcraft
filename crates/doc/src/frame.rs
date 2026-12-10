@@ -14,6 +14,7 @@
 //! of the profile's bounding box at the origin. The outline runs counter-clockwise and holes
 //! clockwise, as [`Region2`] expects.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -410,7 +411,8 @@ pub enum MemberProfile {
 /// when its body is rebuilt or renamed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TrimMemberRef {
-    pub feature: crate::FeatureName,
+    /// The Frame Member feature, by id (#28953).
+    pub feature: crate::FeatureId,
     pub line: String,
 }
 
@@ -898,7 +900,7 @@ pub fn rounded_polygon(pts: &[Vec2], radii: &[f64]) -> Result<Loop2> {
         let (Some(d1), Some(d2)) = ((v - prev).normalized(), (next - v).normalized()) else {
             return Err(invalid("a profile polygon has two corners in one place"));
         };
-        let turn = d1.cross(d2).atan2(d1.dot(d2));
+        let turn = d1.cross(d2).det_atan2(d1.dot(d2));
         if r <= 0.0 || turn.abs() < 1e-12 {
             corners.push((v, v, None));
             continue;
@@ -906,7 +908,7 @@ pub fn rounded_polygon(pts: &[Vec2], radii: &[f64]) -> Result<Loop2> {
         if turn.abs() > std::f64::consts::PI - 1e-9 {
             return Err(invalid("a profile polygon turns back on itself"));
         }
-        let l = r * (turn.abs() / 2.0).tan();
+        let l = r * (turn.abs() / 2.0).det_tan();
         let (t1, t2) = (v - d1 * l, v + d2 * l);
         let side = if turn > 0.0 { d1.perp() } else { d1.perp() * -1.0 };
         let center = t1 + side * r;
@@ -1091,7 +1093,7 @@ pub fn group_axes(dir: Vec3, up: Vec3, turn: f64) -> Option<(Vec3, Vec3)> {
     let y = up - d * up.dot(d);
     let y = y.normalized().filter(|_| y.len() > VERTICAL_TOLERANCE)?;
     let x = y.cross(d);
-    let (c, s) = (turn.cos(), turn.sin());
+    let (c, s) = (turn.det_cos(), turn.det_sin());
     Some((x * c + y * s, y * c - x * s))
 }
 
@@ -1108,7 +1110,7 @@ pub fn profile_bounds(regions: &[Region2]) -> Option<(Vec2, Vec2)> {
 /// `region` turned by `angle` (radians, counter-clockwise) about its `anchor` point and moved so
 /// that point lands on `at`.
 pub fn placed(region: &Region2, anchor: Vec2, at: Vec2, angle: f64) -> Region2 {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let map = |p: Vec2| {
         let q = p - anchor;
         at + Vec2::new(c * q.x - s * q.y, s * q.x + c * q.y)
@@ -1250,7 +1252,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
 /// Inputs are not checked: a caller refuses a slope or a length out of its range first; a
 /// non-finite input gives a non-finite answer, never a panic.
 fn tapered_flange_ends(inside: f64, thickness: f64, slope: f64) -> (f64, f64) {
-    let change = inside / 2.0 * slope.to_radians().tan();
+    let change = inside / 2.0 * slope.to_radians().det_tan();
     (thickness - change, thickness + change)
 }
 

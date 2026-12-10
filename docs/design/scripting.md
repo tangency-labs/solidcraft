@@ -84,7 +84,9 @@ limits (`model.faces` on a large body) is a `Limit` error naming the command and
 
 Rhai checks sizes, but not how deeply values nest inside a running script. A loop of `a = [a]`
 builds a value thousands of levels deep, and copying, printing or dropping it then recurses that
-deep. The runtime refuses a value nested deeper than the limit, wherever it is built.
+deep. The runtime refuses a value nested deeper than the limit, wherever it is built. Rhai's sizes
+also skip what a closure captured, so the runtime counts each captured value as an array item,
+with its contents, and a closure as one level of nesting.
 
 **Wall time and cancellation.** Rhai calls a progress hook as it runs. Every few hundred
 operations, the hook checks a cancellation token and a deadline. When either has passed, it

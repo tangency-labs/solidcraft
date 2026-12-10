@@ -1,1 +1,0 @@
-boolean: a pipe or sweep of the same arc off the XY plane uses the torus generator's own v domain, so its booleans build where they came out invalid or refused (#14418)

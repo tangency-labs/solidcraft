@@ -4,6 +4,9 @@
 //! sets. With nothing set, components draw with the built-in dark tokens. It holds no data files and knows no theme
 //! file format: a host's theme system resolves its own palettes and hands them over ([`set_custom`],
 //! [`scoped_panel_tokens`], [`set_published`]).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::Cell;
 
@@ -15,7 +18,7 @@ pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// Expanded Wide hosts compose controls and content in one total row below
 /// this logical height. Independent of pixel density and user UI scaling.
@@ -1026,6 +1029,13 @@ pub fn srgb(c: [f32; 3]) -> Color32 {
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
 }
 
+/// The Surface Types view's colour for the kind of face at `index` in the kernel's `FaceKind::ALL`
+/// order, for drawing in the UI; `None` where the face keeps the body's colour (a plane).
+#[must_use]
+pub fn kernel_kind(colors: &KernelKindColors, index: usize) -> Option<Color32> {
+    colors.of(index).map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 /// Colours for native viewport markers and the agent pointer. Command artwork uses the SVG palette.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconColors {
@@ -1462,6 +1472,9 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
+    /// The Surface Types view (`inspect.surface_types`): each kind of face by the surface label the
+    /// kernel stores it on, in the component colours' palette.
+    pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between
     /// them show the bar).
@@ -1733,6 +1746,7 @@ impl Tokens {
             comb_teeth: view.comb_teeth,
             continuity: view.continuity,
             analysis: view.analysis,
+            kernel_kinds: view.kernel_kinds,
             ..self
         }
     }
@@ -2352,6 +2366,7 @@ mod tests {
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
+                assert_eq!(t.kernel_kinds, v.kernel_kinds);
                 // The window's: panels, text, accents, dialogs, and the chips over the view with
                 // their borders and icons.
                 assert_eq!(

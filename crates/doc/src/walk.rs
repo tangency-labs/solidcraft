@@ -130,7 +130,6 @@ impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
 impl Walk for solidcraft_kernel::DraftCorner {}
 impl Walk for crate::MorphMapMode {}
-impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::HoleMeasure {}
 impl Walk for crate::document::PatternDistance {}
@@ -656,7 +655,7 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
             Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
@@ -678,7 +677,7 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
             Self::PlacedEdge { body, .. } => f(Ref::Body(body)),

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use crate::find_profiles;
+use cad_geom::det::DetMath;
 
 fn rounded(radius: f64) -> (Sketch, Vec<(String, bool)>) {
     let mut sk = Sketch::new();
@@ -205,7 +206,7 @@ fn convex_rotated_translated_support_is_independent_of_world_origin() {
     let (mut sk, sources) = rounded(1.);
     let angle: f64 = 0.317;
     let offset = Vec2::new(1e6, -2e6);
-    let map = |p: Vec2| Vec2::new(p.x * angle.cos() - p.y * angle.sin(), p.x * angle.sin() + p.y * angle.cos()) + offset;
+    let map = |p: Vec2| Vec2::new(p.x * angle.det_cos() - p.y * angle.det_sin(), p.x * angle.det_sin() + p.y * angle.det_cos()) + offset;
     for p in &mut sk.points {
         p.pos = map(p.pos);
     }
@@ -217,7 +218,7 @@ fn convex_rotated_translated_support_is_independent_of_world_origin() {
         for i in 0..=10 {
             let world = sk.points[a].pos * (1. - i as f64 / 10.) + sk.points[b].pos * (i as f64 / 10.);
             let q = world - offset;
-            let local = Vec2::new(q.x * angle.cos() + q.y * angle.sin(), -q.x * angle.sin() + q.y * angle.cos());
+            let local = Vec2::new(q.x * angle.det_cos() + q.y * angle.det_sin(), -q.x * angle.det_sin() + q.y * angle.det_cos());
             assert!(local.x.abs() <= 36.6 + 1e-8 && local.y.abs() <= 31.6 + 1e-8);
         }
     }
@@ -235,7 +236,7 @@ mod analytic_lookup {
     fn polygon_offset(sk: &mut Sketch, name: &str, n: usize, x: f64) -> Vec<String> {
         let at = |i: usize| {
             let t = i as f64 / n as f64 * TAU;
-            Vec2::new(x + 30. * t.cos(), 30. * t.sin())
+            Vec2::new(x + 30. * t.det_cos(), 30. * t.det_sin())
         };
         let nodes: Vec<_> = (0..n).map(|i| sk.add_point(at(i), Some(&format!("{name}-p{i}"))).unwrap()).collect();
         let sources: Vec<_> = (0..n).map(|i| (format!("{name}-edge{i}"), true)).collect();

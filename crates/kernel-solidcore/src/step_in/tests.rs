@@ -1,4 +1,5 @@
 use crate::services::tess::EvaluateMesh as _;
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -69,8 +70,8 @@ fn rel(a: f64, b: f64) -> f64 {
 /// A single spherical face bounded by one meridian edge used in both directions.
 /// `end_angle` is measured from the north pole toward the seam; PI is the south pole.
 fn seam_sphere_step(center: Vec3, radius: f64, axis: Vec3, reference: Vec3, azimuth: f64, reverse_edge: bool, end_angle: f64) -> String {
-    let seam = reference * azimuth.cos() + axis.cross(reference) * azimuth.sin();
-    let end = center + (axis * end_angle.cos() + seam * end_angle.sin()) * radius;
+    let seam = reference * azimuth.det_cos() + axis.cross(reference) * azimuth.det_sin();
+    let end = center + (axis * end_angle.det_cos() + seam * end_angle.det_sin()) * radius;
     let north = center + axis * radius;
     let circle_axis = axis.cross(seam);
     let point = |p: Vec3| format!("({:.16},{:.16},{:.16})", p.x, p.y, p.z);
@@ -94,8 +95,8 @@ fn assert_seam_sphere(text: &str, radius: f64) {
     let body = &imp.bodies[0];
     assert!(body.closed);
     let m = measure(&body.body).unwrap();
-    let want_volume = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
-    let want_area = 4.0 * std::f64::consts::PI * radius.powi(2);
+    let want_volume = 4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3);
+    let want_area = 4.0 * std::f64::consts::PI * radius.det_powi(2);
     assert!(rel(m.volume, want_volume) < 1e-3, "volume {} vs {want_volume}", m.volume);
     assert!(rel(m.area, want_area) < 1e-3, "area {} vs {want_area}", m.area);
     let mesh = body.body.mesh(&crate::MeshTolerance::chord(radius * 1e-3)).unwrap();
@@ -275,7 +276,7 @@ fn seam_only_torus_imports_as_a_whole_ring() {
     use std::f64::consts::PI;
     let (major, minor) = (10.0_f64, 3.0_f64);
     let outer = major + minor;
-    let (end_x, end_z) = (major + minor * 2.5_f64.cos(), minor * 2.5_f64.sin());
+    let (end_x, end_z) = (major + minor * 2.5_f64.det_cos(), minor * 2.5_f64.det_sin());
     let tube = format!(
         "#14=CARTESIAN_POINT('',({major:.16},0.,0.));\n#15=DIRECTION('',(0.,-1.,0.));\n#16=AXIS2_PLACEMENT_3D('',#14,#15,#3);\n#17=CIRCLE('',#16,{minor:.16});\n"
     );
@@ -469,7 +470,7 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
         }
         shown.sort_by(f64::total_cmp);
         for (s, exact) in shown.into_iter().zip([2.0 * PI * r * 2.0, 2.0 * PI * r * 8.0]) {
-            let floor = exact * (1.0 - chord / r).powi(2);
+            let floor = exact * (1.0 - chord / r).det_powi(2);
             assert!(s >= floor && s <= exact * (1.0 + 1e-9), "{what}: a face's display mesh area {s}, its zone's {exact}");
         }
     }
@@ -713,11 +714,11 @@ fn two_rings_step(lens: bool) -> String {
     use std::f64::consts::{FRAC_PI_2, PI};
     let (ra, rb, r, cb) = (20.0_f64, 30.0_f64, 5.0_f64, 52.0_f64);
     // On torus A at longitude u and tube angle v.
-    let on_a = |u: f64, v: f64| [(ra + r * v.cos()) * u.cos(), (ra + r * v.cos()) * u.sin(), r * v.sin()];
+    let on_a = |u: f64, v: f64| [(ra + r * v.det_cos()) * u.det_cos(), (ra + r * v.det_cos()) * u.det_sin(), r * v.det_sin()];
     // Negative inside torus B.
-    let in_b = |p: [f64; 3]| ((p[0] - cb).hypot(p[1]) - rb).powi(2) + p[2] * p[2] - r * r;
+    let in_b = |p: [f64; 3]| ((p[0] - cb).det_hypot(p[1]) - rb).det_powi(2) + p[2] * p[2] - r * r;
     // The tubes' surfaces meet in the plane y = 0 where cos v = (cb - ra - rb) / (2 r).
-    let v0 = ((cb - ra - rb) / (2.0 * r)).acos();
+    let v0 = ((cb - ra - rb) / (2.0 * r)).det_acos();
     // The longitude along torus A, beyond the plane, at which the tube angle `v` meets torus B.
     let longitude = |v: f64| {
         let (mut lo, mut hi) = (0.0_f64, FRAC_PI_2);
@@ -734,14 +735,14 @@ fn two_rings_step(lens: bool) -> String {
     // The curve as a function of t: t in [-pi/2, 3pi/2] goes once round, through y > 0 first.
     // The tube angle follows v0 sin t, so the curve is smooth where it turns at its two ends.
     let curve = |t: f64| {
-        let u = if t.cos().abs() < 1e-12 {
+        let u = if t.det_cos().abs() < 1e-12 {
             0.0
-        } else if t.cos() > 0.0 {
-            longitude(v0 * t.sin())
+        } else if t.det_cos() > 0.0 {
+            longitude(v0 * t.det_sin())
         } else {
-            -longitude(v0 * t.sin())
+            -longitude(v0 * t.det_sin())
         };
-        on_a(u, v0 * t.sin())
+        on_a(u, v0 * t.det_sin())
     };
     let slope = |t: f64| {
         let h = 1e-4;
@@ -894,14 +895,14 @@ fn sphere_lens_step(x1: f64, pole: [f64; 3], closed: bool) -> (String, f64, f64,
     // the other's (cos ρ = |d| / R, over its arc's angle φ2).
     let t1 = unit(cross([1.0, 0.0, 0.0], sub(a, [x0, 0.0, 0.0])));
     let t2 = unit(cross(sub(a, c2), n));
-    let alpha = dot(t1, t2).acos();
+    let alpha = dot(t1, t2).det_acos();
     let phi1 = PI / 3.0;
-    let phi2 = dot(unit(sub(b, c2)), unit(sub(a, c2))).acos();
+    let phi2 = dot(unit(sub(b, c2)), unit(sub(a, c2))).det_acos();
     let lens = radius * radius * (2.0 * alpha - x0 / radius * phi1 + d.abs() / radius * phi2);
     // The planes' faces: each the circular segment between its arc and the chord AB. The volume
     // is a third of the integral of p · n over the boundary: R on the sphere, the plane's
     // signed distance from the centre on each plane (−60 facing −x, |d| facing towards c2).
-    let segment = |r: f64, phi: f64| 0.5 * r * r * (phi - phi.sin());
+    let segment = |r: f64, phi: f64| 0.5 * r * r * (phi - phi.det_sin());
     let (s1, s2) = (segment(r1, phi1), segment(r2, phi2));
     let area = lens + s1 + s2;
     let volume = (radius * lens - x0 * s1 + d.abs() * s2) / 3.0;
@@ -1009,7 +1010,7 @@ fn a_sphere_face_that_holds_its_frames_pole_reads_as_with_the_pole_outside() {
                 let at = pole.map(|c| 100.0 * c / l);
                 let on_pole = |v: u32| {
                     let p = record.vertices[v as usize].point;
-                    (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f64>().sqrt() < 1e-9 * 100.0
+                    (0..3).map(|i| (p[i] - at[i]).det_powi(2)).sum::<f64>().sqrt() < 1e-9 * 100.0
                 };
                 let seams: Vec<usize> = (0..record.edges.len()).filter(|&e| record.edges[e].vertices.iter().any(|&v| on_pole(v))).collect();
                 assert_eq!(seams.len(), 1, "{case}: one edge to the pole");
@@ -1103,7 +1104,7 @@ fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_che
     let overlap = |d: f64| {
         let (a, b) = (1.5_f64, r);
         let s = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).sqrt();
-        a * a * ((d * d + a * a - b * b) / (2.0 * d * a)).acos() + b * b * ((d * d + b * b - a * a) / (2.0 * d * b)).acos() - 0.5 * s
+        a * a * ((d * d + a * a - b * b) / (2.0 * d * a)).det_acos() + b * b * ((d * d + b * b - a * a) / (2.0 * d * b)).det_acos() - 0.5 * s
     };
     let volume = 2.0 * PI * r * r * h - 5.0 * (overlap(r) + overlap(r + 1e-3));
     let got = measure(&holed).unwrap().volume;
@@ -1132,17 +1133,17 @@ fn midpoint(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 fn a_closed_edge_off_its_curves_start_keeps_the_solids_volume() {
     use std::f64::consts::{FRAC_PI_2, PI};
     let (r, a, l) = (15.0_f64, 10.0_f64, 50.0_f64);
-    let hole = 4.0 * midpoint(|t| a * a * t.cos().powi(2) * (r * r - a * a * t.sin().powi(2)).sqrt(), -FRAC_PI_2, FRAC_PI_2, 2000);
+    let hole = 4.0 * midpoint(|t| a * a * t.det_cos().det_powi(2) * (r * r - a * a * t.det_sin().det_powi(2)).sqrt(), -FRAC_PI_2, FRAC_PI_2, 2000);
     let rod = PI * r * r * 2.0 * l - hole;
     let (d, rt, rr, h) = (8.5_f64, 7.0_f64, 3.0_f64, 3.0_f64);
-    let segment = |q: f64| if q > d { q * q * (d / q).acos() - d * (q * q - d * d).sqrt() } else { 0.0 };
+    let segment = |q: f64| if q > d { q * q * (d / q).det_acos() - d * (q * q - d * d).sqrt() } else { 0.0 };
     let slice = |phi: f64| {
-        let q = rt + rr * phi.cos();
-        (PI * q * q - segment(q)) * rr * phi.cos()
+        let q = rt + rr * phi.det_cos();
+        (PI * q * q - segment(q)) * rr * phi.det_cos()
     };
     // The segment ends where q = d: the integral is split there.
-    let ends = ((d - rt) / rr).acos();
-    let disc = (PI * (rt + rr).powi(2) - segment(rt + rr)) * h + midpoint(slice, 0.0, ends, 20000) + midpoint(slice, ends, FRAC_PI_2, 20000);
+    let ends = ((d - rt) / rr).det_acos();
+    let disc = (PI * (rt + rr).det_powi(2) - segment(rt + rr)) * h + midpoint(slice, 0.0, ends, 20000) + midpoint(slice, ends, FRAC_PI_2, 20000);
     for (what, text, volume) in [
         ("rod", include_str!("../../../../tests/step-regressions/rod_cross_hole_rim_off_curve_start.step"), rod),
         ("disc", include_str!("../../../../tests/step-regressions/rounded_disc_cut_vertices_off.step"), disc),
@@ -2168,7 +2169,7 @@ fn bezier_prism(knots: [f64; 2], lead: f64) -> String {
     let [k0, k1] = knots;
     let bezier = |s: f64| {
         let t = (s - k0) / (k1 - k0);
-        let b = [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+        let b = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
         [0, 1].map(|c| (0..4).map(|i| b[i] * P[i][c]).sum::<f64>())
     };
     let f = |x: f64| format!("{x:.17E}");
@@ -2437,7 +2438,7 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(b.instance, None, "a root part is no occurrence");
     assert_eq!(b.color, Some([1.0, 0.5, 0.0]));
     let m = measure(&b.body).unwrap();
-    assert!(rel(m.volume, 25.4f64.powi(3)) < 1e-9, "{}", m.volume);
+    assert!(rel(m.volume, 25.4f64.det_powi(3)) < 1e-9, "{}", m.volume);
     assert_eq!(m.faces, 6);
     assert_eq!(imp.tree.len(), 1);
     assert_eq!(imp.tree[0].name, "Widget");
@@ -2623,7 +2624,7 @@ fn instanced_assembly_of(parts: u64, n: u64) -> String {
         let (a, turn, pd) = (3000 + k * 10, k as f64 * 0.7, 1000 + (k % parts) * 100);
         t += &format!("#{a}=AXIS2_PLACEMENT_3D('',#{},#{},#{});\n", a + 1, a + 2, a + 3);
         t += &format!("#{}=CARTESIAN_POINT('',({}.,0.,0.));\n", a + 1, 50 * k);
-        t += &format!("#{}=DIRECTION('',(0.,0.,1.));\n#{}=DIRECTION('',({},{},0.));\n", a + 2, a + 3, turn.cos(), turn.sin());
+        t += &format!("#{}=DIRECTION('',(0.,0.,1.));\n#{}=DIRECTION('',({},{},0.));\n", a + 2, a + 3, turn.det_cos(), turn.det_sin());
         let u = 6000 + k * 10;
         t += &format!("#{u}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','Block:{k}','',#70,#{pd},$);\n");
         t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{u});\n", u + 1);
@@ -2828,7 +2829,7 @@ fn instanced_parts_are_oriented_once() {
         assert!(rel(m.volume, 1000.0) < 1e-9, "instance {k}: {}", m.volume);
         let centre = (m.bbox.min + m.bbox.max) * 0.5;
         let turn = k as f64 * 0.7;
-        let expected = Vec3::new(50.0 * k as f64 + 5.0 * (turn.cos() - turn.sin()), 5.0 * (turn.sin() + turn.cos()), 5.0);
+        let expected = Vec3::new(50.0 * k as f64 + 5.0 * (turn.det_cos() - turn.det_sin()), 5.0 * (turn.det_sin() + turn.det_cos()), 5.0);
         assert!(centre.dist(expected) < 1e-6, "instance {k}: {centre:?} vs {expected:?}");
     }
     assert_same_import(&imp, &step_import_with_workers(&t, 8).unwrap());
@@ -3303,9 +3304,9 @@ fn horn_torus_round_on_a_pin_imports_whole() {
 fn pin_end(major: f64, r: f64) -> (f64, f64) {
     use std::f64::consts::PI;
     let c = (r * r - major * major).sqrt();
-    let s = |a: f64| 0.5 * (a * (r * r - a * a).max(0.0).sqrt() + r * r * (a / r).asin());
-    let volume = PI * (major * major * c + r * r * c - c.powi(3) / 3.0 + 2.0 * major * s(c)) + 4.0 * PI * major * (s(r) - s(c));
-    (volume, 2.0 * PI * r * (major * (-major / r).acos() + c))
+    let s = |a: f64| 0.5 * (a * (r * r - a * a).max(0.0).sqrt() + r * r * (a / r).det_asin());
+    let volume = PI * (major * major * c + r * r * c - c.det_powi(3) / 3.0 + 2.0 * major * s(c)) + 4.0 * PI * major * (s(r) - s(c));
+    (volume, 2.0 * PI * r * (major * (-major / r).det_acos() + c))
 }
 
 /// A spindle torus (major radius below the minor, its tube across its axis) as a pin's end: the
@@ -3506,8 +3507,8 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     t += "#5=CYLINDRICAL_SURFACE('',#4,3.);\n#6=CYLINDRICAL_SURFACE('',#4,2.);\n";
     // The control points of the helix of `radius` from angle 0 at height `lift`.
     let controls = |radius: f64, lift: f64| -> Vec<[f64; 3]> {
-        let point = |angle: f64| [radius * angle.cos(), radius * angle.sin(), rise * angle + lift];
-        let slope = |angle: f64| [-radius * angle.sin(), radius * angle.cos(), rise];
+        let point = |angle: f64| [radius * angle.det_cos(), radius * angle.det_sin(), rise * angle + lift];
+        let slope = |angle: f64| [-radius * angle.det_sin(), radius * angle.det_cos(), rise];
         let mut points = vec![point(0.0)];
         for k in 0..arcs {
             let (a, b) = (k as f64 * step, (k + 1) as f64 * step);
@@ -3626,7 +3627,7 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     t += TAIL;
     let angle = TAU * turns as f64;
     let c = pitch / TAU;
-    let ruled_area = |r: f64| 0.5 * (r * (r * r + c * c).sqrt() + c * c * (r + (r * r + c * c).sqrt()).ln());
+    let ruled_area = |r: f64| 0.5 * (r * (r * r + c * c).sqrt() + c * c * (r + (r * r + c * c).sqrt()).det_ln());
     let volume = height * (outer * outer - inner * inner) / 2.0 * angle;
     let area = (outer + inner) * height * angle + 2.0 * (outer - inner) * height + 2.0 * angle * (ruled_area(outer) - ruled_area(inner));
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
@@ -3950,14 +3951,14 @@ fn benchmark_declared_void_order() {
 #[test]
 fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
     let mut w = Synthetic::default();
-    let block = w.spline_lid_block(4_400, 3, |x| 10.0 + (x / 40.0).sin());
+    let block = w.spline_lid_block(4_400, 3, |x| 10.0 + (x / 40.0).det_sin());
     let imp = step_import(&w.file(&[block])).unwrap();
     assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     assert_eq!(imp.bodies.len(), 1);
     assert_eq!(imp.bodies[0].body.face_count(), 6);
     // 10 mm deep, under 10 + sin(x / 40) from 0 to 4399
     let length = 4_399.0_f64;
-    let want = 10.0 * (10.0 * length + 40.0 * (1.0 - (length / 40.0).cos()));
+    let want = 10.0 * (10.0 * length + 40.0 * (1.0 - (length / 40.0).det_cos()));
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.volume, want) < 1e-5, "volume {} vs {want}", m.volume);
 }
@@ -4014,7 +4015,7 @@ fn benchmark_spline_lid_block() {
     let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (poles, degree) = (env("SPLINE_LID_POLES", 4_400), env("SPLINE_LID_DEGREE", 3));
     let mut w = Synthetic::default();
-    let block = w.spline_lid_block(poles, degree, |x| 10.0 + (x / 40.0).sin());
+    let block = w.spline_lid_block(poles, degree, |x| 10.0 + (x / 40.0).det_sin());
     let text = w.file(&[block]);
     for run in 0..env("SPLINE_LID_RUNS", 1) {
         let start = std::time::Instant::now();
@@ -4148,7 +4149,7 @@ fn circle_net(first: u64, x: f64, r: f64, z: f64) -> (String, Vec<String>) {
     for i in 0..9u64 {
         let a = i as f64 * std::f64::consts::FRAC_PI_4;
         let q = if i % 2 == 1 { r * std::f64::consts::SQRT_2 } else { r };
-        s += &format!("#{}=CARTESIAN_POINT('',({:?},{:?},{z:?}));\n", first + i, x + q * a.cos(), q * a.sin());
+        s += &format!("#{}=CARTESIAN_POINT('',({:?},{:?},{z:?}));\n", first + i, x + q * a.det_cos(), q * a.det_sin());
         ids.push(format!("#{}", first + i));
     }
     (s, ids)
@@ -4230,7 +4231,7 @@ fn shallow_cylinder_patch(sense: bool, outer: bool) -> String {
 
 fn shallow_cylinder_patch_at_radius(sense: bool, outer: bool, r: f64) -> String {
     let (angle, h) = (6.0 / r, 7.0);
-    let (x, y) = (10.0 + r * (angle.cos() - 1.0), r * angle.sin());
+    let (x, y) = (10.0 + r * (angle.det_cos() - 1.0), r * angle.det_sin());
     let origin = 10.0 - r;
     let bound = if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
     let sense = if sense { "T" } else { "F" };
@@ -4317,7 +4318,7 @@ fn explicit_outer_bound_crossing_a_closed_nurbs_seam_stays_trimmed() {
     let mut weights = Vec::new();
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let circle = [(1., 0., 1.), (1., 1., w), (0., 1., 1.), (-1., 1., w), (-1., 0., 1.), (-1., -1., w), (0., -1., 1.), (1., -1., w), (1., 0., 1.)];
-    let (sin, cos) = 0.001_f64.sin_cos();
+    let (sin, cos) = 0.001_f64.det_sin_cos();
     for (i, (x, y, weight)) in circle.into_iter().enumerate() {
         let id = 1000 + i * 2;
         let (x, y) = (10.0 - 3000.0 + 3000.0 * (x * cos - y * sin), 3000.0 * (x * sin + y * cos));
@@ -4356,8 +4357,8 @@ fn extruded_ellipse_patch_crossing_profile_seam_stays_trimmed() {
 #35=ELLIPSE('',#36,{radius},{radius});
 #36=AXIS2_PLACEMENT_3D('',#1,#2,#37);
 #37=DIRECTION('',({},{},0.));",
-                angle.cos(),
-                angle.sin()
+                angle.det_cos(),
+                angle.det_sin()
             );
             assert!(text.contains(&old));
             let text = text.replacen(&old, &surface, 1);
@@ -4825,7 +4826,7 @@ fn spline_band_step_with_seam(start: f64, bend: f64) -> String {
             .map(|k| {
                 let a = a0 + f64::from(k) * FRAC_PI_4;
                 let (d, w) = if k % 2 == 0 { (r, 1.0) } else { (r * SQRT_2, FRAC_1_SQRT_2) };
-                ([d * a.cos(), d * a.sin(), z], w)
+                ([d * a.det_cos(), d * a.det_sin(), z], w)
             })
             .collect()
     };
@@ -4957,16 +4958,16 @@ fn tube_with_fitted_edge_step(first: usize) -> (String, f64) {
     const PIECES: usize = 64;
     let (r, h) = (4.0, 6.0);
     let step = TAU / ARCS as f64;
-    let reach = 4.0 / 3.0 * (step / 4.0).tan() * r;
+    let reach = 4.0 / 3.0 * (step / 4.0).det_tan() * r;
     let joint = |i: usize| {
         let a = step * i as f64;
-        [r * a.cos(), r * a.sin()]
+        [r * a.det_cos(), r * a.det_sin()]
     };
     // An arc's four Bézier points: its joints, and a point along each joint's tangent.
     let arc = |i: usize| {
         let (a, b) = (step * i as f64, step * (i + 1) as f64);
         let (p, q) = (joint(i), joint(i + 1));
-        [p, [p[0] - reach * a.sin(), p[1] + reach * a.cos()], [q[0] + reach * b.sin(), q[1] - reach * b.cos()], q]
+        [p, [p[0] - reach * a.det_sin(), p[1] + reach * a.det_cos()], [q[0] + reach * b.det_sin(), q[1] - reach * b.det_cos()], q]
     };
     // The control points of arcs `from..from + count` with double knots: the end joints and each
     // arc's two inner points (an inner joint is the midpoint of the points beside it).
@@ -5032,10 +5033,10 @@ fn tube_with_fitted_edge_step(first: usize) -> (String, f64) {
     // The wavy edge at s in [0, 1]: round the wall faster at its ends than in its middle, up and
     // down about half height; its point on the wall and its derivative by s.
     let wave = |s: f64| {
-        let (g, dg) = (s + 0.2 * (TAU * s).sin() / TAU, 1.0 + 0.2 * (TAU * s).cos());
+        let (g, dg) = (s + 0.2 * (TAU * s).det_sin() / TAU, 1.0 + 0.2 * (TAU * s).det_cos());
         let ([x, y], [dx, dy]) = on_section(a as f64 + SPANS as f64 * g);
-        let z = h / 2.0 + 0.8 * (PI * s).sin() * (TAU * s).sin();
-        let dz = 0.8 * PI * ((PI * s).cos() * (TAU * s).sin() + 2.0 * (PI * s).sin() * (TAU * s).cos());
+        let z = h / 2.0 + 0.8 * (PI * s).det_sin() * (TAU * s).det_sin();
+        let dz = 0.8 * PI * ((PI * s).det_cos() * (TAU * s).det_sin() + 2.0 * (PI * s).det_sin() * (TAU * s).det_cos());
         ([x, y, z], [dx * SPANS as f64 * dg, dy * SPANS as f64 * dg, dz])
     };
     let knots: Vec<f64> = (0..=PIECES).map(|i| i as f64 / PIECES as f64).collect();
@@ -5409,7 +5410,7 @@ fn an_edge_over_a_spheres_pole_is_split_there() {
     let over = (91.8f64).to_radians();
     let a = [r, 0.0, 0.0];
     let b = [0.0, r, 0.0];
-    let p = [r * over.cos(), 0.0, r * over.sin()];
+    let p = [r * over.det_cos(), 0.0, r * over.det_sin()];
     let f = |x: f64| format!("{x:.17E}");
     let pt = |id: u64, q: [f64; 3]| format!("#{id}=CARTESIAN_POINT('',({},{},{}));\n", f(q[0]), f(q[1]), f(q[2]));
     let dir = |id: u64, q: [f64; 3]| format!("#{id}=DIRECTION('',({},{},{}));\n", f(q[0]), f(q[1]), f(q[2]));
@@ -5450,8 +5451,8 @@ fn an_edge_over_a_spheres_pole_is_split_there() {
     // The spherical excess of the unit vectors' triangle, tan(E/2) = |a·(b×c)| / (1 + a·b + b·c + c·a).
     let (ua, ub, up) = (unit(a), unit(b), unit(p));
     let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    let triple = dot(ua, n(ub, up)) * (1.0 - dot(ub, up).powi(2)).sqrt();
-    let excess = 2.0 * triple.abs().atan2(1.0 + dot(ua, ub) + dot(ub, up) + dot(up, ua));
+    let triple = dot(ua, n(ub, up)) * (1.0 - dot(ub, up).det_powi(2)).sqrt();
+    let excess = 2.0 * triple.abs().det_atan2(1.0 + dot(ua, ub) + dot(ub, up) + dot(up, ua));
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.area, excess * r * r) < 1e-3, "{} vs {}", m.area, excess * r * r);
 }
@@ -5784,7 +5785,7 @@ fn cylinder_sector(start: f64, sweep: f64) -> String {
     let (r, h) = (5.0, 10.0);
     let p = |x: f64, y: f64, z: f64| format!("({x:.17},{y:.17},{z:.17})");
     let (a0, a1) = (start, start + sweep);
-    let (c0, s0, c1, s1) = (a0.cos(), a0.sin(), a1.cos(), a1.sin());
+    let (c0, s0, c1, s1) = (a0.det_cos(), a0.det_sin(), a1.det_cos(), a1.det_sin());
     let line = |id: u32, from: (f64, f64, f64), to: (f64, f64, f64)| {
         let d = Vec3::new(to.0 - from.0, to.1 - from.1, to.2 - from.2);
         let u = d.normalized().unwrap();
@@ -6022,7 +6023,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         assert!(b.closed && b.refused.is_none(), "{lower_first}: {:?} {:?}", b.refused, imp.warnings);
         let pi = std::f64::consts::PI;
         let m = measure(&b.body).unwrap();
-        let (volume, area) = (pi * (r * r * 2.0 * c - 2.0 * c.powi(3) / 3.0), 4.0 * pi * r * c + 2.0 * pi * rr * rr);
+        let (volume, area) = (pi * (r * r * 2.0 * c - 2.0 * c.det_powi(3) / 3.0), 4.0 * pi * r * c + 2.0 * pi * rr * rr);
         // Measured on the sphere to 1e-5.
         assert!(rel(m.volume, volume) < 1e-4, "{lower_first}: volume {} vs {volume}", m.volume);
         assert!(rel(m.area, area) < 1e-4, "{lower_first}: area {} vs {area}", m.area);
@@ -6049,7 +6050,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
 fn a_circle_edge_between_two_vertices_closer_than_the_tolerance_is_the_arc_between_them() {
     let (r, h) = (5.0f64, 10.0f64);
     let delta = 0.6e-3 / r;
-    let (c, s) = (r * delta.cos(), r * delta.sin());
+    let (c, s) = (r * delta.det_cos(), r * delta.det_sin());
     let text = format!(
         "{HEAD}
 #1=CARTESIAN_POINT('',(0.,0.,0.));
@@ -6135,15 +6136,15 @@ fn torus_part(tube: Option<(f64, f64)>, (start, sweep): (f64, f64)) -> String {
         // The circles about the axis at the tube's two ends, and the cone through them from the
         // narrower one, its axis toward the wider; its sense outward from the tube.
         let v1 = v0 + dv;
-        let ring = |v: f64| (big + small * v.cos(), small * v.sin());
+        let ring = |v: f64| (big + small * v.det_cos(), small * v.det_sin());
         let ((ra, za), (rb, zb)) = (ring(v0), ring(v1));
         let ((r_near, z_near), (r_far, z_far)) = if ra < rb { ((ra, za), (rb, zb)) } else { ((rb, zb), (ra, za)) };
         let k = (z_far - z_near).signum();
-        let semi = ((r_far - r_near) / (z_far - z_near).abs()).atan();
+        let semi = ((r_far - r_near) / (z_far - z_near).abs()).det_atan();
         // The cone's natural normal at u = 0, (1, 0, −k tan) in (radial, axial), against the way
         // out of the tube at the chord's middle.
         let (mx, mz) = (0.5 * (ra + rb) - big, 0.5 * (za + zb));
-        let sense = if mx - k * semi.tan() * mz > 0.0 { "T" } else { "F" };
+        let sense = if mx - k * semi.det_tan() * mz > 0.0 { "T" } else { "F" };
         format!(
             "{head}#5=DIRECTION('',(0.,0.,{k:.1}));
 #6=CARTESIAN_POINT('',{});
@@ -6193,7 +6194,7 @@ fn torus_part(tube: Option<(f64, f64)>, (start, sweep): (f64, f64)) -> String {
     } else {
         // A tube circle in each end's meridian plane, run with the tube angle, and the discs.
         let end = |u: f64| {
-            let (c, s) = (u.cos(), u.sin());
+            let (c, s) = (u.det_cos(), u.det_sin());
             ((big * c, big * s), (c, s), (s, -c))
         };
         let (((x0, y0), (c0, s0), (a0x, a0y)), ((x1, y1), (c1, s1), (a1x, a1y))) = (end(start), end(start + sweep));
@@ -6276,13 +6277,13 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
                 // The whole torus less the segment of the tube the cone cuts off, revolved
                 // (Pappus); the tube's face and the cone's.
                 let gap = 2.0 * PI - dv;
-                let segment = 0.5 * small * small * (gap - gap.sin());
-                let centroid = 4.0 * small * (0.5 * gap).sin().powi(3) / (3.0 * (gap - gap.sin()));
+                let segment = 0.5 * small * small * (gap - gap.det_sin());
+                let centroid = 4.0 * small * (0.5 * gap).det_sin().det_powi(3) / (3.0 * (gap - gap.det_sin()));
                 let middle = v0 + dv + 0.5 * gap;
-                let volume = 2.0 * PI * PI * big * small * small - segment * 2.0 * PI * (big + centroid * middle.cos());
-                let ring = |v: f64| big + small * v.cos();
-                let chord = 2.0 * small * (0.5 * gap).sin();
-                let area = 2.0 * PI * small * (big * dv + small * ((v0 + dv).sin() - v0.sin())) + PI * (ring(v0) + ring(v0 + dv)) * chord;
+                let volume = 2.0 * PI * PI * big * small * small - segment * 2.0 * PI * (big + centroid * middle.det_cos());
+                let ring = |v: f64| big + small * v.det_cos();
+                let chord = 2.0 * small * (0.5 * gap).det_sin();
+                let area = 2.0 * PI * small * (big * dv + small * ((v0 + dv).det_sin() - v0.det_sin())) + PI * (ring(v0) + ring(v0 + dv)) * chord;
                 (volume, area)
             }
             None => {
@@ -6688,7 +6689,7 @@ fn a_band_round_an_extruded_ellipse_imports_closed() {
 #[test]
 fn an_edge_on_a_far_larger_ellipse_keeps_the_outline_to_its_piece() {
     let (a, b, h) = (40_000.0_f64, 100.0_f64, 3.0_f64);
-    let y = -b + b * (1.0 - (5.0 / a).powi(2)).sqrt();
+    let y = -b + b * (1.0 - (5.0 / a).det_powi(2)).sqrt();
     let corners = |z: f64| [[5.0, y, z], [-5.0, y, z], [0.0, -5.0, z]];
     let mut w = Entities::default();
     let line = |w: &mut Entities, p: [f64; 3], q: [f64; 3]| {
@@ -6735,7 +6736,7 @@ fn an_edge_on_a_far_larger_ellipse_keeps_the_outline_to_its_piece() {
     };
     let walls = [(1, 2, 0), (2, 0, 1)].map(|(from, to, k)| {
         let (p, q) = (corners(0.0)[from], corners(0.0)[to]);
-        let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+        let len = (q[0] - p[0]).det_hypot(q[1] - p[1]);
         let d = [(q[0] - p[0]) / len, (q[1] - p[1]) / len, 0.0];
         let s = plane(&mut w, p, [d[1], -d[0], 0.0], d);
         w.face(&[(sides[0][k], true), (up[to], true), (sides[1][k], false), (up[from], false)], s)
@@ -7272,6 +7273,9 @@ fn the_heal_of_an_imported_part_reuses_the_imports_check_of_it() {
 
     solidcraft_profile::set_enabled(true);
     for workers in [1, 2] {
+        // The same part read again: a body keeps the check of its record once made (#3653), and
+        // the checks above were made on `part`'s.
+        let part = hair_step_with_a_lifted_corner();
         let mark = solidcraft_profile::mark();
         let (issues, heals) = heal_run(&part, &[IDENTITY], workers);
         let rep = mark.report();
@@ -7603,7 +7607,7 @@ fn a_cap_whose_rim_is_one_closed_edge_measures_its_whole_volume() {
     let base = e.face(&[(edge, false)], bottom);
     let text = e.solid(&[cap, base]);
     // The hemisphere: 2 pi R^3 / 3.
-    assert_closed_solid(&text, 2, 2.0 * std::f64::consts::PI * 100.0_f64.powi(3) / 3.0);
+    assert_closed_solid(&text, 2, 2.0 * std::f64::consts::PI * 100.0_f64.det_powi(3) / 3.0);
 }
 
 /// A STEP point: its number.
@@ -7800,7 +7804,7 @@ fn a_short_edge_on_a_spline_face_imports_closed_on_any_knot_range() {
 /// radians short of flat, falling `0.01 · tan(eps)` over its 0.01 mm width.
 fn shaft_with_flat_cone_shoulder(eps: f64) -> String {
     let (r_out, r_in) = (6.0_f64, 5.99_f64);
-    let d = (r_out - r_in) * eps.tan();
+    let d = (r_out - r_in) * eps.det_tan();
     let mut w = Entities::default();
     let ring = |w: &mut Entities, r: f64, z: f64| {
         let v = w.vertex([r, 0.0, z]);
@@ -7943,37 +7947,39 @@ fn coil_wire_file(pitch: f64, spans: usize, scale: f64, cut: f64) -> String {
     const R: f64 = 7.5;
     const TUBE: f64 = 0.55;
     let c = pitch / (2.0 * PI);
-    let l = R.hypot(c);
+    let l = R.det_hypot(c);
     let top = 4.0 * PI;
     // The tangent, the outward normal and the binormal of the helix at the angle `a`.
     let frame = |a: f64| -> (P3, P3, P3) {
-        let t = [-R * a.sin() / l, R * a.cos() / l, c / l];
-        let n = [a.cos(), a.sin(), 0.0];
+        let t = [-R * a.det_sin() / l, R * a.det_cos() / l, c / l];
+        let n = [a.det_cos(), a.det_sin(), 0.0];
         (t, n, cross3(t, n))
     };
     // The point at angle `phi` round the wire's centre line at the helix angle `a`, `rho` out.
     let tube = |a: f64, phi: f64, rho: f64| -> P3 {
         let (_, n, b) = frame(a);
-        let h = [R * a.cos(), R * a.sin(), c * a];
-        [0, 1, 2].map(|i| h[i] + (n[i] * phi.cos() + b[i] * phi.sin()) * rho)
+        let h = [R * a.det_cos(), R * a.det_sin(), c * a];
+        [0, 1, 2].map(|i| h[i] + (n[i] * phi.det_cos() + b[i] * phi.det_sin()) * rho)
     };
     // The cut: the plane through the wire's centre line at the helix angle `cut`, where the
     // wire's tube meets it at helix angle `angle_at(phi)`.
     let cut_z = c * cut;
-    let angle_at = |phi: f64| (cut_z + TUBE * phi.sin() * R / l) / c;
+    let angle_at = |phi: f64| (cut_z + TUBE * phi.det_sin() * R / l) / c;
     // Its pieces run the other way round the wire from `phi`: `t = -phi`.
     let cut_point = |t: f64| tube(angle_at(-t), -t, TUBE);
     let cut_slope = |t: f64| -> P3 {
         let phi = -t;
         let a = angle_at(phi);
         let (tangent, n, b) = frame(a);
-        let da = TUBE * phi.cos() * R / (l * c);
-        let hp = [-R * a.sin(), R * a.cos(), c];
-        let np = [-a.sin(), a.cos(), 0.0];
-        let tp = [-R * a.cos() / l, -R * a.sin() / l, 0.0];
+        let da = TUBE * phi.det_cos() * R / (l * c);
+        let hp = [-R * a.det_sin(), R * a.det_cos(), c];
+        let np = [-a.det_sin(), a.det_cos(), 0.0];
+        let tp = [-R * a.det_cos() / l, -R * a.det_sin() / l, 0.0];
         let (bc, bd) = (cross3(tp, n), cross3(tangent, np));
         let bp = [0, 1, 2].map(|i| bc[i] + bd[i]);
-        [0, 1, 2].map(|i| -(hp[i] * da + (n[i] * (-phi.sin()) + b[i] * phi.cos()) * TUBE + (np[i] * phi.cos() + bp[i] * phi.sin()) * (TUBE * da)))
+        [0, 1, 2].map(|i| {
+            -(hp[i] * da + (n[i] * (-phi.det_sin()) + b[i] * phi.det_cos()) * TUBE + (np[i] * phi.det_cos() + bp[i] * phi.det_sin()) * (TUBE * da))
+        })
     };
     // A piece of the cut over `t` in `[a, b]`: cubic pieces through its points and slopes.
     let hermite = |a: f64, b: f64, pieces: usize| -> (Vec<P3>, Vec<f64>) {
@@ -8086,7 +8092,7 @@ fn a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded
     // The wire on its own surface is closed and measures about what a tube of its length does
     // (the fitted surface is a little smaller than the tube).
     let (pitch, cut) = (3.0_f64, 11.41677050908295_f64);
-    let length = 7.5_f64.hypot(pitch / (2.0 * std::f64::consts::PI)) * cut;
+    let length = 7.5_f64.det_hypot(pitch / (2.0 * std::f64::consts::PI)) * cut;
     let control = step_import(&coil_wire_file(pitch, 16, 1.0, cut)).unwrap();
     assert_eq!(control.bodies.len(), 1, "{:?}", control.warnings);
     assert!(control.bodies[0].closed, "{:?}", control.warnings);
@@ -8119,8 +8125,8 @@ fn coil_wire_volume_below(pitch: f64, z_end: f64) -> f64 {
             let s = (j as f64 + 0.5) / ns as f64 * tube;
             for k in 0..nf {
                 let f = (k as f64 + 0.5) / nf as f64 * 2.0 * PI;
-                if z0 + s * f.sin() < z_end {
-                    sum += (radius + s * f.cos()) * s;
+                if z0 + s * f.det_sin() < z_end {
+                    sum += (radius + s * f.det_cos()) * s;
                 }
             }
         }
@@ -8234,17 +8240,17 @@ fn two_bound_coil_wire_file(pitch: f64, spans: usize, scale: f64, z_cut: f64) ->
     const ROUND: usize = 6;
     const CUT_POINTS: usize = 96;
     let c = pitch / TAU;
-    let l = R.hypot(c);
+    let l = R.det_hypot(c);
     // The tangent, the normal towards the axis and the binormal of the helix at the angle `a`.
     let frame = |a: f64| -> (P3, P3, P3) {
-        let t = [-R * a.sin() / l, R * a.cos() / l, c / l];
-        let n = [-a.cos(), -a.sin(), 0.0];
+        let t = [-R * a.det_sin() / l, R * a.det_cos() / l, c / l];
+        let n = [-a.det_cos(), -a.det_sin(), 0.0];
         (t, n, cross3(t, n))
     };
     let tube = |a: f64, phi: f64, rho: f64| -> P3 {
         let (_, n, b) = frame(a);
-        let h = [R * a.cos(), R * a.sin(), c * a];
-        [0, 1, 2].map(|i| h[i] + (n[i] * phi.cos() + b[i] * phi.sin()) * rho)
+        let h = [R * a.det_cos(), R * a.det_sin(), c * a];
+        [0, 1, 2].map(|i| h[i] + (n[i] * phi.det_cos() + b[i] * phi.det_sin()) * rho)
     };
 
     // The surface: round the wire through 6 points of each of its Greville rows along it, then
@@ -8257,7 +8263,7 @@ fn two_bound_coil_wire_file(pitch: f64, spans: usize, scale: f64, z_cut: f64) ->
     let net: Vec<Vec<P3>> = (0..ROUND + 3).map(|k| solve_points(av.clone(), rows.iter().map(|r| r[k]).collect())).collect();
 
     // The cut: where the tube meets the plane, round the wire, through as many points.
-    let cut_at = |phi: f64| tube((z_cut - TUBE * phi.sin() * R / l) / c, phi, TUBE);
+    let cut_at = |phi: f64| tube((z_cut - TUBE * phi.det_sin() * R / l) / c, phi, TUBE);
     let cut = periodic_through(CUT_POINTS, |k| cut_at(TAU * k as f64 / CUT_POINTS as f64));
 
     let mut w = Entities::default();
@@ -8350,7 +8356,7 @@ fn a_bore_tangent_to_a_floor_imports_whichever_way_its_line_edges_are_paired() {
         - std::f64::consts::PI * small * small * 30.0
         - 10.0 * {
             // The slot's cross-section inside the block, from its circle's area up to each cut.
-            let seg = |t: f64| 0.5 * (t * (big * big - t * t).sqrt() + big * big * (t / big).asin());
+            let seg = |t: f64| 0.5 * (t * (big * big - t * t).sqrt() + big * big * (t / big).det_asin());
             2.0 * (seg(6.0 - zc) - seg(-6.0 - zc))
         };
     for per_side in [true, false] {
@@ -8537,7 +8543,7 @@ fn a_pocketed_cylinder_imports_the_same_whatever_order_its_bounds_are_listed_in(
         let b = bound(&mut e, &[(c_rim, true)]);
         let top_face = face(&mut e, &[b], plane);
         let a = e.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
-        let cone = e.add(format!("CONICAL_SURFACE('',#{a},{radius:?},{:?})", (10.0_f64 / 4.0).atan()));
+        let cone = e.add(format!("CONICAL_SURFACE('',#{a},{radius:?},{:?})", (10.0_f64 / 4.0).det_atan()));
         let (b0, b1) = (bound(&mut e, &[(c_high, true)]), bound(&mut e, &[(c_rim, false)]));
         let cone_face = face(&mut e, &[b0, b1], cone);
         // Each pocket: its four walls and floor, and its loop on the cylinder.
@@ -8545,8 +8551,8 @@ fn a_pocketed_cylinder_imports_the_same_whatever_order_its_bounds_are_listed_in(
         for centre in [90.0_f64, 210.0, 330.0] {
             let phi = centre.to_radians();
             let (ca, cb) = (phi - half, phi + half);
-            let at = |r: f64, t: f64, z: f64| [r * t.cos(), r * t.sin(), z];
-            let radial = [phi.cos(), phi.sin(), 0.0];
+            let at = |r: f64, t: f64, z: f64| [r * t.det_cos(), r * t.det_sin(), z];
+            let radial = [phi.det_cos(), phi.det_sin(), 0.0];
             // One vertex at each corner of the pocket, shared by the edges that meet there.
             let corner = |e: &mut Entities, r: f64, t: f64, z: f64| e.vertex(at(r, t, z));
             let mut vs = std::collections::HashMap::new();
@@ -8601,11 +8607,11 @@ fn a_pocketed_cylinder_imports_the_same_whatever_order_its_bounds_are_listed_in(
             let s = e.add(format!("PLANE('',#{ax})"));
             let b = bound(&mut e, &[(out_top_a, false), (floor_top, true), (out_top_b, true), (arc_top, false)]);
             faces.push(face(&mut e, &[b], s));
-            let ax = e.axis(at(radius, ca, bottom), [-ca.sin(), ca.cos(), 0.0], [ca.cos(), ca.sin(), 0.0]);
+            let ax = e.axis(at(radius, ca, bottom), [-ca.det_sin(), ca.det_cos(), 0.0], [ca.det_cos(), ca.det_sin(), 0.0]);
             let s = e.add(format!("PLANE('',#{ax})"));
             let b = bound(&mut e, &[(out_bottom_a, false), (floor_rise_a, true), (out_top_a, true), (rise_a, false)]);
             faces.push(face(&mut e, &[b], s));
-            let ax = e.axis(at(radius, cb, bottom), [cb.sin(), -cb.cos(), 0.0], [cb.cos(), cb.sin(), 0.0]);
+            let ax = e.axis(at(radius, cb, bottom), [cb.det_sin(), -cb.det_cos(), 0.0], [cb.det_cos(), cb.det_sin(), 0.0]);
             let s = e.add(format!("PLANE('',#{ax})"));
             let b = bound(&mut e, &[(rise_b, true), (out_top_b, false), (floor_rise_b, false), (out_bottom_b, true)]);
             faces.push(face(&mut e, &[b], s));
@@ -8938,7 +8944,14 @@ fn cylinder_with_bottom_vertices_shifted(shift: f64) -> String {
     t += &format!("#22=CIRCLE('',#15,{});\n#23=EDGE_CURVE('',#21,#21,#22,.T.);\n", f(r));
     for k in 0..4 {
         let a = shift + f64::from(k) * std::f64::consts::FRAC_PI_2;
-        t += &format!("#{}=CARTESIAN_POINT('',({},{},0.));\n#{}=VERTEX_POINT('',#{});\n", 30 + k, f(r * a.cos()), f(r * a.sin()), 40 + k, 30 + k);
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',({},{},0.));\n#{}=VERTEX_POINT('',#{});\n",
+            30 + k,
+            f(r * a.det_cos()),
+            f(r * a.det_sin()),
+            40 + k,
+            30 + k
+        );
         t += &format!("#{}=CIRCLE('',#14,{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 50 + k, f(r), 60 + k, 40 + k, 40 + (k + 1) % 4, 50 + k);
     }
     let bottom = |sense: &str| (0..4).map(|k| format!("#{}=ORIENTED_EDGE('',*,*,#{},{});\n", 70 + k, 60 + k, sense)).collect::<String>();
@@ -9038,7 +9051,7 @@ fn an_inside_out_closed_solid_is_imported_facing_out() {
 #[test]
 fn a_degenerate_toroidal_band_imports_as_a_closed_body() {
     use std::f64::consts::PI;
-    let a = (1.0f64 / 3.0).asin();
+    let a = (1.0f64 / 3.0).det_asin();
     let rim = 2.0 + 8f64.sqrt();
     let volume = PI * (2.0 * (13.0 - 1.0 / 3.0) + 4.0 * (8f64.sqrt() + 9.0 * a));
     let area = 6.0 * PI * (4.0 * a + 2.0) + 2.0 * PI * rim * rim;
@@ -9232,17 +9245,17 @@ fn a_spline_tube_whose_top_vertex_is_a_hair_off_its_seam_imports_closed() {
     let (mut area, mut length) = (0.0, 0.0);
     for arc in section[..13].windows(4).step_by(3) {
         let at = |u: f64, k: usize| {
-            let b = [(1.0 - u).powi(3), 3.0 * u * (1.0 - u).powi(2), 3.0 * u * u * (1.0 - u), u.powi(3)];
+            let b = [(1.0 - u).det_powi(3), 3.0 * u * (1.0 - u).det_powi(2), 3.0 * u * u * (1.0 - u), u.det_powi(3)];
             (0..4).map(|i| b[i] * arc[i][k]).sum::<f64>()
         };
         let d = |u: f64, k: usize| {
-            let b = [-3.0 * (1.0 - u).powi(2), 3.0 * (1.0 - u) * (1.0 - 3.0 * u), 3.0 * u * (2.0 - 3.0 * u), 3.0 * u * u];
+            let b = [-3.0 * (1.0 - u).det_powi(2), 3.0 * (1.0 - u) * (1.0 - 3.0 * u), 3.0 * u * (2.0 - 3.0 * u), 3.0 * u * u];
             (0..4).map(|i| b[i] * arc[i][k]).sum::<f64>()
         };
         for (&x, &w) in nodes.iter().zip(&weights) {
             let u = 0.5 * (x + 1.0);
             area += 0.5 * w * 0.5 * (at(u, 0) * d(u, 1) - at(u, 1) * d(u, 0));
-            length += 0.5 * w * d(u, 0).hypot(d(u, 1));
+            length += 0.5 * w * d(u, 0).det_hypot(d(u, 1));
         }
     }
     assert!((area - 314.2472).abs() < 1e-3 && (length - 62.8407).abs() < 1e-3, "{area} {length}");
@@ -9753,8 +9766,8 @@ impl Synthetic {
     /// out with `waves` waves of a tenth of it.
     fn prism(&mut self, [cx, cy]: [f64; 2], radius: f64, sides: usize, poles: usize, waves: f64, [z0, z1]: [f64; 2]) -> u64 {
         let at = |t: f64, z: f64| {
-            let r = radius * (1.0 + 0.1 * (waves * t).sin());
-            [cx + r * t.cos(), cy + r * t.sin(), z]
+            let r = radius * (1.0 + 0.1 * (waves * t).det_sin());
+            [cx + r * t.det_cos(), cy + r * t.det_sin(), z]
         };
         let corner = |i: usize| std::f64::consts::TAU * i as f64 / sides as f64;
         let bottom: Vec<(u64, [f64; 3])> = (0..sides).map(|i| (self.vertex(at(corner(i), z0)), at(corner(i), z0))).collect();
@@ -9898,7 +9911,7 @@ impl Synthetic {
             .map(|i| {
                 let (a, b, k) = (knot(i + 1), knot(i + 2), knot(i + 3));
                 let (x, x2) = ((a + b + k) / 3.0, (a * b + a * k + b * k) / 3.0);
-                [x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2]
+                [x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).det_sin(), h + c * x2]
             })
             .collect();
         let (p, q) = ([0.0, wavy[0][1], top(0.0)], [l, wavy[poles - 1][1], top(l)]);
@@ -9971,7 +9984,7 @@ impl Synthetic {
             let start = usize::from(k > 0);
             for j in start..4 {
                 let x = xs[j];
-                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).sin(), h + c * x2s[j]]);
+                poles.push([x, 25.0 + 10.0 * (2.0 * std::f64::consts::TAU * x / l).det_sin(), h + c * x2s[j]]);
                 weights.push(ws[j]);
             }
         }
@@ -10211,6 +10224,23 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     // Bytes cut short, or of another format, are no import.
     assert!(super::store::decode(&bytes[..bytes.len() - 1]).is_err());
     assert!(super::store::decode(b"SCSTEPI0").is_err());
+}
+
+/// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
+/// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
+/// on a kept import takes it instead of running the same check and heals again.
+#[test]
+fn a_kept_import_comes_back_knowing_its_parts_check_and_heals() {
+    let read = step_import(&lifted_bezier_block(2e-3)).unwrap();
+    let _ = read.report.checks.wait();
+    let body = &read.bodies[0].body;
+    let check = crate::validation::known_check(body).expect("the import checked the part");
+    assert!(check.failures > 0, "the lifted block fails the check");
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let back = &kept.bodies[0].body;
+    assert_eq!(crate::validation::known_check(back), Some(check));
+    assert_eq!(crate::validation::tried(back), crate::validation::tried(body));
+    assert_eq!(crate::validation::failing_check(back).unwrap(), crate::validation::failing_check(body).unwrap());
 }
 
 /// What an import's check found and healed is kept with it, and comes back as the check's run,
@@ -10591,9 +10621,9 @@ fn seam_split_tube_file(bottom: f64, top: f64) -> String {
     let mut unit: Vec<[f64; 2]> = vec![[1.0, 0.0]];
     for q in 0..4 {
         let (a, b) = (q as f64 * FRAC_PI_2, (q + 1) as f64 * FRAC_PI_2);
-        let (p0, p3) = ([a.cos(), a.sin()], [b.cos(), b.sin()]);
-        unit.push([p0[0] - k * a.sin(), p0[1] + k * a.cos()]);
-        unit.push([p3[0] + k * b.sin(), p3[1] - k * b.cos()]);
+        let (p0, p3) = ([a.det_cos(), a.det_sin()], [b.det_cos(), b.det_sin()]);
+        unit.push([p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()]);
+        unit.push([p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()]);
         unit.push(p3);
     }
     unit[12] = unit[0];
