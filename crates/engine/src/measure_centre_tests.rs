@@ -612,6 +612,46 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
 }
 
+/// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
+/// perimeter of the face it bounds: a curve that is neither a line nor a circle was measured
+/// along the polyline drawn for it, which runs inside it. The prism's top is the ellipse with
+/// semi-axes 15 and 8, whose perimeter is ∫ √(15² sin² t + 8² cos² t) dt over a whole turn.
+#[test]
+fn an_elliptic_edge_is_as_long_as_its_exact_curve() {
+    let (a, b) = (15.0_f64, 8.0_f64);
+    let steps = 100_000;
+    let perimeter: f64 = (0..steps)
+        .map(|i| {
+            let t = TAU * (f64::from(i) + 0.5) / f64::from(steps);
+            (a * a * t.det_sin() * t.det_sin() + b * b * t.det_cos() * t.det_cos()).sqrt() * TAU / f64::from(steps)
+        })
+        .sum();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [30, 20], "major": [45, 20], "minor_radius": 8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new"}));
+    let name = body(&s);
+    let listed = run(&mut s, "model.edges", json!({"body": name}));
+    let st = s.model.state();
+    let m = st.bodies.first().unwrap().mesh();
+    let top: Vec<usize> = (0..m.edges.len()).filter(|&i| m.edges[i].iter().all(|p| (p.z - 10.0).abs() < 1e-9)).collect();
+    assert!(!top.is_empty(), "the top ellipse has edges");
+    let mut sum = 0.0;
+    for i in top {
+        let e = &m.edges[i];
+        let r = measure(&mut s, vec![json!({"type": "edge", "body": name, "index": i, "point": e[e.len() / 2]})]);
+        let got = r["items"][0]["length_mm"].as_f64().unwrap();
+        let exact = listed["edges"].as_array().unwrap().iter().find(|x| x["index"] == i).and_then(|x| x["length"].as_f64()).unwrap();
+        assert!((got - exact).abs() < 1e-9, "edge {i} measures {got}, its exact curve is {exact} long: {r}");
+        sum += got;
+    }
+    assert!((sum - perimeter).abs() < 1e-3, "the top ellipse measures {sum}, its perimeter is {perimeter}");
+    let face = flat(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    let r = measure(&mut s, vec![face]);
+    assert!(close(&r["items"][0]["perimeter_mm"], sum, 1e-9), "the top face's perimeter is its ellipse's {sum}: {r}");
+}
+
 /// The first face whose analytic surface satisfies `want`, as a pick.
 fn face_of(s: &Session, want: impl Fn(solidcraft_kernel::FaceSurface) -> bool) -> Value {
     let st = s.model.state();

@@ -4141,8 +4141,19 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     placed.remove(&0);
     // A placement that is not a rigid motion within range (values that ran off to infinity, say)
-    // is not applied: the joints placing that occurrence report it.
-    let bad: Vec<u64> = placed.iter().filter(|(_, m)| !crate::is_placement(m)).map(|(occ, _)| *occ).collect();
+    // is not applied: the joints placing that occurrence report it. A world placement is the
+    // product of the placements down to it, and a joint takes one from the other side's, so it
+    // carries the rounding of as many placements as the design's deepest nesting holds.
+    // (The nesting is measured only when a placement needs it.)
+    let mut measured = None;
+    let mut deepest = || {
+        *measured.get_or_insert_with(|| {
+            let index = OccurrenceIndex::new(doc);
+            doc.occurrences.iter().map(|o| index.depth(o.id) + 1).max().unwrap_or(1)
+        })
+    };
+    let bad: Vec<u64> =
+        placed.iter().filter(|(_, m)| !crate::is_placement(m) && !crate::is_composed_placement(m, deepest())).map(|(occ, _)| *occ).collect();
     for occ in bad {
         placed.remove(&occ);
         for j in asm.joints.iter().chain(&held_contents).filter(|j| !j.suppressed && (j.a.occurrence == occ || j.b.occurrence == occ)) {
@@ -4719,7 +4730,9 @@ impl Document {
                 dt > 1e-9 || da > 1e-10
             });
             if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
-                o.transform = local;
+                // A placement composed of rounded ones is stored as the exact rotation nearest
+                // it, as one placement must be for the design to open again.
+                o.transform = crate::exact_placement(&local).unwrap_or(local);
                 changed = true;
             }
         }
