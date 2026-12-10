@@ -4428,6 +4428,43 @@ fn center_rule_names_both_faces_on_the_second_placement() {
     assert!(near(place(&s, "Probe", Vec3::ZERO), Vec3::new(0.0, 25.0, 0.0)));
 }
 
+/// A design file may turn a placement by a rotation written to five decimals (0.79864 and
+/// 0.60182 for 37 degrees); the design takes each within `ROTATION_TOLERANCE`. Header is turned
+/// so inside Board, which is turned so too: its world placement carries the rounding of both. A
+/// joint to it was refused as "it would place occurrence … outside a rigid placement within
+/// 1e9 mm", and the free Probe stayed where it was. It is placed on Header now, and the design
+/// it leaves opens again.
+#[test]
+fn a_joint_to_a_part_nested_under_two_rounded_rotations_places_the_free_part() {
+    let (c, n) = (0.79864, 0.60182);
+    let turned = |t: [f64; 3]| [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t[0], t[1], t[2], 1.0]];
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Board", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Header", "parent": "Board"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Probe", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (board, header) = (occ(&s, "Board"), occ(&s, "Header"));
+    let mut doc = (*s.doc).clone();
+    doc.occurrences.iter_mut().find(|o| o.id == board).unwrap().transform = turned([50.0, 0.0, 0.0]);
+    doc.occurrences.iter_mut().find(|o| o.id == header).unwrap().transform = turned([0.0, 20.0, 0.0]);
+    let mut s = Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap());
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": header, "path": [board, header], "plane": "XY"}, "b": {"occurrence": "Probe", "plane": "XY"}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    // Probe's frame is Header's: its origin and x axis are where Header's are.
+    for p in [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)] {
+        let want = place(&s, "Header", p);
+        assert!(place(&s, "Probe", p).dist(want) < 1e-3, "{:?} {want:?}", place(&s, "Probe", p));
+    }
+    assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
+}
+
 /// The Probe's centre in the world.
 fn probe_centre(s: &Session) -> Vec3 {
     place(s, "Probe", Vec3::new(1.0, 1.0, 1.0))
