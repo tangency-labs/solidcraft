@@ -1248,6 +1248,7 @@ impl ProtoBrep<H> for Two {
         if !in_brep(face, K_FACE) || !in_brep(start, K_VERTEX) || !in_brep(end, K_VERTEX) {
             return Err(invalid("face or vertex is not in the B-rep"));
         }
+        let growth_is_bounded = MergeIntervalBrep::growth_is_bounded(self);
         let ctx = self
             .merge_context(face)
             .ok_or_else(|| invalid("handle names an absent B-rep"))?;
@@ -1261,6 +1262,7 @@ impl ProtoBrep<H> for Two {
             interval,
             orientation,
             tolerance,
+            growth_is_bounded,
         )
     }
     fn brep_squeeze_edge(
