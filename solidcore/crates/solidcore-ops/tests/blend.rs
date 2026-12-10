@@ -15548,6 +15548,142 @@ fn a_round_under_a_taller_wall_that_misses_the_touch_vertex_by_microns_builds() 
     }
 }
 
+/// #29160: a round on the arm of
+/// [`a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`]
+/// small enough that its contact line comes out from under the cylinder within the arc that
+/// touches it (radius 0.5: at y = 38.5, x = 16.79, short of the arc's end at x = 17.41) is the
+/// executives' own round, with its tangent end on the cylinder, not the construction for a
+/// contact line still under the wall past the arc. The removed volume is the closed form of that
+/// test at this radius, the band along the straight edge whole.
+#[test]
+fn a_round_whose_contact_line_comes_out_within_the_touching_edge_is_the_executives_own() {
+    all_fixes();
+    let (r_big, rc, half, len, top, r) = (42.0_f64, 10.0_f64, 39.0_f64, 60.0, 2.0, 0.5_f64);
+    let (body, centre, touch) = arm_under_a_taller_cylinder();
+    let at = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+    let i_sqrt = |y: f64| {
+        let q = (r * r - y * y).max(0.0).sqrt();
+        0.5 * (y * q + r * r * (y / r).clamp(-1.0, 1.0).asin())
+    };
+    let f = |y: f64| {
+        let q = (r * r - y * y).max(0.0).sqrt();
+        r * ((rc + r) * y - y * y / 2.0) - ((rc + r) * i_sqrt(y) + q * q * q / 3.0)
+    };
+    let simpson = |from: f64, to: f64, steps: u32, h: &dyn Fn(f64) -> f64| {
+        let mut sum = 0.0;
+        for i in 0..=steps {
+            let t = from + (to - from) * f64::from(i) / f64::from(steps);
+            let weight = if i == 0 || i == steps {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += weight * h(t);
+        }
+        (to - from).abs() / f64::from(steps) / 3.0 * sum
+    };
+    let depth = |phi: f64| {
+        let along = centre[0] * phi.cos() + centre[1] * phi.sin();
+        let disc = along * along - (centre[0] * centre[0] + centre[1] * centre[1] - r_big * r_big);
+        if disc <= 0.0 {
+            r
+        } else {
+            (-along - disc.sqrt() - rc).clamp(0.0, r)
+        }
+    };
+    // the contact line comes out on the arc: the straight edge's band is whole
+    let out = (r_big * r_big - (half - r).powi(2)).sqrt();
+    assert!(out < centre[0], "{out}");
+    let over_arc = simpson(-PI / 2.0, at(centre, touch), 4000, &|phi| {
+        f(r) - f(r - depth(phi))
+    });
+    let expected = over_arc + (1.0 - PI / 4.0) * r * r * (len - centre[0]);
+
+    let before = volume(&body);
+    let on_arc = 0.5 * (-PI / 2.0 + at(centre, touch));
+    let arc = edge_at(
+        &body,
+        [
+            centre[0] + rc * on_arc.cos(),
+            centre[1] + rc * on_arc.sin(),
+            top,
+        ],
+    );
+    let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+    assert_eq!(chain.members.len(), 2, "{:?}", chain.members);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, [false, false]);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let removed = before - volume(&body);
+    assert!(
+        (removed - expected).abs() < 1e-6,
+        "{removed} against {expected}"
+    );
+    // the executives' result, as on main: 11 faces, 3 of them the round's; the construction
+    // for a contact line under the wall past the arc would split the arc's round at its wedge
+    assert_eq!(body.counts().unwrap()[0], 11);
+    assert_eq!(made.made.len(), 3);
+}
+
+/// #29160: a session whose fuel runs out while the round under a taller wall is built is told
+/// so, wherever it runs out, the checks of the result included: every limit gives the round or
+/// `OutOfFuel`, never a size refusal that would send a caller to a smaller radius instead of to
+/// more fuel. The limits double from 1000 units a call until the round builds.
+#[test]
+fn a_round_under_a_taller_wall_that_runs_out_of_fuel_says_so() {
+    use solidcore_ops::fuel::{self, Fuel};
+
+    all_fixes();
+    let (rc, top, r) = (10.0_f64, 2.0, 1.0_f64);
+    let (mut out, mut limit) = (0, 1000_u64);
+    loop {
+        let (body, centre, touch) = arm_under_a_taller_cylinder();
+        let from = (touch[1] - centre[1]).atan2(touch[0] - centre[0]);
+        let on_arc = 0.5 * (-PI / 2.0 + from);
+        let arc = edge_at(
+            &body,
+            [
+                centre[0] + rc * on_arc.cos(),
+                centre[1] + rc * on_arc.sin(),
+                top,
+            ],
+        );
+        let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+        let made = fuel::within(Fuel::Limit(limit), || {
+            blend(
+                &body,
+                Blend::Round,
+                &chain.members,
+                &[r],
+                &[],
+                Corners::Filled,
+            )
+        });
+        match made {
+            Ok(made) => {
+                assert_eq!(made.made.len(), 4, "limit {limit}");
+                break;
+            }
+            Err(Error::OutOfFuel { .. }) => out += 1,
+            Err(e) => panic!("limit {limit}: {e:?}"),
+        }
+        assert!(limit < 1 << 40, "no limit builds the round");
+        limit *= 2;
+    }
+    assert!(out > 0);
+}
+
 /// #29160: the same where the edge's wall goes on past the touch point and the taller wall
 /// leaves it inwards (a boss flush with the wall it stands over), at both ends of the flush
 /// stretch in one call.
