@@ -18,6 +18,10 @@ macro_rules! sketch_preferences {
             /// Length box, and the Sketch Palette's Line Type icons leave these tools alone. Off (the
             /// default): those icons set the tools' line type.
             construction_line_classic: bool = false, PAGE_SKETCH;
+            /// Whether the Dimension tool's Automatic placement checkbox starts on (#29994): a new dimension
+            /// then takes the most readable free spot on the side the pointer is on (`dim_view::auto_place`).
+            /// Off (the default): its value goes where it is clicked, as before.
+            dimension_auto_place: bool = false, PAGE_SKETCH => check_tr("prefs.dimension_auto_place");
             /// The colour a sketch dimension draws its lines, arrows and value in, or `None` for the
             /// theme's dimension colours (Preferences › Sketch › Dimension color, #14121). Selection, hover
             /// and conflicts keep their own colours.

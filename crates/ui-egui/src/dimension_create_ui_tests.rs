@@ -482,6 +482,221 @@ fn dimension_tool_click_respects_the_selection_filter() {
     crate::dim_view::cancel();
 }
 
+/// A line l1 with dimension d1 at [10, 8], a second line below it, and the Dimension tool on.
+fn dimension_tool_beside_d1() -> (Harness, String) {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let created = h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    let second = created["created"]["curves"][0].as_str().unwrap().to_string();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    (h, second)
+}
+
+/// Drags d1's value by (40, -30) screen points; returns where its value is drawn before and after.
+fn drag_d1(h: &mut Harness) -> ([f64; 2], [f64; 2]) {
+    drag_value(h, "d1")
+}
+
+/// Drags the value of dimension `name` by (40, -30) screen points; returns where it is drawn
+/// before and after.
+fn drag_value(h: &mut Harness, name: &str) -> ([f64; 2], [f64; 2]) {
+    let from = h.at(&json!({ "dimension": name })).unwrap();
+    h.step(&json!({"drag":[from, [from[0] + 40.0, from[1] - 30.0]], "steps": 6})).unwrap();
+    h.frames(5);
+    (from, h.at(&json!({ "dimension": name })).unwrap())
+}
+
+/// #29994: with the Dimension tool on and no new dimension under way, a drag on an existing
+/// dimension's value moves it, as with no tool active: one undo step, the tool stays on, and the
+/// release neither opens the value nor starts a dimension where it was let go (#2448's moved
+/// click). On the old code the value stays put: in a tool, the viewport started no value drag.
+#[test]
+fn dimension_tool_drag_moves_an_existing_value_and_keeps_the_tool() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let undo = h.app.session.undo.len();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1] + 30.0).abs() < 3.0, "the value follows the drag: {from:?} -> {to:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.dimension"), "the tool stays on");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(0), "the release picked nothing");
+    assert!(!crate::dim_view::editing(), "the release did not open the value");
+    assert_eq!(h.app.session.doc.next_d_name(), "d2", "no new dimension was made");
+    // A click on the value still edits it, and geometry still starts a new dimension.
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    assert!(crate::dim_view::editing(), "a click on the moved value opens it");
+    crate::dim_view::cancel();
+}
+
+/// #29994: while a new dimension is under way (its first line picked), a drag on another
+/// dimension's value leaves that value where it is: the press belongs to the new dimension.
+#[test]
+fn dimension_tool_drag_leaves_values_alone_while_a_dimension_is_under_way() {
+    let (mut h, second) = dimension_tool_beside_d1();
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![second]));
+    h.frames(40);
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "d1 did not move: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: with dimensions off in the selection filter, a drag in the Dimension tool leaves their
+/// values where they are, as a click leaves them unedited.
+#[test]
+fn dimension_tool_drag_respects_the_selection_filter() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    h.app.ui.pick_off.push("dimensions".into());
+    h.frames(5);
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "a filtered-out value moved: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: Undo after a value drag in the Dimension tool puts the value back where it was, in one
+/// step, and leaves the tool on.
+#[test]
+fn dimension_tool_drag_is_undone_in_one_step() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() > 20.0, "the drag moved the value: {from:?} -> {to:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(5);
+    let back = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((back[0] - from[0]).abs() < 1.0 && (back[1] - from[1]).abs() < 1.0, "undo put it back: {from:?} -> {back:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: while a value is open in the editor, a drag on it does not move it: presses then belong
+/// to the editor (a press away closes it).
+#[test]
+fn dimension_tool_drag_waits_while_a_value_is_open() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    assert!(crate::dim_view::editing(), "the click opened d1");
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() < 1.0 && (to[1] - from[1]).abs() < 1.0, "an open value moved: {from:?} -> {to:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a drag that starts on empty space in the Dimension tool moves no dimension, and right
+/// after a value drag a click on geometry still starts a new dimension.
+#[test]
+fn dimension_tool_drag_elsewhere_moves_nothing_and_the_tool_goes_on() {
+    let (mut h, second) = dimension_tool_beside_d1();
+    let d1 = h.at(&json!({"dimension":"d1"})).unwrap();
+    let empty = h.at(&json!({"sketch":[40, 30]})).unwrap();
+    h.step(&json!({"drag":[empty, [empty[0] + 40.0, empty[1] + 20.0]], "steps": 6})).unwrap();
+    h.frames(5);
+    let still = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((still[0] - d1[0]).abs() < 1.0 && (still[1] - d1[1]).abs() < 1.0, "a drag off every value moved d1: {d1:?} -> {still:?}");
+    drag_d1(&mut h);
+    h.frames(40);
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![second]), "a click on geometry after the drag picks it");
+    crate::dim_view::cancel();
+}
+
+/// Places a dimension on l1 ([0,0]–[20,0]) with the pointer at world [10, -12], well below the
+/// usual spot, accepts its value and returns the new dimension's name and where its value is
+/// drawn (screen).
+fn place_on_l1_below(h: &mut Harness) -> (String, egui::Pos2) {
+    let name = h.app.session.doc.next_d_name();
+    place(h, &[[10., 0.]], [10., -12.]);
+    type_value(h, "20");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{}", h.call("ui.inspect", json!({})));
+    h.frames(5);
+    let at = crate::dim_view::text_at(&name).expect("the new value is drawn");
+    (name, at)
+}
+
+/// #29994: with Automatic placement off (the default), a new value goes exactly where it was
+/// clicked, as before; with it on and nothing in the way, it goes to the usual distance below
+/// the line, on the pointer's side, instead of where the pointer was.
+#[test]
+fn automatic_placement_moves_a_free_value_to_the_usual_spot_on_the_pointers_side() {
+    let mut h = line([20., 0.]);
+    assert!(!crate::prefs::Prefs::default().dimension_auto_place, "off by default");
+    let (line_y, pointer) = (screen(&mut h, [10., 0.]), screen(&mut h, [10., -12.]));
+    let (_, off) = place_on_l1_below(&mut h);
+    assert!((off - pointer).length() < 2.0, "off: the value stays where it was clicked: {off:?} {pointer:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    h.frames(5);
+    let (_, on) = place_on_l1_below(&mut h);
+    assert!(on.y > line_y.y + 10.0, "on: below the line, the pointer's side: {on:?} line {line_y:?}");
+    assert!(on.y < pointer.y - 10.0, "on: nearer the line than the pointer was: {on:?} pointer {pointer:?}");
+    assert!((on.x - line_y.x).abs() < 2.0, "on: centred on its line: {on:?} {line_y:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a value whose usual spot holds another dimension's value, with that dimension's lines
+/// all round the spots below, goes above the line instead: it overlaps no value, and its
+/// dimension line crosses no other dimension's lines. On the old code the value stays at the
+/// pointer, below the line, inside the other dimension's lines.
+#[test]
+fn automatic_placement_takes_the_free_side_when_the_pointers_side_is_taken() {
+    let mut h = line([20., 0.]);
+    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    h.frames(5);
+    // Where the value goes with nothing in the way, in world units.
+    let (_, free) = place_on_l1_below(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let (y0, y1) = (screen(&mut h, [0., 0.]).y, screen(&mut h, [0., 1.]).y);
+    let free_y = f64::from((free.y - y0) / (y1 - y0));
+    // A line further below, dimensioned with its value at exactly that spot: its dimension line
+    // runs where the new one's would, and its extension lines reach up past it.
+    h.app.run("sketch.line", json!({"points":[[0,-30],[20,-30]],"infer":false})).unwrap();
+    let blocker =
+        h.app.run("sketch.dimension", json!({"entities":["l2"],"value":20,"text_at":[10, free_y]})).unwrap()["param"].as_str().unwrap().to_string();
+    h.settle();
+    let line_y = screen(&mut h, [10., 0.]).y;
+    let (name, at) = place_on_l1_below(&mut h);
+    let rects = crate::dim_view::text_rects();
+    let rect_of =
+        |param: &str| crate::dim_view::text_at(param).and_then(|p| rects.iter().find(|(_, r)| (r.center() - p).length() < 0.5)).map(|(_, r)| *r);
+    let (mine, theirs) = (rect_of(&name).expect("new value drawn"), rect_of(&blocker).expect("blocker drawn"));
+    assert!(!mine.intersects(theirs), "the values do not overlap: {mine:?} {theirs:?}");
+    assert!(at.y < line_y - 10.0, "the free side, above the line: {at:?} line at {line_y}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: a value placed automatically is moved by hand as any other, with the Dimension tool
+/// on, and stays where it was dragged: the automatic choice is made once, when it is added.
+#[test]
+fn an_automatically_placed_value_moves_by_hand_and_stays() {
+    let mut h = line([20., 0.]);
+    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    h.frames(5);
+    let (name, _) = place_on_l1_below(&mut h);
+    h.frames(40);
+    let (from, to) = drag_value(&mut h, &name);
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1] + 30.0).abs() < 3.0, "it follows the drag: {from:?} -> {to:?}");
+    h.frames(10);
+    let still = h.at(&json!({ "dimension": name })).unwrap();
+    assert!((still[0] - to[0]).abs() < 1.0 && (still[1] - to[1]).abs() < 1.0, "it stays where it was dragged: {to:?} -> {still:?}");
+    crate::dim_view::cancel();
+}
+
+/// #29994: the Dimension tool panel's checkbox starts as Preferences › Sketch › Automatic
+/// dimension placement says, and once clicked holds for the session whatever the preference.
+#[test]
+fn the_panels_checkbox_starts_from_the_preference_and_then_holds() {
+    let mut h = line([20., 0.]);
+    assert!(!crate::dim_view::auto_place(&h.app), "off by default");
+    h.call("ui.prefs", json!({"dimension_auto_place": true}));
+    assert!(crate::dim_view::auto_place(&h.app), "the preference turns it on");
+    crate::dim_view::set_auto_place(false);
+    assert!(!crate::dim_view::auto_place(&h.app), "the checkbox holds over the preference");
+    crate::dim_view::set_auto_place(true);
+    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+    assert!(crate::dim_view::auto_place(&h.app), "and still holds when the preference changes");
+    crate::dim_view::cancel();
+}
+
 /// A line from the origin to `end` with Preferences › Sketch › Dimension values set to In a
 /// window (#7246).
 fn windowed(end: [f64; 2]) -> Harness {

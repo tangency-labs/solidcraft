@@ -32,6 +32,7 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+mod auto_place;
 mod gap;
 mod name_prompt;
 pub(crate) mod tap_size;
@@ -94,6 +95,9 @@ struct Drawn {
     driven: Option<String>,
     text: Rect,
     segs: Vec<[Pos2; 2]>,
+    /// How many of `segs`, from the first, belong to extension lines (Automatic placement lets
+    /// extension lines cross each other, nothing else, #29994).
+    extension_segs: usize,
     /// Text centre in sketch coordinates.
     at: Vec2,
 }
@@ -942,6 +946,12 @@ thread_local! {
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The Dimension tool panel's Automatic placement checkbox (#29994), once clicked in this
+    /// session; None follows Preferences › Sketch › Automatic dimension placement.
+    static AUTO_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The spot Automatic placement chose for the dimension being placed, as drawn this frame:
+    /// its parameter (or constraint id, when driven) and the sketch point its value goes to.
+    static AUTO_SPOT: RefCell<Option<(String, Vec2)>> = const { RefCell::new(None) };
     /// The hovered sketch dimension's tooltip text, as drawn this frame (#25276).
     static HOVER_TIP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
@@ -1566,6 +1576,37 @@ struct Drag {
     moved: Vec2,
 }
 
+/// Whether the Dimension tool `tool` lets a press on an existing dimension edit or move it: only
+/// before a new dimension is under way (nothing picked, no value being typed or placed, no value
+/// open in the editor) and while the selection filter shows dimensions. A click then edits the
+/// value and a drag moves it (#29994); the tool stays on either way.
+pub(crate) fn tool_reaches_existing(app: &SolveApp, tool: &crate::tools::Tool) -> bool {
+    tool.kind == crate::tools::Kind::Dimension
+        && tool.picks.is_empty()
+        && tool.point_picks.is_empty()
+        && live().is_none()
+        && !editing()
+        && !app.ui.pick_off.iter().any(|k| k == "dimensions")
+}
+
+/// Whether Automatic placement is on for the dimensions placed from now on (#29994): the
+/// Dimension tool panel's checkbox once clicked, else Preferences › Sketch › Automatic dimension
+/// placement (off by default).
+pub(crate) fn auto_place(app: &SolveApp) -> bool {
+    AUTO_PLACE.with(std::cell::Cell::get).unwrap_or(app.preferences.dimension_auto_place)
+}
+
+/// The Dimension tool panel's Automatic placement checkbox was clicked: `on` holds for this session.
+pub(crate) fn set_auto_place(on: bool) {
+    AUTO_PLACE.with(|a| a.set(Some(on)));
+}
+
+/// The sketch point Automatic placement chose this frame for the dimension being placed, by
+/// its parameter (`key`); None when it is off or kept the pointer's spot.
+fn auto_spot(key: &str) -> Option<Vec2> {
+    AUTO_SPOT.with(|s| s.borrow().as_ref().filter(|(k, _)| k == key).map(|(_, at)| *at))
+}
+
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
 pub fn drag_start(app: &SolveApp, press: Pos2, press_sketch: Vec2, on_geometry: bool) -> bool {
@@ -1754,6 +1795,7 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
+    AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
@@ -1847,7 +1889,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
     }
     let tk = Tokens::get();
-    let curves = gap::Curves::new(curve_lines(app, ss, typed.is_some(), proj));
+    let curve_polys = curve_lines(app, ss, typed.is_some(), proj);
+    let curves = gap::Curves::new(&curve_polys);
     let is_sel = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: x } if x == id));
     let hover =
         ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)).and_then(hit);
@@ -1916,6 +1959,22 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
         let reach = dim_reach(sk, &c.kind);
         let mut text = c.text.or_else(|| default_text(&frame, away, px, half));
+        // Automatic placement (#29994): the dimension being placed takes the most readable spot
+        // on the pointer's side, against everything drawn before it (it is drawn last), and
+        // that spot is what Enter or the check adds.
+        if is_draft && auto_place(app) {
+            let others: Vec<([Pos2; 2], bool)> =
+                drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
+            let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys };
+            let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
+            let same = |s: Vec2| shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame);
+            let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
+            if let Some(spot) = spot {
+                text = Some(spot);
+            }
+            let key = draft.as_ref().map(|(param, _)| param.clone());
+            AUTO_SPOT.with(|s| *s.borrow_mut() = key.zip(spot.map(|spot| auto_place::decode(&frame, spot))));
+        }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
         // row — across the dimension line for a linear one, out from the centre for the rest —
@@ -1936,10 +1995,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let stroke = Stroke::new(1.0, col);
         let rim = app.preferences.dimension_rim.then_some(tk.sketch_halo);
         let mut segs = Vec::new();
-        for line in &lay.lines {
+        let mut extension_segs = 0;
+        for (index, line) in lay.lines.iter().enumerate() {
             let pts: Vec<Pos2> = line.iter().filter_map(|q| to(*q)).collect();
             for w in pts.windows(2) {
                 segs.push([w[0], w[1]]);
+            }
+            if index < lay.extensions {
+                extension_segs = segs.len();
             }
             // The lines stop short of the sketch's curves, so no edge looks broken (#25124).
             for run in curves.clear_runs(&pts) {
@@ -1983,7 +2046,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             });
         } else if !is_draft {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
+            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, extension_segs, at: lay.text });
         }
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
@@ -2716,9 +2779,13 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 change_sheet_text(app, target, &e.expr)
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
+                    let mut params = draft.params(&submitted);
+                    if let Some(at) = auto_spot(&e.param) {
+                        params["text_at"] = json!([at.x, at.y]);
+                    }
                     draft
                         .evaluate(app, &submitted)
-                        .and_then(|_| app.run("sketch.dimension", draft.params(&submitted)).map_err(|err| shown_error("sketch.dimension", &err)))
+                        .and_then(|_| app.run("sketch.dimension", params).map_err(|err| shown_error("sketch.dimension", &err)))
                 } else {
                     Err("The sketch changed; place the dimension again".into())
                 }

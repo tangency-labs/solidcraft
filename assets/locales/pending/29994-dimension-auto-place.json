@@ -1,0 +1,17 @@
+{
+  "en": {
+    "prefs.dimension_auto_place": "Automatic dimension placement",
+    "ui.palette_dimension_auto_place": "Automatic placement",
+    "ui.palette_dimension_auto_place_tip": "Place each new dimension where it reads best: its line above, below or inside what it measures, clear of other values and lines, on the side of the pointer. Drag a value to move it afterwards. To start with this on, turn on Preferences › Sketch › Automatic dimension placement."
+  },
+  "de": {
+    "prefs.dimension_auto_place": "Bemaßungen automatisch platzieren",
+    "ui.palette_dimension_auto_place": "Automatisch platzieren",
+    "ui.palette_dimension_auto_place_tip": "Jede neue Bemaßung dort platzieren, wo sie am besten lesbar ist: ihre Maßlinie über, unter oder in dem Gemessenen, frei von anderen Werten und Linien, auf der Seite des Zeigers. Einen Wert danach durch Ziehen verschieben. Um damit eingeschaltet zu beginnen: Einstellungen › Skizze › Bemaßungen automatisch platzieren."
+  },
+  "pl": {
+    "prefs.dimension_auto_place": "Automatyczne rozmieszczanie wymiarów",
+    "ui.palette_dimension_auto_place": "Automatyczne rozmieszczanie",
+    "ui.palette_dimension_auto_place_tip": "Każdy nowy wymiar trafia tam, gdzie jest najczytelniejszy: jego linia nad, pod lub wewnątrz mierzonego elementu, z dala od innych wartości i linii, po stronie wskaźnika. Wartość można potem przeciągnąć. Aby opcja była włączona od startu, włącz Preferencje › Szkic › Automatyczne rozmieszczanie wymiarów."
+  }
+}

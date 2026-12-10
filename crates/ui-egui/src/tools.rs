@@ -798,12 +798,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
             // Before a new dimension is under way, a click on an existing one edits its value;
-            // the tool stays on for the next dimension.
-            if crate::dim_view::live().is_none()
-                && tool.picks.is_empty()
-                && !app.ui.pick_off.iter().any(|k| k == "dimensions")
-                && crate::dim_view::tool_click(app, pos, hit.is_some())
-            {
+            // the tool stays on for the next dimension. A drag moves it (viewport.rs).
+            if crate::dim_view::tool_reaches_existing(app, &tool) && crate::dim_view::tool_click(app, pos, hit.is_some()) {
                 app.tool = Some(tool);
                 return;
             }

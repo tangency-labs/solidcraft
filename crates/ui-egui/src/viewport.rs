@@ -12457,6 +12457,42 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch3d::drag_end();
         }
     }
+    // In the Dimension tool, before a new dimension is under way, a drag that starts on an existing
+    // dimension's value moves it as with no tool active, and the tool stays on (#29994). Its lines
+    // take the drag only off sketch geometry, as for the tool's clicks. Every other press keeps
+    // #2448's rule: a press that moves is a click where it is let go.
+    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && crate::sketch_view::active_sketch(app).is_some()
+        && !held
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        && let Some(q) = active_sketch_point(app, &proj, a)
+    {
+        let on_geometry =
+            matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
+        if crate::dim_view::drag_start(app, a, q, on_geometry) {
+            // The release ends the drag: it must not also click (edit the value or start a
+            // dimension where the value was let go).
+            app.viewport.tool_click = false;
+        }
+    }
+    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+        && matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::Sketch(_)))
+    {
+        if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+            && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
+        {
+            crate::dim_view::drag_to(app, q);
+        }
+        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            crate::dim_view::drag_end();
+            app.viewport.tool_click = false;
+        }
+    }
     // Dragging an annotation plane dimension's value moves its text on its plane, as in a sketch
     // (RFC 0025): `sketch.dimension_text`, one undo step for the whole drag.
     if app.tool.is_none()

@@ -637,6 +637,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
+    // The Dimension tool's Automatic placement checkbox (#29994): shown while the tool is on.
+    let dim_auto = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension).map(|_| crate::dim_view::auto_place(app));
+    let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -824,6 +827,15 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             chosen_dim_orientation = choice;
         }
         crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
+        if let Some(on) = dim_auto {
+            dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_auto_place",
+                tr!("ui.palette_dimension_auto_place"),
+                on,
+                tr!("ui.palette_dimension_auto_place_tip"),
+            );
+        }
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
@@ -993,6 +1005,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         app.ui.spline_degree = degree_text;
+    }
+    if dim_auto_clicked && let Some(on) = dim_auto {
+        crate::dim_view::set_auto_place(!on);
     }
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);

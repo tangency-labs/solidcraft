@@ -1,0 +1,329 @@
+//! Automatic placement of a new dimension (#29994): with the setting on, the dimension the
+//! Dimension tool is placing takes the most readable spot near where its default would be, its
+//! dimension line above, below or inside what it measures and its value centred on that line.
+//!
+//! The rules follow the dimensioning conventions Kakoulis et al. (2023) collect from ISO 128-1
+//! and ASME Y14.5, scored in the candidate-and-cost manner Christensen, Marks and Shieber (1995)
+//! found best for label placement:
+//! - hard: the value overlaps no other value or dimension line (a margin of a quarter of the text
+//!   height), and the new dimension line crosses no other dimension's lines; extension lines may
+//!   cross each other;
+//! - cost: sketch curves the value or the dimension line run over (dimensioning over the
+//!   object), how long the extension lines get (as close to the feature as possible), and how
+//!   far down the drafter's order of trial the spot is; a spot in line with another value is
+//!   preferred, so parallel dimensions stand in rows.
+//!
+//! Only the dimension being placed is chosen for: the others were placed by the user and stay.
+//! Everything is in screen points, against what was drawn this frame.
+
+use cad_values::Vec2;
+use egui::{Pos2, Rect};
+use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::sketch::{DimFrame, DimLayout, default_text_offset, dim_layout_reaching};
+
+/// What the spot must keep clear of, as drawn this frame (screen points).
+pub(super) struct Scene<'a> {
+    /// The other dimensions' value boxes.
+    pub texts: &'a [Rect],
+    /// The other dimensions' lines, each with whether it is an extension line (the rest are
+    /// dimension lines, leaders and arcs).
+    pub lines: &'a [([Pos2; 2], bool)],
+    /// The sketch's curves.
+    pub curves: &'a [Vec<Pos2>],
+}
+
+/// How far the first dimension line stands from what it measures, in text heights: clearly
+/// apart from the geometry, so the value is not read as part of it, yet near enough to belong to
+/// it. Drafting practice puts the first dimension line about 10 mm from the outline with 3 mm
+/// text (3.3 heights) and ISO drawings commonly 8-10 mm with 3.5 mm text (2.3-2.9); a screen is
+/// read closer than paper, so the lower end of that range.
+const FIRST: f64 = 2.5;
+
+/// How far apart parallel rows of values stand, in text heights: drafting practice spaces
+/// parallel dimension lines about 6 mm with 3 mm text, two heights, less than the first row, so
+/// a stack reads as one group belonging to the part.
+const ROW: f64 = 2.0;
+
+/// The extra cost of a linear dimension on the side away from the pointer: more than one further
+/// row on the pointer's side costs (two extension lines each two text heights longer), so the
+/// value moves out a row before it changes sides.
+const OTHER_SIDE: f64 = 3.0;
+
+/// The extra cost of a linear dimension inside what it measures: drawing standards dimension
+/// interior features from the periphery and avoid dimensioning through the object, so inside
+/// is taken only when every spot outside breaks a hard rule.
+const INSIDE: f64 = 1000.0;
+
+/// The stored (frame-relative) text positions to try for `frame`, in the order a drafter would
+/// try them: on the side the pointer is (`pointer`, stored form) at the usual distance, then
+/// further out in rows, then the other side, then inside what it measures; a value too wide for
+/// its extension lines also tries beside each arrow. `px` is the sketch length of a screen point
+/// and `half` the value's half size in sketch units.
+pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -> Vec<Vec2> {
+    let height = 2.0 * half.y;
+    let row = ROW * height;
+    let base = default_text_offset(frame, px, half);
+    let mut out = Vec::with_capacity(16);
+    match *frame {
+        DimFrame::Linear { p0, p1, dir } => {
+            let side = if pointer.y < 0.0 { -1.0 } else { 1.0 };
+            // Never nearer than the app's own default, which keeps the value clear of the line.
+            let off = base.y.abs().max(FIRST * height);
+            for s in [side, -side] {
+                for k in 0..4 {
+                    out.push(Vec2::new(0.0, s * (off + row * f64::from(k))));
+                }
+            }
+            let len = (p1 - p0).dot(dir).abs();
+            if len < 2.0 * half.x + 24.0 * px {
+                let beside = len * 0.5 + half.x + 14.0 * px;
+                out.extend([Vec2::new(beside, side * off), Vec2::new(-beside, side * off)]);
+            }
+            // Inside: on the measured span itself, for a gap or an opening with room inside;
+            // last of all (see [`INSIDE`]).
+            out.push(Vec2::new(0.0, 0.0));
+        }
+        DimFrame::Radial { radius, .. } => {
+            // Above right first (Imhof 1975), then round the circle in 45° steps; a second ring
+            // further out when every spot on the first is taken.
+            let degrees = [45.0_f64, 135.0, 315.0, 225.0, 90.0, 0.0, 180.0, 270.0];
+            for ring in [0.0, row] {
+                let r = radius + 18.0 * px + ring;
+                out.extend(degrees.iter().map(|d| Vec2::from_angle(d.to_radians()) * r));
+            }
+        }
+        DimFrame::Angular { d0, sweep, .. } => {
+            let mid = d0.angle() + sweep * 0.5;
+            for r in [48.0, 72.0, 96.0] {
+                for along in [0.0, 0.25, -0.25] {
+                    out.push(Vec2::from_angle(mid + sweep * along) * (r * px));
+                }
+            }
+        }
+        DimFrame::ArcLength { radius, start, sweep, .. } => {
+            let mid = Vec2::from_angle(start + sweep * 0.5);
+            for k in 0..4 {
+                out.push(mid * (radius + (20.0 * px).max(FIRST * height) + row * f64::from(k)));
+            }
+            out.push(mid * (radius - 20.0 * px).max(0.0));
+        }
+        // An ellipse's half-axis keeps its default: its side decides which end it measures to.
+        DimFrame::HalfAxis { .. } => {}
+    }
+    out
+}
+
+/// The sketch point whose stored form is `stored` (the inverse of `dims::encode_text`).
+pub(super) fn decode(frame: &DimFrame, stored: Vec2) -> Vec2 {
+    match *frame {
+        DimFrame::Linear { p0, p1, dir } => (p0 + p1) * 0.5 + dir * stored.x + dir.perp() * stored.y,
+        DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center + stored,
+        DimFrame::Angular { vertex, .. } => vertex + stored,
+    }
+}
+
+/// The best spot of [`candidates`] for the dimension, in stored form, or None when every one
+/// breaks a hard rule (the pointer's spot then stays). `same_frame` says whether a spot keeps
+/// the dimension measuring what it measures (a spot pulled past an end can turn an aligned
+/// distance horizontal); `to` maps sketch points to the screen and `size` is the value box's
+/// screen size.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose(
+    frame: &DimFrame,
+    pointer: Vec2,
+    px: f64,
+    half: Vec2,
+    reach: [Option<(Vec2, Vec2)>; 2],
+    size: egui::Vec2,
+    to: &dyn Fn(Vec2) -> Option<Pos2>,
+    same_frame: &dyn Fn(Vec2) -> bool,
+    scene: &Scene,
+) -> Option<Vec2> {
+    let mut best: Option<(f64, Vec2)> = None;
+    for (rank, spot) in candidates(frame, pointer, px, half).into_iter().enumerate() {
+        if !same_frame(spot) {
+            continue;
+        }
+        let lay = dim_layout_reaching(frame, Some(spot), px, half, reach);
+        let Some(cost) = cost(&lay, size, to, scene) else { continue };
+        let linear = matches!(frame, DimFrame::Linear { .. });
+        let inside = linear && spot == Vec2::new(0.0, 0.0);
+        // The pointer's side is the user's choice: the other side only when a row or two
+        // further out on it is no better.
+        let other_side = linear && !inside && (spot.y < 0.0) != (pointer.y < 0.0);
+        let cost = cost + 0.5 * rank as f64 + if inside { INSIDE } else { 0.0 } + if other_side { OTHER_SIDE } else { 0.0 };
+        if best.is_none_or(|(b, _)| cost < b) {
+            best = Some((cost, spot));
+        }
+    }
+    best.map(|(_, spot)| spot)
+}
+
+/// The cost of laying the dimension out as `lay`, or None when it breaks a hard rule.
+fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, scene: &Scene) -> Option<f64> {
+    let screen = |line: &Vec<Vec2>| line.iter().map(|p| to(*p)).collect::<Option<Vec<Pos2>>>();
+    let text = Rect::from_center_size(to(lay.text)?, size);
+    let clear = text.expand(size.y * 0.25);
+    if scene.texts.iter().any(|r| r.intersects(clear)) || scene.lines.iter().any(|(s, _)| seg_hits_rect(s[0], s[1], clear)) {
+        return None;
+    }
+    let split = lay.extensions.min(lay.lines.len());
+    let (extensions, dimension) = lay.lines.split_at(split);
+    let mut cost = 0.0;
+    for line in dimension {
+        let pts = screen(line)?;
+        for w in pts.windows(2) {
+            if scene.lines.iter().any(|(s, _)| segs_cross(w[0], w[1], s[0], s[1])) {
+                return None;
+            }
+            cost += 4.0 * crossings(w[0], w[1], scene.curves) as f64;
+        }
+    }
+    // Its extension lines may cross other extension lines, as the standards allow, but no
+    // dimension line.
+    for line in extensions {
+        let pts = screen(line)?;
+        if pts.windows(2).any(|w| scene.lines.iter().any(|(s, extension)| !extension && segs_cross(w[0], w[1], s[0], s[1]))) {
+            return None;
+        }
+    }
+    cost += 10.0 * scene.curves.iter().flat_map(|c| c.windows(2)).filter(|w| seg_hits_rect(w[0], w[1], text)).count() as f64;
+    let reach: f32 = extensions.iter().filter_map(screen).flat_map(|p| p.windows(2).map(|w| w[0].distance(w[1])).collect::<Vec<_>>()).sum();
+    cost += f64::from(reach / size.y.max(1.0)) * 0.5;
+    // In line with another value: parallel dimensions read as a row.
+    if scene.texts.iter().any(|r| (r.center().y - text.center().y).abs() < 1.5 || (r.center().x - text.center().x).abs() < 1.5) {
+        cost -= 1.0;
+    }
+    Some(cost)
+}
+
+/// How many times the segment `a`–`b` crosses the polylines `curves`.
+fn crossings(a: Pos2, b: Pos2, curves: &[Vec<Pos2>]) -> usize {
+    curves.iter().flat_map(|c| c.windows(2)).filter(|w| segs_cross(a, b, w[0], w[1])).count()
+}
+
+/// Whether the segments `a`–`b` and `c`–`d` cross or touch.
+fn segs_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
+    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x;
+    let (d1, d2) = (side(c, d, a), side(c, d, b));
+    let (d3, d4) = (side(a, b, c), side(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true;
+    }
+    let within = |p: Pos2, q: Pos2, r: Pos2| r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y);
+    (d1 == 0.0 && within(c, d, a)) || (d2 == 0.0 && within(c, d, b)) || (d3 == 0.0 && within(a, b, c)) || (d4 == 0.0 && within(a, b, d))
+}
+
+/// Whether the segment `a`–`b` runs into the rectangle `r`.
+fn seg_hits_rect(a: Pos2, b: Pos2, r: Rect) -> bool {
+    if r.contains(a) || r.contains(b) {
+        return true;
+    }
+    let [lt, rt, rb, lb] = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    [(lt, rt), (rt, rb), (rb, lb), (lb, lt)].iter().any(|(c, d)| segs_cross(a, b, *c, *d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A horizontal 100-point line at the origin, one sketch unit per point, laid out with a
+    /// 20 x 10 value box.
+    fn line_frame() -> DimFrame {
+        DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(100.0, 0.0), dir: Vec2::new(1.0, 0.0) }
+    }
+
+    fn pick(scene: &Scene, pointer: Vec2) -> Option<Vec2> {
+        let to = |p: Vec2| Some(Pos2::new(p.x as f32, p.y as f32));
+        choose(&line_frame(), pointer, 1.0, Vec2::new(10.0, 5.0), [None, None], egui::vec2(20.0, 10.0), &to, &|_| true, scene)
+    }
+
+    /// With nothing in the way, the value goes 2.5 text heights out (25 for a 10-high value) on
+    /// the pointer's side, centred on its line, whichever side the pointer is on.
+    #[test]
+    fn a_free_dimension_takes_the_usual_spot_on_the_pointers_side() {
+        let scene = Scene { texts: &[], lines: &[], curves: &[] };
+        assert_eq!(pick(&scene, Vec2::new(30.0, 40.0)), Some(Vec2::new(0.0, 25.0)));
+        assert_eq!(pick(&scene, Vec2::new(-30.0, -40.0)), Some(Vec2::new(0.0, -25.0)));
+    }
+
+    /// A value already at the usual spot pushes the new one a row further out on the same
+    /// side, not across to the other side or on top of it.
+    #[test]
+    fn a_taken_spot_moves_the_value_one_row_out() {
+        let taken = [Rect::from_center_size(Pos2::new(50.0, 25.0), egui::vec2(20.0, 10.0))];
+        let scene = Scene { texts: &taken, lines: &[], curves: &[] };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!((spot.y - (25.0 + 20.0)).abs() < 1e-9, "one row of two text heights further out, same side: {spot:?}");
+    }
+
+    /// Another dimension's dimension line across the pointer's side, below every spot there,
+    /// sends the value to the other side: the new extension lines would cross it.
+    #[test]
+    fn another_dimensions_line_sends_the_value_to_the_free_side() {
+        let blocking = [([Pos2::new(-50.0, 10.0), Pos2::new(150.0, 10.0)], false)];
+        let scene = Scene { texts: &[], lines: &blocking, curves: &[] };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!(spot.y < 0.0, "the free side: {spot:?}");
+    }
+
+    /// A sketch curve through the usual spot (dimensioning over the object) costs more than a
+    /// free spot a row further out.
+    #[test]
+    fn a_curve_under_the_usual_spot_moves_the_value_clear_of_it() {
+        let curve = vec![vec![Pos2::new(0.0, 25.0), Pos2::new(100.0, 25.0)]];
+        let scene = Scene { texts: &[], lines: &[], curves: &curve };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!((spot.y - 25.0).abs() > 5.0, "clear of the curve: {spot:?}");
+    }
+
+    /// When every spot is taken the pointer's spot stays: never worse than placing by hand.
+    #[test]
+    fn with_every_spot_taken_nothing_is_chosen() {
+        let everywhere = [Rect::from_center_size(Pos2::new(50.0, 0.0), egui::vec2(1000.0, 1000.0))];
+        let scene = Scene { texts: &everywhere, lines: &[], curves: &[] };
+        assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), None);
+    }
+
+    /// A spot that would change what the dimension measures is never taken.
+    #[test]
+    fn a_spot_that_changes_the_measurement_is_skipped() {
+        let scene = Scene { texts: &[], lines: &[], curves: &[] };
+        let to = |p: Vec2| Some(Pos2::new(p.x as f32, p.y as f32));
+        let above_only = |s: Vec2| s.y < 0.0;
+        let spot =
+            choose(&line_frame(), Vec2::new(0.0, 30.0), 1.0, Vec2::new(10.0, 5.0), [None, None], egui::vec2(20.0, 10.0), &to, &above_only, &scene);
+        assert!(spot.is_some_and(|s| s.y < 0.0), "{spot:?}");
+    }
+
+    /// Another dimension's extension line across the pointer's side does not move the value:
+    /// extension lines may cross each other.
+    #[test]
+    fn another_extension_line_may_cross_the_new_ones() {
+        let crossing = [([Pos2::new(-50.0, 10.0), Pos2::new(150.0, 10.0)], true)];
+        let scene = Scene { texts: &[], lines: &crossing, curves: &[] };
+        assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 25.0)));
+    }
+
+    /// Inside what it measures only when every spot outside is blocked: a free spot a row out
+    /// wins over inside, whose extension lines would be shorter.
+    #[test]
+    fn inside_is_the_last_resort() {
+        let taken = [Rect::from_center_size(Pos2::new(50.0, 25.0), egui::vec2(20.0, 10.0))];
+        let scene = Scene { texts: &taken, lines: &[], curves: &[] };
+        assert_ne!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
+        // Dimension lines above and below every outside row leave only inside.
+        let walls = [([Pos2::new(-50.0, 12.0), Pos2::new(150.0, 12.0)], false), ([Pos2::new(-50.0, -12.0), Pos2::new(150.0, -12.0)], false)];
+        let scene = Scene { texts: &[], lines: &walls, curves: &[] };
+        assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
+    }
+
+    /// Stored positions decode back to the sketch points they came from.
+    #[test]
+    fn decode_inverts_the_stored_form() {
+        let f = DimFrame::Linear { p0: Vec2::new(10.0, 5.0), p1: Vec2::new(10.0, 45.0), dir: Vec2::new(0.0, 1.0) };
+        let at = Vec2::new(-7.0, 31.0);
+        let stored = solidcraft_engine::sketch::encode_text(&f, at);
+        assert!((decode(&f, stored) - at).len() < 1e-9);
+    }
+}
