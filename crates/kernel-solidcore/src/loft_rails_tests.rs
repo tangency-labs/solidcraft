@@ -414,7 +414,7 @@ fn three_polyline_rails_crossing_a_section_between_their_points_take_the_loft() 
         .iter()
         .map(|&a| {
             let zs = std::iter::once(0.0).chain((0..80).map(|i| 0.25 + f64::from(i) * 0.5)).chain(std::iter::once(40.0));
-            zs.map(|z| Vec3::new(r(z) * a.cos(), r(z) * a.sin(), z)).collect()
+            zs.map(|z| Vec3::new(r(z) * a.det_cos(), r(z) * a.det_sin(), z)).collect()
         })
         .collect();
     loft_sheet_with_rails(&sections, &[rails[0].clone(), rails[2].clone()], RailFit::Scale).unwrap();
