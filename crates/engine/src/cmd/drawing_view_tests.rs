@@ -5665,6 +5665,114 @@ fn a_section_view_sits_where_the_projection_puts_it() {
     assert_box(&section(&mut s, across).0, [185.0, 98.5], [235.0, 123.5]);
 }
 
+/// A cutting line drawn on the sheet (`line_mm`, paper mm) makes the same section as the line on the
+/// parent's plane: on the block's front view at 1:2 (model 0..100 x 0..20 at 185..235 x 143.5..153.5),
+/// paper (180, 148.5) to (240, 148.5) is the plane's (-10, 10) to (110, 10). Both or neither are
+/// refused by name, and a line on paper past the plane's limit is refused as one on the plane is.
+#[test]
+fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = ids::encode(front);
+    let paper = json!({"kind": "full", "points": [[180.0, 148.5], [240.0, 148.5]], "arrows": "right"});
+    let (_, id) = create(&mut s, SECTION, json!({"parent": parent, "line_mm": paper.clone()}));
+    let ViewKind::Section { line, .. } = saved(&s, id).kind else { panic!("not a section") };
+    let want = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(110.0, 10.0)], ArrowSide::Right).unwrap();
+    assert_eq!(line.points().len(), 2);
+    for (got, at) in line.points().iter().zip(want.points()) {
+        assert!((*got - *at).len() < 1e-9, "{:?} for {:?}", line.points(), want.points());
+    }
+    let model = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+    let far = json!({"kind": "full", "points": [[0.0, 0.0], [1e12, 0.0]], "arrows": "right"});
+    for (bad, says) in [
+        (json!({"parent": parent, "line": model, "line_mm": paper}), "not both"),
+        (json!({"parent": parent}), "is needed"),
+        (json!({"parent": parent, "line_mm": far}), SECTION),
+    ] {
+        let why = create_refused(&mut s, SECTION, bad.clone());
+        assert!(why.contains(SECTION) && why.contains(says), "{bad}: {why}");
+    }
+}
+
+/// A cutting line that crosses no part of its parent view is refused as the section is made, in
+/// plain words, and nothing changes (#19405). The block's front view at 1:2 spans model 0..100 x
+/// 0..20. A line far off the sheet, one 50 mm above the block with its arrows down (the block kept
+/// whole, nothing cut) and the same with its arrows up (the block cut away) are refused. A short
+/// line beside the block at its height is carried on past its ends, so it crosses the block and is
+/// made.
+#[test]
+fn a_section_line_that_misses_its_parent_is_refused() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = ids::encode(front);
+    for p in [
+        json!({"parent": parent, "line_mm": {"kind": "full", "points": [[900.0, 900.0], [950.0, 900.0]], "arrows": "right"}}),
+        json!({"parent": parent, "line": {"kind": "full", "points": [[-10.0, 70.0], [110.0, 70.0]], "arrows": "right"}}),
+        json!({"parent": parent, "line": {"kind": "full", "points": [[-10.0, 70.0], [110.0, 70.0]], "arrows": "left"}}),
+    ] {
+        let why = create_refused(&mut s, SECTION, p.clone());
+        assert!(why.contains(SECTION) && why.contains("doesn't cross any part of the parent view"), "{p}: {why}");
+    }
+    let beside = json!({"kind": "full", "points": [[150.0, 10.0], [160.0, 10.0]], "arrows": "right"});
+    create(&mut s, SECTION, json!({"parent": parent, "line": beside}));
+}
+
+/// Seeded random cutting lines drawn on the sheet (`line_mm`). Each value is good seven times in
+/// eight (points across the front view, a full cut, a real side) and hostile otherwise, so calls
+/// reach both the command and its refusals: none panics, not even inside the command; a refusal
+/// says why and changes nothing; a section that is made leaves a valid drawing, in one undo step
+/// that takes it away again.
+#[test]
+fn fuzz_section_lines_drawn_on_the_sheet_never_panic() {
+    /// The next number below `n` from the xorshift state `seed`.
+    fn next(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % n as u64) as usize
+    }
+    /// A good value seven times in eight, a hostile one otherwise.
+    fn pick(seed: &mut u64, good: &[Value], hostile: &[Value]) -> Value {
+        let pool = if next(seed, 8) > 0 { good } else { hostile };
+        pool[next(seed, pool.len())].clone()
+    }
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let parent = json!(ids::encode(front));
+    // The front view spans about x 180 to 240 on the paper, around y 148.5.
+    let xs = [json!(180.0), json!(200.0), json!(210.0), json!(240.0), json!(185.000_000_000_1)];
+    let ys = [json!(140.0), json!(148.5), json!(155.0)];
+    let hostile = [json!(0.0), json!(-1.0), json!(1e-12), json!(1e12), json!(1e308), json!(-1e308), json!("180"), json!(null), json!("🙂")];
+    let kinds = (&[json!("full")][..], &[json!("half"), json!("offset"), json!(""), json!("🙂"), json!(1)][..]);
+    let arrows = (&[json!("left"), json!("right")][..], &[json!("up"), json!(""), json!(null)][..]);
+    let (mut seed, mut made, mut refused) = (0x9e37_79b9_7f4a_7c15_u64, 0, 0);
+    for _ in 0..200 {
+        let count = if next(&mut seed, 4) > 0 { 2 } else { next(&mut seed, 6) };
+        let points: Vec<Value> = (0..count).map(|_| json!([pick(&mut seed, &xs, &hostile), pick(&mut seed, &ys, &hostile)])).collect();
+        let line = json!({"kind": pick(&mut seed, kinds.0, kinds.1), "points": points, "arrows": pick(&mut seed, arrows.0, arrows.1)});
+        let p = json!({"parent": parent, "line_mm": line});
+        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+        match s.execute(SECTION, &p) {
+            Err(e) => {
+                refused += 1;
+                assert!(!matches!(e, crate::EngineError::Internal(..)), "{p}: it panicked inside: {e}");
+                assert!(!e.to_string().trim().is_empty(), "{p}: a refusal says why");
+                assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps), "{p}: refused, nothing changed");
+            }
+            Ok(_) => {
+                made += 1;
+                s.drawing("test").unwrap().validate().unwrap_or_else(|e| panic!("{p}: {e}"));
+                assert_eq!(s.undo.len(), steps + 1, "{p}: one undo step");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(*s.drawing("test").unwrap(), record, "{p}: undo takes it away");
+            }
+        }
+    }
+    println!("fuzz: {made} made, {refused} refused");
+    assert!(made >= 20 && refused >= 20, "the pools reach both paths: {made} made, {refused} refused");
+}
+
 /// A drawing of `s` in `projection` with its standard views at their own fitted scale: on ANSI B
 /// landscape paper in third angle, on the template's A3 in first. The session and the views'
 /// ids by key (view, top, right, iso).
@@ -6012,6 +6120,153 @@ fn a_section_views_letter_is_given() {
     assert_eq!(letters, ["A", "B"]);
 }
 
+/// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
+fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
+    json!({"kind": kind, "points": points, "arrows": arrows})
+}
+
+/// `drawing.view.edit` moves a section view's cut (#13046's acceptance: moving the cutting line
+/// updates the section), in one undo step named `line`. The drilled block cut through its hole draws
+/// the hole's sides as cut edges, 2.5 mm either side of the middle on paper at 1:2, and hatches the
+/// cut face on both sides of the hole. Moved 20 mm left, onto solid block, the cut face has no hole:
+/// its hatching runs across where the hole was, and the hole's sides lie behind the cut, hidden. The
+/// view keeps its letter and its place. Undo puts the cut back.
+#[test]
+fn moving_a_section_views_line_moves_its_cut() {
+    let (mut s, [front, ..], _) = drilled_with_tab();
+    let line_at = |x: f64| cutting("full", json!([[x, -10.0], [x, 70.0]]), "right");
+    let made = json!({"parent": ids::encode(front), "line": line_at(50.0), "place": {"at": [150.0, 60.0]}});
+    let (made, cut) = create(&mut s, SECTION, made);
+    let sides = BTreeSet::from([-250, 250]);
+    // Its visible and hidden upright lines, and where its hatching lies about the hole.
+    let drawn = |s: &Session| {
+        let (_, _, lines) = drawn_lines(s, cut);
+        let (set, hatches) = drawn_hatches(s, cut);
+        (upright(&lines, Visibility::Visible), upright(&lines, Visibility::Hidden), hole_sides(hatch_of(&set, &hatches, "Block")))
+    };
+    let (visible, _, hatched) = drawn(&s);
+    assert!(sides.is_subset(&visible) && hatched == BTreeSet::from([-1, 1]), "{visible:?} {hatched:?}");
+    let steps = s.undo.len();
+    let moved = edit_view(&mut s, cut, json!({"line": line_at(30.0)}));
+    assert_eq!((&moved["changed"], &moved["followers"]), (&json!(["line"]), &json!([])), "{moved}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let (visible, hidden, hatched) = drawn(&s);
+    assert!(sides.is_disjoint(&visible) && sides.is_subset(&hidden), "{visible:?} {hidden:?}");
+    assert!(hatched.contains(&0), "the hatching runs across where the hole was: {hatched:?}");
+    let view = saved(&s, cut);
+    assert_eq!(view.label.map(|label| label.letter).as_deref(), made["letter"].as_str());
+    assert_eq!(view.place, ViewPlace::At([150.0, 60.0]));
+    run(&mut s, "edit.undo", json!({}));
+    let (visible, _, hatched) = drawn(&s);
+    assert!(sides.is_subset(&visible) && hatched == BTreeSet::from([-1, 1]), "{visible:?} {hatched:?}");
+}
+
+/// A section view's new line is checked as a new section's is, by the same rule, and only a section
+/// view takes one. A full line moved along its own way keeps the cut's direction, so the view
+/// projected from the section stays as it is; a kind not cut yet (#22799 refuses it when a section
+/// is made) is refused, and the line stays; an upright line turns the section, and that view
+/// follows. The same line again is no step. A line breaking a rule, or made by hostile input, is
+/// refused whole, naming the command, and so is a line for a base or a projected view. Once the
+/// parent is deleted, taking the section with it, there is no view to move.
+#[test]
+fn a_section_views_new_line_is_checked_as_a_new_one_is() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+    let (mut s, [front, right, _]) = three_views();
+    let across = cutting("full", json!([[-10.0, 10.0], [110.0, 10.0]]), "right");
+    let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": across, "place": {"at": [100.0, 250.0]}}));
+    let (_, child) = create(&mut s, PROJECTED, json!({"parent": ids::encode(cut), "side": "right"}));
+    let along = cutting("full", json!([[-40.0, 10.0], [50.0, 10.0]]), "right");
+    let edited = edit_view(&mut s, cut, json!({"line": along}));
+    assert_eq!((&edited["changed"], &edited["followers"]), (&json!(["line"]), &json!([])), "{edited}");
+    let expected = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-40.0, 10.0), Vec2::new(50.0, 10.0)], ArrowSide::Right).unwrap();
+    assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected.clone() });
+    let steps = s.undo.len();
+    let half = cutting("half", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "right");
+    let refused = edit_refused(&mut s, cut, json!({"line": half}));
+    assert!(refused.contains("not supported yet: a half section") && refused.contains(EDIT), "{refused}");
+    assert_eq!(saved(&s, cut).kind, ViewKind::Section { parent: front, line: expected }, "the line stays");
+    assert_eq!(s.undo.len(), steps, "a refused line is no step");
+    let standing = cutting("full", json!([[50.0, -10.0], [50.0, 30.0]]), "right");
+    let turned = edit_view(&mut s, cut, json!({"line": standing.clone()}));
+    assert_eq!((&turned["changed"], &turned["followers"]), (&json!(["line"]), &json!([ids::encode(child)])), "{turned}");
+    let steps = s.undo.len();
+    assert_eq!(edit_view(&mut s, cut, json!({"line": standing.clone()}))["changed"], json!([]));
+    assert_eq!(s.undo.len(), steps, "the same line is no step");
+    assert!(edit_refused(&mut s, front, json!({"line": standing.clone()})).contains("only a section view has a cutting line"));
+    let before = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let many: Vec<[f64; 2]> = (0..33).map(|i| [f64::from(i), 0.0]).collect();
+    let bad = [
+        (front, json!({"line": standing.clone()})),
+        (right, json!({"line": standing.clone()})),
+        (child, json!({"line": standing.clone()})),
+        (cut, json!({"line": cutting("full", json!([[0.0, 0.0]]), "right")})),
+        (cut, json!({"line": cutting("full", json!([[5.0, 5.0], [5.0, 5.0]]), "right")})),
+        (cut, json!({"line": cutting("full", json!([[0.0, 0.0], [1e13, 0.0]]), "right")})),
+        (cut, json!({"line": cutting("offset", json!(many), "right")})),
+        (cut, json!({"line": cutting("half", json!([[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]]), "right")})),
+        (cut, json!({"line": cutting("half", json!([[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "left")})),
+        (cut, json!({"line": cutting("offset", json!([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), "right")})),
+        (cut, json!({"line": cutting("diagonal", json!([[0.0, 0.0], [10.0, 0.0]]), "right")})),
+        (cut, json!({"line": cutting("full", json!([[0.0, 0.0], [10.0, 0.0]]), "up")})),
+        (cut, json!({"line": null})),
+        (cut, json!({"line": {"kind": "full", "points": [[0.0, 0.0], [10.0, 0.0]]}})),
+        // A NaN can't be written in JSON: it arrives as null.
+        (cut, json!({"line": cutting("full", json!([[f64::NAN, 0.0], [10.0, 0.0]]), "right")})),
+        (cut, json!({"line": {"kind": "full", "points": [[0.0, 0.0], [10.0, 0.0]], "arrows": "right", "depth": 5.0}})),
+    ];
+    for (view, set) in bad {
+        let why = edit_refused(&mut s, view, set.clone());
+        assert!(why.contains(EDIT), "{set}: {why}");
+        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), before, "{set}");
+    }
+    let drawing = s.open_drawing.unwrap();
+    let parent = json!({"type": "drawing", "drawing": ids::encode(drawing), "object": ids::encode(front)});
+    run(&mut s, "selection.delete", json!({"items": [parent], "contents": "delete"}));
+    assert!(edit_refused(&mut s, cut, json!({"line": standing})).contains("no view"));
+}
+
+/// A cut moved onto the block's end face keeps it whole: drawn, nothing hatched, as nothing of it is
+/// cut. One through its corner is drawn. One off the part keeps none of it: the view shows its
+/// placeholder and says why, as a section made there does; none is refused, so a drag can cross
+/// empty paper.
+#[test]
+fn a_cut_moved_onto_a_face_through_a_corner_or_off_the_part_is_kept() {
+    let (mut s, [front, ..]) = three_views();
+    let made = cutting("full", json!([[50.0, -10.0], [50.0, 30.0]]), "right");
+    let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": made, "place": {"at": [150.0, 60.0]}}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let state = |s: &mut Session| {
+        let scene = run(s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+        scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(cut))).unwrap().clone()
+    };
+    edit_view(&mut s, cut, json!({"line": cutting("full", json!([[0.0, -10.0], [0.0, 30.0]]), "right")}));
+    let on_face = state(&mut s);
+    assert_eq!((&on_face["status"], on_face.get("hatches")), (&json!("drawn"), None), "{on_face}");
+    edit_view(&mut s, cut, json!({"line": cutting("full", json!([[-10.0, -10.0], [10.0, 10.0]]), "right")}));
+    assert_eq!(state(&mut s)["status"], json!("drawn"));
+    edit_view(&mut s, cut, json!({"line": cutting("full", json!([[110.0, -10.0], [110.0, 30.0]]), "right")}));
+    let view = crate::drawing_view::drawn_view(&s, s.drawing("test").unwrap(), cut).unwrap();
+    assert_eq!(crate::drawing_view::measured(&crate::drawing_view::shown(&s), &view).err(), Some(Unmeasured::CutAway));
+    assert_eq!(inspect_view(&mut s, cut)["extents"]["provenance"], json!("cut_away"));
+}
+
+/// A moved cut that makes its view too big for the sheet says so, as an edit that resizes a view
+/// does, and moves nothing back in: at 5:1 the block's 50 x 20 mm end, cut upright, is 250 x 100 mm
+/// in the middle of the A3 sheet; turned to a level cut, the view looks down on the block's
+/// 100 x 50 mm, 500 x 250 mm on paper, past the drawing space.
+#[test]
+fn a_moved_cut_that_takes_its_view_off_the_sheet_says_so() {
+    let (mut s, [front, ..]) = three_views();
+    let made = cutting("full", json!([[50.0, -10.0], [50.0, 30.0]]), "right");
+    let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": made, "place": {"at": [210.0, 148.5]}}));
+    let scaled = edit_view(&mut s, cut, json!({"scale": "5:1"}));
+    assert!(scaled.get("outside").is_none(), "{scaled}");
+    let moved = edit_view(&mut s, cut, json!({"line": cutting("full", json!([[-10.0, 10.0], [110.0, 10.0]]), "right")}));
+    let outside = moved["outside"].as_array().cloned().unwrap_or_default();
+    assert!(outside.iter().any(|o| o["view"] == json!(ids::encode(cut))), "{moved}");
+    assert_eq!(saved(&s, cut).place, ViewPlace::At([210.0, 148.5]), "moved back in");
+}
+
 /// A 40 x 40 x 20 mm block from the origin with an M8 tapped hole down from the middle of its top:
 /// drilled Ø6.8 16 deep, threaded 12 deep. At 1:1 the block's centre is the A3 sheet's (210, 148.5),
 /// so from above the hole is round it, and from the front its top is at y = 158.5 on the sheet.
@@ -6265,14 +6520,9 @@ fn touching_bodies_are_hatched_apart_and_keep_their_hatches() {
     assert_eq!(looks(true), (block, pin));
 }
 
-/// The drilled block cut through its hole: strokes on both sides of the hole and none across it.
-/// The hole's sides are 2.5 mm either side of the middle on paper at 1:2.
-#[test]
-fn a_cut_hole_is_not_hatched() {
-    let (s, _, cut) = drilled_with_tab();
-    let (set, hatches) = drawn_hatches(&s, cut);
-    let block = hatch_of(&set, &hatches, "Block");
-    assert_hatching_inside(block);
+/// Where `hatch`'s strokes lie about the drilled block's hole, whose sides are 2.5 mm either side
+/// of the middle on paper at 1:2: -1 wholly left of it, 1 wholly right, 0 across or inside it.
+fn hole_sides(hatch: &crate::drawing_view::BodyHatch) -> BTreeSet<i32> {
     let side = |x: f64| {
         if x <= -2.5 + 1e-6 {
             -1
@@ -6282,9 +6532,18 @@ fn a_cut_hole_is_not_hatched() {
             0
         }
     };
-    let sides: BTreeSet<i32> =
-        block.strokes.iter().map(stroke_ends).map(|(p, q)| (side(p.x), side(q.x))).map(|(p, q)| if p == q { p } else { 0 }).collect();
-    assert_eq!(sides, BTreeSet::from([-1, 1]), "{block:?}");
+    hatch.strokes.iter().map(stroke_ends).map(|(p, q)| (side(p.x), side(q.x))).map(|(p, q)| if p == q { p } else { 0 }).collect()
+}
+
+/// The drilled block cut through its hole: strokes on both sides of the hole and none across it.
+/// The hole's sides are 2.5 mm either side of the middle on paper at 1:2.
+#[test]
+fn a_cut_hole_is_not_hatched() {
+    let (s, _, cut) = drilled_with_tab();
+    let (set, hatches) = drawn_hatches(&s, cut);
+    let block = hatch_of(&set, &hatches, "Block");
+    assert_hatching_inside(block);
+    assert_eq!(hole_sides(block), BTreeSet::from([-1, 1]), "{block:?}");
 }
 
 /// A revolved part, R14 outside and 40 long, whose bore steps from R4 to R11 by 1 every 5 mm, cut

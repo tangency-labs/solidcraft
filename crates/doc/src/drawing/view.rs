@@ -961,8 +961,7 @@ impl Drawing {
             }
             ViewKind::Section { parent, .. } => {
                 self.chain_of(view.id)?;
-                self.can_project_from(*parent)?;
-                self.drawn_on_unturned(*parent)?;
+                self.can_section(*parent)?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a section view is placed at a point: it has no side to line up on".into())
             }
             ViewKind::Pictorial { parent, axonometry, .. } => {
@@ -1079,6 +1078,13 @@ impl Drawing {
         self.can_project_from(parent)?;
         let section = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Section { .. }));
         require(!section, || "not supported yet: a detail of a section view".into())
+    }
+
+    /// Whether a section view can be made of view `parent`: one a view can be made from
+    /// ([`Self::can_project_from`]), but not a turned view yet, on whose paper its line is drawn.
+    pub fn can_section(&self, parent: u64) -> Result<()> {
+        self.can_project_from(parent)?;
+        self.drawn_on_unturned(parent)
     }
 
     /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,

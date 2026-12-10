@@ -12,7 +12,7 @@ use cad_values::Seg2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
@@ -652,6 +652,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
+    /// A section view's cutting line, as `drawing.view.section` takes it: the cut moved or reshaped.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
@@ -1422,7 +1426,16 @@ impl From<DetailBoundary> for DetailBoundaryResult {
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
     pub parent: ViewIdParam,
-    pub line: CuttingLineParam,
+    /// The cutting line on the parent's plane, in model millimetres from its origin (give this or
+    /// `line_mm`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
+    /// The same line as drawn across the parent on its sheet, its points in paper millimetres (give
+    /// this or `line`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line_mm: Option<CuttingLineParam>,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
     /// lined up with its parent, a gap past the parent's boundary).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1441,6 +1454,18 @@ pub struct CuttingLineParam {
     #[schemars(length(min = 2, max = 32))]
     pub points: Vec<Point2>,
     pub arrows: ArrowSideParam,
+}
+
+impl CuttingLineParam {
+    /// The line as the drawing saves it, or why it is refused: the one rule a new section view and
+    /// a moved cut both keep. A kind not cut yet ([`crate::drawing_view::not_cut_yet_kind`]) is
+    /// refused first, then the shape by [`CuttingLine::new`].
+    pub fn line(&self) -> std::result::Result<CuttingLine, String> {
+        if let Some(why) = crate::drawing_view::not_cut_yet_kind(self.kind.0) {
+            return Err(why.to_string());
+        }
+        CuttingLine::new(self.kind.0, self.points.iter().map(|point| point.0).collect(), self.arrows.0).map_err(|e| e.to_string())
+    }
 }
 
 /// A cutting line's shape.

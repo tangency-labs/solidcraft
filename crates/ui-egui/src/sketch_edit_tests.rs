@@ -1948,8 +1948,9 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
     // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    // Its line crosses the 5 mm tall box: a line that misses the view is refused.
     let cut = app
-        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,2.5],[12,2.5]],"arrows":"right"}}))
         .unwrap();
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();

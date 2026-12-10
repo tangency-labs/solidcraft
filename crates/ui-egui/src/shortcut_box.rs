@@ -1034,7 +1034,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 

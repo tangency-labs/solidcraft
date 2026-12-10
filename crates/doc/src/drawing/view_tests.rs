@@ -1710,6 +1710,8 @@ fn a_turned_views_rules_are_kept() {
 
     view_mut(&mut d, top).rotation = 45.0;
     let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
+    assert_eq!(d.can_section(top).unwrap_err().to_string(), refusal);
+    assert!(d.can_section(front).is_ok());
     for kind in [section(top), auxiliary(top, [1.0, 0.0])] {
         let mut made = d.clone();
         let child = add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());

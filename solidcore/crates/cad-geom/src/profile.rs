@@ -99,6 +99,11 @@ impl Similarity2 {
             self.sin * p.x + self.cos * p.y,
         ) + self.shift
     }
+
+    /// The point [`Self::apply`] takes to `p`: moved back, turned back and scaled back.
+    pub fn unapply(&self, p: Vec2) -> Vec2 {
+        crate::affine::similarity_preimage(self.cos, self.sin, self.shift, p)
+    }
 }
 
 /// A Bézier segment over `pts` (2…[`MAX_BEZIER_CTRL`] points): a line, a cubic or a higher-degree
@@ -1278,6 +1283,25 @@ mod tests {
         Region2 {
             outer: l,
             holes: Vec::new(),
+        }
+    }
+
+    /// A similarity undone takes each point back where it came from, turned or not.
+    #[test]
+    fn a_similarity_undone_gives_each_point_back() {
+        for (scale, angle) in [(0.5, 0.0), (2.0, 1.0), (1e-3, -2.5)] {
+            let map = Similarity2::new(scale, angle, Vec2::new(185.0, -143.5)).unwrap();
+            for p in [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(-40.0, 10.0),
+                Vec2::new(1e6, -3.0),
+            ] {
+                let back = map.unapply(map.apply(p));
+                assert!(
+                    (back - p).len() <= 1e-9 * p.len().max(1.0),
+                    "{scale} {angle}: {p:?} -> {back:?}"
+                );
+            }
         }
     }
 

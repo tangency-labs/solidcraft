@@ -4,6 +4,7 @@
 
 use crate::Refused;
 use crate::vector;
+use cad_values::Vec2;
 
 /// An affine map, `m[row][col]`, in the row-vector convention above.
 pub type Matrix = [[f64; 4]; 4];
@@ -385,4 +386,59 @@ pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 
     let (x, y) = (clean(x)?, clean(y)?);
     vector::unit(vector::cross(x, y))?;
     Some([x, y])
+}
+
+/// The point the plane similarity `q -> (c·q.x - s·q.y, s·q.x + c·q.y) + shift` takes to `p`: moved
+/// back, turned back and scaled back. `c` and `s` are the cosine and sine of its turn, each times its
+/// scale, so `c² + s²` is the scale squared. Not finite when that is 0 or a number is not finite.
+#[must_use]
+pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
+    let (x, y) = (p.x - shift.x, p.y - shift.y);
+    let inverse_scale2 = 1.0 / (c * c + s * s);
+    Vec2::new(
+        (c * x + s * y) * inverse_scale2,
+        (c * y - s * x) * inverse_scale2,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The preimage undoes the similarity at every scale and turn, far points included.
+    #[test]
+    fn a_similarity_preimage_gives_each_point_back() {
+        let shift = Vec2::new(185.0, -143.5);
+        for (scale, angle) in [
+            (0.5_f64, 0.0_f64),
+            (2.0, 1.0),
+            (1e-3, -2.5),
+            (1e3, std::f64::consts::PI),
+        ] {
+            let (sin, cos) = crate::det::sin_cos(angle);
+            let (c, s) = (cos * scale, sin * scale);
+            for q in [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(-40.0, 10.0),
+                Vec2::new(1e6, -3.0),
+            ] {
+                let p = Vec2::new(c * q.x - s * q.y + shift.x, s * q.x + c * q.y + shift.y);
+                let back = similarity_preimage(c, s, shift, p);
+                let error = crate::det::hypot(back.x - q.x, back.y - q.y);
+                assert!(
+                    error <= 1e-9 * crate::det::hypot(q.x, q.y).max(1.0),
+                    "{scale} {angle}: {q:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    /// A similarity with no scale has no preimage: the result is not finite, never a panic.
+    #[test]
+    fn a_similarity_with_no_scale_gives_no_finite_point() {
+        let back = similarity_preimage(0.0, 0.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!back.x.is_finite() || !back.y.is_finite());
+        let nan = similarity_preimage(f64::NAN, 1.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!nan.x.is_finite());
+    }
 }
