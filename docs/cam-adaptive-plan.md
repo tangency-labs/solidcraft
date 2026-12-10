@@ -162,10 +162,15 @@ The name changes only when all of this holds on the corpus:
    rest rather than silently skipped;
 4. the path is continuous: consecutive cutting moves meet, and every link is in air or in cleared
    ground;
-5. the output is identical for the same input; translating the input translates the output
-   exactly, and rotating it rotates the output within `pose_tolerance`, a Hausdorff bound between
-   corresponding moves that the test sets in mm. Rotation is only approximate because moves are
-   sampled;
+5. the output is identical for the same input. Translating the input moves the path with it: the
+   entry point, the pass kinds and steps, the cut length and the reported arc are the same for any
+   translation that does not flip one of the plan's near-degenerate region decisions, and the cut
+   geometry differs by at most a chord phase — measured 0.005 mm on the 40 × 30 rectangle, bounded
+   by the chord tolerance. A translation comparable to the plan's internal coincidence tolerances
+   can select a different, equally valid pass structure, so bit-identical output across placements
+   is not claimed. Rotating the input rotates it within `pose_tolerance`, a Hausdorff bound between
+   the cut points that the test sets in mm (0.05 mm; measured 0.002 mm on the T) and samples at no
+   more than 0.01 mm, so the bound is not confused with the sampling step;
 6. feed never exceeds `max_feed`, the parameter's maximum feed and so the machine's cap, and the
    modelled chip thickness matches its target `feed / (rpm · flutes)` — feed per tooth — wherever
    the cap does not bind; where it binds the chip is below the target.
