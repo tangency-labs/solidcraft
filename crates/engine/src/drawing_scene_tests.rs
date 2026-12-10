@@ -3704,6 +3704,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         fonts: Vec::new(),
         why: None,
         pending: false,
+        tip_mm: None,
         layout: Default::default(),
         neighbours: Vec::new(),
     };
@@ -3817,6 +3818,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 pending: paper.pending,
                 layout: paper.layout,
                 neighbours: vec![],
+                tip_mm: None,
             }
         })
         .collect();
@@ -3876,6 +3878,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
             fonts,
             why: None,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         }
