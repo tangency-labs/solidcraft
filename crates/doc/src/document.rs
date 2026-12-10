@@ -699,8 +699,10 @@ pub struct Extent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub through_all2: bool,
     /// Two Sides: the second side ends at the face (or vertex/point) at this point instead of
-    /// `distance2` (To Object for the second side).
+    /// `distance2` (To Object for the second side). With `to2_ref` it is only a point on the
+    /// reference, so it names no face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(pick_if = to2_ref.is_none())]
     pub to2: Option<FacePick>,
     /// Offset past the second side's To Object face (expression; negative stops short).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -751,6 +753,9 @@ pub struct Extent {
     /// From Object as a reference, as `to_ref`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_ref: Option<ObjectRef>,
+    /// The second side's To Object as a reference, as `to_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to2_ref: Option<ObjectRef>,
     /// To Object on a curved face: end every part of the profile on the face's surface carried
     /// on past its edges (a cylinder, cone or torus continued along its surface, a plane
     /// without end) instead of refusing a profile that reaches past the face. Off in a
@@ -773,9 +778,8 @@ pub struct Extent {
 impl Extent {
     /// Which of the To, From and second side's To picks name a face, in that order, as the
     /// feature's `face_names` hold them: a point on a construction plane or point names none.
-    /// The second side's To takes no reference, so it names a face whenever it is set.
     pub fn named_picks(&self) -> [bool; 3] {
-        [self.to.is_some() && self.to_ref.is_none(), self.from.is_some() && self.from_ref.is_none(), self.to2.is_some()]
+        [self.to.is_some() && self.to_ref.is_none(), self.from.is_some() && self.from_ref.is_none(), self.to2.is_some() && self.to2_ref.is_none()]
     }
 }
 

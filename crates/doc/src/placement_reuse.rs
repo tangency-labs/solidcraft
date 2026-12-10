@@ -168,6 +168,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 one_sided_direction: _,
                 to_ref: _,
                 from_ref: _,
+                to2_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
                 to_next,
@@ -506,6 +507,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 one_sided_direction: _,
                 to_ref,
                 from_ref,
+                to2_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
                 to_next,
@@ -519,6 +521,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !to_next
                 && to_ref.is_none()
                 && from_ref.is_none()
+                && to2_ref.is_none()
                 && picked_placements.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)

@@ -2237,3 +2237,27 @@ fn thread_replies_match_its_output_schema() {
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("solid.thread", &json!({"face": [3, 0, 5], "desigation": "M6"})).is_err());
 }
+
+/// `solid.extrude` with the second side To a plane, a plane's name or a construction point
+/// (#8527) runs under the strict check without warnings, and the input schema takes each call.
+#[test]
+fn extrude_to2_a_plane_or_a_construction_point_passes_the_strict_check() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for to2 in [json!({"plane": "Below"}), json!("Below"), json!({"construct_point": "Low"})] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        for (id, p) in [
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})),
+            ("sketch.finish", json!({})),
+            ("construct.plane.offset", json!({"base": "XY", "offset": -15, "name": "Below"})),
+            ("construct.point.vertex", json!({"point": {"point": [30, 30, -15]}, "name": "Low"})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let p = json!({"sketch": "Base", "distance": 10, "to2": to2});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.extrude", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
+}
