@@ -6359,3 +6359,92 @@ fn of_two_window_chamfers_the_one_past_the_wall_is_named() {
     assert!((fit.size - (WALL - 0.01)).abs() < 1e-6, "{fit:?}");
     chamfers(&[2.8, fit.size]).0.unwrap();
 }
+
+/// The block of the kernel case `report-chamfer-wider-than-a-round-the-edge-ends-on` (its body
+/// `b2`, 14448), whose top edge through (14, 7.906, 29) ends on a 5 mm cove and a 5 mm round, joined
+/// with [`wall_with_window`] (m 0.2, corners cut at `cut_at`) moved 200 along y, clear of it; with
+/// the block's edge and the window's outer top edge.
+fn block_beside_window_wall(cut_at: f64) -> (Body, usize, usize) {
+    use solidcore::query::api_queries::edge_closest_point;
+    use std::io::Read;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "report-chamfer-wider-than-a-round-the-edge-ends-on.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: solidcore_record::brep::Brep =
+        serde_json::from_value(records["b2"].take()).unwrap();
+    let (block, _) = Body::from_record(&record, true).unwrap();
+    let wall = wall_with_window(0.2, cut_at);
+    let mut by = [[0.0; 4]; 4];
+    for (i, row) in by.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    by[3][1] = 200.0;
+    wall.transform(&by).unwrap();
+    let b = boolean(block, wall, BooleanOp::Union).unwrap().unwrap();
+    let (k, brep) = common::kernel_copy(&b);
+    let q = solidcore::Vec3::new(14.0, 7.906_404_014_109_142_5, 29.0);
+    let distance = |i: usize| {
+        edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let block_edge = (0..brep.edge_list().len())
+        .min_by(|&a, &c| distance(a).total_cmp(&distance(c)))
+        .unwrap();
+    let window_edge = edge_at(&b, [0.0, 200.0, CEILING]);
+    (b, block_edge, window_edge)
+}
+
+/// #27668, a trim failure noted on no edge: one call chamfers the block's edge 1.9, whose trim
+/// does not cut the body (alone, SolidCraft's run-out builds it), and a window's edge 2.8 past
+/// its corners cut at 2.4, which builds alone. Their trim fails with no edge noted, so the
+/// failure is no blend's: the call fails with the trim's failure. It was refused as the
+/// window's chamfer running into the material, naming 2.39, which the window does not need.
+#[test]
+fn a_trim_failure_on_no_edge_names_no_window_chamfer() {
+    fixes();
+    let chamfer = |edges: &[usize], sizes: &[f64]| {
+        let (b, block_edge, window_edge) = block_beside_window_wall(2.4);
+        let edges: Vec<usize> = edges
+            .iter()
+            .map(|&i| [block_edge, window_edge][i])
+            .collect();
+        let before = common::volume(&b);
+        let made = blend_with(
+            &b,
+            Blend::Chamfer,
+            &edges,
+            sizes,
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        (made.map(drop), before - common::volume(&b))
+    };
+    // alone, each builds: the block's chamfer takes 25.8 * 1.9^2 / 2, the window's its wedge
+    let (made, removed) = chamfer(&[0], &[1.9]);
+    made.unwrap();
+    assert!((removed - 25.8 * 1.9 * 1.9 / 2.0).abs() < 1e-6, "{removed}");
+    let (made, removed) = chamfer(&[1], &[2.8]);
+    made.unwrap();
+    assert!(
+        (removed - window_chamfer_removed(0.2, 2.8)).abs() < 1e-6,
+        "{removed}"
+    );
+    for (edges, sizes) in [([0, 1], [1.9, 2.8]), ([1, 0], [2.8, 1.9])] {
+        let (made, removed) = chamfer(&edges, &sizes);
+        assert!(
+            matches!(made, Err(Error::BlendFailed { .. })),
+            "{edges:?} {sizes:?}: {made:?}"
+        );
+        assert!(removed.abs() < 1e-9, "{edges:?}: {removed}");
+    }
+}

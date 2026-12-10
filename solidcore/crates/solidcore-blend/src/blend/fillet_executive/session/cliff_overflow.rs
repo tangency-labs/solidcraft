@@ -81,9 +81,9 @@ impl FilletSession<'_> {
     /// named is the bound whose size is noted. Just past that size the flat the trim would
     /// leave on the wall beyond the face is smaller than the tolerance its pieces are sewn
     /// to, and the trim does not sew. Only the blends the failure is at count: where the
-    /// trim notes an edge, that edge's blend. A cancelled call, a trim refused with its own
-    /// reason, and a trim with no such blend or no size named keep the trim's result; the
-    /// refusal keeps the trim's failure as its cause.
+    /// trim notes an edge, that edge's blend; a failure it notes on no edge is no blend's. A
+    /// cancelled call, a trim refused with its own reason, and a trim with no such blend or no
+    /// size named keep the trim's result; the refusal keeps the trim's failure as its cause.
     ///
     /// # Errors
     /// The refusal, or `trimmed`'s; those of the sizing, where it is cancelled or unported.
@@ -102,6 +102,10 @@ impl FilletSession<'_> {
             return Err(failed);
         }
         let noted = self.executive.error.clone();
+        // a failure the trim notes on no edge is no blend's
+        let Some(at) = noted.edge else {
+            return Err(failed);
+        };
         let mut site: Option<(FilletObject, FaceFit<FilletObject>, f64)> = None;
         for (solver, run) in self.executive.end_runs.clone() {
             let Some(fit) = run.fit.filter(|_| run.into_material) else {
@@ -111,10 +115,8 @@ impl FilletSession<'_> {
                 continue;
             }
             // a failure the trim notes on an edge is that edge's blend's
-            if let Some(at) = noted.edge {
-                if self.objects.geometry_edge(solver)? != at {
-                    continue;
-                }
+            if self.objects.geometry_edge(solver)? != at {
+                continue;
             }
             let on_faces = match self
                 .executive
