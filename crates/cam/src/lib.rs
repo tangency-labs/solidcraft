@@ -13,6 +13,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod adaptive;
 mod check;
 mod engagement;
 mod gcode;
@@ -27,6 +28,7 @@ mod sim;
 mod stock;
 mod tool;
 
+pub use adaptive::{AdaptiveParams, AdaptiveResult, Pass, PassKind, RestLevel, Stats, Warning, plan};
 pub use check::verify;
 pub use engagement::{EngagementParams, EngagementReport, MAX_SAMPLES, MoveEngagement, MoveKind, engagement, radial_depth};
 pub use gcode::{Operation, Program, emit, parse};

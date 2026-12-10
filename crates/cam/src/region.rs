@@ -108,6 +108,14 @@ impl Region {
         canonical(loops)
     }
 
+    /// A region from loops that are already its boundary: counter-clockwise outer loops and
+    /// clockwise holes, the region on their left. [`Region::from_regions`] re-orients each loop by
+    /// its declared role — outer or hole — so it cannot carry loops that offsetting has already
+    /// oriented; the clipping of a grown remaining region needs exactly that.
+    pub(crate) fn from_loops(loops: Vec<Vec<Piece>>) -> Result<Region> {
+        canonical(loops)
+    }
+
     /// Everything in either region.
     pub fn union(&self, other: &Region) -> Result<Region> {
         operate(self, other, Op::Union)
