@@ -87,6 +87,18 @@ impl AxisRef {
     }
 }
 
+/// A between-faces pair in the order its frame is built from, whichever order the walls were
+/// picked in: by face name, then by pick. The second wall gives the frame's z.
+pub(super) fn walls_in_order<'p>(a: &'p FacePick, b: &'p FacePick) -> (&'p FacePick, &'p FacePick) {
+    let order = a
+        .face
+        .cmp(&b.face)
+        .then_with(|| a.pick.x.total_cmp(&b.pick.x))
+        .then_with(|| a.pick.y.total_cmp(&b.pick.y))
+        .then_with(|| a.pick.z.total_cmp(&b.pick.z));
+    if order.is_gt() { (b, a) } else { (a, b) }
+}
+
 /// One face of a between-faces pair: its persistent name and a pick in component coordinates
 /// to distinguish copies of the same face.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1987,13 +1999,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
             let comp = component_of(doc, o.occurrence)?;
             // Use a stable wall as the normal source, including for faces parallel only within
             // tolerance. Reversing the pick order must leave the whole joint frame unchanged.
-            let order = a
-                .face
-                .cmp(&b.face)
-                .then_with(|| a.pick.x.total_cmp(&b.pick.x))
-                .then_with(|| a.pick.y.total_cmp(&b.pick.y))
-                .then_with(|| a.pick.z.total_cmp(&b.pick.z));
-            let (a, b) = if order.is_gt() { (b, a) } else { (a, b) };
+            let (a, b) = walls_in_order(a, b);
             let fa = face::between_face(doc, st, comp, a)?;
             let fb = face::between_face(doc, st, comp, b)?;
             if std::ptr::eq(fa.body, fb.body) && fa.face == fb.face {
