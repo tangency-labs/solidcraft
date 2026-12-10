@@ -1396,9 +1396,15 @@ pub enum FeatureKind {
         /// later features stored still resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_profile_curves: bool,
-        /// To Object: turn until the face, vertex or point here.
+        /// To Object: turn until the face, vertex or point here. With `to_ref` it is only a point
+        /// on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(pick_if = to_ref.is_none())]
         to: Option<FacePick>,
+        /// To Object on a construction plane through the axis or a construction point (#8527),
+        /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ref: Option<ObjectRef>,
     },
     Fillet {
         /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.

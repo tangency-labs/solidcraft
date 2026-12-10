@@ -8009,6 +8009,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 .map(|(_, named)| if named { stored.next().cloned() } else { Some(String::new()) })
                 .collect()
         }
+        // A point on a reference names no face (#8527), and reads as an empty name.
+        FeatureKind::Revolve { to_ref: Some(_), .. } => Some(vec![String::new()]),
         FeatureKind::Revolve { to, .. } => f.face_names.get(..usize::from(to.is_some())).map(<[String]>::to_vec),
         _ => Some(Vec::new()),
     };
@@ -18391,6 +18393,80 @@ pub fn revolve_extent_with_convention(
     Ok(extent)
 }
 
+/// A revolve's profile in its own frame, the regions it turns and its axis in the sketch: its
+/// origin and direction.
+fn revolve_profile(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    sketch: crate::SketchId,
+    profiles: &ProfileSel,
+    axis: &AxisRef,
+) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
+    let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+    let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
+    let (o, d) = revolve_axis(
+        Some(doc),
+        f.component,
+        vals,
+        &ss,
+        axis,
+        &*axis_state(doc, st, f.component, axis)?,
+        &|name| construction_axis_in(Some(doc), st, name, f.component),
+        &|owner, curve| {
+            if owner == sketch.0 {
+                return sketch_line_world(&ss, curve);
+            }
+            let solved = require_sketch(doc, st, owner, "sketch")?;
+            sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
+        },
+    )?;
+    Ok((ss, regions, o, d))
+}
+
+/// A revolve's extent To a plane through its axis (#8527), and the point it turns to there: the
+/// half of the plane it meets first turning its own way, the smaller turn to a point on each half
+/// ([`kernel::half_planes_about`]). The half that holds the profile is met only after a full turn,
+/// so the other half stops it.
+fn revolve_extent_to_plane(
+    st: &ModelState,
+    plane: &Plane,
+    regions: &[Region2],
+    (origin, axis): (Vec3, Vec3),
+    target: &Plane,
+    convention: crate::RevolveConvention,
+) -> Result<(RevolveExtent, Vec3)> {
+    let no_end = || DocError::Invalid("the plane does not hold the axis, so it gives no end; pick a plane through the axis".into());
+    // A unit axis: the legacy convention measures the turn with the axis's vector, and a line of
+    // the profile's sketch gives it at the line's length.
+    let axis = kernel::affine::directed_unit(axis.into()).map(Vec3::from).ok_or_else(no_end)?;
+    let halves = kernel::half_planes_about(origin, axis, target).map_err(|_| no_end())?;
+    let [a, b] = halves.map(|half| {
+        revolve_extent_with_convention(st, plane, regions, (origin, axis), (0.0, None), false, Some(half), convention).map(|extent| (extent, half))
+    });
+    let (a, b) = (a?, b?);
+    Ok(if b.0.sweep < a.0.sweep { b } else { a })
+}
+
+/// The point a revolve To a plane through its axis turns to (#8527), in its component's frame:
+/// stored with the reference, so the Revolve window shows where it ends and an edit that sends it
+/// back keeps the plane. The plane's own origin may lie on the axis, where no turn ends. `None`
+/// for a revolve without a plane.
+///
+/// # Errors
+///
+/// Those of finding the plane, the profile and the axis, and a plane that does not hold the axis.
+pub fn revolve_to_plane_point(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
+    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), .. } = &f.kind else { return Ok(None) };
+    let tst = state_in_frame(doc, st, f.component)?;
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let crate::construct::ObjectAt::Plane(target) = crate::construct::object_at(&ctx, r)? else { return Ok(None) };
+    let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+    let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
+    Ok(Some(revolve_extent_to_plane(&tst, &ss.plane, &regions, turn_axis, &target, *convention)?.1))
+}
+
 /// Where the angle handle sits. A sweep of zero, or past a full turn, builds no solid and
 /// [`revolve_extent_with_convention`] refuses it. The boundary is still a point on the circle,
 /// and the grab point stays there so the angle can be dragged back into range.
@@ -20017,62 +20093,63 @@ fn feature_tools_with_constructor(
             }
             Ok(tools)
         }
-        FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, join_profile_curves, to, .. } => {
-            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
-            let (o, d) = revolve_axis(
-                Some(doc),
-                f.component,
-                vals,
-                &ss,
-                axis,
-                &*axis_state(doc, st, f.component, axis)?,
-                &|name| construction_axis_in(Some(doc), st, name, f.component),
-                &|owner, curve| {
-                    if owner == sketch.0 {
-                        return sketch_line_world(&ss, curve);
-                    }
-                    let solved = require_sketch(doc, st, owner, "sketch")?;
-                    sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
-                },
-            )?;
-            // To Object is in this feature's component frame: the model as seen from there.
-            let tst = if to.is_some() { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
-            let angles = if to.is_some() {
+        FeatureKind::Revolve {
+            sketch,
+            profiles,
+            axis,
+            angle,
+            angle2,
+            symmetric,
+            convention,
+            join_profile_arcs,
+            join_profile_curves,
+            to,
+            to_ref,
+            ..
+        } => {
+            let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+            // To Object, on a point or a reference, is in this feature's component frame: the
+            // model as seen from there.
+            let to_object = to.is_some() || to_ref.is_some();
+            let tst = if to_object { state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(st) };
+            let angles = if to_object {
                 (0.0, None)
             } else {
                 (val(vals, angle, Kind::Angle)?, angle2.as_ref().map(|a| val(vals, a, Kind::Angle)).transpose()?)
             };
-            let extent = revolve_extent_with_convention(
-                &tst,
-                &ss.plane,
-                &regions,
-                (ss.plane.to_world(o), ss.plane.dir_to_world(d)),
-                angles,
-                *symmetric,
-                to.map(Vec3::from),
-                *convention,
-            )?;
+            // To Object on a construction plane or point is found where it is now (#8527).
+            let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+            let to_at = match (to_ref, to) {
+                (Some(r), _) => Some(crate::construct::object_at(&ctx, r)?),
+                (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
+                (None, None) => None,
+            };
+            let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
+            let extent_of = |regions: &[Region2]| match &to_at {
+                Some(crate::construct::ObjectAt::Plane(target)) => {
+                    revolve_extent_to_plane(&tst, &ss.plane, regions, turn_axis, target, *convention).map(|(extent, _)| extent)
+                }
+                at => {
+                    let point = match at {
+                        Some(crate::construct::ObjectAt::Point(p)) => Some(*p),
+                        _ => None,
+                    };
+                    revolve_extent_with_convention(&tst, &ss.plane, regions, turn_axis, angles, *symmetric, point, *convention)
+                }
+            };
+            let extent = extent_of(&regions)?;
             let (start, ang) = (extent.start, extent.sweep);
-            let region_extents = regions
-                .iter()
-                .map(|r| {
-                    if *convention == crate::RevolveConvention::SketchNormal && to.is_some() {
-                        revolve_extent_with_convention(
-                            &tst,
-                            &ss.plane,
-                            std::slice::from_ref(r),
-                            (ss.plane.to_world(o), ss.plane.dir_to_world(d)),
-                            angles,
-                            *symmetric,
-                            to.map(Vec3::from),
-                            *convention,
-                        )
-                    } else {
-                        Ok(extent)
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let region_extents =
+                regions
+                    .iter()
+                    .map(|r| {
+                        if *convention == crate::RevolveConvention::SketchNormal && to_object {
+                            extent_of(std::slice::from_ref(r))
+                        } else {
+                            Ok(extent)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
             let (operation, _) = feature_op(f);
             // A side along one ellipse or spline is one face, whatever pieces the profile holds it
             // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
@@ -20098,7 +20175,11 @@ fn feature_tools_with_constructor(
             let origin_w = ss.plane.to_world(o);
             // To a curved face: turn past the whole target body, then cut back to its surface
             // (the piece that starts at the profile).
-            let curved = curved_face(&tst, to.and_then(|p| object_face(&tst, f.face_names.first().map(String::as_str), p.0, None)), None);
+            let curved = curved_face(
+                &tst,
+                to.filter(|_| to_ref.is_none()).and_then(|p| object_face(&tst, f.face_names.first().map(String::as_str), p.0, None)),
+                None,
+            );
             let curved_body = curved.and_then(|bi| tst.bodies.get(bi));
             // Each region's body: its sides named by the sketch curves, its caps start and end.
             let tool = |r: &Region2, body: Body, built: Option<&Body>| crate::lineage::ProfileRoles::swept(Some(&ss), Some(r)).tool(body, built);
