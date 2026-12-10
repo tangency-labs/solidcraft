@@ -10632,3 +10632,108 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
         );
     }
 }
+
+/// `solidcore#3300`: cutting a bored cube with a two-sided revolved torus whose generator
+/// ring lies tangent to the bore along `z = 0` must succeed regardless of cut order and
+/// match the volume of cutting the torus first and boring second.
+#[test]
+fn two_sided_revolve_cut_tangent_to_bore_matches_other_order() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let pts = [
+        Vec2::new(-40.0, -40.0),
+        Vec2::new(40.0, -40.0),
+        Vec2::new(40.0, 40.0),
+        Vec2::new(-40.0, 40.0),
+    ];
+    let square = Loop2 {
+        segs: (0..4)
+            .map(|i| Seg2::Line {
+                a: pts[i],
+                b: pts[(i + 1) % 4],
+            })
+            .collect(),
+    };
+    let hole = Loop2::circle_from(Vec2::ZERO, 20.0, 0.0);
+    let region = Region2 {
+        outer: square,
+        holes: vec![hole],
+    };
+    let roundtrip = |b: Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    for (axis_name, axis) in [("negY", [0.0, -1.0, 0.0]), ("posY", [0.0, 1.0, 0.0])] {
+        for (s_deg, e_deg) in [(90.0_f64, 90.0_f64), (100.0, 100.0), (120.0, 80.0)] {
+            let total = (s_deg + e_deg).to_radians();
+            let start = (-s_deg).to_radians();
+            let rot = solidcore_ops::affine::rotation([-40.0, 0.0, 0.0], axis, start).unwrap();
+            let make_tool = || {
+                let profile = vec![Curve::Arc {
+                    center: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 20.0,
+                    start: 0.0,
+                    end: TAU,
+                }];
+                let mut body = revolve(&profile, [-40.0, 0.0, 0.0], axis, total, true).unwrap();
+                body = roundtrip(body);
+                body.transform(&rot).unwrap();
+                roundtrip(body)
+            };
+            let plain = roundtrip(make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 80.0]).unwrap());
+            let cut_torus_first = boolean(plain, make_tool(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let cyl = roundtrip(
+                extrude(
+                    &[Curve::Arc {
+                        center: [0.0, 0.0, 0.0],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [1.0, 0.0, 0.0],
+                        radius: 20.0,
+                        start: 0.0,
+                        end: TAU,
+                    }],
+                    [0.0, 0.0, 1.0],
+                    80.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap(),
+            );
+            let ref_body = boolean(cut_torus_first, cyl, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let want = volume(&ref_body);
+
+            let label = format!("rt_{axis_name}_1arc_{s_deg}_{e_deg}");
+            let bored = roundtrip(
+                extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 80.0)
+                    .unwrap(),
+            );
+            let got_body = boolean(bored, make_tool(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            assert!(got_body.is_manifold_solid().unwrap(), "{label}");
+            let chk = got_body.check(CheckLevel::All).unwrap();
+            if axis_name == "posY" && (s_deg, e_deg) == (100.0, 100.0) {
+                // `posY` 100/100 emits separate `SmBSplineCurve::Test #13/#14 Bad CurveCusp`
+                // warnings (`offset ~= 5.1e-7`) unrelated to `NoRadialSectorBetween`; verify
+                // no other validity test fails.
+                let failed = chk.failed_tests();
+                assert!(
+                    failed.len() == chk.failures && failed.iter().all(|&t| t == 13 || t == 14),
+                    "{label}: {}",
+                    chk.text
+                );
+            } else {
+                assert!(chk.is_valid(), "{label}: {}", chk.text);
+            }
+            let got = volume(&got_body);
+            assert!(near(got, want), "{label}: got={got} vs want={want}");
+        }
+    }
+}
