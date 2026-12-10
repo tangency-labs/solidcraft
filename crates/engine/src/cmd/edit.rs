@@ -3673,6 +3673,23 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             }
         }
     }
+    // A corner's gap is keyed by the corner's unordered line set, so taking one corner away
+    // cannot give its name to a later corner's gap. The corners are walked before the frame's
+    // own gap, so the first gaps are theirs.
+    if let FeatureKind::FrameMember { corners, .. } = kind {
+        let mut gaps = corners.iter().filter(|c| c.gap.is_some()).map(|c| {
+            let mut lines: Vec<&str> = c.lines().collect();
+            lines.sort_unstable();
+            format!("frame.member.corner.{lines:?}")
+        });
+        for (key, _) in &mut keys {
+            if key == "Gap"
+                && let Some(identity) = gaps.next()
+            {
+                *key = identity;
+            }
+        }
+    }
     if let FeatureKind::Fillet { style, .. } = kind {
         if let Some((key, _)) = keys.first_mut() {
             *key = "fillet.radius".into();
@@ -3771,7 +3788,7 @@ fn input_names_read_model(f: &Feature) -> bool {
 }
 
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
-fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
+pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
     // Older designs can have reference picks without stored edge names. Resolve the missing
     // names against the same model as the edit so both sides identify the edge the same way.
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
@@ -3826,7 +3843,12 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
             param_names[i] = old_inputs.remove(k).3.clone();
         }
     }
-    let requires_exact_key = |key: &str| edge_of_key(key).is_some() || key.starts_with("capture_position.") || key.starts_with("reference.edge");
+    let requires_exact_key = |key: &str| {
+        edge_of_key(key).is_some()
+            || key.starts_with("capture_position.")
+            || key.starts_with("reference.edge")
+            || key.starts_with("frame.member.corner.")
+    };
     // A name follows the material it was given to, not the order of the list. When a segment input's
     // key misses (a stretch deleted or merged, so the survivor's fractions are new), it is matched to
     // the old input of the same label and kind that carries the same expression first: the survivor

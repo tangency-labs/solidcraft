@@ -537,6 +537,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         visibility,
         weld_sequence,
         plugin_data,
+        plugin_data_omissions,
     )
 }
 
