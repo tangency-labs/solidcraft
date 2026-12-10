@@ -396,6 +396,15 @@ impl Mapper<'_> {
     }
 
     fn make(&mut self, v: &Value) -> Option<Value> {
+        // A plane an extrude or revolve ends on, given as a plane object (`{plane: {origin,
+        // normal}}`, #8527): the plane into the active component's frame, as a new sketch's plane
+        // goes. A plane name stays: the command reads it in the active component.
+        if let Some(plane) = v.get("plane").filter(|p| p.is_object()) {
+            let mapped = self.active_plane(plane)?;
+            let mut out = v.as_object()?.clone();
+            out.insert("plane".into(), mapped);
+            return Some(Value::Object(out));
+        }
         let m = self.f.active;
         // A point written `{x, y, z}` (as `point_param` reads it) maps like `[x, y, z]`.
         let xyz = v.as_object().and_then(|o| Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()])));
@@ -725,6 +734,30 @@ impl Mapper<'_> {
             }
         }
         Some(Value::Object(m))
+    }
+
+    /// A plane object into the active component's frame: its face pick, origin and directions
+    /// all there, whatever frame the command's other picks are in.
+    fn active_plane(&mut self, v: &Value) -> Option<Value> {
+        let (sketch, first) = (self.f.sketch, self.first.take());
+        self.f.sketch = self.f.active;
+        self.here = true;
+        let expressed = v.get("origin").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
+        let r = if expressed {
+            // A sketch's plane has no normal; a plane a feature ends on may.
+            let normal = v.get("normal").and_then(|n| self.dir(n));
+            self.expressed_plane(v).map(|mut p| {
+                if let (Some(n), Some(o)) = (normal, p.as_object_mut()) {
+                    o.insert("normal".into(), n);
+                }
+                p
+            })
+        } else {
+            self.plane(v)
+        };
+        self.here = false;
+        (self.f.sketch, self.first) = (sketch, first);
+        r
     }
 
     /// An explicit plane whose `origin` has length expressions: the origin (kept as expressions)

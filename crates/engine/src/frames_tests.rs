@@ -2062,3 +2062,16 @@ fn vertex_chamfer_refuses_multi_body_picks_and_targets_moved_body() {
     assert_eq!(body_volume(&s, "Base block"), BLOCK);
     assert!((body_volume(&s, "Cap block") - (BLOCK - 4.5)).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
 }
+
+/// An extrude in a moved component ends on a plane given as a plane object, where the view shows
+/// it (#8527): the plane goes into the component's frame, as a picked point does.
+#[test]
+fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    // The top face is at world z 20; the plane is at world z 40.
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "to": {"plane": {"origin": [65, 10, 40], "normal": [0, 0, 1]}}, "operation": "new"}));
+    let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let (min, max) = world_bbox(&s, &body);
+    assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
+}
