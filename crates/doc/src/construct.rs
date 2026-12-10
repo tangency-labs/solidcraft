@@ -1221,7 +1221,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     }
 }
 
-/// Where an extrude's To / From Object reference ([`crate::ObjectRef`]) is now.
+/// Where a To / From Object reference ([`crate::ObjectRef`]) is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectAt {
     /// A construction point, a sketch point or the origin.

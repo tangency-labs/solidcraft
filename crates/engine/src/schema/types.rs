@@ -262,10 +262,10 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to`, `from` and `to2`: a [`Point3`], or a construction plane or point (#8527) or a
-/// sketch point (#29553) the extent follows, as `object_param` reads them. Kept as given, for the
-/// handler. The schema says what a plane, a construction point and a sketch point do: by default,
-/// for an extrude's `to`.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point (#8527) or a sketch point (#29553) the feature follows, as `object_param` reads them.
+/// Kept as given, for the handler. The schema says what a plane, a construction point and a
+/// sketch point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         object_target!(
@@ -343,10 +343,13 @@ object_target!(
     "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
 );
 
-target_point!(
-    /// Revolve's `to`: a [`Point3`], with the handler's message.
+object_target!(
+    /// Revolve's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
     RevolveToPoint,
-    "must be a point [x, y, z] to turn to"
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the revolve turns to it, and follows it (and its part) when it moves."
 );
 
 target_point!(

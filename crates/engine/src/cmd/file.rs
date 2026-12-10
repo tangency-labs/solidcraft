@@ -4010,14 +4010,16 @@ impl Session {
         // is the one it had at the geometry the design opened with, before an edit moves it.
         whole.pin_dropped_link_names();
         let link_pins = self.dropped_link_pins(&whole);
-        let pins: Vec<(u64, Vec<String>, bool)> = whole
+        let pins: Vec<(u64, Vec<String>, Vec<String>, bool)> = whole
             .doc
             .features
             .iter()
             .filter(|f| {
-                self.doc.feature(f.id).is_some_and(|mine| mine.body_names != f.body_names || mine.pattern_names_in_order != f.pattern_names_in_order)
+                self.doc.feature(f.id).is_some_and(|mine| {
+                    mine.body_names != f.body_names || mine.kept_names != f.kept_names || mine.pattern_names_in_order != f.pattern_names_in_order
+                })
             })
-            .map(|f| (f.id, f.body_names.clone(), f.pattern_names_in_order))
+            .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
             .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
         if pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
@@ -4025,12 +4027,13 @@ impl Session {
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> = pins.iter().map(|(id, _, _)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins.iter().map(|(id, ..)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
-        for (id, names, in_order) in pins {
+        for (id, names, kept, in_order) in pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.body_names = names;
+                f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
             }
         }
@@ -4760,10 +4763,17 @@ fn write_export_reply(
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    refuse_cancelled_export()?;
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// An export cancelled while its files were made writes none of them: the reply says it was
+/// cancelled, and nothing is left at the paths it was given.
+fn refuse_cancelled_export() -> Result<()> {
     if solidcraft_doc::progress::cancelled() {
         return Err(EngineError::Cancelled("export".into()));
     }
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    Ok(())
 }
 
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
@@ -5670,6 +5680,7 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
     }
+    refuse_cancelled_export()?;
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
         if let Err(e) = solidcraft_io::vfs::write(t, bytes) {
@@ -5806,6 +5817,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
         return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
     }
+    refuse_cancelled_export()?;
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
         solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
@@ -7234,6 +7246,30 @@ Shape { geometry Box { size 2 2 2 } }",
         let r = s.execute("file.export_urdf", &json!({"path": at("robot.urdf")})).unwrap();
         assert_eq!(r["format"], "Urdf");
         assert!(std::fs::read_to_string(at("robot.urdf")).unwrap().contains("<robot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A URDF or MJCF export cancelled while its files are made writes none of them, neither the
+    /// robot file nor its meshes, as a single-file export writes nothing; the reply says it was
+    /// cancelled.
+    #[test]
+    fn a_cancelled_robot_export_leaves_no_files() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-robot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        for (file, format) in [("robot.urdf", "urdf"), ("robot.xml", "mjcf")] {
+            let path = dir.join(file).to_string_lossy().to_string();
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let r = watch(progress, || s.execute("file.export", &json!({"path": path, "format": format})));
+            assert!(matches!(r, Err(EngineError::Cancelled(_))), "{format}: {r:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+            assert!(left.is_empty(), "{format}: {left:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8706,6 +8742,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(names, ["Box1", "Fillet1", "Ghost Saved Model"], "Block matches; Ghost is brought back: {reply}");
         assert!(reply["warnings"].to_string().contains("Ghost"), "{reply}");
         assert_eq!(opened.model.state().bodies.len(), 2);
+    }
+
+    /// Opening a design saved by another build with `read_only: true` keeps any differing saved
+    /// body as saved without marking the read-only session dirty, in both synchronous open and
+    /// windowed `settle_recheck`, so `document.close` succeeds; deliberate edits on a read-only
+    /// session still stay dirty (#30071).
+    #[test]
+    fn read_only_open_keeping_saved_model_stays_clean_and_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let as_saved = volumes(&other);
+        let mut differs = s.model.saved(&s.doc).unwrap();
+        differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        bump_result_numbers(&mut differs);
+        let path = with_stale_model(dir.path(), "differs_ro.sc", &s.doc, &differs);
+
+        // Synchronous open (`keep_saved_model`): kept as saved, clean, closable.
+        let mut sync_ro = Session::default();
+        let reply = sync_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert_eq!(reply["read_only"], json!(true));
+        assert!(sync_ro.read_only);
+        assert!(sync_ro.doc.find_feature("Block Saved Model").is_some(), "{reply}");
+        assert!((volumes(&sync_ro)[0].1 - as_saved[0].1).abs() < 1e-6);
+        assert!(!sync_ro.is_dirty(), "read-only open keeping saved model must stay clean");
+        sync_ro.execute("document.close", &json!({})).unwrap();
+
+        // Windowed open (`settle_recheck`): kept as saved after rebuild settles, clean, closable.
+        let mut win_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        assert!(win_ro.read_only && win_ro.rechecking() && !win_ro.is_dirty());
+        let said = win_ro.settle_recheck(true).join(" ");
+        assert!(said.contains("Block Saved Model"), "{said}");
+        assert!(!win_ro.is_dirty(), "read-only settle_recheck keeping saved model must stay clean");
+        win_ro.execute("document.close", &json!({})).unwrap();
+
+        // Deliberate edits on a read-only session stay dirty and refuse document.close with save_as guidance.
+        let mut edited_ro = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        edited_ro.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
+        edited_ro.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0]})).unwrap();
+        let _ = edited_ro.settle_recheck(true);
+        assert!(edited_ro.is_dirty(), "deliberate edit on read-only design must remain dirty");
+        let err = edited_ro.execute("document.close", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("file.save_as"), "{err}");
     }
 
     #[test]

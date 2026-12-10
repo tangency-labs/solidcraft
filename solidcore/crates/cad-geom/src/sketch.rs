@@ -437,6 +437,36 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     }
 }
 
+/// The unit direction of a rectangle's first edge, from its first point to its second: the x
+/// axis where the two coincide and the edge has no direction yet.
+fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
+    crate::vec_geom::Vec2Geom::normalized(edge - first).unwrap_or(Vec2::X)
+}
+
+/// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
+fn sign(x: f64) -> f64 {
+    if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
+/// the cursor's foot on the line through the rectangle's first point `first` and its second
+/// point `edge`, kept at the cursor's place along the edge and moved `width` across the line on
+/// the cursor's side.
+pub fn corner_at_width(first: Vec2, edge: Vec2, cursor: Vec2, width: f64) -> Vec2 {
+    let u = edge_dir(first, edge);
+    let n = perp(u);
+    let across = crate::vec_geom::Vec2Geom::dot(n, cursor - first);
+    first + u * crate::vec_geom::Vec2Geom::dot(u, cursor - first) + n * (width * sign(across))
+}
+
+/// How far `p` reaches across the line through a three-point rectangle's first point `first`
+/// and its second point `edge` (#29733): the signed width its box shows while the third point
+/// is placed, positive on the side the edge's perpendicular points to.
+pub fn width_across(first: Vec2, edge: Vec2, p: Vec2) -> f64 {
+    let n = perp(edge_dir(first, edge));
+    crate::vec_geom::Vec2Geom::dot(n, p - first)
+}
+
 /// The unit direction of the line from `a` to `b`, as a sketch's infinite line through them
 /// runs; `None` where they coincide.
 pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
@@ -457,9 +487,115 @@ pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
 }
 
+/// The sine of how far past the side, square to the other entity, a click on a circle or arc
+/// must be to count as on its far half: about 15 degrees. A click on the side itself, rounded
+/// either way, stays on the near half.
+pub const FAR_HALF_MARGIN: f64 = 0.25;
+
+/// Whether `at`, a click on a circle or arc centred at `centre`, lies clearly on its half that
+/// faces away from `toward`, the nearest point of the other entity's reach: more than
+/// [`FAR_HALF_MARGIN`] past the side. False when the side cannot be told, where `toward` lies at
+/// `centre` within the round-off of their coordinates and a billionth of `scale`, the size of
+/// the circle.
+fn on_far_half(centre: Vec2, toward: Vec2, at: Vec2, scale: f64) -> bool {
+    let to = toward - centre;
+    let off = at - centre;
+    let reach = len2d(to);
+    let roundoff = 8.0 * f64::EPSILON * (len2d(centre) + len2d(toward));
+    if !(reach.is_finite() && scale.is_finite()) || reach <= 1e-9 * (1.0 + scale.abs()) + roundoff {
+        return false;
+    }
+    crate::vec_geom::Vec2Geom::dot(to, off) < -FAR_HALF_MARGIN * reach * len2d(off)
+}
+
+/// Whether a click at `at` on a circle or arc centred at `centre` with radius `radius` lies on
+/// its far half from the line through `a` and `b`: the half facing away from the line. False
+/// when the line passes through the centre, or `a` and `b` coincide.
+pub fn far_half_from_line(centre: Vec2, radius: f64, a: Vec2, b: Vec2, at: Vec2) -> bool {
+    let Some(d) = line_direction(a, b) else {
+        return false;
+    };
+    let foot = a + d * crate::vec_geom::Vec2Geom::dot(centre - a, d);
+    on_far_half(centre, foot, at, radius)
+}
+
+/// Whether a click at `at` on a circle or arc (centre `centre`, radius `radius`) lies on its
+/// far half from another one (centre `other`, radius `other_radius`): the half facing away from
+/// the other centre. False when the centres coincide, and when one lies inside the other, where
+/// a far edge measures nothing a gap does not.
+pub fn far_half_from_circle(
+    centre: Vec2,
+    radius: f64,
+    other: Vec2,
+    other_radius: f64,
+    at: Vec2,
+) -> bool {
+    let apart = crate::vec_geom::Vec2Geom::dist(centre, other);
+    if apart + radius.min(other_radius) <= radius.max(other_radius) {
+        return false;
+    }
+    on_far_half(centre, other, at, radius.max(other_radius))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From a line along y = -10, the far half of the circle of radius 5 at the origin is its
+    /// upper half; a click on its side, or a hair past it, is on the near half, and a line
+    /// through the centre has no far half.
+    #[test]
+    fn the_far_half_of_a_circle_from_a_line() {
+        let (a, b, o) = (
+            Vec2::new(-20.0, -10.0),
+            Vec2::new(20.0, -10.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert!(far_half_from_line(o, 5.0, a, b, Vec2::new(0.0, 5.0)));
+        assert!(!far_half_from_line(o, 5.0, a, b, Vec2::new(0.0, -5.0)));
+        assert!(!far_half_from_line(o, 5.0, a, b, Vec2::new(5.0, 0.0)));
+        assert!(!far_half_from_line(o, 5.0, a, b, Vec2::new(5.0, 0.1)));
+        assert!(!far_half_from_line(
+            o,
+            5.0,
+            Vec2::new(-1.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 5.0)
+        ));
+        assert!(!far_half_from_line(o, 5.0, a, a, Vec2::new(0.0, 5.0)));
+    }
+
+    /// Far from the origin the side is told by the circle's own size: a centre 0.0005 above the
+    /// line at x = 1e6 still has a far half, as it does at x = 0.
+    #[test]
+    fn the_far_half_does_not_depend_on_where_the_sketch_is() {
+        for x in [0.0, 1.0e6] {
+            let (a, b) = (Vec2::new(x - 10.0, 0.0), Vec2::new(x + 10.0, 0.0));
+            assert!(
+                far_half_from_line(Vec2::new(x, 0.0005), 1.0, a, b, Vec2::new(x, 1.0005)),
+                "{x}"
+            );
+        }
+    }
+
+    /// Circles of radius 5 at the origin and 3 at (20, 0): each one's far half faces away from
+    /// the other. Concentric circles, and one inside the other, have none.
+    #[test]
+    fn the_far_half_of_a_circle_from_another() {
+        let (o, p) = (Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0));
+        assert!(far_half_from_circle(o, 5.0, p, 3.0, Vec2::new(-5.0, 0.0)));
+        assert!(!far_half_from_circle(o, 5.0, p, 3.0, Vec2::new(5.0, 0.0)));
+        assert!(far_half_from_circle(p, 3.0, o, 5.0, Vec2::new(23.0, 0.0)));
+        assert!(!far_half_from_circle(o, 5.0, p, 3.0, Vec2::new(0.0, -5.0)));
+        assert!(!far_half_from_circle(o, 5.0, o, 8.0, Vec2::new(-5.0, 0.0)));
+        assert!(!far_half_from_circle(
+            o,
+            1.0,
+            Vec2::new(2.0, 0.0),
+            10.0,
+            Vec2::new(-1.0, 0.0)
+        ));
+    }
 
     /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
     /// gradient across it (-0.8, 0.6) none. Two coinciding points give no direction.
@@ -606,5 +742,29 @@ mod tests {
             plane_to_world(&t, Vec2::new(0.0, 1.0)),
             Vec3::new(0.0, -1.0, 0.0)
         );
+    }
+
+    /// A typed width of 5 on an edge along the x axis lifts the cursor's foot at x = 4 to
+    /// y = 5 above the edge and to y = -5 below it; a coinciding edge falls back to the x
+    /// axis, so the cursor at (5, 4) seen from (2, 2) corners at (5, 7). The width reads the
+    /// same signed distance across: 4 above an edge along the x axis, -3 right of one running
+    /// up from (1, 2) to (1, 6).
+    #[test]
+    fn a_typed_width_corners_and_reads_across_the_first_edge() {
+        let v = Vec2::new;
+        assert_eq!(
+            corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, 3.0), 5.0),
+            v(4.0, 5.0)
+        );
+        assert_eq!(
+            corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, -3.0), 5.0),
+            v(4.0, -5.0)
+        );
+        assert_eq!(
+            corner_at_width(v(2.0, 2.0), v(2.0, 2.0), v(5.0, 4.0), 5.0),
+            v(5.0, 7.0)
+        );
+        assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
+        assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
     }
 }
