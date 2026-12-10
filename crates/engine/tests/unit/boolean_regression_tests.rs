@@ -5042,3 +5042,217 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
     );
 }
+
+/// #25632: original synthetic cubic walls, with a rim on the panel plane and
+/// a second shallow crossing, exercise spline/plane tangent-patch classification.
+/// This STEP is constructed here from our own square sections and control points;
+/// it contains no reporter data. Each section has half-width r(v) = 4 - 3v,
+/// and y(v) = .006v - 3.012v² + 1.006v³. The nonzero root t of y(v)=0
+/// starts the portion removed below the panel top. Integrating
+/// -4(4-3v)² y'(v) from t to 1 gives 40.366400381042 mm³.
+/// The 2e-3 mm³ assertion allowance bounds the stated 1e-6 mm uncertainty
+/// over less than 2000 mm² of panel and tool boundary.
+#[test]
+fn synthetic_spline_flare_cuts_panel_at_its_rim() {
+    let step = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Original synthetic square flare'),'2;1');
+FILE_NAME('synthetic','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(4.0,1.0,4.0));
+#2=CARTESIAN_POINT('',(-4.0,1.0,4.0));
+#3=CARTESIAN_POINT('',(-4.0,1.0,-4.0));
+#4=CARTESIAN_POINT('',(4.0,1.0,-4.0));
+#5=CARTESIAN_POINT('',(4.0,0.0,4.0));
+#6=CARTESIAN_POINT('',(-4.0,0.0,4.0));
+#7=CARTESIAN_POINT('',(-4.0,0.0,-4.0));
+#8=CARTESIAN_POINT('',(4.0,0.0,-4.0));
+#9=CARTESIAN_POINT('',(1.0,-2.0,1.0));
+#10=CARTESIAN_POINT('',(-1.0,-2.0,1.0));
+#11=CARTESIAN_POINT('',(-1.0,-2.0,-1.0));
+#12=CARTESIAN_POINT('',(1.0,-2.0,-1.0));
+#13=VERTEX_POINT('',#1);
+#14=VERTEX_POINT('',#2);
+#15=VERTEX_POINT('',#3);
+#16=VERTEX_POINT('',#4);
+#17=VERTEX_POINT('',#5);
+#18=VERTEX_POINT('',#6);
+#19=VERTEX_POINT('',#7);
+#20=VERTEX_POINT('',#8);
+#21=VERTEX_POINT('',#9);
+#22=VERTEX_POINT('',#10);
+#23=VERTEX_POINT('',#11);
+#24=VERTEX_POINT('',#12);
+#25=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#26=EDGE_CURVE('',#13,#14,#25,.T.);
+#27=B_SPLINE_CURVE_WITH_KNOTS('',1,(#2,#3),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#28=EDGE_CURVE('',#14,#15,#27,.T.);
+#29=B_SPLINE_CURVE_WITH_KNOTS('',1,(#3,#4),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#30=EDGE_CURVE('',#15,#16,#29,.T.);
+#31=B_SPLINE_CURVE_WITH_KNOTS('',1,(#4,#1),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#32=EDGE_CURVE('',#16,#13,#31,.T.);
+#33=B_SPLINE_CURVE_WITH_KNOTS('',1,(#5,#6),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#34=EDGE_CURVE('',#17,#18,#33,.T.);
+#35=B_SPLINE_CURVE_WITH_KNOTS('',1,(#6,#7),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#36=EDGE_CURVE('',#18,#19,#35,.T.);
+#37=B_SPLINE_CURVE_WITH_KNOTS('',1,(#7,#8),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#38=EDGE_CURVE('',#19,#20,#37,.T.);
+#39=B_SPLINE_CURVE_WITH_KNOTS('',1,(#8,#5),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#40=EDGE_CURVE('',#20,#17,#39,.T.);
+#41=B_SPLINE_CURVE_WITH_KNOTS('',1,(#9,#10),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#42=EDGE_CURVE('',#21,#22,#41,.T.);
+#43=B_SPLINE_CURVE_WITH_KNOTS('',1,(#10,#11),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#44=EDGE_CURVE('',#22,#23,#43,.T.);
+#45=B_SPLINE_CURVE_WITH_KNOTS('',1,(#11,#12),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#46=EDGE_CURVE('',#23,#24,#45,.T.);
+#47=B_SPLINE_CURVE_WITH_KNOTS('',1,(#12,#9),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#48=EDGE_CURVE('',#24,#21,#47,.T.);
+#49=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#5),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#50=EDGE_CURVE('',#13,#17,#49,.T.);
+#51=B_SPLINE_CURVE_WITH_KNOTS('',1,(#2,#6),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#52=EDGE_CURVE('',#14,#18,#51,.T.);
+#53=B_SPLINE_CURVE_WITH_KNOTS('',1,(#3,#7),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#54=EDGE_CURVE('',#15,#19,#53,.T.);
+#55=B_SPLINE_CURVE_WITH_KNOTS('',1,(#4,#8),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+#56=EDGE_CURVE('',#16,#20,#55,.T.);
+#57=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#5),(#2,#6)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#58=ORIENTED_EDGE('',*,*,#26,.T.);
+#59=ORIENTED_EDGE('',*,*,#52,.T.);
+#60=ORIENTED_EDGE('',*,*,#34,.F.);
+#61=ORIENTED_EDGE('',*,*,#50,.F.);
+#62=EDGE_LOOP('',(#58,#59,#60,#61));
+#63=FACE_OUTER_BOUND('',#62,.T.);
+#64=ADVANCED_FACE('',(#63),#57,.T.);
+#65=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#2,#6),(#3,#7)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#66=ORIENTED_EDGE('',*,*,#28,.T.);
+#67=ORIENTED_EDGE('',*,*,#54,.T.);
+#68=ORIENTED_EDGE('',*,*,#36,.F.);
+#69=ORIENTED_EDGE('',*,*,#52,.F.);
+#70=EDGE_LOOP('',(#66,#67,#68,#69));
+#71=FACE_OUTER_BOUND('',#70,.T.);
+#72=ADVANCED_FACE('',(#71),#65,.T.);
+#73=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#3,#7),(#4,#8)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#74=ORIENTED_EDGE('',*,*,#30,.T.);
+#75=ORIENTED_EDGE('',*,*,#56,.T.);
+#76=ORIENTED_EDGE('',*,*,#38,.F.);
+#77=ORIENTED_EDGE('',*,*,#54,.F.);
+#78=EDGE_LOOP('',(#74,#75,#76,#77));
+#79=FACE_OUTER_BOUND('',#78,.T.);
+#80=ADVANCED_FACE('',(#79),#73,.T.);
+#81=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#4,#8),(#1,#5)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#82=ORIENTED_EDGE('',*,*,#32,.T.);
+#83=ORIENTED_EDGE('',*,*,#50,.T.);
+#84=ORIENTED_EDGE('',*,*,#40,.F.);
+#85=ORIENTED_EDGE('',*,*,#56,.F.);
+#86=EDGE_LOOP('',(#82,#83,#84,#85));
+#87=FACE_OUTER_BOUND('',#86,.T.);
+#88=ADVANCED_FACE('',(#87),#81,.T.);
+#89=CARTESIAN_POINT('',(3.0,0.002,3.0));
+#90=CARTESIAN_POINT('',(2.0,-1.0,2.0));
+#91=B_SPLINE_CURVE_WITH_KNOTS('',3,(#5,#89,#90,#9),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#92=EDGE_CURVE('',#17,#21,#91,.T.);
+#93=CARTESIAN_POINT('',(-3.0,0.002,3.0));
+#94=CARTESIAN_POINT('',(-2.0,-1.0,2.0));
+#95=B_SPLINE_CURVE_WITH_KNOTS('',3,(#6,#93,#94,#10),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#96=EDGE_CURVE('',#18,#22,#95,.T.);
+#97=CARTESIAN_POINT('',(-3.0,0.002,-3.0));
+#98=CARTESIAN_POINT('',(-2.0,-1.0,-2.0));
+#99=B_SPLINE_CURVE_WITH_KNOTS('',3,(#7,#97,#98,#11),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#100=EDGE_CURVE('',#19,#23,#99,.T.);
+#101=CARTESIAN_POINT('',(3.0,0.002,-3.0));
+#102=CARTESIAN_POINT('',(2.0,-1.0,-2.0));
+#103=B_SPLINE_CURVE_WITH_KNOTS('',3,(#8,#101,#102,#12),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+#104=EDGE_CURVE('',#20,#24,#103,.T.);
+#105=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#5,#89,#90,#9),(#6,#93,#94,#10)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#106=ORIENTED_EDGE('',*,*,#34,.T.);
+#107=ORIENTED_EDGE('',*,*,#96,.T.);
+#108=ORIENTED_EDGE('',*,*,#42,.F.);
+#109=ORIENTED_EDGE('',*,*,#92,.F.);
+#110=EDGE_LOOP('',(#106,#107,#108,#109));
+#111=FACE_OUTER_BOUND('',#110,.T.);
+#112=ADVANCED_FACE('',(#111),#105,.T.);
+#113=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#6,#93,#94,#10),(#7,#97,#98,#11)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#114=ORIENTED_EDGE('',*,*,#36,.T.);
+#115=ORIENTED_EDGE('',*,*,#100,.T.);
+#116=ORIENTED_EDGE('',*,*,#44,.F.);
+#117=ORIENTED_EDGE('',*,*,#96,.F.);
+#118=EDGE_LOOP('',(#114,#115,#116,#117));
+#119=FACE_OUTER_BOUND('',#118,.T.);
+#120=ADVANCED_FACE('',(#119),#113,.T.);
+#121=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#7,#97,#98,#11),(#8,#101,#102,#12)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#122=ORIENTED_EDGE('',*,*,#38,.T.);
+#123=ORIENTED_EDGE('',*,*,#104,.T.);
+#124=ORIENTED_EDGE('',*,*,#46,.F.);
+#125=ORIENTED_EDGE('',*,*,#100,.F.);
+#126=EDGE_LOOP('',(#122,#123,#124,#125));
+#127=FACE_OUTER_BOUND('',#126,.T.);
+#128=ADVANCED_FACE('',(#127),#121,.T.);
+#129=B_SPLINE_SURFACE_WITH_KNOTS('',1,3,((#8,#101,#102,#12),(#5,#89,#90,#9)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#130=ORIENTED_EDGE('',*,*,#40,.T.);
+#131=ORIENTED_EDGE('',*,*,#92,.T.);
+#132=ORIENTED_EDGE('',*,*,#48,.F.);
+#133=ORIENTED_EDGE('',*,*,#104,.F.);
+#134=EDGE_LOOP('',(#130,#131,#132,#133));
+#135=FACE_OUTER_BOUND('',#134,.T.);
+#136=ADVANCED_FACE('',(#135),#129,.T.);
+#137=CARTESIAN_POINT('',(0.0,1.0,0.0));
+#138=DIRECTION('',(0.,1.,0.));
+#139=DIRECTION('',(1.,0.,0.));
+#140=AXIS2_PLACEMENT_3D('',#137,#138,#139);
+#141=PLANE('',#140);
+#142=ORIENTED_EDGE('',*,*,#32,.F.);
+#143=ORIENTED_EDGE('',*,*,#30,.F.);
+#144=ORIENTED_EDGE('',*,*,#28,.F.);
+#145=ORIENTED_EDGE('',*,*,#26,.F.);
+#146=EDGE_LOOP('',(#142,#143,#144,#145));
+#147=FACE_OUTER_BOUND('',#146,.T.);
+#148=ADVANCED_FACE('',(#147),#141,.T.);
+#149=CARTESIAN_POINT('',(0.0,-2.0,0.0));
+#150=DIRECTION('',(0.,-1.,0.));
+#151=DIRECTION('',(1.,0.,0.));
+#152=AXIS2_PLACEMENT_3D('',#149,#150,#151);
+#153=PLANE('',#152);
+#154=ORIENTED_EDGE('',*,*,#42,.T.);
+#155=ORIENTED_EDGE('',*,*,#44,.T.);
+#156=ORIENTED_EDGE('',*,*,#46,.T.);
+#157=ORIENTED_EDGE('',*,*,#48,.T.);
+#158=EDGE_LOOP('',(#154,#155,#156,#157));
+#159=FACE_OUTER_BOUND('',#158,.T.);
+#160=ADVANCED_FACE('',(#159),#153,.T.);
+#161=CLOSED_SHELL('',(#64,#72,#80,#88,#112,#120,#128,#136,#148,#160));
+#162=MANIFOLD_SOLID_BREP('Synthetic flare',#161);
+#163=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#164=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#165=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#166=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#163,'','');
+#167=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#166))GLOBAL_UNIT_ASSIGNED_CONTEXT((#163,#164,#165))REPRESENTATION_CONTEXT('',''));
+#168=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#162),#167);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner": [-10, -3, -10], "length": 20, "width": 3, "height": 20, "body_name": "Panel"})).unwrap();
+    s.execute(
+        "timeline.add",
+        &json!({"feature": {
+            "type": "import", "name": "Tool", "file": "synthetic.step", "body_names": ["Tool"], "step": step
+        }}),
+    )
+    .unwrap();
+    let tool = s.model.state().body("Tool").unwrap().body.clone();
+    assert_eq!(tool.face_count(), 10);
+    assert!(tool.validity().is_empty(), "{:?}", tool.validity());
+    let tool_volume = volume(&s, "Tool");
+    assert!((tool_volume - 104.366400000000).abs() < 2e-3, "{tool_volume}");
+    let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
+    let panel = s.model.state().body("Panel").unwrap().body.clone();
+    assert!(panel.validity().is_empty(), "{:?}", panel.validity());
+    assert_eq!(panel.shell_count(), 1);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let remaining = volume(&s, "Panel");
+    assert!((remaining - 1159.633599618958).abs() < 2e-3, "{remaining}");
+}

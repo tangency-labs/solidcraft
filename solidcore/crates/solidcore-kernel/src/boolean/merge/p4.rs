@@ -19,13 +19,15 @@
 //! closure that deleted no topology and left the vertex with two common edges, instead of
 //! starting a new pass, so the ten passes are not a limit of ten gaps.
 //! Not upstream (#17118): in a union, difference or intersection, a face found coincident at a
-//! common edge with a face of the other body on a surface of another analytic kind, when the
+//! common edge with a face of the other body on a surface of another kind, when the
 //! pair is not made (the partner already classified, or `FixFoundFaceCoincidence` pairing
 //! nothing), is classified once every common edge has been visited, as a copy of that part of
 //! its partner (`resolve_tangent_patches`), instead of being left to a ray. Not upstream
 //! (#21931): with no copy kept, such a face stays beside a kept partner, and one of the other
 //! body that stays is made in its partner's region on the side the operation keeps the other
 //! body's faces (`kept_patch_region`).
+//! Not upstream (#25632): a spline patch against a plane uses its restricted net
+//! certificate in the same tangent-patch classification as a cone against a plane.
 //! Not upstream (#23570): with the intersection loop left open, a face with a point on the other
 //! side of the other operand's boundary, found where its radial sector decided at a common edge
 //! gives it the other class than its flood set's, refuses the boolean at the end of the merge
@@ -569,19 +571,6 @@ fn other_keep_void(operation: BooleanOperation) -> Option<bool> {
     }
 }
 
-/// Whether the surfaces of the two faces are of different analytic kinds
-/// ([`crate::surface::surface::Surface::is_other_analytic_kind`]): such faces coincide
-/// only over a patch on which they stay within the tolerance.
-fn surfaces_of_other_kinds(primary: &Brep, pf: FaceId, other: &Brep, of: FaceId) -> Result<bool> {
-    fn surface(b: &Brep, f: FaceId) -> Result<&crate::surface::surface::Surface> {
-        b.face(f)?
-            .surface
-            .as_ref()
-            .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))
-    }
-    Ok(surface(primary, pf)?.is_other_analytic_kind(surface(other, of)?))
-}
-
 /// Not upstream (#17118, #21931): classifies each tangent patch still unclassified once every
 /// common edge has been visited. A face on a surface of another kind than the face it coincides
 /// with lies on it only over a tangent patch within the tolerance, so within the tolerance it is
@@ -710,9 +699,10 @@ fn kept_patch_region(
     })
 }
 
-/// Not upstream (#17118): a bound on how far any point of `f` lies from the plane of
-/// `partner_face`, proved rather than sampled, for a face on a cylinder or cone; `None` for any
-/// other pair of kinds, or where the bound below does not apply.
+/// Not upstream (#17118, #25632): a bound on how far any point of `f` lies from
+/// the plane of `partner_face`, for a cylinder, cone or spline patch. A spline uses
+/// its certified net restricted to its trimmed UV domain; `None` when no bound
+/// is known. The cone bound below is proved from its boundary.
 ///
 /// Every point of the cone is `O + h A + R(h) (cos t E1 + sin t E2)` with `R(h) = r + h tan(a)`,
 /// and the plane's signed distance `n . (X - P)` there is `C + D h + R(h) S(t)` with `S` a
@@ -727,7 +717,7 @@ fn kept_patch_region(
 /// with one loop that does not wind round the axis is the region inside that loop, so it lies in
 /// the box of its boundary. The box is widened by the face's edge tolerances, since the edges
 /// lie only within those of the cone.
-fn cone_face_gap_to_plane(
+fn face_gap_to_plane(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -743,18 +733,33 @@ fn cone_face_gap_to_plane(
             .and_then(AnalyticSupport::of)
             .map(|support| support.implicit()))
     };
-    let (
-        Some(Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        }),
-        Some(Implicit::Plane {
-            origin: plane_origin,
-            normal,
-        }),
-    ) = (implicit(b, f)?, implicit(partner, partner_face)?)
+    let Some(Implicit::Plane {
+        origin: plane_origin,
+        normal,
+    }) = implicit(partner, partner_face)?
+    else {
+        return Ok(None);
+    };
+    if b.face(f)?.surface.as_ref().is_some_and(|surface| {
+        matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::BSpline(_)
+        ) && !surface.net_is_fitted()
+    }) {
+        let Some(domain) = crate::topology::face::p1::certified_uv_trim_domain(k, b, f)? else {
+            return Ok(None);
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        return spline_patch_gap_to_plane(k, surface, &domain, plane_origin, normal);
+    }
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = implicit(b, f)?
     else {
         return Ok(None);
     };
@@ -808,7 +813,34 @@ fn cone_face_gap_to_plane(
     ))
 }
 
-/// The bound of [`cone_face_gap_to_plane`] for a face whose boundary lies in the convex hull of
+/// A spline face's distance to a plane, bounded over its whole UV rectangle. The
+/// certified box encloses the restricted net with positive weights and rounding;
+/// interval subtraction and projection include rounding in the plane distance too.
+/// An oblique plane may give a coarse bound, but never an underestimate.
+fn spline_patch_gap_to_plane(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    origin: Point3,
+    normal: Vec3,
+) -> Result<Option<f64>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::surface::SurfaceKind;
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) || surface.net_is_fitted() {
+        return Ok(None);
+    }
+    let Some(bounds) = surface.certified_bounding_box(k, domain)? else {
+        return Ok(None);
+    };
+    let (lo, hi) = (bounds.min(), bounds.max());
+    let distance = (Ivl::new(lo.x, hi.x) - Ivl::from(origin.x)) * Ivl::from(normal.x)
+        + (Ivl::new(lo.y, hi.y) - Ivl::from(origin.y)) * Ivl::from(normal.y)
+        + (Ivl::new(lo.z, hi.z) - Ivl::from(origin.z)) * Ivl::from(normal.z);
+    let gap = distance.lo.abs().max(distance.hi.abs());
+    Ok(gap.is_finite().then_some(gap))
+}
+
+/// The bound of [`face_gap_to_plane`] for a face whose boundary lies in the convex hull of
 /// `points`, within `widen` of the cone `(O, A, r, tan(a))`, against the plane `(P, n)`.
 ///
 /// Rounding, with `g(m)` the bound `m u / (1 - m u)` on `m` roundings (`u` the unit roundoff)
@@ -960,10 +992,10 @@ fn face_boundary_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Vec3>> {
     Ok(points)
 }
 
-/// Not upstream (#17118): whether the source face of a tangent patch (`of` when `reverse`, `pf`
+/// Not upstream (#17118, #25632): whether the source face of a tangent patch (`of` when `reverse`, `pf`
 /// otherwise) is a copy of part of its partner face: it lies within the tolerance of the
-/// partner's surface everywhere, which is proved only for a face on a cylinder or cone against
-/// a plane ([`cone_face_gap_to_plane`]), and its boundary lies within the partner face's trimmed
+/// partner's surface everywhere, proved for a cylinder, cone or B-spline patch against
+/// a plane ([`face_gap_to_plane`]), and its boundary lies within the partner face's trimmed
 /// extent ([`points_in_face`]). Any other face is left to the ray.
 fn within_partner(
     kernels: &BooleanKernels<'_>,
@@ -979,7 +1011,7 @@ fn within_partner(
         (&*kernels.primary, primary, pf, kernels.other(), other, of)
     };
     let tol = face::tolerance(sb, sf)?.max(face::tolerance(pb, ppf)?);
-    if !cone_face_gap_to_plane(sk, sb, sf, pb, ppf)?.is_some_and(|g| g <= tol) {
+    if !face_gap_to_plane(sk, sb, sf, pb, ppf)?.is_some_and(|g| g <= tol) {
         return Ok(false);
     }
     points_in_face(pk, pb, ppf, &face_boundary_points(sk, sb, sf)?, tol)
@@ -1695,8 +1727,7 @@ fn classify_edge_faces(
                 BooleanOperation::Union
                     | BooleanOperation::Difference
                     | BooleanOperation::Intersection
-            ) && surfaces_of_other_kinds(primary, pf, other, of)?
-                && within_partner(kernels, primary, pf, other, of, reverse)?;
+            ) && within_partner(kernels, primary, pf, other, of, reverse)?;
             let keep = coincident_keep(operation, same_side, non_solid, None);
             if if reverse {
                 state
@@ -3953,6 +3984,62 @@ mod tests {
         // a boundary that reaches a quarter turn from its mean direction is not bounded
         let wide = on(5.0, 0.0, &[-1.6, 0.0, 1.6], &[0.0, 10.0]);
         assert_eq!(cone_box_gap(cylinder, tangent, &wide, 0.0), None);
+    }
+
+    /// The interior of a cubic with both ends on a plane need not lie on it. A
+    /// patch's certificate must enclose that bow, and must restrict the net to the
+    /// face's UV domain rather than bounding the whole parent surface.
+    #[test]
+    fn a_spline_patch_plane_bound_covers_the_interior_and_uses_the_face_domain() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::surface::Surface;
+
+        let k = Kernel::default();
+        let make = |heights: [f64; 4]| {
+            let mut points = Vec::new();
+            for x in [0.0, 1.0] {
+                for (i, &z) in heights.iter().enumerate() {
+                    points.push(Point3::new(x, i as f64 / 3.0, z));
+                }
+            }
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 1,
+                    v_degree: 3,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[2, 2],
+                    v_multiplicities: &[4, 4],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: None,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // z(v) = 12e-6 v(1-v), whose maximum is 3e-6, not zero.
+        let bow = make([0.0, 4e-6, 4e-6, 0.0]);
+        let gap = spline_patch_gap_to_plane(&k, &bow, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((3e-6..5e-6).contains(&gap), "{gap}");
+        // z(v) = v^3; only the face v in [0, .01] lies within 1.01e-6.
+        let cubic = make([0.0, 0.0, 0.0, 1.0]);
+        let thin = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.01);
+        let gap = spline_patch_gap_to_plane(&k, &cubic, &thin, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!((1e-6..1.01e-6).contains(&gap), "{gap}");
+        let whole = spline_patch_gap_to_plane(&k, &cubic, &full, Vec3::ZERO, Vec3::Z)
+            .unwrap()
+            .unwrap();
+        assert!(whole >= 1.0, "{whole}");
     }
 
     /// #17118: a face counts as a copy of part of its partner only when its boundary lies within
