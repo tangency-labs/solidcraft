@@ -599,6 +599,27 @@ fn escape_during_a_value_drag_ends_it_with_the_tool() {
     crate::dim_view::cancel();
 }
 
+/// #29994 (review): cancelling the Dimension tool ends a value drag under way at once, so no
+/// drag state outlives the tool. The Escape test above cannot show it, since the viewport stops
+/// feeding moves once the tool is gone; this one calls `cancel()` in the middle of a drag.
+#[test]
+fn cancelling_the_tool_ends_a_value_drag_under_way() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({ "dimension": "d1" })).unwrap();
+    let a = egui::pos2(from[0] as f32, from[1] as f32);
+    let none = egui::Modifiers::NONE;
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none });
+    h.frames(2);
+    for k in 1..=3 {
+        h.app.synthetic.push(egui::Event::PointerMoved(a + egui::vec2(30.0, -20.0) * (k as f32 / 3.0)));
+        h.frames(1);
+    }
+    assert!(crate::dim_view::dragged().is_some(), "the press and moves started a value drag");
+    crate::dim_view::cancel();
+    assert!(crate::dim_view::dragged().is_none(), "cancel() ended the drag");
+}
+
 /// #29994: while a new dimension is under way (its first line picked), a drag on another
 /// dimension's value leaves that value where it is: the press belongs to the new dimension.
 #[test]
