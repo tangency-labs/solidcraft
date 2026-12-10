@@ -19180,3 +19180,70 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
         }
     }
 }
+
+/// #29954: a cylinder standing far from the origin in both X and Y takes unequal-distance
+/// chamfers on its rim (both solid and shelled) with the same exact volume as at the origin.
+#[test]
+fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
+    use solidcore_ops::offset::shell;
+    use std::f64::consts::PI;
+
+    all_fixes();
+
+    // Solid r=20, h=30 cylinder at (100000, -200000, 0) and (100000, -200000, 50000):
+    // top rim chamfered by (d1, d2) with d1 along the top face ([0, 0, 1]). Ring removed
+    // has triangular section d1 * d2 / 2 with centroid radius (20 - d1 / 3), so
+    // V_removed = PI * d1 * d2 * (20 - d1 / 3).
+    for (base, d1, d2) in [
+        ([100000.0, -200000.0, 0.0], 3.0, 4.0),
+        ([100000.0, -200000.0, 50000.0], 3.0, 4.0),
+        ([100000.0, -200000.0, 50000.0], 4.0, 3.0),
+        ([100000.0, -200000.0, 50000.0], 8.0, 6.0),
+        ([100000.0, -200000.0, 50000.0], 3.0, 3.001),
+    ] {
+        let b = make_cylinder(base, 20.0, 30.0).unwrap();
+        let top_z = base[2] + 30.0;
+        let rim = edge_at(&b, [base[0] + 12.0, base[1] + 16.0, top_z]);
+        chamfer_sides_facing(&b, &[rim], d1, ChamferSecond::Distance(d2), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("base={base:?} d1={d1} d2={d2}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "base={base:?}: {}", report.text);
+        let expected = PI * (20.0 * 20.0 * 30.0 - d1 * d2 * (20.0 - d1 / 3.0));
+        let measured = b.volume(1e-8).unwrap();
+        assert!(
+            (measured - expected).abs() / expected < 1e-9,
+            "base={base:?} d1={d1} d2={d2}: measured={measured} expected={expected}"
+        );
+    }
+
+    // Corpus form: r=20, h=30 cylinder at (100000, -200000, 50000) shelled 2 mm inward with
+    // the bottom open, then top rim chamfered 3 mm on top and 4 mm down the side -> 2700 * PI.
+    let base = [100000.0, -200000.0, 50000.0];
+    let b = make_cylinder(base, 20.0, 30.0).unwrap();
+    let (_, order0) = b.to_record().unwrap();
+    let bottom = b
+        .face_at(&order0, [base[0], base[1], base[2]], 1.0)
+        .unwrap()
+        .unwrap();
+    shell(&b, &order0, &[bottom], -2.0).unwrap();
+    let top_z = base[2] + 30.0;
+    let rim = edge_at(&b, [base[0] + 12.0, base[1] + 16.0, top_z]);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(4.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "shelled: {}", report.text);
+    let expected = 2700.0 * PI;
+    let measured = b.volume(1e-8).unwrap();
+    assert!(
+        (measured - expected).abs() / expected < 1e-8,
+        "shelled: measured={measured} expected={expected}"
+    );
+}
