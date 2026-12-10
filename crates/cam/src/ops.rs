@@ -17,7 +17,7 @@ use crate::{CamError, Result, invalid};
 /// Most depth passes of one operation.
 pub(crate) const MAX_LEVELS: usize = 10_000;
 /// Most offset rings of one pocket.
-const MAX_RINGS: usize = 2_000;
+pub(crate) const MAX_RINGS: usize = 2_000;
 /// Most passes across a faced area.
 const MAX_ROWS: usize = 100_000;
 /// Most holes of one drilling operation.
@@ -76,7 +76,7 @@ pub struct Cut {
 }
 
 impl Cut {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.heights.validate()?;
         self.feeds.validate()?;
         if !(self.stepdown > 0.0) || !self.stepdown.is_finite() {
@@ -145,7 +145,7 @@ pub struct DrillParams {
 }
 
 /// Collects moves, keeping the tool's position.
-struct Builder {
+pub(crate) struct Builder {
     moves: Vec<Move>,
     pos: Option<Vec3>,
     h: Heights,
@@ -153,11 +153,11 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(cut: &Cut) -> Builder {
+    pub(crate) fn new(cut: &Cut) -> Builder {
         Builder { moves: Vec::new(), pos: None, h: cut.heights, feeds: cut.feeds }
     }
 
-    fn push(&mut self, m: Move) -> Result<()> {
+    pub(crate) fn push(&mut self, m: Move) -> Result<()> {
         if self.moves.len() >= MAX_MOVES {
             return Err(CamError::TooLarge(format!("the toolpath has more than {MAX_MOVES} moves")));
         }
@@ -168,12 +168,17 @@ impl Builder {
         Ok(())
     }
 
-    fn at(&self, p: Vec2) -> bool {
+    /// How many moves have been collected so far.
+    pub(crate) fn len(&self) -> usize {
+        self.moves.len()
+    }
+
+    pub(crate) fn at(&self, p: Vec2) -> bool {
         self.pos.is_some_and(|q| Vec2::new(q.x, q.y).dist(p) <= 1e-9)
     }
 
     /// Up to the clearance height (if below it), then across to `p`.
-    fn travel_to(&mut self, p: Vec2) -> Result<()> {
+    pub(crate) fn travel_to(&mut self, p: Vec2) -> Result<()> {
         if let Some(q) = self.pos {
             if self.at(p) && q.z >= self.h.clearance {
                 return Ok(());
@@ -186,7 +191,7 @@ impl Builder {
     }
 
     /// Straight down to `z`: rapid to the retract height, then at the plunge feed.
-    fn plunge_to(&mut self, z: f64) -> Result<()> {
+    pub(crate) fn plunge_to(&mut self, z: f64) -> Result<()> {
         let Some(q) = self.pos else { return Err(CamError::Unsafe("a plunge before the first positioning move".into())) };
         if q.z > self.h.retract {
             self.push(Move::Rapid { to: Vec3::new(q.x, q.y, self.h.retract) })?;
@@ -197,7 +202,7 @@ impl Builder {
         Ok(())
     }
 
-    fn cut_to(&mut self, p: Vec2, z: f64) -> Result<()> {
+    pub(crate) fn cut_to(&mut self, p: Vec2, z: f64) -> Result<()> {
         if self.at(p) && self.pos.is_some_and(|q| (q.z - z).abs() <= 1e-9) {
             return Ok(());
         }
@@ -206,7 +211,7 @@ impl Builder {
 
     /// Cuts along `piece` from wherever the tool is (within the offsetting's joining tolerance
     /// of the piece's start), going evenly from depth `z0` to `z1`.
-    fn cut_piece(&mut self, piece: &Piece, z0: f64, z1: f64) -> Result<()> {
+    pub(crate) fn cut_piece(&mut self, piece: &Piece, z0: f64, z1: f64) -> Result<()> {
         match *piece {
             Piece::Line { b, .. } => self.cut_to(b, z1),
             Piece::Arc { c, sweep, .. } => {
@@ -222,14 +227,14 @@ impl Builder {
         }
     }
 
-    fn cut_loop(&mut self, lp: &[Piece], z: f64) -> Result<()> {
+    pub(crate) fn cut_loop(&mut self, lp: &[Piece], z: f64) -> Result<()> {
         lp.iter().try_for_each(|piece| self.cut_piece(piece, z, z))
     }
 
     /// Goes down to `z` along `lp`, no steeper than `angle`, round as often as that takes; the
     /// tool ends where the loop starts. Straight down when there is no angle or the loop is too
     /// short to ramp along.
-    fn ramp_loop(&mut self, lp: &[Piece], z: f64, angle: f64) -> Result<()> {
+    pub(crate) fn ramp_loop(&mut self, lp: &[Piece], z: f64, angle: f64) -> Result<()> {
         let Some(from) = self.pos.map(|p| p.z) else { return Err(CamError::Unsafe("a ramp before the first positioning move".into())) };
         let drop = from - z;
         if !(drop > 1e-9) {
@@ -256,14 +261,14 @@ impl Builder {
         }
     }
 
-    fn retract(&mut self) -> Result<()> {
+    pub(crate) fn retract(&mut self) -> Result<()> {
         match self.pos {
             Some(q) if q.z < self.h.clearance => self.push(Move::Rapid { to: Vec3::new(q.x, q.y, self.h.clearance) }),
             _ => Ok(()),
         }
     }
 
-    fn finish(mut self) -> Result<Toolpath> {
+    pub(crate) fn finish(mut self) -> Result<Toolpath> {
         self.retract()?;
         let path = Toolpath { moves: self.moves };
         verify(&path, &self.h)?;
@@ -284,7 +289,7 @@ fn check_leave(leave: f64) -> Result<()> {
 }
 
 /// The loop turned to start at its corner nearest to `p`.
-fn start_near(lp: &[Piece], p: Vec2) -> Vec<Piece> {
+pub(crate) fn start_near(lp: &[Piece], p: Vec2) -> Vec<Piece> {
     let first = lp.iter().enumerate().min_by(|a, b| a.1.start().dist(p).total_cmp(&b.1.start().dist(p))).map_or(0, |(i, _)| i);
     lp.iter().cycle().skip(first).take(lp.len()).copied().collect()
 }
@@ -391,21 +396,14 @@ pub fn contour(regions: &[Region2], tool: &Tool, params: &ContourParams, cut: &C
     b.finish()
 }
 
-/// Clears `regions` (holes are islands) with rings parallel to the boundary, from the inside out.
-pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut) -> Result<Toolpath> {
-    tool.validate()?;
-    cut.validate()?;
-    check_leave(params.stock_to_leave)?;
-    check_ramp(params.ramp_angle)?;
-    let r = tool.radius();
-    if !(params.stepover > 0.0) || !(params.stepover <= tool.diameter) {
-        return invalid("the stepover must be above 0 and at most the tool diameter");
-    }
-    let shape = Shape::from_regions(regions, params.tolerance)?;
-    let wall = r + params.stock_to_leave;
+/// The offset rings of a pocket, outermost first: `rings[k]` is the boundary moved
+/// `wall + stepover * k` into the region, and where the rings are more than a radius apart the
+/// extra pass that clears what they leave behind follows its ring. Shared with
+/// [`crate::limited`], which keeps this layout for a fixed stepover.
+pub(crate) fn ring_layout(shape: &Shape, wall: f64, stepover: f64, r: f64) -> Result<Vec<Vec<Vec<Piece>>>> {
     let mut rings: Vec<Vec<Vec<Piece>>> = Vec::new();
     loop {
-        let ring = shape.offset(wall + params.stepover * rings.len() as f64)?;
+        let ring = shape.offset(wall + stepover * rings.len() as f64)?;
         if ring.is_empty() {
             break;
         }
@@ -421,14 +419,14 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
     // within a radius: the middle of a part of the pocket it no longer fits in, a passage that
     // narrows. A ring a radius further in clears it; it is cut where some stretch of it is out
     // of the next ring's reach (corners between rings are cleared by the spurs below).
-    if params.stepover > r + 1e-9 {
+    if stepover > r + 1e-9 {
         let mut passes = Vec::new();
         for (k, ring) in rings.iter().enumerate() {
             passes.push(ring.clone());
             let next: Vec<&Piece> = rings.get(k + 1).into_iter().flatten().flatten().collect();
             let reached = |p: Vec2| next.iter().any(|piece| piece.dist(p) <= r + 1e-6);
             let extra: Vec<Vec<Piece>> = shape
-                .offset(wall + params.stepover * k as f64 + r)?
+                .offset(wall + stepover * k as f64 + r)?
                 .into_iter()
                 .filter(|lp| lp.iter().any(|piece| [0.25, 0.5, 0.75].iter().any(|t| !reached(piece.point_at(*t)))))
                 .collect();
@@ -438,6 +436,22 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
         }
         rings = passes;
     }
+    Ok(rings)
+}
+
+/// Clears `regions` (holes are islands) with rings parallel to the boundary, from the inside out.
+pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut) -> Result<Toolpath> {
+    tool.validate()?;
+    cut.validate()?;
+    check_leave(params.stock_to_leave)?;
+    check_ramp(params.ramp_angle)?;
+    let r = tool.radius();
+    if !(params.stepover > 0.0) || !(params.stepover <= tool.diameter) {
+        return invalid("the stepover must be above 0 and at most the tool diameter");
+    }
+    let shape = Shape::from_regions(regions, params.tolerance)?;
+    let wall = r + params.stock_to_leave;
+    let rings = ring_layout(&shape, wall, params.stepover, r)?;
     let mut b = Builder::new(cut);
     // The depth already cut wherever this pass's rings run.
     let mut cleared = cut.heights.top;
@@ -481,7 +495,7 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
 /// this ring and the next one in (`gap` away) is cleared: along the corner's bisector, to within
 /// a radius of the next ring's corner. `inward`: 1 with the pocket on the loop's left, −1 on
 /// its right. `None` where the rings' own passes already clear the corner.
-fn corner_spur(piece: &Piece, next: &Piece, inward: f64, gap: f64, r: f64) -> Option<Vec2> {
+pub(crate) fn corner_spur(piece: &Piece, next: &Piece, inward: f64, gap: f64, r: f64) -> Option<Vec2> {
     let (t_in, t_out) = (piece.tangent_at(1.0), next.tangent_at(0.0));
     let bend = crate::piece::turn(t_in, t_out);
     // Half the corner's inside angle has this sine.
@@ -494,7 +508,7 @@ fn corner_spur(piece: &Piece, next: &Piece, inward: f64, gap: f64, r: f64) -> Op
 }
 
 /// Whether the tool can feed straight from `a` to `b` without touching a wall.
-fn link_is_clear(shape: &Shape, a: Vec2, b: Vec2, wall: f64, r: f64) -> bool {
+pub(crate) fn link_is_clear(shape: &Shape, a: Vec2, b: Vec2, wall: f64, r: f64) -> bool {
     let n = ((a.dist(b) / (r * 0.25).max(1e-3)).ceil()).clamp(1.0, 2000.0) as usize;
     (0..=n).all(|i| shape.clear(a.lerp(b, i as f64 / n as f64), wall))
 }
