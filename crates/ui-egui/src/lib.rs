@@ -1446,14 +1446,17 @@ impl SolveApp {
     /// off can crash the graphics driver.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_gpu_work(&mut self) {
+        // One wait for both.
         let within = std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
         home::finish_pictures(&mut self.home, within);
         if let Some(rs) = self.plugin_shaders.render_state()
-            && !solidcraft_viewport_egui::finish_tessellation(rs, within)
+            && !solidcraft_viewport_egui::finish_tessellation(rs, within.saturating_sub(start.elapsed()))
         {
             log::warn!("the GPU tessellation was still compiling as the app closed");
         }
     }
+
     /// What a click on a face picks now, seen as the selection filter's `"face"`, `"body"` or
     /// `"component"`. In the Render workspace that is Render's own choice; elsewhere Modelling's
     /// selection mode ([`selection_mode::picks`]).
