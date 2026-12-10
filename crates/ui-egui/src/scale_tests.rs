@@ -1142,6 +1142,36 @@ fn assembly_preview_cost() {
     }
 }
 
+/// What the joints' marks cost the frame drawn after a click on an assembly: the first one, and
+/// the median of nine. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual joint mark measurement"]
+fn joint_marks_cost() {
+    let mut h = placed_wheels(1600);
+    for (name, x) in [("Frame", 200), ("Arm", 230)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 300]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Frame:1", "b": "Arm:1"})).unwrap();
+    let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let marks = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, rect);
+        ms(|| drop(crate::dialogs_assembly::joint_glyph_plan(&h.app, &proj)))
+    };
+    let held = resident_mb();
+    let first = marks(&h);
+    let first_mb = resident_mb() - held;
+    let mut clicks = Vec::new();
+    for name in names.iter().take(9) {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": name}]})).unwrap();
+        clicks.push(marks(&h));
+    }
+    clicks.sort_by(f64::total_cmp);
+    println!("JOINTMARKS bodies={} first_ms={first:.1} first_mb={first_mb:.0} click_ms={:.2}", names.len(), clicks[clicks.len() / 2]);
+}
+
 #[test]
 fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
     let ctx = egui::Context::default();

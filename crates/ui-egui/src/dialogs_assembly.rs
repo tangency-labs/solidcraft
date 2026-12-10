@@ -1261,7 +1261,7 @@ pub fn occurrence_bounds(s: &Session, occs: &[u64]) -> Aabb3 {
     for (name, _, path, _) in s.doc.body_frames(&model) {
         let on = occs.iter().any(|o| if *o == 0 { path.is_empty() } else { path.contains(o) });
         if on && let Some(b) = world.body(&name) {
-            bb = bb.union(&b.mesh().bounds());
+            bb = bb.union(&b.mesh_bounds());
         }
     }
     bb
@@ -5295,10 +5295,13 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     }
     let model = s.model.state();
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
+    let bodies = crate::preview::by_name(&world);
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
     for (name, _, path, _) in s.doc.body_frames(&model) {
-        let Some(b) = world.body(&name) else { continue };
-        let bb = b.mesh().bounds();
+        let Some(b) = bodies.get(name.as_str()) else { continue };
+        // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
+        // this runs while a frame is drawn, after each click.
+        let bb = b.mesh_bounds();
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
         for o in owners {
             let e = boxes.entry(o).or_default();

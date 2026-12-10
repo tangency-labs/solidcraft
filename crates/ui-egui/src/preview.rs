@@ -1739,9 +1739,9 @@ pub(crate) fn state_bounds(st: &ModelState) -> Aabb3 {
     st.bodies.iter().fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh_bounds()))
 }
 
-/// The bodies of `st` by name, each the one [`ModelState::body`] finds, for a preview that asks
+/// The bodies of `st` by name, each the one [`ModelState::body`] finds, for a reader that asks
 /// after every body of the design.
-fn by_name(st: &ModelState) -> HashMap<&str, &ModelBody> {
+pub(crate) fn by_name(st: &ModelState) -> HashMap<&str, &ModelBody> {
     st.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect()
 }
 
