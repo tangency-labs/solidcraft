@@ -544,12 +544,7 @@ impl crate::Feature {
         for n in self.face_names.iter_mut().chain(&mut self.edge_names) {
             *n = remap_topology(n, ids, bodies);
         }
-        for (_, e, _) in self.kind.inputs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
-        for e in self.kind.placement_exprs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
+        self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
         match &mut self.kind {
             K::Form { definition, .. } => {
@@ -570,15 +565,6 @@ impl crate::Feature {
                 }
                 for n in sketch.driven_dimension_params_mut().into_iter().flatten() {
                     mapped_name(n, parameters);
-                }
-                for e in sketch.text_exprs_mut() {
-                    *e = clone_expression(e, parameters);
-                }
-                // An equation curve's variable is its own: a parameter of that name is not renamed in it.
-                for (variable, e) in sketch.equation_exprs_mut() {
-                    let others: BTreeMap<String, String> =
-                        parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
-                    *e = clone_expression(e, &others);
                 }
                 // A 3D constraint held to a construction plane holds the copy's (#28953); one held
                 // to a face, the copy's face, by its body and its face's name together.
@@ -718,6 +704,33 @@ impl crate::Feature {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl crate::FeatureKind {
+    /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
+    /// inputs, placements, and a sketch's texts and equations.
+    pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
+        if parameters.is_empty() {
+            return;
+        }
+        for (_, e, _) in self.inputs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        for e in self.placement_exprs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        if let Self::Sketch { sketch, .. } = self {
+            for e in sketch.text_exprs_mut() {
+                *e = clone_expression(e, parameters);
+            }
+            // An equation curve's variable is its own: a parameter of that name is not renamed in it.
+            for (variable, e) in sketch.equation_exprs_mut() {
+                let others: BTreeMap<String, String> =
+                    parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
+                *e = clone_expression(e, &others);
+            }
+        }
     }
 }
 
