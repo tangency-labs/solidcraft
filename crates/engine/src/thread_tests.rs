@@ -3232,10 +3232,10 @@ fn the_rounded_thread_meets_the_offset_sleeve_cap_on_its_contact_circle() {
             let edge = &record.edges[use_ref.edge as usize];
             for v in edge.vertices {
                 let [x, y, z] = record.vertices[v as usize].point;
-                assert!(within(x.hypot(y), 3.0) && within(z, 7.4), "cap rim vertex at {x}, {y}, {z}");
+                assert!(within(x.det_hypot(y), 3.0) && within(z, 7.4), "cap rim vertex at {x}, {y}, {z}");
             }
             let Curve::Circle { frame, radius } = &edge.curve else { panic!("the tangent rim must retain its circular curve") };
-            assert!(within(*radius, 3.0) && within(frame.origin[0].hypot(frame.origin[1]), 0.0) && within(frame.origin[2], 7.4));
+            assert!(within(*radius, 3.0) && within(frame.origin[0].det_hypot(frame.origin[1]), 0.0) && within(frame.origin[2], 7.4));
             assert!(within(frame.x_axis[2], 0.0) && within(frame.y_axis[2], 0.0));
         }
     }
