@@ -372,12 +372,14 @@ fn lay_out(
     // an edge whose ends their surfaces have put within the tolerance of each other (or that starts and ends at one
     // corner) has no extent left when the surfaces pinned two corners together (they are as close as their places
     // are known: a hundred times what `snap` leaves a corner off its surfaces, and a thousandth of their distance in
-    // the mesh or less), or when it runs out and back (the loop it makes, closed across its gap, is narrower than the
-    // tolerance: twice its area over its length; a spike of its face pressed flat onto the other). Its face is a
+    // the mesh or less), or when the surfaces made it run out and back (the loop it makes, closed across its gap, is
+    // narrower than the tolerance, twice its area over its length, and is not the loop the mesh had: it is over twice
+    // as long, or under half as wide for its length; a spike of its face pressed flat onto the other). Its face is a
     // sliver of the mesh (a needle, a spike, or a loop round nothing), often on a surface that nearly repeats a
     // neighbour's, so the surfaces at each corner meet in one point, and a loop round nothing would be taken for a
     // whole circle. One of its two faces becomes facets, whose corners then follow the other surfaces apart. A short
-    // edge the surfaces only shorten keeps its faces, and so does a loop round a real hole, as wide as its radius
+    // edge the surfaces only shorten keeps its faces, and so does a loop the surfaces left as the mesh had it, however
+    // small: the rim of a hole no wider than the tolerance
     let pinned: Vec<Vec<usize>> = chains
         .iter()
         .zip(&sides)
@@ -394,7 +396,13 @@ fn lay_out(
             let along: f64 = c.windows(2).map(|w| norm(sub(pos[w[1]], pos[w[0]]))).sum();
             let o = pos[va];
             let twice_area = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(pos[w[0]], o), sub(pos[w[1]], o)))));
-            along > tol && twice_area < tol * along
+            if !(along > tol && twice_area < tol * along) {
+                return false;
+            }
+            let along_mesh: f64 = c.windows(2).map(|w| norm(sub(verts[w[1]], verts[w[0]]))).sum();
+            let o = verts[va];
+            let twice_area_mesh = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(verts[w[0]], o), sub(verts[w[1]], o)))));
+            along > 2.0 * along_mesh || twice_area * along_mesh * along_mesh < 0.5 * twice_area_mesh * along * along
         })
         .map(|(_, &(fa, fb))| vec![fa, fb])
         .collect();

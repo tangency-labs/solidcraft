@@ -46,11 +46,10 @@ fn a_tessellated_cylinder_is_fitted_a_cylinder_and_two_planes() {
 
 type Facets = [[[f64; 3]; 3]];
 
-/// The solid of facets painted on planes: each part is its facets and the plane they were fitted, at 0.05 mm.
+/// The solid of facets painted on surfaces: each part is its facets and the surface they were fitted, at 0.05 mm.
 fn build_on_planes(parts: &[(&Facets, super::surface::Surface)]) -> brep::Brep {
     use super::fit::Fit;
     use super::paint::{Group, Painted};
-    use super::surface::Kind;
     let (mut flat, mut groups) = (Vec::new(), Vec::new());
     for (id, (tris, surface)) in parts.iter().enumerate() {
         let first = flat.len() / 9;
@@ -59,8 +58,8 @@ fn build_on_planes(parts: &[(&Facets, super::surface::Surface)]) -> brep::Brep {
         groups.push(Group {
             id,
             tris: (first..first + tris.len()).collect(),
-            painted: Some(Kind::Plane),
-            kind: Some(Kind::Plane),
+            painted: Some(surface.kind()),
+            kind: Some(surface.kind()),
             fit: Some(fit),
             max_deviation: 0.0,
             typed_by: "test",
@@ -200,4 +199,24 @@ fn hostile_meshes_are_refused_not_panicked_on() {
     // every vertex on one point: no extent
     let flat = vec![[1.0, 1.0, 1.0]; 3];
     assert!(reconstruct(&flat, &[[0, 1, 2]], 0.01).is_err());
+}
+
+/// A pin of radius 0.051 mm and 10 mm long, eight facets round, on its exact cylinder and cap planes at a tolerance of 0.05 mm:
+/// each rim is a loop narrower than the tolerance (twice the octagon's area over its length is 0.047 mm), but the
+/// surfaces leave it where the mesh had it, so nothing is pressed flat and all three faces keep their surfaces.
+#[test]
+fn a_rim_as_small_as_the_tolerance_that_its_surfaces_leave_alone_keeps_its_faces() {
+    use super::surface::Surface;
+    let (radius, height) = (0.051, 10.0);
+    let (positions, triangles) = cylinder(radius, height, 8);
+    let facets = |keep: &dyn Fn(usize) -> bool| -> Vec<[[f64; 3]; 3]> {
+        triangles.iter().enumerate().filter(|&(i, _)| keep(i)).map(|(_, t)| t.map(|v| positions[v as usize])).collect()
+    };
+    let (side, bottom, top) = (facets(&|i| i % 4 < 2), facets(&|i| i % 4 == 2), facets(&|i| i % 4 == 3));
+    let b = build_on_planes(&[
+        (&side, Surface::Cylinder { axis: [0.0, 0.0, 1.0], point: [0.0, 0.0, 0.0], radius }),
+        (&bottom, Surface::Plane { origin: [0.0, 0.0, 0.0], normal: [0.0, 0.0, -1.0] }),
+        (&top, Surface::Plane { origin: [0.0, 0.0, height], normal: [0.0, 0.0, 1.0] }),
+    ]);
+    assert_eq!((b.surface_faces(), b.facet_faces(), b.bodies), (3, 0, 1));
 }
