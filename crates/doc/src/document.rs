@@ -2541,6 +2541,11 @@ pub enum FeatureKind {
         /// stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Grow the wall to both sides of the curves (across the plane: on both sides in the
+        /// sketch plane; along the normal: on both sides of the sketch plane), each to the next
+        /// face or `depth`. Ribs saved before this option grow to one side (#22902).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        symmetric: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
