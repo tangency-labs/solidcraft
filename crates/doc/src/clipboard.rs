@@ -721,6 +721,27 @@ impl crate::Feature {
     }
 }
 
+impl crate::FeatureKind {
+    /// Point a pasted feature's picks at what the same paste copied: sketch points, curves and
+    /// planes by the copied sketch's id, faces and edges by their names on the copied bodies, as
+    /// a copy into a new component does. A pick of something the paste left behind stays on it.
+    pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+        use crate::feature_geometry::Geo;
+        use crate::walk::Walk;
+        let mut result = Ok(());
+        self.walk_geometry_mut(&mut |g| {
+            if result.is_ok() {
+                result = match g {
+                    Geo::Construct(r) => remap_geo(r, ids, bodies, 0, PlacementRemap::InPlace),
+                    Geo::Plane(p) => remap_plane(p, ids, bodies, 0, PlacementRemap::InPlace),
+                    _ => Ok(()),
+                };
+            }
+        });
+        result
+    }
+}
+
 fn checked_geo(g: &crate::construct::GeoRef, depth: usize) -> crate::Result<()> {
     if depth > 64 {
         return Err(crate::DocError::Invalid("copy reference nesting exceeds 64".into()));
