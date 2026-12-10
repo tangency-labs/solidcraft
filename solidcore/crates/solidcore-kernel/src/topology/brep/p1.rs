@@ -2870,6 +2870,10 @@ fn pieces_on_edge_within(
         let mut piece = uv.copy(k)?;
         piece.trim(k, &mut uv_interval, TrimMode::Notify)?;
         piece.edit_parameterization(k, &interval)?;
+        // (shifted into the surface's period as the attached piece will be: on a seam whose two
+        // sides meet only within `is_periodic`'s allowance, the shift moves the lifted points, so
+        // the proof must see the curve that is attached)
+        uv_into_period(k, surface, &mut piece)?;
         // (a sampled gap is a lower bound of the gap: one past the tolerance settles it at once,
         // where the enclosure would take milliseconds to say the same)
         for i in 0..=PIECE_SAMPLES {
