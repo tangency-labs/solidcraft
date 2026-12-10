@@ -71,6 +71,31 @@ browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs 
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
 browser.unisolate                 visibility only: crates/engine/src/cmd/browser.rs tests
+cam.library.add  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.library.define  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.library.export  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.library.import  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.library.list  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.library.remove  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.list  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.contour  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.drill  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.edit  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.face  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.move  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.pocket  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.remove  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.post  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.setup.create  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.setup.edit  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.setup.remove  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.simulate  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.tool.define  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.tool.export  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.tool.import  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.tool.remove  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.tool.update  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.toolpath  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 canvas.calibrate                  reference images, and sketches traced from them (sketch only)
 canvas.decal                      reference images, and sketches traced from them (sketch only)
 canvas.delete                     reference images, and sketches traced from them (sketch only)
