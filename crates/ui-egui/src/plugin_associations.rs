@@ -11,6 +11,9 @@ pub(crate) fn default_selected(extension: &str) -> bool {
 }
 /// Draw only newly claimed extensions. Answers are recorded by the caller after approval.
 pub(crate) fn offer(app: &mut SolveApp, ui: &mut egui::Ui, id: &str, claims: &BTreeSet<String>) -> BTreeSet<String> {
+    if !app.preferences.plugin_file_associations {
+        return BTreeSet::new();
+    }
     let seen = app.preferences.plugin_association_offers.get(id).cloned().unwrap_or_default();
     let new: BTreeSet<_> = claims.difference(&seen).cloned().collect();
     if new.is_empty() {
@@ -35,6 +38,9 @@ pub(crate) fn offer(app: &mut SolveApp, ui: &mut egui::Ui, id: &str, claims: &BT
     draft.intersection(&new).cloned().collect()
 }
 pub(crate) fn apply(app: &mut SolveApp, id: &str, selected: BTreeSet<String>) {
+    if !selected.is_empty() && !app.preferences.plugin_file_associations {
+        return;
+    }
     if let Err(error) = crate::plugins::start_package(
         app,
         "plugin.set_associations",
@@ -46,7 +52,7 @@ pub(crate) fn apply(app: &mut SolveApp, id: &str, selected: BTreeSet<String>) {
 }
 pub(crate) fn card(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &crate::plugins::Plugin) {
     let claims = extensions(&plugin.entries);
-    if claims.is_empty() {
+    if claims.is_empty() || !app.preferences.plugin_file_associations {
         return;
     }
     if !solidcraft_engine::plugin::associations::supported() {
@@ -116,6 +122,18 @@ pub(crate) fn card(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &crate::plugin
 /// Reconcile switches changed through Preferences' programmatic surface as well as its cards.
 pub(crate) fn tick(app: &mut SolveApp) {
     if crate::plugins::busy(app) || !app.plugin_menu.loaded {
+        return;
+    }
+    if !app.preferences.plugin_file_associations {
+        let registered = app.plugin_menu.listed.iter().find_map(|plugin| {
+            solidcraft_engine::plugin::associations::status(&app.session, &plugin.id)
+                .ok()
+                .filter(|status| status.extensions.iter().any(|extension| extension.added))
+                .map(|_| plugin.id.clone())
+        });
+        if let Some(id) = registered {
+            apply(app, &id, Default::default());
+        }
         return;
     }
     let disabled = app.preferences.disabled_plugins.clone();

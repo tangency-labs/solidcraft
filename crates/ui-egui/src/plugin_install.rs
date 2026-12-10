@@ -446,7 +446,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let unseen = crate::plugin_associations::extensions(&entries).iter().any(|extension| {
                     !app.preferences.plugin_association_offers.get(&text(plugin, "id")).is_some_and(|seen| seen.contains(extension))
                 });
-                if unseen && solidcraft_engine::plugin::associations::supported() {
+                if app.preferences.plugin_file_associations && unseen && solidcraft_engine::plugin::associations::supported() {
                     let id = text(plugin, "id");
                     let mut approved = app.plugin_menu.association_approved.contains(&id);
                     ui_kit::checkbox(ui, tr!("ui.plugin_associations_add"), &mut approved);
@@ -547,7 +547,9 @@ pub(crate) fn installed(app: &mut SolveApp, plugin: &Value) {
     if let Some((claims, selected)) = app.plugin_menu.association_installs.remove(&id) {
         app.plugin_menu.association_drafts.remove(&id);
         app.plugin_menu.association_approved.remove(&id);
-        app.preferences.plugin_association_offers.entry(id.clone()).or_default().extend(claims);
+        if app.preferences.plugin_file_associations {
+            app.preferences.plugin_association_offers.entry(id.clone()).or_default().extend(claims);
+        }
         {
             let mut added = solidcraft_engine::plugin::associations::status(&app.session, &id)
                 .ok()
@@ -604,6 +606,27 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("Review")));
         assert!(lines.iter().any(|line| line == tr!("ui.plugin_workspace.hooks")));
         assert!(permission_lines(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn plugin_file_associations_approval_checkboxes_require_opt_in() {
+        let mut h = crate::scenario::Harness::new();
+        described(
+            &mut h.app,
+            "test.zip".into(),
+            json!({
+                "id":"sample", "name":"Sample", "version":"1",
+                "entry_points":[{"name":"convert","label":"Convert","kind":"importer","extensions":["sldprt","ipt"]}]
+            }),
+        );
+        for enabled in [false, true] {
+            h.app.preferences.plugin_file_associations = enabled;
+            h.frames(3);
+            let visible = crate::scenario::rect_of("associations:sample:sldprt").is_some();
+            assert_eq!(visible, enabled && solidcraft_engine::plugin::associations::supported());
+        }
+        let reply = h.call("ui.render", json!({"path":h.dir.join("association-approval.png")}));
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     #[test]

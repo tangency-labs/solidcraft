@@ -1,0 +1,6 @@
+# Known plugin importer claims; used only for Alternate bundle declarations.
+f3d
+iam
+ipt
+sldasm
+sldprt

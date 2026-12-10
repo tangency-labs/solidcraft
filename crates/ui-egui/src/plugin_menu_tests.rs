@@ -5123,22 +5123,28 @@ fn a_file_given_at_launch_goes_to_the_importer_that_claims_it() {
     h.app.file_load.cancel();
     // The plugin turns up afterwards: the next launch file finds it, read-only or not.
     std::fs::create_dir_all(&folder).unwrap();
+    let mut entry = file_first_entry();
+    entry["extensions"] = json!(["sldprt", "ipt"]);
     let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.2"],"runtime":{
-        "module":"sample.wasm","commands":[],"entries":[file_first_entry()]}});
+        "module":"sample.wasm","commands":[],"entries":[entry]}});
     std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
     std::fs::write(folder.join("sample.wasm"), b"not run while choosing a file").unwrap();
-    for read_only in [false, true] {
-        h.app.plugin_menu.dialogs.clear();
-        if read_only {
-            h.app.open_chosen_file_read_only(&path);
-        } else {
-            h.app.open_chosen_file(&path);
-        }
-        let dialog = h.app.plugin_menu.dialog().expect("the claiming importer takes the launch file");
-        assert_eq!(dialog.source.as_deref(), Some(path.as_str()), "read_only={read_only}");
-        assert!(h.app.file_load.idle(), "the form holds the path until Open is pressed");
-        if let Some(job) = h.app.plugin_menu.dialogs.last_mut().and_then(|d| d.file_job.take()) {
-            let _ = job.reply.recv();
+    for extension in ["sldprt", "ipt"] {
+        let path = root.join(format!("part.{extension}")).to_string_lossy().into_owned();
+        std::fs::write(&path, b"header").unwrap();
+        for read_only in [false, true] {
+            h.app.plugin_menu.dialogs.clear();
+            if read_only {
+                h.app.open_chosen_file_read_only(&path);
+            } else {
+                h.app.open_chosen_file(&path);
+            }
+            let dialog = h.app.plugin_menu.dialog().expect("the claiming importer takes the launch file");
+            assert_eq!(dialog.source.as_deref(), Some(path.as_str()), "read_only={read_only}");
+            assert!(h.app.file_load.idle(), "the form holds the path until Open is pressed");
+            if let Some(job) = h.app.plugin_menu.dialogs.last_mut().and_then(|d| d.file_job.take()) {
+                let _ = job.reply.recv();
+            }
         }
     }
     h.app.plugin_menu.dialogs.clear();
@@ -5543,7 +5549,7 @@ fn associations_importer_ambiguity_has_an_interactive_chooser_and_scripts_still_
             json!({
                 "id":id,"name":id,"version":"1","capabilities":["formats@0.1"],
                 "runtime":{"module":"importer.wasm","commands":[],"entries":[
-                    {"name":"convert","label":"Convert","kind":"importer","extensions":["smp"]}
+                    {"name":"convert","label":"Convert","kind":"importer","extensions":["sldprt", "ipt"]}
                 ]}
             })
             .to_string(),
@@ -5552,18 +5558,27 @@ fn associations_importer_ambiguity_has_an_interactive_chooser_and_scripts_still_
     }
     h.app.session.plugin_state.plugins_dir = Some(root);
     h.app.session.plugin_state.user.user_settings_dir = Some(h.dir.join("association-settings"));
-    let path = h.dir.join("sample.smp").to_string_lossy().into_owned();
+    let path = h.dir.join("sample.sldprt").to_string_lossy().into_owned();
     std::fs::write(&path, b"U").unwrap();
-    assert!(offer_import(&mut h.app, &path));
+    h.app.open_chosen_file(&path);
     let chooser = h.app.plugin_menu.chooser.as_ref().unwrap();
     assert_eq!(chooser.candidates.len(), 2);
     assert!(!chooser.always);
-    assert!(offer_import(&mut h.app, &path));
+    h.app.open_chosen_file(&path);
     assert_eq!(h.app.plugin_menu.chooser_waiting.len(), 1);
-    h.app.preferences.plugin_importer_choice.insert("smp".into(), "first.convert".into());
+    h.app.plugin_menu.chooser = None;
+    h.app.plugin_menu.chooser_waiting.clear();
+    let ipt = h.dir.join("sample.ipt").to_string_lossy().into_owned();
+    std::fs::write(&ipt, b"U").unwrap();
+    h.app.open_chosen_file(&ipt);
+    assert_eq!(h.app.plugin_menu.chooser.as_ref().unwrap().candidates.len(), 2);
+    h.frames(3);
+    let reply = h.call("ui.render", json!({"path":h.dir.join("association-importer-chooser.png")}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    h.app.preferences.plugin_importer_choice.insert("sldprt".into(), "first.convert".into());
     let saved = serde_json::to_value(&h.app.preferences).unwrap();
     let restored: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
-    assert_eq!(restored.plugin_importer_choice["smp"], "first.convert");
+    assert_eq!(restored.plugin_importer_choice["sldprt"], "first.convert");
     let failure = h.app.session.execute("doc.open", &json!({"path":path})).unwrap_err().to_string();
     assert!(failure.contains("format"), "{failure}");
     h.app.plugin_menu.chooser = None;

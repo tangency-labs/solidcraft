@@ -275,23 +275,52 @@ pub(super) fn windows_plan(executable: &str, extensions: &BTreeSet<String>) -> B
     if extensions.is_empty() {
         return plan;
     }
-    for path in
-        ["SolidCraft.PluginFile", "SolidCraft.PluginFile\\shell", "SolidCraft.PluginFile\\shell\\open", "SolidCraft.PluginFile\\shell\\open\\command"]
-    {
-        plan.insert(format!("HKCU\\Software\\Classes\\{path}|~key"), "present".into());
-    }
-    plan.insert("HKCU\\Software\\Classes\\SolidCraft.PluginFile\\shell\\open\\command|".into(), format!("REG_SZ|\"{executable}\" \"%1\""));
     for extension in extensions {
+        let progid = format!("SolidCraft.{extension}");
+        for suffix in ["", "\\DefaultIcon", "\\shell", "\\shell\\open", "\\shell\\open\\command"] {
+            plan.insert(format!("HKCU\\Software\\Classes\\{progid}{suffix}|~key"), "present".into());
+        }
+        plan.insert(format!("HKCU\\Software\\Classes\\{progid}\\shell\\open\\command|"), format!("REG_SZ|\"{executable}\" \"%1\""));
+        plan.insert(format!("HKCU\\Software\\Classes\\{progid}\\DefaultIcon|"), format!("REG_SZ|\"{executable}\",0"));
         for suffix in ["", "\\OpenWithProgids"] {
             plan.insert(format!("HKCU\\Software\\Classes\\.{extension}{suffix}|~key"), "present".into());
         }
-        plan.insert(format!("HKCU\\Software\\Classes\\.{extension}\\OpenWithProgids|SolidCraft.PluginFile"), "REG_SZ|".into());
+        plan.insert(format!("HKCU\\Software\\Classes\\.{extension}\\OpenWithProgids|{progid}"), "REG_SZ|".into());
     }
     plan
 }
 
 fn validate_registry_key(key: &str) -> Result<()> {
     let tail = key.strip_prefix("HKCU\\Software\\Classes\\").ok_or_else(|| error("association record names a non-user registry key"))?;
+    let valid_extension = |extension: &str| {
+        !extension.is_empty()
+            && extension.len() <= 16
+            && extension.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+    };
+    if let Some(rest) = tail.strip_prefix("SolidCraft.") {
+        let (extension, _) = rest.split_once(['\\', '|']).ok_or_else(|| error("invalid ProgID"))?;
+        let suffix = &rest[extension.len()..];
+        if valid_extension(extension)
+            && matches!(
+                suffix,
+                "|~key"
+                    | "\\DefaultIcon|~key"
+                    | "\\shell|~key"
+                    | "\\shell\\open|~key"
+                    | "\\shell\\open\\command|~key"
+                    | "\\shell\\open\\command|"
+                    | "\\DefaultIcon|"
+            )
+        {
+            return Ok(());
+        }
+    }
+    if let Some((extension, progid)) = tail.strip_prefix('.').and_then(|s| s.split_once("\\OpenWithProgids|"))
+        && valid_extension(extension)
+        && progid == format!("SolidCraft.{extension}")
+    {
+        return Ok(());
+    }
     if let Some(path) = tail.strip_suffix("|~key") {
         if [
             "SolidCraft.PluginFile",

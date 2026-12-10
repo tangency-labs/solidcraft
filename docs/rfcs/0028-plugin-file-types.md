@@ -105,3 +105,25 @@ Manual checks before release: a Windows machine of ours (double-click after **Op
 2. **Flatpak and Snap.** List the official index's extensions at build time there too, as on macOS, or leave them File › Open only?
 3. **Extensions with a hyphen.** Importer `extensions` allow no hyphen today, but some programs' files end in one (an Onshape export ends in `.onshape-bundle`). Allow `-` inside an extension, for importers and for associations?
 4. **One ProgId or one per plugin on Windows.** One `SolidCraft.PluginFile` keeps the registry small; one per plugin would let Explorer show the plugin's name for the type. This RFC takes one.
+
+## Prototype integration notes
+
+Grows the plugin API: associations@0.1 and the two host-only commands above.
+The app-wide Preferences switch is off by default; it gates offers and removes
+recorded registrations when switched off. Explicit host commands remain available
+for scripts under the person's account.
+
+Windows now uses SolidCraft.<ext>, including DefaultIcon, and only adds
+OpenWithProgids values. Existing shared-ProgID journal entries remain readable
+for removal. There is currently no safe SHChangeNotify wrapper in this tree.
+We do not add unsafe shell calls to the engine: Explorer may need restarting
+before a changed Open with list is visible.
+
+macOS already handles application:openURLs: in
+apps/solidcraft/src/open_documents.rs, queues requests before window creation,
+and feeds them into the same open_chosen_file route as argv and single-instance
+requests. No vendor change or runtime registration is required. The bundle
+generates declarations from packaging/macos/plugin-importer-extensions.txt,
+a release list of known importer claims. Synchronisation from the official
+index remains pending because this checkout has no official index.
+STEP and STP already have Alternate document declarations.

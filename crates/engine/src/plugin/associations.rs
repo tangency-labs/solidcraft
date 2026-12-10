@@ -305,9 +305,9 @@ mod tests {
     #[test]
     fn windows_associations_plan_never_changes_extension_defaults_or_machine_keys() {
         let plan = native::windows_plan("C:\\Program Files\\SolidCraft\\solidcraft.exe", &exts());
-        assert_eq!(plan.len(), 8);
+        assert_eq!(plan.len(), 10);
         assert!(plan.keys().all(|key| key.starts_with("HKCU\\Software\\Classes\\")));
-        assert!(plan.keys().any(|key| key.ends_with(".sldprt\\OpenWithProgids|SolidCraft.PluginFile")));
+        assert!(plan.keys().any(|key| key.ends_with(".sldprt\\OpenWithProgids|SolidCraft.sldprt")));
         assert!(plan.values().any(|value| value.ends_with("\" \"%1\"")));
         assert!(native::windows_plan("solidcraft.exe", &BTreeSet::new()).is_empty());
     }

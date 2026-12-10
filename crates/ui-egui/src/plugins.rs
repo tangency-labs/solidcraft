@@ -1033,6 +1033,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             }
         }
         ui.add_space(8.0);
+        let associations = crate::ui_kit::checkbox(ui, tr!("ui.plugin_associations_enabled"), &mut app.preferences.plugin_file_associations);
+        crate::scenario::publish_target("prefs:plugins:file_associations", associations.rect);
         let was_expanded = app.preferences.plugin_limits_expanded;
         let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
         crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
@@ -2001,6 +2003,23 @@ mod tests {
 
     /// A new user's Plugins page leads with installation help. Resource controls remain
     /// available under Advanced, and the saved preference restores their earlier layout (#18764).
+    #[test]
+    fn plugin_file_associations_preferences_switch_is_opt_in() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("plugins");
+        let ctx = crate::fonts::test_context();
+        assert!(!h.app.preferences.plugin_file_associations);
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:file_associations").is_some());
+        capture_page(&mut h.app, &dir, "plugin-file-associations-preferences.png");
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:file_associations");
+        assert!(h.app.preferences.plugin_file_associations);
+        let restored: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&h.app.preferences).unwrap()).unwrap();
+        assert!(restored.plugin_file_associations);
+    }
+
     #[test]
     fn empty_plugins_page_leads_with_install_help_and_folds_advanced_limits() {
         let mut h = crate::scenario::Harness::new();
