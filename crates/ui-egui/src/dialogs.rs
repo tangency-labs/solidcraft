@@ -3148,6 +3148,18 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
+    /// A pick or box made with the add key (Ctrl/Shift) into Thread's faces: it opts the input
+    /// into grouped faces, so the faces add up. Only that does: a plain pick or box replaces the
+    /// one face (#29692).
+    pub(crate) fn add_thread_faces(&mut self) {
+        if self.active == 0
+            && matches!(self.kind, Kind::Thread { .. })
+            && let Some(inp) = self.inputs.first_mut()
+        {
+            inp.multi = true;
+        }
+    }
+
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
@@ -3190,11 +3202,10 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        let Some(inp) = self.inputs.get_mut(self.active) else { return };
-        // Only an explicit add opts into grouped Thread selection; a replacement keeps one face.
-        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && add {
-            inp.multi = true;
+        if add {
+            self.add_thread_faces();
         }
+        let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
             // A replacing marquee starts the chains afresh: each item it takes is a new pick,

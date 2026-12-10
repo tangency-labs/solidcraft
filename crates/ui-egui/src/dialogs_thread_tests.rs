@@ -630,6 +630,58 @@ fn ordinary_thread_face_clicks_replace_the_previous_face() {
     }
 }
 
+/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
+/// window, as a box with the add key does, so one Thread threads them all; a plain click still
+/// replaces the one face (#29692).
+#[test]
+fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("First", 0.0), ("Second", 30.0), ("Third", 60.0)] {
+        h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":4,"height":10,"body_name":name})).unwrap();
+    }
+    h.app.run("view.fit", json!({})).unwrap();
+    h.settle();
+    h.app.session.selection.clear();
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    // Half way up each shaft, on the side facing the camera.
+    let (_, d) = proj.ray(proj.rect.center());
+    let across = (d.x * d.x + d.y * d.y).sqrt();
+    let at = |x: f64| proj.to_screen(Vec3::new(x - 4.0 * d.x / across, -4.0 * d.y / across, 5.0)).unwrap();
+    let mut click = |shaft: f64, modifier: Option<&str>| {
+        let p = at(shaft);
+        let mut step = json!({"click":[p.x, p.y]});
+        if let Some(m) = modifier {
+            step[m] = json!(true);
+        }
+        h.step(&step).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        let bodies: Vec<String> = d.inputs[0]
+            .items
+            .iter()
+            .map(|s| match s {
+                Sel::Face { body, .. } => body.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        (bodies, d.inputs[0].multi)
+    };
+    assert_eq!(click(0.0, None), (vec!["First".to_string()], false));
+    assert_eq!(click(30.0, None), (vec!["Second".to_string()], false), "a plain click replaces the face");
+    assert_eq!(click(0.0, Some("ctrl")), (vec!["Second".to_string(), "First".to_string()], true));
+    assert_eq!(click(60.0, Some("shift")), (vec!["Second".to_string(), "First".to_string(), "Third".to_string()], true));
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["Second", "First", "Third"]);
+    assert!(commands[0].1.get("single_face_selection").is_none());
+    // A face already in comes out again on an add click.
+    assert_eq!(click(0.0, Some("ctrl")), (vec!["Second".to_string(), "Third".to_string()], true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A Ø150 shaft, past ISO metric coarse's last size, takes the size the thread service fits to it
 /// automatically, as any face does: ISO 261's 150 mm size at its coarsest pitch, 8 mm (ISO 261
 /// lists 8, 6, 4, 3 and 2 mm at 150 mm), M150x8. The next face's automatic size replaces it, while
