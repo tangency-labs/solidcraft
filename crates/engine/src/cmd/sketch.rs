@@ -899,7 +899,35 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
 fn shrink_message(sk: &Sketch, curve: &str) -> String {
     match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
         Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
-        None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        None => match full_round_radius(sk, curve) {
+            Some(r) => format!(
+                "that would shrink {curve} to a point: the arcs at its ends would make a full round (radius {} mm), which needs {curve} removed, and only the Fillet tool removes it; keep the radius below that, or make the full round with Fillet",
+                super::sketch_modify::plain_millimetres(r)
+            ),
+            None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        },
+    }
+}
+
+/// The radius of the full round made by the two arcs that end where line `curve` was squeezed to
+/// a point in `sk` (#29573): two fillets side by side whose radius reached half the width. The
+/// Fillet tool makes it by removing the line; a solve cannot remove a curve.
+fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
+    let line = sk.curves.iter().position(|c| c.id == curve)?;
+    let (at, _) = line_pts(sk, line)?;
+    let radii: Vec<f64> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c.kind {
+            CurveKind::Arc { a, b, .. } if [a, b].iter().any(|&q| sk.point(q).is_some_and(|p| p.dist(at) < 1e-5)) => sk.radius(i),
+            _ => None,
+        })
+        .filter(|r| *r > 1e-3)
+        .collect();
+    match radii.as_slice() {
+        [r0, r1] => Some(r0.max(*r1)),
+        _ => None,
     }
 }
 
