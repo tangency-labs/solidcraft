@@ -786,32 +786,24 @@ fn plane_redefinition_takes_an_offset_from_the_chosen_plane() {
 }
 
 #[test]
-fn plane_redefinition_offset_opens_at_zero_in_the_designs_unit() {
+fn plane_redefinition_offset_hints_zero_in_the_designs_unit_and_stays_empty() {
     let mut h = Harness::new();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
     h.app.finish_sketch();
-    let offset = |h: &Harness| h.app.tree.redefine_draft.as_ref().unwrap().offset.clone();
-    let only_plane = |plane: &str| vec![("sketch.redefine".to_string(), json!({"sketch":sketch,"plane":plane}))];
+    let hint = |h: &Harness| crate::sketch_attachment_ui::offset_hint(&h.app.session.doc);
 
-    // The field shows zero with the unit, as Combine's offset does, and the zero sends no offset:
-    // the sketch goes on the chosen plane itself, wherever it is now.
+    // The field stays empty, which is no offset: only its hint shows zero with the unit.
     crate::browser::redefine_sketch(&mut h.app, sketch);
     h.frames(3);
-    assert_eq!(offset(&h), "0 mm");
+    assert!(crate::scenario::rect_of("dialog:widget:Offset").is_some(), "the panel draws the Offset field");
+    assert_eq!(h.app.tree.redefine_draft.as_ref().unwrap().offset, "");
+    assert_eq!(hint(&h), "0 mm");
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
-    assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), only_plane("XZ"));
-
-    // The zero stays no offset when the design's unit changes while the panel is open.
-    h.app.run("document.units", json!({"units":"in"})).unwrap();
-    h.frames(2);
-    assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), only_plane("XZ"));
+    assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), vec![("sketch.redefine".into(), json!({"sketch":sketch,"plane":"XZ"}))]);
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
 
-    // In an inch design the zero is in inches.
-    crate::browser::redefine_sketch(&mut h.app, sketch);
-    h.frames(3);
-    assert_eq!(offset(&h), "0 in");
-    h.step(&json!({"widget":"Use XY plane"})).unwrap();
-    assert_eq!(crate::sketch_attachment_ui::commands(&h.app).unwrap(), only_plane("XY"));
+    // In an inch design the hint is in inches.
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    assert_eq!(hint(&h), "0 in");
 }
