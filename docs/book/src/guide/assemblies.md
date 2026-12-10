@@ -121,10 +121,13 @@ of another part that it faces and overlaps lands flush on it: both faces light u
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
 
-**Align Faces.** On the Assemble Mode tab, **Align** asks for a flat face of the part to move, then
-a flat face of another part. The part turns and moves so the first face lies flush on the second,
-facing it; tick **Flip** to put them back to back in one plane instead. It is one undo step, made
-with `occurrence.align` (`from_face`, `to_face`, `flip`).
+**Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
+From: pick a flat face on the part to move, then a flat face on another part, and the part holding
+the first face is the one that moves. It turns and moves so the first face lies flush on the
+second, facing it; tick **Flip** to put them back to back in one plane instead. Points, edges and
+planes work as in Align from the model. It is one undo step, made with `occurrence.align`
+(`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
+rims, too.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight

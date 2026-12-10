@@ -191,11 +191,6 @@ pub enum Asm {
     Coupling(Box<crate::dialogs_coupling::CouplingForm>),
     Cam(Box<crate::dialogs_coupling::cam::CamForm>),
     Constrain(Box<crate::dialogs_constrain::ConstrainForm>),
-    /// Align Faces (`occurrence.align`): a flat face of the part to move, then a flat face of
-    /// another part; the part moves so the two lie flush, facing, or back to back with `flip`.
-    FaceAlign {
-        flip: bool,
-    },
     Interference {
         result: Option<Value>,
         overlaps: Vec<Mesh>,
@@ -486,7 +481,6 @@ impl Asm {
             },
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
-            Asm::FaceAlign { .. } => "ALIGN FACES",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
             Asm::Trace(_) => "MOTION TRACE",
@@ -494,10 +488,7 @@ impl Asm {
     }
 
     pub fn previews(&self) -> bool {
-        matches!(
-            self,
-            Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_) | Asm::FaceAlign { .. }
-        )
+        matches!(self, Asm::Joint(_) | Asm::Drive { .. } | Asm::RigidGroup { .. } | Asm::Coupling(_) | Asm::Cam(_) | Asm::Constrain(_))
     }
 }
 
@@ -545,10 +536,6 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.gear" | "joint.rack_pinion" | "joint.screw" => crate::dialogs_coupling::start(app, id)?,
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
         "assembly.constraint.create" => crate::dialogs_constrain::start(app)?,
-        "occurrence.align" => (
-            Asm::FaceAlign { flip: false },
-            vec![SelInput::new("align_faces.face_to_move", PLANAR_FACES, false), SelInput::new("align_faces.face_to_meet", PLANAR_FACES, false)],
-        ),
         "inspect.interference" => (
             Asm::Interference { result: None, overlaps: Vec::new(), of: Vec::new(), clearance: "0".into(), check: None },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
@@ -2392,9 +2379,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::FaceAlign { flip } => {
-            host.show([Field::toggle("flip", "Flip", flip)]);
-        }
         Asm::Interference { result, overlaps, of, clearance, check } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
@@ -3865,34 +3849,10 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Coupling(f) => return crate::dialogs_coupling::commands(app, f, inputs),
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
-        Asm::FaceAlign { flip } => cmd("occurrence.align", face_align_params(app, inputs, *flip)?),
         // The check runs from its Compute button; OK only closes.
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
-}
-
-/// Align Faces' parameters for `occurrence.align`: the placement that holds the first face (the
-/// one a drag on it moves in Assemble mode, else the one just inside the active component), from
-/// that face to the second, flush and facing unless `flip`.
-fn face_align_params(app: &SolveApp, inputs: &[SelInput], flip: bool) -> Result<Value, String> {
-    let face = |i: usize| match inputs.get(i).and_then(|input| input.items.first()) {
-        Some(Sel::Face { body, point, .. }) => Some((body.clone(), *point)),
-        _ => None,
-    };
-    let (moving, from) = face(0).ok_or_else(|| tr!("ui.align_faces_pick_moving").to_string())?;
-    let (target, to) = face(1).ok_or_else(|| tr!("ui.align_faces_pick_target").to_string())?;
-    let path = if app.session.assembling() {
-        crate::occurrence_drag::assemble_placement_of(app, &moving).ok().map(|(path, _)| path)
-    } else {
-        crate::occurrence_drag::placement_of(app, &moving)
-    }
-    .ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?;
-    // The second face must be on something the move does not carry.
-    if crate::occurrence_drag::moving_bodies(app, &path, &[]).binary_search(&target).is_ok() {
-        return Err(tr!("ui.align_faces_same_part").to_string());
-    }
-    Ok(json!({"path": path, "from_face": pt(from), "to_face": pt(to), "flip": flip}))
 }
 
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.

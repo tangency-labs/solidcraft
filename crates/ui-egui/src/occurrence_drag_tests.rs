@@ -683,22 +683,27 @@ fn a_dragged_part_is_see_through_and_lands_flush_on_a_face_it_faces() {
     }
 }
 
-/// Align Faces on the Assemble Mode tab: a face of the part to move, then a face of another part.
-/// The part turns and moves so the first face lies flush on the second, facing it (the free cube's
+/// Align on the Assemble Mode tab opens the Align dialog for components, starting at From: a face
+/// of the part to move, then a face of another part, and the part is the one holding the first
+/// face. It turns and moves so the first face lies flush on the second, facing it (the free cube's
 /// top face down on the base's top, so it stands on the base), in one undo step; Flip puts them
-/// back to back, in one plane (the cube slides beside the base without turning).
+/// back to back, in one plane (the cube slides beside the base without turning). A second face on
+/// the part that moves is refused.
 #[test]
-fn align_faces_puts_a_face_flush_on_another_parts_face() {
+fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
+    // Off the faces' centres and edges, so the clicks take the faces, not a snap point.
+    let (from, to) = (Vec3::new(23.0, 4.0, 10.0), Vec3::new(1.0, -2.0, 10.0));
     for flip in [false, true] {
         let (mut h, _, free) = two_parts();
         let undo = h.app.session.undo.len();
         crate::test_support::click(&mut h, "button:occurrence.align");
-        assert!(h.app.dialog.is_some(), "Align Faces opens");
-        if let Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::FaceAlign { flip: on })) = h.app.dialog.as_mut().map(|d| &mut d.kind)
-        {
+        let d = h.app.dialog.as_mut().expect("Align opens");
+        assert!(matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. }), "the components Align");
+        assert_eq!(d.active, 1, "it starts at From");
+        if let crate::dialogs::Kind::Align { flip: on, .. } = &mut d.kind {
             *on = flip;
         }
-        for p in [Vec3::new(25.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 10.0)] {
+        for p in [from, to] {
             let at = screen(&mut h, p);
             h.call("ui.click", json!({"x": at.x, "y": at.y}));
             h.frames(2);
@@ -708,11 +713,20 @@ fn align_faces_puts_a_face_flush_on_another_parts_face() {
         assert!(h.app.dialog.is_none(), "OK closes it: {:?}", h.app.status);
         let w = h.app.session.occurrence_placement(&[free]).expect("placement").world;
         let corner = solidcraft_engine::doc::apply_point(&w, Vec3::new(20.0, 0.0, 0.0));
-        let top = solidcraft_engine::doc::apply_point(&w, Vec3::new(25.0, 5.0, 10.0));
-        assert!(top.dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-6, "the picked points meet: {top:?}");
+        assert!(solidcraft_engine::doc::apply_point(&w, from).dist(to) < 1e-6, "the picked points meet");
         let want = if flip { 0.0 } else { 20.0 };
         assert!((corner.z - want).abs() < 1e-6, "flip {flip}: a bottom corner at z {want}: {corner:?}");
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         assert!(h.app.session.assembling(), "still in Assemble mode");
     }
+    let (mut h, _, free) = two_parts();
+    crate::test_support::click(&mut h, "button:occurrence.align");
+    for p in [from, Vec3::new(27.0, 6.0, 10.0)] {
+        let at = screen(&mut h, p);
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).ok();
+    h.frames(2);
+    assert!(h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY, "both faces on the part that moves: refused");
 }
