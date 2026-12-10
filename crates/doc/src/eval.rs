@@ -12448,17 +12448,18 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
         }
         return;
     }
-    let mirrored_join = matches!(&f.kind, FeatureKind::Mirror { features, bodies, .. }
-    if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| {
-        !source.suppressed && matches!(source.kind, FeatureKind::Extrude { operation: Operation::Join, .. })
-    }));
-    let picked_join = feature_operation(f) == Some(Operation::Join) || mirrored_join;
-    // An Emboss, a Rib and a raised Cell Grid join with no operation to pick, and a Mirror of a
-    // Rib joins its copies the same way (#23673).
-    let always_joins = |g: &Feature| feature_operation(g).is_none() && feature_op(g).0 == Operation::Join;
-    let mirrored_fixed = matches!(&f.kind, FeatureKind::Mirror { features, bodies, .. }
-        if bodies.is_empty() && features.iter().filter_map(|id| doc.feature(id.0)).any(|source| !source.suppressed && always_joins(source)));
-    let fixed_join = matches!(&f.kind, FeatureKind::Emboss { deboss: false, .. }) || feature_op(f).0 == Operation::Join || mirrored_fixed;
+    // A Mirror or Pattern of features joins its copies as the features it copies do, whatever
+    // their kind (an Extrude, a Revolve, a Box or a Rib), through copies of copies.
+    let picks_join = |g: &Feature| feature_operation(g) == Some(Operation::Join);
+    let picked_join = picks_join(f) || copies_one(doc, f, &picks_join, 0);
+    // An Emboss, a Rib and a raised Cell Grid join with no operation to pick, and so do their
+    // copies (#23673), and the copies of a Combine that joins or makes a new body, which join its
+    // target (see `copy_targets`).
+    let always_joins = |g: &Feature| {
+        matches!(&g.kind, FeatureKind::Emboss { deboss: false, .. }) || (feature_operation(g).is_none() && feature_op(g).0 == Operation::Join)
+    };
+    let copy_joins = |g: &Feature| always_joins(g) || matches!(&g.kind, FeatureKind::Combine { operation: Operation::Join | Operation::NewBody, .. });
+    let fixed_join = always_joins(f) || copies_one(doc, f, &copy_joins, 0);
     if !picked_join && !fixed_join {
         return;
     }
@@ -12466,6 +12467,18 @@ fn note_join_apart(doc: &Document, before: &ModelState, after: &ModelState, f: &
     let hint = if picked_join { " (New Body makes it a body of its own)" } else { "" };
     for (name, n) in join_pieces_added(before, after) {
         append_warning(warning, format!("the joined piece doesn't touch `{name}`, so `{name}` is now in {n} separate pieces{hint}"));
+    }
+}
+
+/// Whether `f`, a Mirror or Pattern of features, copies a feature that `is`, itself or through
+/// the Mirrors and Patterns of features it copies, `depth` deep, as their copies are replayed.
+fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth: usize) -> bool {
+    match &f.kind {
+        FeatureKind::Mirror { features, bodies, .. } | FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() => {
+            depth < MAX_NESTING
+                && features.iter().filter_map(|id| doc.feature(id.0)).any(|g| !g.suppressed && (is(g) || copies_one(doc, g, is, depth + 1)))
+        }
+        _ => false,
     }
 }
 
