@@ -4913,6 +4913,13 @@ fn finish_pattern(
         return Err(bad(cmd, why));
     }
     shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    // Every copy is a new placement: past the most a design holds, the last one is refused for
+    // certain, so the pattern is refused before any is placed (as a pattern of components is).
+    if s.doc.occurrences.len().saturating_add(paths.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+        return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
+    }
+    // What each placement looks up in the whole design is gathered once, not for every copy.
+    let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
     for path in &paths {
         let lost = || bad(cmd, format!("no placement {path:?}"));
         let (last, parent_path) = path.split_last().ok_or_else(lost)?;
@@ -4921,7 +4928,7 @@ fn finish_pattern(
         let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, format!("the placement {path:?} is held in a singular frame")))?;
         for m in &mats {
             let moved = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(m, &frame));
-            made.push(s.doc_mut().add_occurrence(o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
+            made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
     Ok(json!({"occurrences": made}))

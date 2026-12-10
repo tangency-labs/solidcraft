@@ -1642,7 +1642,7 @@ thread_local!(pub(crate) static VISITED: std::cell::Cell<usize> = const { std::c
 mod occurrence_batch_tests;
 
 /// The most occurrences a design holds.
-pub(crate) const MAX_OCCURRENCES: usize = 100_000;
+pub const MAX_OCCURRENCES: usize = 100_000;
 
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000
