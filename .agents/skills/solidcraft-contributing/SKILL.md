@@ -11,6 +11,21 @@ and the [skills index](../README.md) first. Follow their current rules; use this
 help a first-time contributor apply them. This skill concerns the repository,
 not modelling a part through MCP.
 
+## Review is strict: write every PR as if the strictest reviewer you know will read every line
+
+Maintainers read the whole diff. Shortcuts get PRs closed, and the ones below get the author banned
+from the project. They count the same as submitting malicious code:
+
+- **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
+  new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
+  maintainer asked for exactly that in an issue first. Not "off by default", not "optional", not "small".
+- **Gaming a check**: editing a test, a ledger, a label, an expectation or a PR description only so a
+  gate passes, instead of fixing what the gate found. If a check blocks you, say so in the PR and wait.
+- **Slipping scope**: a PR titled as one thing that also changes UI, defaults, dependencies, CI or
+  agent rules it does not mention in its first lines.
+
+Before you push, ask: would I defend every line of this diff, out loud, to that reviewer? If not, cut it.
+
 ## Rules for every PR
 
 The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing it), `.agents/skills/solidcraft-babysit-pr/SKILL.md` (CI and review), `.agents/skills/solidcraft-full-stop/SKILL.md` (end to end), `.agents/skills/solidcraft-takeover/SKILL.md` and `.agents/skills/solidcraft-modernize/SKILL.md` (other people's and old PRs).
