@@ -255,6 +255,20 @@ pub fn line_moved_by(unit: Vec2, by: Vec2) -> Vec2 {
     normal * by.dot(normal)
 }
 
+/// Extension line `extension` as it stands once its dimension line, through `on_line` along `unit`,
+/// has moved by `shift` across it: the end at the dimension line moves with it, the end by the
+/// part stays.
+pub fn extension_moved(extension: [Vec2; 2], on_line: Vec2, unit: Vec2, shift: Vec2) -> [Vec2; 2] {
+    let normal = unit.perp();
+    let from_line = |p: Vec2| (p - on_line).dot(normal).abs();
+    let [a, b] = extension;
+    if from_line(a) < from_line(b) {
+        [a + shift, b]
+    } else {
+        [a, b + shift]
+    }
+}
+
 /// `p` moved onto the nearest snap within `zone` across the line along `unit`, and the nearest
 /// within `zone` along it, each on its own: unmoved on a side with none in reach. A zone of 0 or
 /// less, or a number that is not finite, snaps nothing.

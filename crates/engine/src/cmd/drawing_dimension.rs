@@ -1030,9 +1030,15 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
         across: found.as_ref().map_or_else(Vec::new, |f| list(&f.snaps.across)),
         along: found.as_ref().map_or_else(Vec::new, |f| list(&f.snaps.along)),
         text_mm: found.as_ref().map(|f| [f.text.x, f.text.y]),
-        lines_mm: found.as_ref().map_or_else(Vec::new, |f| f.lines.iter().map(|[a, b]| [[a.x, a.y], [b.x, b.y]]).collect()),
+        lines_mm: found.as_ref().map_or_else(Vec::new, |f| ends_mm(&f.lines)),
+        extensions_mm: found.as_ref().map_or_else(Vec::new, |f| ends_mm(&f.extensions)),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Straight lines as the reply gives them, each its two ends.
+fn ends_mm(lines: &[[Vec2; 2]]) -> Vec<[[f64; 2]; 2]> {
+    lines.iter().map(|[a, b]| [[a.x, a.y], [b.x, b.y]]).collect()
 }
 
 /// Whether a dimension of `kind` has its text dragged along a straight line ([`dragged`]): the
@@ -1053,6 +1059,7 @@ struct OnSheet {
     snaps: Snaps,
     text: Vec2,
     lines: Vec<[Vec2; 2]>,
+    extensions: Vec<[Vec2; 2]>,
 }
 
 /// The snaps of `dimension` of `d` ([`cad_geom::dimension_snap::snaps`]), beside the straight
@@ -1098,7 +1105,7 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
     let distances = Distances { part_offset: PART_OFFSET_MM, spacing: STACK_MM, gap: GAP_MM };
     Ok(own.and_then(|(lines, extensions, text)| {
         let snaps = cad_geom::dimension_snap::snaps(Drawn { line: *lines.first()?, extensions: &extensions, text }, &others, distances)?;
-        Some(OnSheet { snaps, text, lines })
+        Some(OnSheet { snaps, text, lines, extensions })
     }))
 }
 

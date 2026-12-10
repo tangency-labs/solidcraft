@@ -233,6 +233,26 @@ fn a_crowded_sheet_gives_at_most_its_nearest_neighbours_snaps() {
     );
 }
 
+/// An extension line's end at the dimension line follows it; its end by the part stays, whichever
+/// way round its ends come.
+#[test]
+fn an_extension_line_stretches_with_its_dimension_line() {
+    let (on_line, flat, shift) = (
+        Vec2::new(30.0, 10.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 5.0),
+    );
+    let (near, far) = (Vec2::new(30.0, 2.0), Vec2::new(30.0, 12.0));
+    assert_eq!(
+        extension_moved([near, far], on_line, flat, shift),
+        [near, Vec2::new(30.0, 17.0)]
+    );
+    assert_eq!(
+        extension_moved([far, near], on_line, flat, shift),
+        [Vec2::new(30.0, 17.0), near]
+    );
+}
+
 #[test]
 fn only_a_move_across_moves_the_line() {
     let flat = Vec2::new(1.0, 0.0);

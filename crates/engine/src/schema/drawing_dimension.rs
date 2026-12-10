@@ -619,6 +619,8 @@ pub struct SnapsResult {
     pub text_mm: Option<[f64; 2]>,
     /// Its dimension line on the sheet now, each piece its two ends (two when its text breaks it).
     pub lines_mm: Vec<[[f64; 2]; 2]>,
+    /// Its extension lines on the sheet now, each its two ends.
+    pub extensions_mm: Vec<[[f64; 2]; 2]>,
 }
 
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.

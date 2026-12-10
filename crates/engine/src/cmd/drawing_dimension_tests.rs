@@ -5254,6 +5254,7 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     let unit = xy(&snaps["unit"]);
     assert!((xy(&snaps["text_mm"]).dot(unit) - along).abs() < 1e-9, "{snaps}");
     assert_eq!(snaps["lines_mm"].as_array().map(Vec::len), Some(1), "{snaps}");
+    assert_eq!(snaps["extensions_mm"].as_array().map(Vec::len), Some(2), "{snaps}");
 }
 
 /// A dimension being placed snaps where it will once placed, beside the same neighbours; asking
