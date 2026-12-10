@@ -2387,6 +2387,31 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
     let path = path_arg(p, "doc.open")?;
+    if solidcraft_io::is_zip_path(path) {
+        let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize)?;
+        let entries = solidcraft_io::open_zip::read(&bytes).map_err(|e| bad("doc.open", &e))?;
+        let selected = match p.get("entry") {
+            Some(Value::String(name)) => entries.iter().find(|entry| entry.name == *name).ok_or_else(|| bad("doc.open", "Zip entry not found"))?,
+            None | Some(Value::Null) if entries.len() == 1 => entries.first().ok_or_else(|| bad("doc.open", "No supported zip entry"))?,
+            _ => return Err(bad("doc.open", "Choose a zip entry with `entry`")),
+        };
+        let mut params = p.clone();
+        if let Some(params) = params.as_object_mut() {
+            params.remove("entry");
+        }
+        return solidcraft_io::open_zip::with_entry(selected, |path| {
+            if let Some(params) = params.as_object_mut() {
+                params.insert("path".into(), json!(path));
+            }
+            let result = solidcraft_io::vfs::scoped(None, || open(s, &params));
+            if result.is_ok() {
+                s.path = None;
+            }
+            result
+        })
+        .map_err(|e| bad("doc.open", &e))?;
+    }
+
     if p.get("body_index").is_some_and(|v| !v.is_null())
         && (!solidcraft_io::StepReader::SolidCraft.supports_body_selection(path) || str_(p, "format").is_some())
     {
@@ -6227,6 +6252,17 @@ mod robot_links_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn open_zip_single_step_uses_existing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.zip");
+        let bytes = solidcraft_io::safe_zip::write(&[("part.step", solidcraft_kernel::STEP_PLATE_100_HOLES.as_bytes())]).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(!session.model.state().bodies.is_empty());
+    }
     use super::*;
     use cad_geom::det::DetMath;
 

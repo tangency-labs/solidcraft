@@ -546,7 +546,9 @@ pub fn exportable() -> impl Iterator<Item = &'static FormatSpec> {
 /// Every extension `doc.open` reads (designs, CAD files, boards, meshes, scans and sketch
 /// drawings, which it opens as a sketch), without duplicates, in table order.
 pub fn open_extensions(native: bool) -> Vec<&'static str> {
-    extensions_where(native, |_| true)
+    let mut extensions = extensions_where(native, |_| true);
+    extensions.push("zip");
+    extensions
 }
 
 /// The extensions Start › Import offers: foreign CAD files, boards, meshes and scans. Designs open
