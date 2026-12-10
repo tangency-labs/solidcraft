@@ -19,7 +19,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use cad_geom::feature_simplify::{FaceChains, FaceMesh, simplify_polyline};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::{Mesh, Vec3Geom};
@@ -277,7 +276,7 @@ fn is_thin(points: &[Vec3]) -> bool {
 fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Cow<'a, Mesh>, &'static str> {
     let Some(reason) = refusal(mesh) else { return Ok(Cow::Borrowed(mesh)) };
     // Only a body with too many triangles is thinned; a thin one stays refused, as it was.
-    if mesh.triangles.len() <= MAX_TRIANGLES || is_thin(&mesh.positions) {
+    if mesh.triangle_count() <= MAX_TRIANGLES || is_thin(&mesh.positions) {
         return Err(reason);
     }
     thinned(mesh, planar).map(Cow::Owned).ok_or(reason)
@@ -287,33 +286,8 @@ fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Co
 /// [`MAX_TRIANGLES`] triangles, by the least of [`THINNING`] that gets there (`None`: none does).
 /// The faces, their colours' keys and the edges' faces are the ones the body has.
 fn thinned(mesh: &Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Option<Mesh> {
-    let chains = FaceChains::new(&FaceMesh { positions: &mesh.positions, triangles: &mesh.triangles, tri_face: &mesh.tri_face })?;
-    let size = chains.size();
     let fill = |loops: &[Vec<[f64; 2]>]| solidcraft_kernel::tessellate::triangulate_planar(loops).ok();
-    for part in THINNING {
-        let tolerance = (part * size).max(size * 1e-9);
-        let Some(thin) = chains.simplify(tolerance, planar, &fill) else { continue };
-        if thin.triangles.len() > MAX_TRIANGLES {
-            continue;
-        }
-        let candidate = Mesh {
-            normals: vec![Vec3::Z; thin.positions.len()],
-            positions: thin.positions,
-            triangles: thin.triangles,
-            tri_face: thin.tri_face,
-            // The outlines follow the thinned faces to the same tolerance.
-            edges: mesh.edges.iter().map(|line| simplify_polyline(line, tolerance)).collect(),
-            display_only_edges: mesh.display_only_edges,
-            seams: mesh.seams.clone(),
-            smooth_edges: mesh.smooth_edges.clone(),
-            sharp_edges: mesh.sharp_edges.clone(),
-            edge_faces: mesh.edge_faces.clone(),
-        };
-        if refusal(&candidate).is_none() {
-            return Some(candidate);
-        }
-    }
-    None
+    cad_geom::feature_simplify::thin_mesh_to_fit(mesh, MAX_TRIANGLES, &THINNING, planar, &fill, &|candidate: &Mesh| refusal(candidate).is_none())
 }
 
 /// The thinnest and the widest the points are across, measured along the three axes, the six

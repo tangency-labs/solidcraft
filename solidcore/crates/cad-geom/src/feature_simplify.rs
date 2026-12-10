@@ -254,6 +254,55 @@ fn release_start(pts: &[P3], keep: &mut [bool], tolerance: f64) -> f64 {
     worst
 }
 
+/// `mesh` thinned to at most `max_triangles` triangles: its faces' outlines and flat faces thinned
+/// by the least of `steps` (fractions of the body's size) whose result has few enough triangles and
+/// is taken by `accept`. The faces, their ids and the edges' faces are the ones the body has; the
+/// edge polylines are thinned to the same tolerance. `None`: no step gets there.
+pub fn thin_mesh_to_fit(
+    mesh: &cad_mesh::Mesh,
+    max_triangles: usize,
+    steps: &[f64],
+    planar: &PlanarHint<'_>,
+    fill: &Fill<'_>,
+    accept: &dyn Fn(&cad_mesh::Mesh) -> bool,
+) -> Option<cad_mesh::Mesh> {
+    let chains = FaceChains::new(&FaceMesh {
+        positions: &mesh.positions,
+        triangles: &mesh.triangles,
+        tri_face: &mesh.tri_face,
+    })?;
+    let size = chains.size();
+    for part in steps {
+        let tolerance = (part * size).max(size * 1e-9);
+        let Some(thin) = chains.simplify(tolerance, planar, fill) else {
+            continue;
+        };
+        if thin.triangles.len() > max_triangles {
+            continue;
+        }
+        let candidate = cad_mesh::Mesh {
+            normals: vec![Vec3::Z; thin.positions.len()],
+            positions: thin.positions,
+            triangles: thin.triangles,
+            tri_face: thin.tri_face,
+            edges: mesh
+                .edges
+                .iter()
+                .map(|line| simplify_polyline(line, tolerance))
+                .collect(),
+            display_only_edges: mesh.display_only_edges,
+            seams: mesh.seams.clone(),
+            smooth_edges: mesh.smooth_edges.clone(),
+            sharp_edges: mesh.sharp_edges.clone(),
+            edge_faces: mesh.edge_faces.clone(),
+        };
+        if accept(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// A polyline thinned with Douglas-Peucker to within `tolerance` in 3D: its ends stay, and a
 /// closed one (first point equal to last) keeps its first point and the one farthest from it.
 #[must_use]
