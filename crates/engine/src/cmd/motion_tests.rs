@@ -5070,7 +5070,7 @@ fn r20_wall_demo() -> Session {
 /// The wall's plane 6.5 mm past the R20 anchors' chord (the cable's surface rests on it),
 /// anchored to the part `occurrence` names.
 fn chord_wall(occurrence: &str) -> Value {
-    let inv = 0.7071067811865476_f64;
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
     json!({"occurrence": occurrence, "point": [6.5 * inv, 20.0 - 6.5 * inv, 12.0], "normal": [-inv, inv, 0.0]})
 }
 
@@ -5142,7 +5142,7 @@ fn the_cable_leaves_the_wall_as_its_part_moves_away() {
 #[test]
 fn a_deep_parallel_dip_is_refused_not_pretended() {
     let mut s = r20_wall_demo();
-    let inv = 0.7071067811865476_f64;
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
     let deep = json!({"occurrence": "A:1", "point": [3.0 * inv, 20.0 - 3.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
     let checked = run(
         &mut s,
