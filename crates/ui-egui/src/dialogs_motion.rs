@@ -295,6 +295,9 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.world.clone());
+    }
     shown_study_frame(app).map(|frame| frame.world.clone())
 }
 
@@ -359,6 +362,9 @@ pub(crate) fn playing(app: &SolveApp) -> bool {
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.doc.clone());
+    }
     shown_study_frame(app).map(|frame| frame.doc.clone())
 }
 
@@ -944,6 +950,14 @@ fn study_model_preview(
 /// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
 /// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
+    save_animation(app, name, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
+}
+
+pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str) {
+    save_animation(app, name, move |_| Ok(selector));
+}
+
+fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
     let bg = match app.preferences.viewport_background_colours() {
@@ -956,8 +970,16 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         None => json!("light"),
     };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
+    let document = std::sync::Arc::downgrade(&app.session.doc);
+    let design = app.session.uid;
     app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
+        // A state change while the native file chooser is open must not export
+        // a different design or a newer interpretation of the selected clip.
+        if app.session.uid != design || !std::sync::Weak::ptr_eq(&document, &std::sync::Arc::downgrade(&app.session.doc)) {
+            app.set_status("The animation source changed. Reopen Export from the intended design.", true);
+            return;
+        }
         // A name typed without an animation extension is still a GIF (not a folder of frames).
         let lower = path.to_ascii_lowercase();
         if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
@@ -966,12 +988,12 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
         sc.section = app.session.section.clone();
-        let made = sc.execute("motion.study", &params).and_then(|r| {
-            sc.execute(
-                "motion.export_animation",
-                // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
-            )
+        let made = motion(&mut sc).and_then(|mut request| {
+            let capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            if let (Some(request), Some(capture)) = (request.as_object_mut(), capture.as_object()) {
+                request.extend(capture.clone());
+            }
+            sc.execute("motion.export_animation", &request)
         });
         match made {
             Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),

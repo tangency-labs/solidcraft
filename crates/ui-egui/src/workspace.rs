@@ -69,7 +69,7 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if !matches!(workspace, "design" | "render" | "drawing") {
+    if !matches!(workspace, "design" | "render" | "drawing") && !(workspace == "animation" && crate::animation_workspace::available(app)) {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
@@ -150,6 +150,8 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     let home = crate::documents::view_workspace(view.kind);
     let current_workspace = if drawing_tab(&app.ui.tab) {
         "DRAWING LAYOUT"
+    } else if app.ui.tab == "ANIMATION" {
+        "ANIMATION"
     } else if render_tab(&app.ui.tab) {
         "RENDER"
     } else {
@@ -159,7 +161,8 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     if let Some((tab, context, back)) = remembered.filter(|(tab, _, _)| match view.kind {
         ViewKind::Sheet => drawing_tab(tab),
         ViewKind::Render => render_tab(tab),
-        _ => !drawing_tab(tab) && !render_tab(tab),
+        ViewKind::Animation if crate::animation_workspace::available(app) => tab == "ANIMATION",
+        _ => !drawing_tab(tab) && !render_tab(tab) && tab != "ANIMATION",
     }) {
         app.ui.tab = tab;
         app.ui.ribbon_context = context;
@@ -312,6 +315,7 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
         "design" => ViewKind::Model,
         "render" => ViewKind::Render,
         "drawing" => ViewKind::Sheet,
+        "animation" => ViewKind::Animation,
         _ => return Err("workspace must be design, render or drawing".into()),
     };
     crate::sketch_view::sync(app)?;
@@ -337,7 +341,8 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
             let matches = match kind {
                 ViewKind::Sheet => drawing_tab(&app.ui.tab),
                 ViewKind::Render => render_tab(&app.ui.tab),
-                _ => !drawing_tab(&app.ui.tab) && !render_tab(&app.ui.tab),
+                ViewKind::Animation => app.ui.tab == "ANIMATION",
+                _ => !drawing_tab(&app.ui.tab) && !render_tab(&app.ui.tab) && app.ui.tab != "ANIMATION",
             };
             if !matches {
                 apply_focused_view(app, &view)?;
@@ -1551,7 +1556,7 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
         }
         return tabs;
     }
-    if crate::render_workspace::active(app) {
+    if crate::render_workspace::active(app) || crate::animation_workspace::active(app) {
         return Vec::new();
     }
     let mut tabs: Vec<_> = TABS.iter().copied().filter(|tab| tab_turned_on(app, tab)).collect();

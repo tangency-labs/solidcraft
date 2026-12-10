@@ -1542,9 +1542,9 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
 }
 
 /// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole.
+/// its own stage bar whole; Animation only needs the workspace switcher above its own controls.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+    crate::animation_workspace::active(app) || (app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app))
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
@@ -1644,7 +1644,7 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let floating = Container::for_layout(layout, Surface::Panel).floating();
     let use_card_bounds = floating || crate::render_workspace::active(app);
     let folded = tabs_only(app);
-    if !folded {
+    if !folded || crate::animation_workspace::active(app) {
         app.ui.ribbon_open = false;
     }
     let available = ui.available_rect_before_wrap();
@@ -2204,10 +2204,13 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         let render = crate::render_workspace::active(app);
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        let animation = crate::animation_workspace::active(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
+            } else if animation {
+                tr!(app, "tab_strip.workspace_animation")
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {
@@ -2218,6 +2221,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             caption: tr!(app, "ui.ribbon_workspace"),
             icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
+            } else if animation {
+                "ws_animate"
             } else if render {
                 "ws_render"
             } else if drawing {

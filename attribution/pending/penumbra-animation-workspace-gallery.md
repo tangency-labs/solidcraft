@@ -1,0 +1,6 @@
+| docs/penumbra/gallery/animation-workspace/linear-slide-end.png | SolidCraft contributors (selun3) | Original native screenshot of the synthetic slider-joint study at its last key | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/linear-slide-mid.png | SolidCraft contributors (selun3) | Original native screenshot of the synthetic slider-joint study at its interpolated midpoint | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/linear-slide-start.png | SolidCraft contributors (selun3) | Original native screenshot of the synthetic slider-joint study at its first key | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/linear-slide-workspace.mp4 | SolidCraft contributors (selun3) | Original application-window capture sequence of the synthetic slider-joint study, assembled as MP4 | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/timeline-ruler.png | SolidCraft contributors (selun3) | Original native screenshot of the Animation timeline ruler and its authored keys | MIT OR Apache-2.0 |
+| docs/penumbra/gallery/animation-workspace/workspace-picker.png | SolidCraft contributors (selun3) | Original native screenshot of the expanded workspace picker | MIT OR Apache-2.0 |

@@ -1273,6 +1273,7 @@ pub(crate) fn view_window_ids(app: &SolveApp) -> Vec<(u64, solidcraft_views::Win
 pub(crate) fn view_workspace(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::Render => "RENDER",
+        ViewKind::Animation if crate::animation_workspace::enabled() => "ANIMATION",
         ViewKind::Sheet => "DRAWING LAYOUT",
         _ => "MODEL",
     }
