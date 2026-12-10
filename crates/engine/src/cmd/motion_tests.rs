@@ -5252,6 +5252,11 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
     let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
     assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
+    // Measuring the body that was not built says why, not that the name is unknown (#30248).
+    let measured = s.execute("inspect.measure", &json!({"bodies": ["Cable"]})).unwrap_err().to_string();
+    assert!(measured.contains("body `Cable` is not built") && measured.contains("too short"), "{measured}");
+    let unknown = s.execute("inspect.measure", &json!({"bodies": ["Nothing"]})).unwrap_err().to_string();
+    assert!(unknown.contains("unknown body name"), "{unknown}");
     // Motion Interference does not call the samples where the cable fails to build clear.
     run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 120], [4, 0]]}]}));
     let checked = run(&mut s, "motion.interference", json!({"study": "Close"}));
@@ -5359,5 +5364,44 @@ fn a_cable_body_builds_through_bends_twice_its_radius_at_every_pose() {
         assert!(error.is_none(), "{angle}°: {error:?}");
         let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().area;
         assert!((made - area).abs() < 0.002 * area, "{angle}°: area {made} against {area}");
+    }
+}
+
+#[test]
+fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
+    // Two 10 mm boxes on a hinge about y, and a 40 mm cable of 4.3 mm between a point on each
+    // (#30248). At 28° its tightest bend is 3.11 mm, between 3.22 mm at 26° and 3.00 mm at 30°,
+    // all wider than the cable's 2.15 mm radius. The arcs fitted to its last stretch bent to
+    // 2.10 mm and back (an S over one segment, ending along the anchor's direction), so the sweep
+    // split the tube there and the join failed; at 26° and 30° it built.
+    let mut s = Session::default();
+    for name in ["Base", "Arm"] {
+        run(&mut s, "solid.box", json!({"name": name, "body_name": name, "length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "component.create", json!({"name": "Fixed", "grounded": true, "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Moving", "grounded": false, "activate": false}));
+    run(&mut s, "component.move_features", json!({"features": ["Base"], "component": "Fixed"}));
+    run(&mut s, "component.move_features", json!({"features": ["Arm"], "component": "Moving"}));
+    let frame = json!({"origin": [0, 0, 0], "z": [0, 1, 0], "x": [1, 0, 0]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "limits": [[-180, 180]], "a": {"occurrence": "Fixed:1", "frame": frame}, "b": {"occurrence": "Moving:1", "frame": frame}}),
+    );
+    let anchors = json!([
+        {"occurrence": "Moving:1", "point": [0, 7, -22.4], "direction": [0, -1, 0]},
+        {"occurrence": "Fixed:1", "point": [13, 1.5, -22.4], "direction": [-1, 0, 0]}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Lead", "od": 4.3, "cut_length": 40, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Lead", "body_name": "Cable", "name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    // A tube bent no tighter than its radius: π · 2.15² · 40 = 580.88 mm³.
+    let volume = std::f64::consts::PI * 2.15 * 2.15 * 40.0;
+    for angle in [26, 28, 30] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string));
+        assert!(error.is_none(), "{angle}°: {error:?}");
+        let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().volume;
+        assert!((made - volume).abs() < 1e-3 * volume, "{angle}°: volume {made} against {volume}");
     }
 }
