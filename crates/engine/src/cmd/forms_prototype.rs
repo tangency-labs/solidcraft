@@ -4437,7 +4437,11 @@ mod tests {
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,30,30],"segments":[2,2,2],"levels":1})).unwrap();
         let angle = 15.0_f64.to_radians();
-        s.execute("form.prototype.make_symmetric", &json!({"plane":{"origin":[2,0,0],"normal":[cad_geom::det::cos(angle),0,cad_geom::det::sin(angle)]}})).unwrap();
+        s.execute(
+            "form.prototype.make_symmetric",
+            &json!({"plane":{"origin":[2,0,0],"normal":[cad_geom::det::cos(angle),0,cad_geom::det::sin(angle)]}}),
+        )
+        .unwrap();
         let f = s.forms_prototype.as_ref().unwrap();
         let partners = f.symmetry.as_ref().unwrap().partners.clone();
         // A base topology tool finds the partners again about the same plane.
