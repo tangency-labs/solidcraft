@@ -98,6 +98,17 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         return None;
     }
     let (a, b) = (*knots.get(p)?, *knots.get(n)?);
+    // A start within rounding of an interior knot is that knot (the middle of a gap placed
+    // symmetrically about one comes out a rounding off it): raised beside it, the two leave a
+    // span with no width to speak of, which reads as one knot repeated past the degree + 1.
+    // A knot already past the degree is left alone, as no seam can go on it.
+    let at = knots
+        .iter()
+        .copied()
+        .filter(|&k| a < k && k < b && (k - at).abs() <= 1e-9 * (b - a))
+        .filter(|&k| knots.iter().filter(|&&t| t == k).count() <= p)
+        .min_by(|x, y| (x - at).abs().total_cmp(&(y - at).abs()))
+        .unwrap_or(at);
     if !(a < at && at < b) {
         return None;
     }
