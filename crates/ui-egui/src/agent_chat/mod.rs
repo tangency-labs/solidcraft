@@ -376,7 +376,13 @@ pub struct UndoMark {
 
 impl UndoMark {
     pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        UndoMark { depth: undo.len(), top: undo.last().cloned().map(Box::new) }
+        // Not the model the step goes back to: the history drops that with the step or past its
+        // memory budget, and the chat keeps a mark for every message that changed the design.
+        let top = undo.last().cloned().map(|mut step| {
+            step.evaluated = None;
+            Box::new(step)
+        });
+        UndoMark { depth: undo.len(), top }
     }
 
     /// `undo` as it is now, as the chat keeps it.
