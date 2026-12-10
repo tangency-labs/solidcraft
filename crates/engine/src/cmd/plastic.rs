@@ -405,6 +405,30 @@ mod tests {
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
     }
 
+    /// A drafted boss's ribs meet the post all the way up. They started half the post's radius
+    /// at the face out from its axis, so where the draft narrows the post past that, near the top
+    /// of a tall thin boss, each rib stood apart from it with a slot between.
+    #[test]
+    fn a_drafted_bosss_ribs_meet_the_post_up_to_its_top() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut s,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 30, "draft": "3 deg", "ribs": 4, "rib_thickness": 1, "rib_length": 3}),
+        );
+        // 0.5 below the top the post's radius is 2.5 − 29.5·tan 3° = 0.954; the ribs started at 1.25.
+        let (z, wall) = (3.0 + 29.5, 2.5 - 29.5 * 3f64.to_radians().det_tan());
+        let between = 0.5 * (wall + 1.25);
+        let st = s.model.state();
+        let mesh = st.bodies[0].mesh();
+        let ribs = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        // The ribs stand along the axes: material 2 from the axis, past the post.
+        assert!(ribs.iter().all(|d| mesh.contains(Vec3::new(30.0, 30.0, z) + *d * 2.0)), "the ribs stand along the axes");
+        let filled: Vec<Vec3> = ribs.into_iter().map(|d| Vec3::new(30.0, 30.0, z) + d * between).filter(|p| !mesh.contains(*p)).collect();
+        assert!(filled.is_empty(), "no material between the post and its ribs at {filled:?}");
+    }
+
     #[test]
     fn lip_and_groove_on_a_shelled_box() {
         let shelled = || {

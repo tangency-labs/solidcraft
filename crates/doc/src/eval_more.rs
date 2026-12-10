@@ -3793,6 +3793,9 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     None => 0.0,
                 };
                 let hr = h - off;
+                // Inside the post all the way up: half its radius where it is narrowest, at the
+                // top of a drafted post.
+                let inner = 0.5 * r0.min(r_top);
                 if n > 0.0 {
                     plastic_size("boss", "rib_thickness", t)?;
                     plastic_size("boss", "rib_length", l)?;
@@ -3804,10 +3807,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     let rp = Plane::new(position.0, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
                     let rect = Region2 {
                         outer: Loop2::polygon(&[
-                            Vec2::new(r0 * 0.5, -t / 2.0),
+                            Vec2::new(inner, -t / 2.0),
                             Vec2::new(r0 + l, -t / 2.0),
                             Vec2::new(r0 + l, t / 2.0),
-                            Vec2::new(r0 * 0.5, t / 2.0),
+                            Vec2::new(inner, t / 2.0),
                         ]),
                         holes: Vec::new(),
                     };
