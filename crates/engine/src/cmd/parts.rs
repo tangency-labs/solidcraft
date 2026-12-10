@@ -1670,8 +1670,28 @@ fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, s
     }
 }
 
-/// Build a part in the active component.
+/// The commands that draw a part's sketches. An outline has no dimension, expression or link to
+/// the model, so nothing they read of the evaluated model reaches it.
+const DRAWING: &[&str] = &["sketch.create", "sketch.line", "sketch.arc.three_point", "sketch.polygon.circumscribed", "sketch.constraint.fix"];
+
+// The tests' reference: every command evaluates the design, as before #29955.
+#[cfg(test)]
+thread_local!(static EACH_EVALUATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Build a part in the active component. Each of its sketches is evaluated once, when it is
+/// finished, rather than after every command that draws it (#29955).
 fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
+    s.leaves_evaluation = DRAWING;
+    #[cfg(test)]
+    if EACH_EVALUATES.get() {
+        s.leaves_evaluation = &[];
+    }
+    let built = build_shape(s, family, sh, mode, body_name);
+    s.leaves_evaluation = &[];
+    built
+}
+
+fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
         Shape::Screw { d, pitch, len, head, socket, tip } => {
@@ -5253,6 +5273,94 @@ mod tests {
             json!({"family": "socket_head_cap_screw", "size": "M2", "length": 8, "picks": [{"type": "edge", "body": "Block", "index": straight_edge, "point": [5.0, 0.0, 6.0]}]}),
         );
         assert!(r["joint"].is_number(), "{r}");
+    }
+
+    /// #29955: a part's sketch is evaluated once, when it is finished, not after every command
+    /// that draws it. The part, the rest of the design and the reply come out the same.
+    mod drawing_a_part {
+        use super::super::{EACH_EVALUATES, insert, resize};
+        use super::*;
+
+        type Command = fn(&mut Session, &Value) -> crate::Result<Value>;
+
+        /// `command` on a scratch session of `s`, as it runs, with the design evaluated after
+        /// every drawing command (as before) and then once per sketch: the same reply, design
+        /// and bodies. Returns the session and how many evaluations it saved.
+        fn same_part(s: &Session, command: Command, p: &Value) -> (Session, usize) {
+            let (_nested, _) = crate::frames::Nested::enter("parts.insert");
+            let [(old, was), (new, now)] = [true, false].map(|each| {
+                let mut c = s.scratch();
+                EACH_EVALUATES.set(each);
+                let reply = command(&mut c, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+                EACH_EVALUATES.set(false);
+                (c, reply)
+            });
+            let bodies = |s: &Session| -> Vec<_> { s.model.state().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect() };
+            assert_eq!((now, bodies(&new)), (was, bodies(&old)), "{p}");
+            assert!(new.doc.to_json() == old.doc.to_json(), "{p}: another design");
+            assert!(!new.sketch_finish_pending && new.leaves_evaluation.is_empty(), "{p}");
+            let saved = old.evaluations - new.evaluations;
+            (new, saved)
+        }
+
+        /// Beside a driven dimension a feature follows, a four-bar whose loop is solved, and a
+        /// screw already seated, which is resized under a later feature.
+        #[test]
+        fn evaluates_the_design_once_per_sketch() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 40]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+            for (name, [x, y]) in [("Ground", [0, 0]), ("Crank", [0, 20]), ("Coupler", [23, 30]), ("Rocker", [46, 40])] {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "component.create", json!({"name": name, "grounded": name == "Ground"}));
+                run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, y, -5]}));
+            }
+            for (a, b, [x, y]) in
+                [("Ground", "Crank", [0, 0]), ("Crank", "Coupler", [0, 20]), ("Coupler", "Rocker", [46, 40]), ("Ground", "Rocker", [45, 0])]
+            {
+                let at = |part: &str| json!({"occurrence": part, "point": [x, y, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.create", json!({"type": "revolute", "name": format!("{a} {b}"), "flip": true, "a": at(a), "b": at(b)}));
+            }
+            run(&mut s, "joint.drive", json!({"joint": "Ground Crank", "value": 37}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new"}));
+            for x in [110, 130] {
+                run(&mut s, "solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4}));
+            }
+            let seated = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [113.2, 15, 10]}));
+            run(&mut s, "solid.box", json!({"corner": [100, 50, 0], "length": 9, "width": 9, "height": 9, "operation": "new", "body_name": "Later"}));
+            for (command, p) in [
+                (insert as Command, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [133.2, 15, 10]})),
+                (resize as Command, json!({"component": seated["component"], "size": "M5", "length": 25})),
+            ] {
+                // The head's outline (three lines, an arc) and the socket's hexagon: nine drawing
+                // commands, two evaluations.
+                assert_eq!(same_part(&s, command, &p).1, 7, "{p}");
+            }
+        }
+
+        /// Every family, inserted and resized. What a drawing command reads of the evaluated model
+        /// (the driven dimensions' values) reaches only dimensions, patterns and placed points,
+        /// and no outline has any.
+        #[test]
+        fn draws_every_family_the_same() {
+            let all = run(&mut Session::default(), "parts.library", json!({}));
+            for (family, sizes) in all["families"].as_array().unwrap().iter().map(|f| (&f["family"], &f["sizes"])) {
+                let (s, inserted) = same_part(&Session::default(), insert, &json!({"family": family, "size": sizes[0]["size"]}));
+                for f in &s.doc.features {
+                    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+                    assert!(sketch.links.is_empty() && sketch.wires.is_empty() && sketch.patterns.is_empty(), "{family} {}", f.name);
+                    assert!(sketch.points.iter().all(|p| p.exprs.is_none()), "{family} {}", f.name);
+                    assert!(!sketch.constraints.iter().any(|c| c.kind.is_dimension()), "{family} {}", f.name);
+                }
+                let part = s.doc.parts.keys().next().unwrap();
+                let (_, resized) = same_part(&s, resize, &json!({"component": part, "size": sizes[1]["size"]}));
+                assert!(inserted > 0 && resized > 0, "{family}: {inserted} {resized}");
+            }
+        }
     }
 }
 

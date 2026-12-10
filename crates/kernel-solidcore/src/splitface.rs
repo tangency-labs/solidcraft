@@ -587,29 +587,7 @@ fn chain_closed(segs: &[Seg2]) -> bool {
     }
 }
 
-/// What one field of a split tool is, which says what its two sides are called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    /// A plane: the side its normal points to, or the other.
-    Plane,
-    /// Another body's face: outside that body (the face's outward side), or inside.
-    Face,
-    /// A sketch curve that closes on itself: inside it, or outside.
-    Loop,
-    /// An open sketch curve: on its left (looking down the sketch normal), or its right.
-    Curve,
-}
-
-/// The pieces of a Split Face told apart by the tool: what each field of the tool is, and for
-/// each face asked about, which side of each field it lies on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PieceSides {
-    pub fields: Vec<FieldKind>,
-    /// By face asked about, then by field: `Some(true)` on the field's first side (a plane's
-    /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
-    /// on the other, `None` where it can't be told.
-    pub sides: Vec<Vec<Option<bool>>>,
-}
+pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
 /// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and

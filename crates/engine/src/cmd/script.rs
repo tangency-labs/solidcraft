@@ -1003,8 +1003,9 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 json!({"param": name})
             }
             Column::Suppress(id) => {
-                // `config.column` finds the feature by name, so the name has to pick out this one.
-                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
+                // `config.column` finds the feature by name, and the rows' cells are keyed by it, so
+                // the name has to pick out this one (the key is the name then).
+                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.config_key(column) == format!("suppress:{n}"));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
             }
             Column::SuppressJoint(id) => {

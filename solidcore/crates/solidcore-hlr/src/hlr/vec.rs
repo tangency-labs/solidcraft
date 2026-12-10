@@ -87,14 +87,4 @@ pub(crate) fn set<T, const N: usize>(a: &mut [T; N], k: usize, v: T) {
     }
 }
 
-/// `x` held to `[lo, hi]`, as `f64::clamp` holds it (a NaN stays one), without its panic when
-/// `lo > hi`: then `lo` wins below it and `hi` above it.
-pub(crate) fn clamp_to(x: f64, lo: f64, hi: f64) -> f64 {
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
-}
+pub(crate) use crate::math::clamp_to;

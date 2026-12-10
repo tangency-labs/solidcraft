@@ -349,6 +349,7 @@ inspect.control_net               display of a read query: crates/engine/tests/u
 inspect.control_net_check         exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs, crates/engine/tests/unit/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
+inspect.face_kernel_info          read-only query: tested in crates/engine/src/tests.rs and crates/kernel-solidcore/src/face_debug_tests.rs
 inspect.fastener_rationalize      read-only query: tested in crates/engine/tests/unit/cmd/fastener_rationalize_tests.rs
 inspect.free_occurrences          read-only query: tested in crates/engine/tests/unit/cmd/free_occurrences_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/tests/unit/cmd/hole_stacks_tests.rs
@@ -359,6 +360,7 @@ inspect.overhang.report           read-only query: tested in crates/engine/tests
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
+inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
