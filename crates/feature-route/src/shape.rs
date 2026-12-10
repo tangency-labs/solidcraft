@@ -448,7 +448,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     }
     let runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() > 1).collect();
     if runs.is_empty() {
-        return Ok(match tied(anchors, lengths, seed, options, None)? {
+        return Ok(match tied(anchors, lengths, seed, options, None, None)? {
             TiedOutcome::Solved(shape, _) => shape,
             _ => unreachable!("a solve without a wall cannot be refused"),
         });
@@ -484,7 +484,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     // least: golden-section search on the pair's split, each trial a solve with the lengths
     // held, seeded with the best shape so far. The energy is smooth in the split, so the search
     // finds the least, a span pulled straight included.
-    let mut best = match tied(anchors, &share, seed, options, None)? {
+    let mut best = match tied(anchors, &share, seed, options, None, None)? {
         TiedOutcome::Solved(shape, _) => shape,
         _ => unreachable!("a solve without a wall cannot be refused"),
     };
@@ -504,7 +504,7 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
                     let mut ls = share.clone();
                     ls[s] = x;
                     ls[t] = total - x;
-                    let sh = match tied(anchors, &ls, Some(from), options, None).ok()? {
+                    let sh = match tied(anchors, &ls, Some(from), options, None, None).ok()? {
                         TiedOutcome::Solved(shape, _) => shape,
                         _ => unreachable!("a solve without a wall cannot be refused"),
                     };
@@ -577,13 +577,24 @@ fn tied(
     seed: Option<&Shape>,
     options: ShapeOptions,
     wall: Option<&Wall>,
+    free: Option<Shape>,
 ) -> Result<TiedOutcome, ShapeError> {
     let wall = match wall {
         None => None,
         Some(w) => Some(Wall { normal: unit_direction(w.normal).ok_or(ShapeError::Invalid("a wall's normal has no length"))?, point: w.point }),
     };
     let mut held: Option<WallOn> = None;
-    let mut free: Option<Shape> = None;
+    // A free shape given in (already solved, sliding anchors' lengths shared out): where it
+    // dips under the wall, hold the dipping node; where it does not, it stands as it is.
+    if let (Some(wall), Some(given)) = (&wall, &free) {
+        held = deepest_crossing(given, wall)
+            .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
+            .map(|(span, node, _)| WallOn { span, node });
+        if held.is_none() {
+            return Ok(TiedOutcome::Solved(given.clone(), None));
+        }
+    }
+    let mut free = free;
     for _round in 0..9 {
         let seed = free.as_ref().or(seed);
         let on_wall = match (wall, held) {
@@ -606,14 +617,18 @@ fn tied(
         };
         if free.is_none() {
             // The free solve: where it dips under the wall, hold the dipping node there.
-            let Some(wall) = &wall else { return Ok(TiedOutcome::Solved(solved, None)) };
-            held = deepest_crossing(&solved, wall)
-                .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
-                .map(|(span, node, _)| WallOn { span, node });
-            if held.is_none() {
-                return Ok(TiedOutcome::Solved(solved, None));
+            match &wall {
+                None => return Ok(TiedOutcome::Solved(solved, None)),
+                Some(wall) => {
+                    held = deepest_crossing(&solved, wall)
+                        .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
+                        .map(|(span, node, _)| WallOn { span, node });
+                    if held.is_none() {
+                        return Ok(TiedOutcome::Solved(solved, None));
+                    }
+                    free = Some(solved);
+                }
             }
-            free = Some(solved);
         } else {
             // A lean: the wall pushes the cable to its own side — a hold that would drag the
             // cable onto the wall is no lean — and no other crossing: one touch holds the
@@ -1540,6 +1555,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sliding_anchor_route_clear_of_the_wall_keeps_shapes_own_answer() {
+        // A route with a sliding anchor: its free solve shares the spans' length out to where
+        // the cable bends least. A wall it never touches must not un-share it — the answer is
+        // the shape `shape` itself gives, the same energy to the last bit.
+        let anchors = vec![
+            ShapeAnchor { point: v(-10.0, 10.0, 0.0), hold: Hold::Tied, direction: Some(v(1.0, 0.0, 0.0)) },
+            ShapeAnchor { point: v(0.0, 16.0, 0.0), hold: Hold::Sliding, direction: None },
+            ShapeAnchor { point: v(10.0, 10.0, 0.0), hold: Hold::Tied, direction: Some(v(-1.0, 0.0, 0.0)) },
+        ];
+        let lengths = vec![13.0, 13.0];
+        let wall = Wall { point: v(0.0, 30.0, 0.0), normal: v(0.0, -1.0, 0.0) };
+        let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
+        let solved = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
+        assert!(solved.contact.is_none());
+        assert!((free.energy - solved.shape.energy).abs() < 1e-12, "free {}, wall-path {}", free.energy, solved.shape.energy);
+    }
+
+    #[test]
     fn a_wall_the_cable_would_cross_bends_it_off_and_names_the_touch() {
         let (anchors, lengths) = r20();
         // The wall 5.5 mm past the chord: the arc's 5.86 mm bulge dips 0.36 mm under it, a dip
@@ -1976,7 +2009,10 @@ pub fn shape_with_wall(
     if anchors.iter().any(|a| wall.clearance(a.point) < -1e-7 * options_scale(anchors, lengths)) {
         return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
     }
-    match tied(anchors, lengths, seed, options, Some(wall)) {
+    // The free solve, as `shape` solves it — sliding anchors' lengths shared out — so a cable
+    // that never touches the wall is answered by the same shape `shape` would give.
+    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    match tied(anchors, lengths, seed, options, Some(wall), Some(free)) {
         Ok(TiedOutcome::Solved(shape, contact)) => Ok(WallShape { shape, contact }),
         Ok(TiedOutcome::Refused(why)) => Err(WallError::Unsupported(why)),
         Ok(TiedOutcome::Unsettled { iterations, residual_mm }) => Err(WallError::Unsettled { iterations, residual_mm }),
