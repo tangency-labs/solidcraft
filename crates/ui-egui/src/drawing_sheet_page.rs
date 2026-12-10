@@ -800,19 +800,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::context_menu::open(app, point, held);
         }
     }
-    // Double-clicking a manually moved balloon arrow tip snaps it back to its resolved model edge.
-    let reset_balloon_tip = owns_tools
-        && response.double_clicked()
-        && !placing
-        && hovered_balloon_tip.and_then(|(id, _)| drawing.balloons.by_id(id).filter(|b| b.tip.is_some()).map(|_| id)).is_some();
-    if reset_balloon_tip && let Some((balloon_id, _)) = hovered_balloon_tip {
-        let encode = solidcraft_engine::doc::ids::encode;
-        if let Err(error) = app.run("drawing.balloon.edit", json!({"balloon": encode(balloon_id), "set": {"tip": null}})) {
-            app.set_status(error, true);
-        }
-    }
     if owns_tools
-        && !reset_balloon_tip
         && response.double_clicked()
         && !placing
         && let Some(hit) = hit
@@ -836,7 +824,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     // A text cell of the title block likewise: what it shows is typed where it is.
     if owns_tools
-        && !reset_balloon_tip
         && response.double_clicked()
         && !placing
         && !hit.is_some_and(|hit| drawing.has_object(hit.object) || hit.kind == ObjectKind::PartsList)

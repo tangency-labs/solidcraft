@@ -1200,6 +1200,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if drawing.balloons.by_id(*one).is_some_and(|b| b.tip.is_some()) {
+            let mut item = cmd(app, "drawing.balloon.edit", tr!(app, "ui.drawing_balloon.reset_arrow_tip"))
+                .with(json!({"balloon": encode(*one), "set": {"tip": null}}));
+            item.icon = "restore".into();
+            v.push(item);
         }
     }
     if !chosen.is_empty() {

@@ -3903,7 +3903,18 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     assert!((balloon_at(&h) - from_at).len() < 1e-6, "undo restores balloon circle position");
     settle(&mut h);
 
-    // 2. Select the balloon alone, then drag its arrow tip:
+    // 2. Before moving the arrow tip, the balloon's right-click menu does not offer Reset Arrow Tip.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "menu must not offer Reset Arrow Tip before a manual tip is set: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.frames(2);
+
+    // Select the balloon alone, then drag its arrow tip:
     // `balloon.tip` follows the pointer while `balloon.at` stays put, in one undo step.
     h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y)})).unwrap();
     h.frames(2);
@@ -3928,7 +3939,7 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     assert!((balloon_at(&h) - from_at).len() < 1e-6, "dragging arrow tip must not move balloon circle");
     assert_eq!(h.app.session.undo.len(), undo_before_tip + 1, "one undo step for arrow tip drag");
 
-    // 3. Double-clicking the manually moved arrow tip resets `balloon.tip` back to `None`.
+    // 3. Double-clicking a manually moved arrow tip does NOT reset it (double-click is for editing).
     settle(&mut h);
     let moved_tip_paper = drawing_scene::extract(&mut h.app.session, sheet)
         .unwrap()
@@ -3939,11 +3950,29 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
         .expect("moved balloon exposes updated tip");
     h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "double": true})).unwrap();
     h.frames(3);
-    assert_eq!(balloon_tip(&h), None, "double-clicking manual arrow tip resets it to the model edge");
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "double-clicking manual arrow tip must not reset it");
+
+    // 4. Right-clicking the balloon (or its moved tip) offers "Reset Arrow Tip", which resets
+    // `balloon.tip` back to `None` in one undo step; once reset, the menu item disappears.
+    h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(&rows[..2], ["Reset Arrow Tip", "Delete"], "{rows:?}");
+    let undo_before_reset = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
+    assert_eq!(balloon_tip(&h), None, "Reset Arrow Tip clears manual balloon.tip");
+    assert_eq!(h.app.session.undo.len(), undo_before_reset + 1, "Reset Arrow Tip is one undo step");
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"), "menu hides Reset Arrow Tip after reset: {:?}", menu_labels(&h));
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "Undo restores manual balloon.tip");
 }
 
 #[test]
-fn balloon_tip_respects_drawn_flag_group_drag_and_title_cell_guard() {
+fn balloon_tip_respects_drawn_flag_and_group_drag() {
     crate::dim_view::cancel();
     let mut h = Harness::new();
     let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
@@ -3981,7 +4010,7 @@ fn balloon_tip_respects_drawn_flag_group_drag_and_title_cell_guard() {
     // 2. When multiple objects are selected (balloon + view), dragging from the tip does not detach it.
     let sel_balloon = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: balloon_id };
     let sel_view = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: view_id };
-    h.app.run("select.set", json!({"items": [sel_balloon.clone(), sel_view], "add": false})).unwrap();
+    h.app.run("select.set", json!({"items": [sel_balloon.clone(), sel_view.clone()], "add": false})).unwrap();
     h.frames(2);
     let end_screen = at.screen(tip_mm + Vec2::new(12.0, 0.0));
     h.step(&json!({"drag": [[tip_screen.x, tip_screen.y], [end_screen.x, end_screen.y]], "steps": 6})).unwrap();
@@ -3994,42 +4023,35 @@ fn balloon_tip_respects_drawn_flag_group_drag_and_title_cell_guard() {
     h.app.run("edit.undo", json!({})).unwrap();
     settle(&mut h);
 
-    // 3. Double-clicking a manually placed tip over a title-block text cell resets the tip
-    // without opening the title-cell editor; double-clicking the cell again still edits it.
-    let (cell_point, _) = {
-        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-        let record = &drawing.sheets[0];
-        let layout = record.title_block_layout().unwrap().unwrap();
-        let (cell, placed) = record
-            .title_block
-            .as_ref()
-            .unwrap()
-            .cells
-            .iter()
-            .zip(&layout.cells)
-            .find(|(cell, _)| matches!(cell.kind, solidcraft_engine::geom::title_block::CellKind::Text(_)))
-            .unwrap();
-        (placed.rect.center(), cell.name.clone())
-    };
-    let tip_rel = cell_point - view_centre;
-    h.app.run("drawing.balloon.edit", json!({"balloon": balloon_str, "set": {"tip": [tip_rel.x, tip_rel.y]}})).unwrap();
-    h.app.run("select.set", json!({"items": [sel_balloon], "add": false})).unwrap();
+    // 3. Even with a manual tip set, multi-selection omits Reset Arrow Tip, while right-clicking
+    // the balloon alone offers and applies it.
+    h.app.run("drawing.balloon.edit", json!({"balloon": balloon_str, "set": {"tip": [15.0, -10.0]}})).unwrap();
+    h.app.run("select.set", json!({"items": [sel_balloon, sel_view], "add": false})).unwrap();
     settle(&mut h);
     let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
-    let cell_screen = at.screen(cell_point);
-    h.step(&json!({"click": [cell_screen.x, cell_screen.y], "double": true})).unwrap();
+    let circle_screen = at.screen(view_centre + Vec2::new(45.0, 35.0));
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
     h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "multi-selection menu must not offer Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "right-clicking an unselected balloon with a manual tip selects it and offers Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
     assert_eq!(
         h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
         None,
-        "double-clicking manual tip over title cell resets tip"
+        "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
-    assert!(crate::dim_view::sheet_editing().is_none(), "resetting a balloon tip over a title cell must not open the title-cell editor");
-
-    // Ordinary double-clicking on the same title cell still opens the cell editor.
-    settle(&mut h);
-    h.step(&json!({"click": [cell_screen.x, cell_screen.y], "double": true})).unwrap();
-    h.frames(3);
-    assert!(crate::dim_view::sheet_editing().is_some(), "ordinary double-click on the title cell still opens the editor");
-    crate::dim_view::cancel();
 }
