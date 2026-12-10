@@ -16,6 +16,7 @@
 mod check;
 mod engagement;
 mod gcode;
+mod limited;
 mod offset;
 mod ops;
 mod path;
@@ -29,6 +30,7 @@ mod tool;
 pub use check::verify;
 pub use engagement::{EngagementParams, EngagementReport, MAX_SAMPLES, MoveEngagement, MoveKind, engagement, radial_depth};
 pub use gcode::{Operation, Program, emit, parse};
+pub use limited::{Corner, LimitedParams, LimitedPath, LimitedReport, Spacing, limited_pocket};
 pub use offset::offset_regions;
 pub use ops::{
     ContourParams, Cut, DrillParams, FaceParams, Feeds, Heights, PocketParams, Side, VCarveParams, VCarveReport, contour, drill, face, pocket, vcarve,
