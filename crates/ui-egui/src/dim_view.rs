@@ -1685,6 +1685,14 @@ pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 
+/// Run `command` as the drag's last step, inside its one undo step (as [`drag_to`] keeps it).
+pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde_json::Value) -> Result<(), String> {
+    let Some(depth) = DRAG.with(|g| g.borrow().as_ref().map(|d| d.depth)) else { return Ok(()) };
+    let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
+    app.session.undo.truncate(depth + 1);
+    done
+}
+
 /// [`label`] for a dimension drawn as `frame`: an ellipse's minor half-axis is a length, as
 /// it is measured to its axis end, so it has no R.
 pub fn frame_label(frame: &DimFrame, k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {

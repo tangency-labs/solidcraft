@@ -614,6 +614,11 @@ pub struct SnapsResult {
     pub across: Vec<SnapResult>,
     /// The places along its line: the middle between its extension lines.
     pub along: Vec<SnapResult>,
+    /// Its text's centre on the sheet now, which the places are for; none when it has no snaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_mm: Option<[f64; 2]>,
+    /// Its dimension line on the sheet now, each piece its two ends (two when its text breaks it).
+    pub lines_mm: Vec<[[f64; 2]; 2]>,
 }
 
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.

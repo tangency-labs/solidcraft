@@ -1026,9 +1026,11 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();
     let reply = SnapsResult {
         dimension: ids::encode(id),
-        unit: found.as_ref().map(|f| [f.unit.x, f.unit.y]),
-        across: found.as_ref().map_or_else(Vec::new, |f| list(&f.across)),
-        along: found.as_ref().map_or_else(Vec::new, |f| list(&f.along)),
+        unit: found.as_ref().map(|f| [f.snaps.unit.x, f.snaps.unit.y]),
+        across: found.as_ref().map_or_else(Vec::new, |f| list(&f.snaps.across)),
+        along: found.as_ref().map_or_else(Vec::new, |f| list(&f.snaps.along)),
+        text_mm: found.as_ref().map(|f| [f.text.x, f.text.y]),
+        lines_mm: found.as_ref().map_or_else(Vec::new, |f| f.lines.iter().map(|[a, b]| [[a.x, a.y], [b.x, b.y]]).collect()),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -1046,11 +1048,18 @@ fn text_dragged_along_a_line(kind: &DimensionKind) -> bool {
     )
 }
 
+/// A dimension's snaps, with its text's centre and its dimension line on the sheet as they are now.
+struct OnSheet {
+    snaps: Snaps,
+    text: Vec2,
+    lines: Vec<[Vec2; 2]>,
+}
+
 /// The snaps of `dimension` of `d` ([`cad_geom::dimension_snap::snaps`]), beside the straight
 /// dimension lines of the other dimensions on its sheet: each laid out as the sheet draws it
 /// ([`paper_group`]), all read in one pass and each view placed once. None when it isn't laid out
 /// (its view isn't drawn, it has no place, or its text waits for a font).
-fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Option<Snaps>> {
+fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Option<OnSheet>> {
     let sheet = d.view(dimension.view).map(|v| v.sheet);
     // A chain's and a baseline set's lines stand beside it too; an ordinate set's leaders run across.
     let lined =
@@ -1083,11 +1092,14 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
             others.extend(lines(LineRole::Dimension));
         } else if !paper.pending {
             let text = paper.layout.text_boxes.first().map(|corners| corners.iter().fold(on.centre, |sum, c| sum + *c * 0.25));
-            own = lines(LineRole::Dimension).first().copied().zip(text).map(|(line, text)| (line, lines(LineRole::Extension), text));
+            own = text.map(|text| (lines(LineRole::Dimension), lines(LineRole::Extension), text));
         }
     }
     let distances = Distances { part_offset: PART_OFFSET_MM, spacing: STACK_MM, gap: GAP_MM };
-    Ok(own.and_then(|(line, extensions, text)| cad_geom::dimension_snap::snaps(Drawn { line, extensions: &extensions, text }, &others, distances)))
+    Ok(own.and_then(|(lines, extensions, text)| {
+        let snaps = cad_geom::dimension_snap::snaps(Drawn { line: *lines.first()?, extensions: &extensions, text }, &others, distances)?;
+        Some(OnSheet { snaps, text, lines })
+    }))
 }
 
 /// A snap as `drawing.dimension.snaps` answers it.

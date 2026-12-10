@@ -248,6 +248,13 @@ pub fn across_snaps(
     out
 }
 
+/// How far a dimension's line moves when its text moves by `by`, on a line running along `unit`:
+/// the part of `by` across it. The part along slides the text on the line, which stays.
+pub fn line_moved_by(unit: Vec2, by: Vec2) -> Vec2 {
+    let normal = unit.perp();
+    normal * by.dot(normal)
+}
+
 /// `p` moved onto the nearest snap within `zone` across the line along `unit`, and the nearest
 /// within `zone` along it, each on its own: unmoved on a side with none in reach. A zone of 0 or
 /// less, or a number that is not finite, snaps nothing.

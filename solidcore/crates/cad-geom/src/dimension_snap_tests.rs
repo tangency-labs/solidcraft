@@ -232,3 +232,18 @@ fn a_crowded_sheet_gives_at_most_its_nearest_neighbours_snaps() {
         "{snaps:?}"
     );
 }
+
+#[test]
+fn only_a_move_across_moves_the_line() {
+    let flat = Vec2::new(1.0, 0.0);
+    assert_eq!(
+        line_moved_by(flat, Vec2::new(5.0, -2.0)),
+        Vec2::new(0.0, -2.0)
+    );
+    assert_eq!(
+        line_moved_by(flat, Vec2::new(5.0, 0.0)),
+        Vec2::new(0.0, 0.0)
+    );
+    let up = Vec2::new(0.0, 1.0);
+    assert_eq!(line_moved_by(up, Vec2::new(3.0, 9.0)), Vec2::new(3.0, 0.0));
+}
