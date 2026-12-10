@@ -210,6 +210,7 @@ pub use assembly::ExpressedMove;
 pub use assembly::ExpressedShift;
 pub use assembly::IDENTITY;
 pub use assembly::MAX_EXPRESSED_MOVES;
+pub use assembly::MAX_OCCURRENCES;
 pub use assembly::MAX_PLACEMENT_DEPTH;
 pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
