@@ -5849,6 +5849,27 @@ fn appearances_by_face_body_and_component() {
     assert!(s.execute("appearance.assign", &json!({"bodies": ["Shell"], "appearance": "Unobtainium"})).is_err());
     assert!(s.execute("appearance.assign", &json!({"color": "#ffffff"})).is_err(), "no target");
     assert!(s.execute("appearance.assign", &json!({"faces": [[500, 500, 500]], "color": "#ffffff"})).is_err(), "no face there");
+    // #29206: a rebuild left a face look's point on no face. A clear at that point takes the
+    // stored look away (it was refused with "no face at", so the look could not be removed).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block", "name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "6"}}));
+    let stored = |s: &Session| s.doc.appearances.faces.iter().map(|f| (f.body.clone(), [f.point.x, f.point.y, f.point.z])).collect::<Vec<_>>();
+    assert_eq!(stored(&s), vec![("Block".to_string(), [5.0, 5.0, 10.0])], "the look stays where it was put");
+    for (params, why) in [
+        (json!({"faces": [[5, 5, 10]], "color": "#0000ff"}), "a look goes on a face only"),
+        (json!({"faces": [[5, 5, 9]]}), "no look is stored at this point"),
+        (json!({"faces": [[5, 5, 10]], "body": "Other"}), "the look stored there is on another body"),
+    ] {
+        let refused = s.execute("appearance.assign", &params).unwrap_err().to_string();
+        assert!(refused.contains("no face at"), "{why}: {refused}");
+        assert_eq!(stored(&s).len(), 1, "{why}");
+    }
+    let reply = run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]]}));
+    assert_eq!(reply["faces"][0]["body"], "Block", "{reply}");
+    assert!(stored(&s).is_empty(), "cleared at the point it is stored at");
 }
 
 /// `appearance.list`'s `in_design` lists every look the design shows, not only assigned ones
