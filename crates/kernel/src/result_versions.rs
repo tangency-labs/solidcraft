@@ -304,6 +304,7 @@ mod tests {
     /// The surface operations, which no `OpKind` routes, mark their own family: a saved stitch
     /// is tagged, and a change to it raises a number its tag holds.
     #[test]
+    #[cfg(feature = "solidcore")]
     fn a_surface_operation_marks_the_surface_family() {
         let _ = take_used();
         let _ = crate::surface_ops::stitch(&[], 1e-3);
