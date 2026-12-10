@@ -1080,7 +1080,7 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref())?;
     let present = match kind {
-        LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom),
+        LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source),
         _ => sk.link_geometry_present(&r.geom),
     };
     if skip_present && r.wires.is_empty() && present {

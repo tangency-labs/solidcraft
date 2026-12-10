@@ -3090,6 +3090,38 @@ fn intersecting_an_edge_at_a_face_corner_adds_its_point() {
     assert_eq!(points(&mut s), border + 1);
 }
 
+/// Two bodies have edges that cross the sketch plane at the same spot. Intersecting the second
+/// body's edge after the first's was refused as already intersected, as if a linked point were the
+/// same reference wherever it came from: the second edge goes in with its own link and follows its
+/// body, and the same edge of the same body again is still refused.
+#[test]
+fn intersecting_another_bodys_edge_at_the_same_spot_links_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name":"right_x","expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":20,"body_name":"Left"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":20,"corner":["right_x",0,0],"body_name":"Right","operation":"new"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}))["sketch"].as_u64().unwrap();
+    let left = json!([{"edge":[10,0,15],"body":"Left"}]);
+    let right = json!([{"edge":[10,0,15],"body":"Right"}]);
+    run(&mut s, "sketch.intersect", json!({"refs": left}));
+    let r = s.execute("sketch.intersect", &json!({"refs": right})).map_err(|e| e.to_string());
+    assert!(r.is_ok(), "{r:?}");
+    let points = |s: &mut Session| inspect(s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).cloned().collect::<Vec<_>>();
+    assert_eq!(points(&mut s).len(), 2);
+    for refs in [left, right] {
+        let e = s.execute("sketch.intersect", &json!({"refs": refs})).unwrap_err().to_string();
+        assert!(e.contains("already intersected into this sketch"), "{refs}: {e}");
+    }
+    assert_eq!(points(&mut s).len(), 2);
+    run(&mut s, "sketch.finish", json!({}));
+    // Right moves 5 mm along X: its point follows, Left's stays.
+    run(&mut s, "parameters.change", json!({"name":"right_x","expression":"15 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let mut xs: Vec<f64> = points(&mut s).iter().map(|p| p["at"][0].as_f64().unwrap()).collect();
+    xs.sort_by(f64::total_cmp);
+    assert!((xs[0] - 10.0).abs() < 1e-6 && (xs[1] - 15.0).abs() < 1e-6, "{xs:?}");
+}
+
 /// The curves sketch Intersect makes, on `plane`, of the first body `steps` build: each line's ends,
 /// each circle's centre and radius.
 fn intersect_curves(steps: &[(&str, Value)], plane: Value) -> std::result::Result<Vec<Value>, String> {
