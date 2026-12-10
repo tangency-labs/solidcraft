@@ -565,7 +565,7 @@ Navigators are drawn only in a window. In the CLI, over MCP and in tests nothing
 
 1. A package with one navigator lists it in Preferences and in the navigator's menu while it is on, and not while it is off.
 2. Turning on a package with no `offer` leaves the person's navigator as it was. A package with `offer` shows the offer once in a window: **Use this navigator** chooses it, **Not now** leaves the navigator as it was, and neither is asked again, also after an update; a headless install never offers.
-3. Choosing it draws the body with its face colours; a click on a face listed in `views` looks along that face's `look` with its `up`, and a face not listed looks straight at itself.
+3. Choosing it draws the body with its face colours and sets the texture to the navigator's `texture` once; a texture the person picks afterwards stays, also after a restart; a click on a face listed in `views` looks along that face's `look` with its `up`, and a face not listed looks straight at itself.
 4. A navigator over 10,000 triangles, too thin, from a `.json` file over 1 MiB or a `.sc` design over 16 MiB, or with a `views` face the snapshot doesn't have, an anchor name that breaks the rules, or more than 16 anchors, is not offered, and `plugin check` names the reason.
 5. Turning the package off draws the signed axes and says so once; turning it back on lists it without choosing it.
 6. A settings profile naming a package navigator loads as signed axes on a machine without the package.
