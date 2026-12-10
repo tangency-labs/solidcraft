@@ -819,6 +819,42 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
+/// A part kept at the mirror image of a moving part follows it through a study wherever the study
+/// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
+/// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
+#[test]
+fn a_mirror_image_follows_its_part_through_a_study_everywhere() {
+    let mut s = rail();
+    let r = run(&mut s, "component.mirror", json!({"components": ["B"], "plane": "XZ"}));
+    let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let name = s.doc.occurrences.iter().find(|o| o.id == mirror).map(|o| o.name.clone()).unwrap();
+    // A corner of the image: B's (25, 5, 5) reflected.
+    let at = super::world_point(&s, mirror, Vec3::new(25.0, 5.0, 5.0));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6, "{what}: {got}, want {want}");
+
+    let exported = run(&mut s, "motion.export", json!({"study": "Push"}));
+    let x = |k: usize, n: &str| {
+        exported["samples"][k]["positions"].as_array().and_then(|p| p.iter().find(|q| q["occurrence"] == n)).map(|q| q["pose"]["origin"][0].clone())
+    };
+    let (b0, b1) = (x(0, "B:1").and_then(|v| v.as_f64()).unwrap(), x(10, "B:1").and_then(|v| v.as_f64()).unwrap());
+    let (m0, m1) = (x(0, &name).and_then(|v| v.as_f64()).unwrap(), x(10, &name).and_then(|v| v.as_f64()).unwrap());
+    near(b1 - b0, 20.0, "exported B");
+    near(m1 - m0, 20.0, "exported mirror image");
+
+    let point = json!([at.x, at.y, at.z]);
+    let traced = run(&mut s, "motion.trace", json!({"occurrence": mirror, "point": point, "study": "Push"}));
+    let last = traced["points"].as_array().and_then(|p| p.last()).cloned().unwrap();
+    near(last[0].as_f64().unwrap(), at.x + 20.0, "traced");
+    let plotted = run(&mut s, "motion.plot", json!({"study": "Push", "occurrence": mirror, "point": point}));
+    near(plotted["point"]["position"][10][0].as_f64().unwrap(), at.x + 20.0, "plotted");
+
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10, "preview": true}));
+    assert!(s.drag_moves().contains_key(&mirror), "the preview shows the image moved");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
+    near(super::world_point(&s, mirror, Vec3::new(25.0, 5.0, 5.0)).x, at.x + 20.0, "played");
+}
+
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
 /// quotes, where it used to become a space; a quote or a line break no longer splits the row; and a
 /// name that a spreadsheet would run as a formula opens as text.
