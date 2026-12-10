@@ -191,7 +191,7 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
     let local = |p: Vec3| apply_point(&inv, p);
     let own = own.into_iter().map(|p| Point { at: local(p.at), kind: p.kind, axis: p.axis.map(|a| local(a) - local(Vec3::ZERO)) }).collect();
     let own_names = own_faces.iter().map(|(name, f, _)| (name.clone(), *f)).collect();
-    let own_faces = own_faces.into_iter().map(|(_, _, flat)| placed_outline(&flat, &local)).collect();
+    let own_faces = own_faces.into_iter().map(|(_, _, flat)| placed_outline(&flat, local)).collect();
     Points { own, targets, own_faces, own_names, target_faces, target_names }
 }
 
