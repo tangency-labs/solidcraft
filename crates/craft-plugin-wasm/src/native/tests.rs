@@ -3149,8 +3149,13 @@ fn compiled_plugin_code_registers_no_unwind_tables_outside_windows() {
     for tier in [Tier::Baseline, Tier::Optimized] {
         let (_, component) = compile_on(&bytes, 512 * 1024, tier, false, None).unwrap();
         let image = component.serialize().unwrap();
-        let has_tables = image.windows(b".eh_frame".len()).any(|w| w == b".eh_frame");
-        assert_eq!(has_tables, cfg!(windows), "{tier:?}");
+        // Wasmtime's section for the tables: `.pdata` on Windows, `.eh_frame` elsewhere.
+        let has = |name: &[u8]| image.windows(name.len()).any(|w| w == name);
+        if cfg!(windows) {
+            assert!(has(b".pdata"), "{tier:?}");
+        } else {
+            assert!(!has(b".eh_frame"), "{tier:?}");
+        }
     }
 }
 /// Without those tables, a host function's panic under a Wasm call still reaches the caller as a
