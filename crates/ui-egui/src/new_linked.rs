@@ -175,6 +175,10 @@ mod tests {
             h.app.home.open = false;
             new(&mut h.app);
             assert_eq!(h.app.session.save_extension, Some(extension));
+            // A new assembly starts in Assemble mode, where geometry waits for Finish.
+            if h.app.session.assembling() {
+                h.app.run("assemble.finish", json!({})).unwrap();
+            }
             h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
             crate::toolbar::FileAction::Save.run(&mut h.app);
             h.frames(3);
