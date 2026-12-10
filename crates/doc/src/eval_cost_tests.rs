@@ -2263,6 +2263,7 @@ fn a_revolve_to_its_own_part_keeps_its_result_when_another_part_moves() {
         join_profile_arcs: false,
         join_profile_curves: false,
         to: Some(serde_json::from_value(serde_json::json!([5.0, 5.0, 4.0])).unwrap()),
+        to_ref: None,
     };
     let revolve = add_named(&mut doc, kind);
     let mut model = Model::new();
@@ -7915,6 +7916,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevB"),
         )
@@ -7985,6 +7987,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevC"),
         )
@@ -10206,6 +10209,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 join_profile_arcs: false,
                 join_profile_curves: false,
                 to: None,
+                to_ref: None,
             },
             Some("RevRoot"),
         )

@@ -1396,9 +1396,15 @@ pub enum FeatureKind {
         /// later features stored still resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_profile_curves: bool,
-        /// To Object: turn until the face, vertex or point here.
+        /// To Object: turn until the face, vertex or point here. With `to_ref` it is only a point
+        /// on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(pick_if = to_ref.is_none())]
         to: Option<FacePick>,
+        /// To Object on a construction plane through the axis or a construction point (#8527),
+        /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_ref: Option<ObjectRef>,
     },
     Fillet {
         /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.
@@ -7306,7 +7312,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order. (The features are the rename command's to change.)
+    /// browser's groups and order, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -7334,6 +7340,12 @@ impl Document {
             return;
         }
         for &(old, new) in pairs {
+            for drawing in &mut self.drawings {
+                // An untouched drawing keeps its `Arc`: history tells changes by it.
+                if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, &[(old, new)]) {
+                    *drawing = std::sync::Arc::new(renamed);
+                }
+            }
             if is_counted_body_name(old) {
                 self.reserved_body_names.insert(old.to_string());
             }
@@ -7420,6 +7432,46 @@ impl Document {
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
             v.iter_mut().for_each(rename);
         }
+    }
+
+    /// `drawing`, saved with this design, as it reads in `other`: its references follow every
+    /// body that `other`'s features store under another name. `None` when none changes. For undo
+    /// and redo, which keep one part's history apart from the other's.
+    ///
+    /// A feature's names are matched slot by slot, and a frame member's by its line's id. A name
+    /// pair counts as a rename only when the old name is gone from `other` and the new one was not
+    /// in this design: a pattern whose sources were reordered moves its names between slots
+    /// without renaming any body.
+    pub fn drawing_as_named_in(&self, drawing: &crate::drawing::Drawing, other: &Document) -> Option<crate::drawing::Drawing> {
+        let named = |d: &Document| -> std::collections::HashSet<String> {
+            let mut all: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for f in &d.features {
+                all.extend(f.body_names.iter().filter(|n| !n.is_empty()).cloned());
+                if let FeatureKind::FrameMember { names, .. } = &f.kind {
+                    all.extend(names.values().filter(|n| !n.is_empty()).cloned());
+                }
+            }
+            all
+        };
+        let (here, there) = (named(self), named(other));
+        let others: std::collections::HashMap<u64, &Feature> = other.features.iter().map(|f| (f.id, f)).collect();
+        let mut renames: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        for f in &self.features {
+            let Some(o) = others.get(&f.id) else { continue };
+            let mut pairs: Vec<(&str, &str)> = f.body_names.iter().zip(&o.body_names).map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            if let (FeatureKind::FrameMember { names: mine, .. }, FeatureKind::FrameMember { names: theirs, .. }) = (&f.kind, &o.kind) {
+                pairs.extend(mine.iter().filter_map(|(line, a)| Some((a.as_str(), theirs.get(line)?.as_str()))));
+            }
+            for (old, new) in pairs {
+                if old != new && !old.is_empty() && !new.is_empty() && !there.contains(old) && !here.contains(new) {
+                    renames.insert(old, new);
+                }
+            }
+        }
+        if renames.is_empty() {
+            return None;
+        }
+        crate::drawing::with_bodies_renamed(drawing, &renames.into_iter().collect::<Vec<_>>())
     }
 
     /// The single body rename (old name, new name) that turns `previous` into this design,

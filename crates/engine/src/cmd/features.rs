@@ -119,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "angle2?: expr (Two Sides: the other side's angle); ",
             "direction?: symmetric (angle split either side, independent of axis direction); ",
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
-            "to?: [x,y,z] (To Object: turn until that face, vertex or point); ",
+            "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis is refused), {construct_point: name}; ",
             "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
@@ -852,7 +852,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
-        let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
+        let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         return match f.kind {
             FeatureKind::Sketch { .. } => Ok(f.id),
             _ => Err(bad(cmd, format!("`{key}` is not a sketch"))),
@@ -1461,6 +1461,17 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         while f.requested_body_names.last().is_some_and(String::is_empty) {
             f.requested_body_names.pop();
         }
+    }
+    // A revolve To a plane through its axis stores the point it turns to, not the plane's origin
+    // (#8527). Where it can't be found the revolve's own build says why.
+    let to_plane = s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Revolve { to_ref: Some(_), .. })).and_then(|f| {
+        let (vals, _) = s.doc.param_values();
+        solidcraft_doc::revolve_to_plane_point(&s.doc, &vals, &before, f).ok().flatten()
+    });
+    if let Some(point) = to_plane
+        && let Some(FeatureKind::Revolve { to, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind)
+    {
+        *to = Some(FacePick(point));
     }
     s.active_sketch = None;
     s.sketching_view = None;
@@ -2585,10 +2596,8 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let to = match p.get("to") {
-        Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`to` must be a point [x, y, z] to turn to"))?),
-        None => None,
-    };
+    // A point, or a construction plane or point the revolve follows (#8527).
+    let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "to turn to")?;
     let symmetric =
         matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
@@ -2639,7 +2648,8 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         convention,
         join_profile_arcs,
         join_profile_curves,
-        to: to.map(FacePick),
+        to,
+        to_ref,
     };
     add_feature(s, &p, kind)
 }
@@ -7701,10 +7711,30 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn sketch_id(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<u64> {
     let key = sketch_key(v).ok_or_else(|| bad(cmd, format!("`{what}` must be a sketch id or name")))?;
-    match s.doc.find_feature(&key) {
-        Some(f) if matches!(f.kind, FeatureKind::Sketch { .. }) => Ok(f.id),
-        _ => Err(bad(cmd, format!("no sketch `{key}`"))),
+    match find_sketch(s, &key, cmd)? {
+        Some(f) => Ok(f.id),
+        None => Err(bad(cmd, format!("no sketch `{key}`"))),
     }
+}
+
+/// The sketch `key` names: a sketch's id first, as sketch lookups always read one, then a name by
+/// the one rule every name lookup follows (#11258, #28953). The active component's own sketch
+/// wins, and a name several sketches share there is refused with their ids, never read as the
+/// first of them. `Ok(None)`: no sketch has that id or name.
+pub(crate) fn find_sketch<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::Sketch { .. });
+    if let Some(f) = key.parse::<u64>().ok().and_then(|id| s.doc.feature(id)).filter(|f| is_sketch(f)) {
+        return Ok(Some(f));
+    }
+    s.doc.find_one_feature_in(key, Some(s.active_component), is_sketch).map_err(|ids| {
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        bad(cmd, format!("several sketches are called `{key}` (ids {ids}): give the sketch's id"))
+    })
+}
+
+/// [`find_sketch`], else the feature `key` names when it is no sketch, so the caller can say so.
+pub(crate) fn sketch_or_feature<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
+    Ok(find_sketch(s, key, cmd)?.or_else(|| s.doc.find_feature(key)))
 }
 
 /// The key [`sketch_id`] and [`feature_sketch`] look a sketch up by: an id (a number) or a name.

@@ -1497,6 +1497,23 @@ fn revolve_wrong_typed_keys_are_reported() {
     }
 }
 
+/// `solid.revolve` To a plane, a plane's name or a construction point (#8527) runs under the
+/// strict check without warnings, and the input schema takes each call. The plane XY holds the
+/// profile's axis y.
+#[test]
+fn revolve_to_a_plane_or_a_construction_point_passes_the_strict_check() {
+    let schema = input_schema_for::<super::RevolveParams>();
+    let schema = schema.as_value();
+    for to in [json!({"plane": "XY"}), json!("XY"), json!({"construct_point": "Stop"})] {
+        let mut s = revolve_rig(ParamCheck::Strict);
+        s.execute("construct.point.vertex", &json!({"point": {"point": [3, 5, 4]}, "name": "Stop"})).unwrap_or_else(|e| panic!("{e}"));
+        let p = json!({"sketch": "Profile", "axis": "y", "to": to});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.revolve", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
+}
+
 /// A box named `Post` away from the Z axis, and a component `Part` to place more of.
 fn ring_rig(level: ParamCheck) -> Session {
     let mut s = Session::default();
