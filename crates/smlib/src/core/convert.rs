@@ -2160,7 +2160,12 @@ fn same_nurbs_curve(a: &NurbCurve, b: &NurbCurve) -> bool {
 /// canonical entry (frame and radii; the domain from `ConicDomainOfNurbs`), keeping that NURBS.
 /// A circle's NURBS must pass SMLib's own test (`SmCircle::IsNurbCurveCircle`), whose circle is
 /// not the one kept (its frame has its x axis towards the NURBS's start), and the kept circle
-/// must hold the same NURBS (`SameNurbsCurve`); either failing is `SM_ERR_INVALID_INPUT`.
+/// must hold the same NURBS (`SameNurbsCurve`), else `SM_ERR_INVALID_INPUT`. Here, unlike
+/// upstream, a circle whose NURBS fails the test is read as that NURBS, as
+/// [`classify_edge_curve`] writes such a circle on the way out: the test scales its zero with the
+/// curve's distance from the origin, so an arc a tolerance long passes it near the origin and
+/// fails it once the body is moved far away. The edge's range is already in the NURBS's
+/// parameter, as every edge's with a form is.
 fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, c: &mut Cursor, form: bool) -> Result<Curve> {
     if form {
         let circle = ty == CURVE_CIRCLE_I;
@@ -2179,7 +2184,7 @@ fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, 
             (get3(e.ellipse_center, i)?, get3(e.ellipse_axis, i)?, get3(e.ellipse_ref, i)?, get(e.ellipse_x, i)?, get(e.ellipse_y, i)?)
         };
         if circle && !circle_test_finds(k, &nurbs)? {
-            return Err(bad("a circle NURBS SMLib's circle test rejects"));
+            return Ok(Curve::from(nurbs));
         }
         let domain = conic_domain_of_nurbs(&nurbs, o, &mut z, &mut x, rx, ry).ok_or_else(|| bad("a conic NURBS off its conic"))?;
         let opts = EllipseOptions { dim: 3, nurb: Some(&nurbs), inside_out: false };
