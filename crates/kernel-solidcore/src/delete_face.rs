@@ -837,7 +837,7 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
             // through other material (a pin's tip under an overhang) would overlap it.
             // An error or a panic in the cone run leaves main's extension to heal, as before.
             match guard("delete face", || cone_run(body, faces)) {
-                Ok(ConeRun::Healed(healed)) => return Ok(healed),
+                Ok(ConeRun::Healed(healed)) => return Ok(*healed),
                 Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
                 Ok(ConeRun::Not) => {}
                 Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
@@ -1078,12 +1078,12 @@ enum ConeRun {
     /// That shape, but the plug is not all air or the union fails its check: the cone would run
     /// on into other material of the part. Main's extension of the neighbours would overlap it.
     Blocked,
-    Healed(Body),
+    Healed(Box<Body>),
 }
 
 fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     Ok(match cone_run(body, faces)? {
-        ConeRun::Healed(healed) => Some(healed),
+        ConeRun::Healed(healed) => Some(*healed),
         ConeRun::Not | ConeRun::Blocked => None,
     })
 }
@@ -1196,7 +1196,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         Some(Surf::Plane { .. }) => end_face,
         _ => None,
     })?;
-    Ok(healed.map_or(ConeRun::Not, ConeRun::Healed))
+    Ok(healed.map_or(ConeRun::Not, |body| ConeRun::Healed(Box::new(body))))
 }
 
 /// Cap flat the one closed loop a deleted lump leaves on a plane no deleted face lies on (a pin's
