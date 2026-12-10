@@ -1,5 +1,6 @@
 //! An agent builds parts through MCP only and verifies them through MCP only.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
@@ -3963,7 +3964,7 @@ fn sheetmetal_skill_example_builds_as_documented() {
     let mut s = server();
     tool(&mut s, "batch", example);
     // AL2 rule (2 mm, K 0.5, R 1 mm); 200x100 base; 150 mm at 90 deg / 20 mm, 50 mm at 45 deg / 15 mm.
-    let setback45 = 3.0 * 22.5f64.to_radians().tan();
+    let setback45 = 3.0 * 22.5f64.to_radians().det_tan();
     let want = 2.0 * (200.0 * 100.0 - 150.0 * 3.0 - 50.0 * setback45 + 150.0 * (PI + 17.0) + 50.0 * (PI / 2.0 + 15.0 - setback45));
     let volume = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().expect("a volume");
     assert!((volume - want).abs() < 1e-4, "the reference states {want} mm3, the build gives {volume}");
@@ -4075,7 +4076,7 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(near(&wing, [0.0, 20.0, 1.5]), "joined where it was modelled: {wing:?}");
 
     // The tip at (0, 30 cos θ, 30 sin θ), the root at (0, 0, -40): L² = 2500 + 2400 sin θ.
-    let stroke = |deg: f64| (2500.0 + 2400.0 * deg.to_radians().sin()).sqrt() - 50.0;
+    let stroke = |deg: f64| (2500.0 + 2400.0 * deg.to_radians().det_sin()).sqrt() - 50.0;
     assert!((stroke(20.0) - 7.6268).abs() < 5e-5, "the reference states {}", stroke(20.0));
     exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 20}));
     let list = exec(&mut s, "joint.list", json!({}));
@@ -4086,7 +4087,7 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(near(&wing2, [0.0, -18.281, 8.250]), "{wing2:?}");
 
     // The rod reaches +10 mm where L = 60: sin θ = 11/24.
-    let stop = (11.0f64 / 24.0).asin().to_degrees();
+    let stop = (11.0f64 / 24.0).det_asin().to_degrees();
     assert!((stop - 27.280).abs() < 5e-4, "the reference states {stop}");
     let r = exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 45}));
     assert_eq!(r["stopped_by_loop"]["joint"], "Stroke", "{r}");
@@ -5718,7 +5719,7 @@ fn server_with_big_sketch(options: crate::Options) -> Server {
     let points: Vec<[f64; 2]> = (0..720)
         .map(|i| {
             let t = f64::from(i) / 720.0 * std::f64::consts::TAU;
-            [30.0 * t.cos(), 30.0 * t.sin()]
+            [30.0 * t.det_cos(), 30.0 * t.det_sin()]
         })
         .collect();
     tool(
@@ -8017,6 +8018,51 @@ fn a_batch_step_is_checked_against_its_schema_as_call_command_is() {
     }
 }
 
+/// A `batch` step that names a tool takes that tool's arguments as its `params`, and they are
+/// checked as the tool's own call checks them, before anything runs. Unchecked, what the step's
+/// mapping did not know was dropped and the tool ran without it: a `call_command` or `execute`
+/// step whose `params` came as text or as a list ran its command with none (a sketch asked for
+/// on XZ was made on the default plane), `set_parameter` lost a misspelt `unit`, and
+/// `new_design` given `title` for `name` started a design with no name.
+#[test]
+fn a_batch_step_that_names_a_tool_is_checked_against_that_tools_schema_as_its_own_call_is() {
+    let mut s = server();
+    let size = json!({"length": 10, "width": 10, "height": 10});
+    let cases = [
+        (
+            "call_command",
+            json!({"id": "sketch.create", "params": "{\"plane\": \"XZ\"}"}),
+            "call_command: argument `params` must be of type \"object\"",
+        ),
+        ("execute", json!({"command": "sketch.create", "params": ["XZ"]}), "execute: argument `params` must be of type \"object\""),
+        ("set_parameter", json!({"name": "w", "value": 5, "units": "deg"}), "set_parameter: unknown argument `units`"),
+        ("new_design", json!({"title": "plate"}), "new_design: unknown argument `title`"),
+        ("undo", json!([1]), "undo: arguments must be an object"),
+    ];
+    for (name, arguments, why) in cases {
+        let called = raw_tool(&mut s, name, arguments.clone());
+        assert!(called["error"]["message"].as_str().unwrap_or_default().contains(why), "{name}: {called}");
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": size}, {"command": name, "params": arguments}]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{name}: {r}");
+        let reply: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap_or_default()).unwrap();
+        assert_eq!((&reply["failed"]["index"], &reply["completed"], &reply["not_run"]), (&json!(1), &json!(0), &json!([0, 1])), "{name}: {reply}");
+        assert!(reply["failed"]["error"].as_str().unwrap_or_default().contains(why), "{name}: {reply}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "the refused batches ran nothing");
+
+    // Arguments the tool takes go through as before, and `params: null` still reads as none.
+    tool(
+        &mut s,
+        "batch",
+        json!({"commands": [
+            {"command": "call_command", "params": {"id": "solid.box", "params": size}},
+            {"command": "set_parameter", "params": {"name": "w", "value": 5, "unit": "mm"}},
+            {"command": "measure", "params": null},
+        ]}),
+    );
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+}
+
 #[test]
 fn initialize_advertises_resource_subscribe_and_list_changed_capabilities() {
     let mut s = server();
@@ -8382,6 +8428,80 @@ fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
     assert!(seen_log.1.iter().any(|m| m == "engine.execute doc.open"), "{:?}", seen_log.1);
     assert!(seen_log.1.iter().any(|m| m == "engine.execute document.list"), "{:?}", seen_log.1);
     drop(seen_log);
+
+    drop(to_server);
+    server_thread.join().unwrap();
+}
+
+/// A read-only call answered while another is in flight has its arguments checked as ever. One
+/// its tool's schema refuses is not answered on the side: it takes its turn and gets the refusal
+/// it gets when nothing is in flight. Answered on the side it ran with the argument dropped, so
+/// `measure` given `bodys` for `body` measured every body and said nothing.
+#[test]
+fn a_side_call_with_arguments_its_tool_refuses_is_refused_not_run_without_them() {
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("engine.execute"), Some("inspect.measure")) => json!({"ok": true, "result": {"body_count": 2, "bodies": []}}),
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut send = |id: u64, name: &str, arguments: Value| {
+        writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+            .unwrap();
+    };
+    send(1, "open", json!({"path": "part.solidcraft", "new_tab": true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+
+    // While `open` is blocked: a `measure` with an argument it doesn't take, then a call that is
+    // answered on the side.
+    send(2, "measure", json!({"bodys": ["Body1"]}));
+    send(3, "execute", json!({"command": "document.list", "params": {}}));
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut next = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let listed = next();
+    assert_eq!(listed["id"], 3, "only the call its tool accepts is answered while `open` is blocked: {listed}");
+    release_open.store(true, Ordering::SeqCst);
+    let opened = next();
+    assert_eq!(opened["id"], 1, "{opened}");
+    let refused = next();
+    assert_eq!(refused["id"], 2, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("measure: unknown argument `bodys`"), "{refused}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m == "engine.execute inspect.measure"), "the refused call measured nothing");
 
     drop(to_server);
     server_thread.join().unwrap();

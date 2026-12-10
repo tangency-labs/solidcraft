@@ -1,5 +1,7 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
+use cad_geom::det::DetMath;
+
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;
 #[path = "render_workspace_surface_import.rs"]
@@ -414,7 +416,7 @@ fn preview_parameters(entry: &Value) -> Value {
             .take(3)
             .map(|(a, b)| {
                 let linear = ((a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)) * 0.5).clamp(0.0, 1.0);
-                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.det_powf(1.0 / 2.4) - 0.055 };
                 (encoded * 255.0).round() as u8
             })
             .collect();

@@ -1,6 +1,7 @@
 //! Interactive sketch tools: click points on the sketch plane (or pick sketch entities) and the
 //! tool runs the matching command. Tools are UI state only; the work is done by commands.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
@@ -542,6 +543,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         return;
     }
     let Some(mut tool) = app.tool.take() else { return };
+    // Its picks still count it as the running tool for Pick only in this sketch (#29459).
+    let _held = crate::sketch_pick_scope::hold(tool.cmd);
     // In a 3D sketch the drawing tools take points off the plane.
     if crate::sketch3d::on_click(app, &mut tool, proj, pos) {
         app.tool = Some(tool);
@@ -1429,7 +1432,13 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
             let (wire, index) = id.rsplit_once(':')?;
             let r = format!("{wire}.{index}");
             let st = crate::open_meshing::session_world(&app.session);
-            st.sketch(active)?.sketch.wire_point(&r).map(|_| (r, false))
+            let sk = &st.sketch(active)?.sketch;
+            // A corner added with Include 3D Geometry is a one-point linked wire, which Coincident
+            // holds a 3D point to where it is (#29215): the pick is that wire, not the model
+            // vertex under it, which the tool would project onto the sketch plane.
+            sk.wire_point(&r)
+                .map(|_| (r, false))
+                .or_else(|| sk.wires.iter().find(|w| w.id == wire && w.link.is_some() && w.pts.len() == 1).map(|w| (w.id.clone(), false)))
         }
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
         Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some((id.clone(), true)),
@@ -1828,7 +1837,7 @@ pub(crate) fn preview_curve(
         ("sketch.ellipse", [c, m]) => {
             let u = (*m - *c).normalized()?;
             let d = hover - *c;
-            let k = 1.0 - (d.dot(u) / c.dist(*m)).powi(2);
+            let k = 1.0 - (d.dot(u) / c.dist(*m)).det_powi(2);
             if !k.is_finite() || k <= 1e-12 {
                 return None;
             }
@@ -1898,10 +1907,10 @@ pub(crate) fn polygon_outline(t: &Tool, hover: Vec2, sides: f64) -> Option<Vec<V
     }
     let (centre, radius, start) = match t.cmd {
         "sketch.polygon.inscribed" => (a, distance, (hover - a).angle()),
-        "sketch.polygon.circumscribed" => (a, distance / half.cos(), (hover - a).angle() + half),
+        "sketch.polygon.circumscribed" => (a, distance / half.det_cos(), (hover - a).angle() + half),
         "sketch.polygon.edge" => {
-            let radius = distance / (2.0 * half.sin());
-            let centre = (a + hover) * 0.5 + (hover - a).normalized()?.perp() * (radius * half.cos());
+            let radius = distance / (2.0 * half.det_sin());
+            let centre = (a + hover) * 0.5 + (hover - a).normalized()?.perp() * (radius * half.det_cos());
             (centre, radius, (a - centre).angle())
         }
         _ => return None,
