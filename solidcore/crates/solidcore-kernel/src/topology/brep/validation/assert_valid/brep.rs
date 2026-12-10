@@ -72,6 +72,7 @@ pub(super) fn brep(
             walk,
             cx.keys,
             false,
+            cx.given,
         )?
     } else {
         (PointerCheck::Passed, false)

@@ -5,12 +5,12 @@
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};

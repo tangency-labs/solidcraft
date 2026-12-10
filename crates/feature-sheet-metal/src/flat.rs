@@ -58,8 +58,11 @@
 //! | [`Refusal`]                  | `DevelopError` (typed: no strings)   |
 //! | [`tear_slit`]                | `crates/doc`'s `tear_slits`          |
 //! | [`inside_corner_slit`]       | `crates/doc`'s `slit_inside_corners` |
+//! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
+//! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
+//! | [`wall_to_corner`]           | `crates/doc`'s `cut_opening_corners` |
 //! | [`slit_side_across`]         | `crates/doc`'s `cut_opening_corners` |
 //! | [`wall_beyond_slit`]         | `crates/doc`'s `cut_opening_corners` |
 //! | [`hole_masses`]              | `crates/doc`'s `hole_masses`         |
@@ -68,6 +71,10 @@
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
+//!
+//! A profile flange's frame and where its profile lands on its edge ([`profile_frame`],
+//! [`edge_fractions`] and the rest of `flange_profile`) are `crates/doc`'s
+//! `sheet_surface_profile`, moved here too.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: layouts and folds walk the joints
 //! breadth first, each joint once; root isolation, span crossings and refinements run on explicit
@@ -80,6 +87,7 @@ mod bead;
 mod chart;
 mod contour;
 mod corner_tail;
+mod flange_profile;
 #[allow(clippy::module_inception, reason = "the kernel's `develop::flat`, moved with its parent, which is `flat` here")]
 mod flat;
 mod fold;
@@ -87,6 +95,7 @@ mod holes;
 mod layout;
 mod meet;
 mod perforation;
+mod prune;
 pub(crate) mod refusal;
 mod sheet;
 mod slit;
@@ -100,15 +109,19 @@ pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 
-pub use fold::{Bent, Fold, fold};
+pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
+pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
-pub use meet::{overlap_across, shared_edge_ways, zone_middle, zones_cross};
+pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
 
-pub use slit::{inside_corner_slit, opening_corner_slit, slit_side_across, stretch_through, tear_slit, wall_beyond_slit};
+pub use slit::{
+    ApartCorner, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across, stretch_through, tear_slit,
+    wall_beyond_slit, wall_to_corner,
+};
 
 /// The most panels one development takes: a work limit, never a truncation.
 pub const MAX_PANELS: usize = 10_000;

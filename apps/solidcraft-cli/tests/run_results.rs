@@ -1442,3 +1442,69 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
 }
+
+#[test]
+fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
+    let dir = Scratch::new();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/acceptance/forms_pulled_box.json");
+    let saved = dir.0.join("pulled-box.solidcraft");
+    let made = json_output(cli().arg("run").arg(recipe).arg("--save").arg(&saved).arg("--results").output().unwrap());
+    assert!(solidcraft_engine::io::is_design_container(&std::fs::read(&saved).unwrap()));
+
+    // The box starts on its top face, with point 0 at the negative X/Y corner.
+    let original = made[0]["points"].as_array().unwrap();
+    let pulled = made[1]["points"].as_array().unwrap();
+    assert_eq!(original.len(), 8);
+    assert_eq!(pulled.len(), 8);
+    assert_eq!(original[0], json!([-4.0, -4.0, 4.0]));
+    assert_eq!(pulled[0], json!([-4.0, -4.0, 5.0]));
+    assert_eq!(&pulled[1..], &original[1..]);
+    let faces = made[1]["faces"].as_array().unwrap();
+    assert_eq!(faces, made[0]["faces"].as_array().unwrap());
+    assert_eq!(faces.len(), 6);
+    assert!(faces.iter().all(|face| face.as_array().unwrap().len() == 4));
+    let feature = made[2]["feature"].as_u64().unwrap();
+
+    // Start a second CLI process from the saved design. Read its body before
+    // opening the Form for editing, since edit mode can roll the timeline back.
+    let inspect = dir.0.join("inspect.json");
+    std::fs::write(
+        &inspect,
+        json!({"commands": [
+            {"command":"inspect.measure","params":{}},
+            {"command":"model.body_features","params":{}},
+            {"command":"form.edit","params":{"feature":feature}},
+            {"command":"form.prototype.inspect","params":{}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let opened = json_output(cli().arg("run").arg(inspect).arg("--in").arg(saved).arg("--results").output().unwrap());
+    let saved_bodies = made[3]["bodies"].as_array().unwrap();
+    let rebuilt_bodies = opened[0]["bodies"].as_array().unwrap();
+    assert_eq!(saved_bodies.len(), 1);
+    assert_eq!(rebuilt_bodies.len(), 1);
+    let (a, b) = (&saved_bodies[0], &rebuilt_bodies[0]);
+    for body in [a, b] {
+        assert_eq!(body["closed"], true);
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!(volume.is_finite() && volume > 0.0);
+    }
+    for field in ["name", "faces", "edges", "vertices", "face_types"] {
+        assert_eq!(a.get(field).unwrap(), b.get(field).unwrap(), "{field} on reopen");
+    }
+    for field in ["volume_mm3", "area_mm2"] {
+        let expected = a[field].as_f64().unwrap();
+        let actual = b[field].as_f64().unwrap();
+        assert!((actual - expected).abs() <= expected.abs() * 1e-9, "{field} changed from {expected} to {actual}");
+    }
+    let history = opened[1]["bodies"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], a["name"]);
+    assert_eq!(history[0]["features"], json!([{"id":feature,"name":"Pulled box"}]));
+    let edit = &opened[3];
+    assert_eq!(edit["active"], true);
+    assert_eq!(edit["editing_feature"], feature);
+    assert_eq!(edit["points"].as_array().unwrap(), pulled);
+    assert_eq!(edit["faces"].as_array().unwrap(), faces);
+}

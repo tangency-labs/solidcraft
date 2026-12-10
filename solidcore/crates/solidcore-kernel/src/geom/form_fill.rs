@@ -1,5 +1,6 @@
-//! Compatible rational boundary rows blended into a bounded Coons tensor net.
-//! Boundary rows are used without fitting; bottom/top controls own tolerated corner joins.
+//! Compatible rational boundary rows blended into a bounded Coons tensor net, moved to
+//! [`cad_nurbs::form_fill`] with the guided fit's tensor basis ([`basis`]). The kernel keeps
+//! thin wrappers in its vectors, and [`error`] gives back the error each refusal gave before.
 use crate::error::nurbs::NurbsFailure;
 use crate::{Result, SolidError, Vec3};
 
@@ -9,27 +10,31 @@ pub mod quad_cap;
 pub mod rechart;
 pub mod regularity;
 
-const OP: &str = "geom::form_fill::coons";
-const MAX_POINTS: usize = 1 << 20;
-const CORNER_JOIN_MM: f64 = 1e-9;
-const CORNER_WEIGHT_ULPS: f64 = 256.0 * f64::EPSILON;
+pub use cad_nurbs::form_fill::Refusal;
+// the Coons corner join, which quad_cap qualifies its corners with
+use cad_nurbs::form_fill::{compatible_corner, CORNER_JOIN_MM};
+
+/// The kernel's error for a fill refusal: invalid input or a NURBS memory failure under the
+/// operation the refusal names, as before the move.
+pub fn error(refusal: Refusal) -> SolidError {
+    match refusal {
+        Refusal::Invalid { operation, reason } => SolidError::InvalidInput { operation, reason },
+        Refusal::Memory { operation } => SolidError::nurbs(operation, NurbsFailure::Memory),
+    }
+}
 
 /// Scale the fairing weight by the tolerance relative to the extent of all
-/// control and guide points. With no guide constraints, use ordinary fairing.
+/// control and guide points ([`cad_nurbs::form_fill::guide_regularization`]).
 pub fn guide_regularization(
     controls: impl Iterator<Item = Vec3>,
-    mut guides: impl Iterator<Item = Vec3>,
+    guides: impl Iterator<Item = Vec3>,
     tolerance: f64,
 ) -> f64 {
-    const UNCONSTRAINED: f64 = 1e-7;
-    let Some(first) = guides.next() else {
-        return UNCONSTRAINED;
-    };
-    let mut extent = crate::geom::extent3d::Extent3d::from_point(first);
-    for point in controls.chain(guides) {
-        extent.add_point(point);
-    }
-    UNCONSTRAINED.min(0.01 * tolerance / extent.min().distance(extent.max()).max(tolerance))
+    cad_nurbs::form_fill::guide_regularization(
+        controls.map(Vec3::to_array),
+        guides.map(Vec3::to_array),
+        tolerance,
+    )
 }
 
 /// Cartesian net plus its separately retained positive weights.
@@ -42,149 +47,18 @@ pub struct CoonsNet {
     pub rational: bool,
 }
 
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: OP,
-        reason,
-    }
-}
-
-fn reserved<T>(count: usize) -> Result<Vec<T>> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(count)
-        .map_err(|_| SolidError::nurbs(OP, NurbsFailure::Memory))?;
-    Ok(output)
-}
-
-fn greville(degree: usize, knots: &[f64]) -> Result<Vec<f64>> {
-    let count = basis::validate_space(degree, knots)?;
-    if knots.first() != Some(&0.0) || knots.last() != Some(&1.0) {
-        return Err(bad(
-            "Coons knot domains must be normalized to the unit interval",
-        ));
-    }
-    let mut stations = reserved(count)?;
-    for i in 0..count {
-        let row = knots
-            .get(i + 1..=i + degree)
-            .ok_or_else(|| bad("incomplete Coons knot support"))?;
-        let value = row.iter().sum::<f64>() / degree as f64;
-        if !value.is_finite() {
-            return Err(bad("nonfinite Coons station"));
-        }
-        stations.push(value);
-    }
-    Ok(stations)
-}
-
-fn blend(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
-    let mut output = [0.; 4];
-    for (out, (a, b)) in output.iter_mut().zip(a.into_iter().zip(b)) {
-        *out = a * (1. - t) + b * t;
-    }
-    output
-}
-
-fn compatible_corner(a: [f64; 4], b: [f64; 4]) -> bool {
-    let [ax, ay, az, aw] = a;
-    let [bx, by, bz, bw] = b;
-    Vec3::new(ax / aw, ay / aw, az / aw).distance(Vec3::new(bx / bw, by / bw, bz / bw))
-        <= CORNER_JOIN_MM
-        && (aw - bw).abs() <= CORNER_WEIGHT_ULPS * aw.max(bw)
-}
-
-/// Blend bottom, top, left, right rows running with their normalized parameters.
-/// Both knot domains must be [0,1], and every supplied homogeneous control must
-/// have a finite Cartesian projection and a weight greater than `f64::MIN_POSITIVE`.
-/// Paired corner positions may differ by at most 1e-9 model units, with relative
-/// weight disagreement at most `256*f64::EPSILON`. Bottom/top own such corner joins,
-/// preserving the existing directed fill policy; larger disagreements are refused.
+/// Blend bottom, top, left, right rows running with their normalized parameters
+/// ([`cad_nurbs::form_fill::coons`]).
 pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) -> Result<CoonsNet> {
-    let [ku, kv] = knots;
-    let [pu, pv] = degree;
-    let u = greville(pu, ku)?;
-    let v = greville(pv, kv)?;
-    let [bottom, top, left, right] = sides;
-    if [bottom.len(), top.len()] != [u.len(); 2]
-        || [left.len(), right.len()] != [v.len(); 2]
-        || sides.iter().any(|row| {
-            row.iter().any(|&[x, y, z, w]| {
-                ![x, y, z, w].into_iter().all(f64::is_finite)
-                    || w <= f64::MIN_POSITIVE
-                    || ![x / w, y / w, z / w].into_iter().all(f64::is_finite)
-            })
-        })
-    {
-        return Err(bad("Coons rows do not match their knot spaces"));
-    }
-    let count = u
-        .len()
-        .checked_mul(v.len())
-        .filter(|&n| n <= MAX_POINTS)
-        .ok_or_else(|| bad("Coons tensor exceeds its control budget"))?;
-    let [p00, p10, p01, p11] = [
-        *bottom.first().ok_or_else(|| bad("empty Coons side"))?,
-        *bottom.last().ok_or_else(|| bad("empty Coons side"))?,
-        *top.first().ok_or_else(|| bad("empty Coons side"))?,
-        *top.last().ok_or_else(|| bad("empty Coons side"))?,
-    ];
-    let corners = [
-        (p00, left.first()),
-        (p10, right.first()),
-        (p01, left.last()),
-        (p11, right.last()),
-    ];
-    if corners.into_iter().any(|(owned, supplied)| {
-        supplied.is_none_or(|&supplied| !compatible_corner(owned, supplied))
-    }) {
-        return Err(bad(
-            "Coons corner positions or homogeneous weights disagree",
-        ));
-    }
-    let mut points = reserved(count)?;
-    let mut weights = reserved(count)?;
-    for (j, &y) in v.iter().enumerate() {
-        let d0 = *left.get(j).ok_or_else(|| bad("incomplete Coons side"))?;
-        let d1 = *right.get(j).ok_or_else(|| bad("incomplete Coons side"))?;
-        for (i, &x) in u.iter().enumerate() {
-            let c0 = *bottom.get(i).ok_or_else(|| bad("incomplete Coons side"))?;
-            let c1 = *top.get(i).ok_or_else(|| bad("incomplete Coons side"))?;
-            let homogeneous = if j == 0 {
-                c0
-            } else if j + 1 == v.len() {
-                c1
-            } else if i == 0 {
-                d0
-            } else if i + 1 == u.len() {
-                d1
-            } else {
-                let a = blend(c0, c1, y);
-                let b = blend(d0, d1, x);
-                let c = blend(blend(p00, p10, x), blend(p01, p11, x), y);
-                let mut output = [0.; 4];
-                for (out, ((a, b), c)) in output.iter_mut().zip(a.into_iter().zip(b).zip(c)) {
-                    *out = a + b - c;
-                }
-                output
-            };
-            let [x, y, z, w] = homogeneous;
-            let point = Vec3::new(x / w, y / w, z / w);
-            if !homogeneous.iter().all(|x| x.is_finite())
-                || w <= f64::MIN_POSITIVE
-                || !point.to_array().into_iter().all(f64::is_finite)
-            {
-                return Err(bad("a rational Coons patch needs positive finite weights"));
-            }
-            points.push(point);
-            weights.push(w);
-        }
-    }
-    let rational = weights.iter().any(|&w| w != 1.);
+    let net = cad_nurbs::form_fill::coons(degree, knots, sides).map_err(error)?;
     Ok(CoonsNet {
-        points,
-        weights,
-        rational,
+        points: net
+            .points
+            .into_iter()
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .collect(),
+        weights: net.weights,
+        rational: net.rational,
     })
 }
 
@@ -308,5 +182,125 @@ mod tests {
         left[0][0] = 0.;
         left[0][3] = 1. + 512. * f64::EPSILON;
         assert!(coons([1, 1], [&knots, &knots], [&bottom, &top, &left, &right]).is_err());
+    }
+
+    /// `guide_regularization` and the corner test of `coons` as solidcore had them before the
+    /// move, on its `Vec3` and `Extent3d`, kept verbatim as the oracle the moved ones are
+    /// pinned to.
+    mod oracle {
+        use crate::Vec3;
+        pub(super) fn guide_regularization(
+            controls: impl Iterator<Item = Vec3>,
+            mut guides: impl Iterator<Item = Vec3>,
+            tolerance: f64,
+        ) -> f64 {
+            const UNCONSTRAINED: f64 = 1e-7;
+            let Some(first) = guides.next() else {
+                return UNCONSTRAINED;
+            };
+            let mut extent = crate::geom::extent3d::Extent3d::from_point(first);
+            for point in controls.chain(guides) {
+                extent.add_point(point);
+            }
+            UNCONSTRAINED.min(0.01 * tolerance / extent.min().distance(extent.max()).max(tolerance))
+        }
+        pub(super) fn compatible_corner(a: [f64; 4], b: [f64; 4]) -> bool {
+            let [ax, ay, az, aw] = a;
+            let [bx, by, bz, bw] = b;
+            Vec3::new(ax / aw, ay / aw, az / aw).distance(Vec3::new(bx / bw, by / bw, bz / bw))
+                <= 1e-9
+                && (aw - bw).abs() <= 256.0 * f64::EPSILON * aw.max(bw)
+        }
+    }
+
+    /// The moved fairing weight and Coons corner test give the oracle's answers: the weight's
+    /// bits over seeded point clouds and tolerances, and over seeded bilinear patches whose left
+    /// corner is moved around the 1e-9 join and the 256-ulp weight bounds, the same accept or
+    /// refuse, with the accepted net's points the projection `Vec3::new(x / w, ..)` bit for bit.
+    #[test]
+    fn the_moved_fairing_weight_and_corner_test_match_the_kernel_ones() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..2000 {
+            let scale = [1e-6, 1.0, 1e4][case % 3];
+            let cloud: Vec<Vec3> = (0..=(case % 7))
+                .map(|_| Vec3::new(next() * scale, next() * scale, next() * scale))
+                .collect();
+            let guides: Vec<Vec3> = (0..case % 4)
+                .map(|_| Vec3::new(next() * scale, -next() * scale, next()))
+                .collect();
+            let tolerance = [1e-6, 1e-3, 0.1][case % 3];
+            let moved =
+                guide_regularization(cloud.iter().copied(), guides.iter().copied(), tolerance);
+            let kernel = oracle::guide_regularization(
+                cloud.iter().copied(),
+                guides.iter().copied(),
+                tolerance,
+            );
+            assert_eq!(moved.to_bits(), kernel.to_bits(), "case {case}");
+        }
+        let knots = [0., 0., 1., 1.];
+        let (mut accepted, mut refused) = (0, 0);
+        for case in 0..4000 {
+            let w = 0.5 + next();
+            let corner = |x: f64, y: f64| [x * w, y * w, (x + y) * w, w];
+            let bottom = [corner(0., 0.), corner(1., 0.)];
+            let top = [corner(0., 1.), corner(1., 1.)];
+            let mut left = [bottom[0], top[0]];
+            let right = [bottom[1], top[1]];
+            let offset =
+                [0.0, 5e-10, 9.9e-10, 1e-9, 1.01e-9, 2e-9][case % 6] * (next() - 0.5) * 2.0;
+            let ulps = [0.0, 128.0, 255.0, 256.0, 257.0, 400.0][(case / 6) % 6] * f64::EPSILON;
+            left[0][0] += offset * w;
+            left[0][3] *= 1.0 + ulps * (next() - 0.5) * 2.0;
+            let expect = oracle::compatible_corner(bottom[0], left[0]);
+            let net = coons([1, 1], [&knots, &knots], [&bottom, &top, &left, &right]);
+            assert_eq!(net.is_ok(), expect, "case {case}");
+            if let Ok(net) = net {
+                accepted += 1;
+                for (point, [x, y, z, w]) in net
+                    .points
+                    .iter()
+                    .zip([bottom[0], bottom[1], top[0], top[1]])
+                {
+                    assert_eq!(
+                        point.to_array().map(f64::to_bits),
+                        Vec3::new(x / w, y / w, z / w).to_array().map(f64::to_bits)
+                    );
+                }
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(
+            accepted > 500 && refused > 500,
+            "{accepted} accepted, {refused} refused"
+        );
+    }
+
+    /// A refusal reads as the kernel error it maps to, word for word: the app reads the moved
+    /// functions' refusals as text and must keep the words it read through the kernel.
+    #[test]
+    fn a_fill_refusal_reads_as_its_kernel_error() {
+        for refusal in [
+            Refusal::Invalid {
+                operation: "geom::form_fill::coons",
+                reason: "Coons rows do not match their knot spaces",
+            },
+            Refusal::Invalid {
+                operation: "geom::form_fill::basis",
+                reason: "invalid fixed tensor weights",
+            },
+            Refusal::Memory {
+                operation: "geom::form_fill::coons",
+            },
+        ] {
+            assert_eq!(error(refusal).to_string(), refusal.to_string());
+        }
     }
 }

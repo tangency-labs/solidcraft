@@ -773,6 +773,8 @@ impl Painter {
         let render_state = self.render_state.take();
         let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
         let (done, finished) = std::sync::mpsc::channel();
+        // The crash hook knows this thread by its name: a lost device's poll that panics on it is
+        // survived (`poll_lost_device`), so it is no crash to report (`engine::crash`).
         let spawned = std::thread::Builder::new().name("lost device".into()).spawn(move || {
             drop(surfaces);
             // The swap chains go only once the device lets go of the frames it last presented,
@@ -780,7 +782,7 @@ impl Painter {
             // Direct3D 12 refuses the window a new swap chain ("Access is denied"). A device the
             // driver removed answers at once.
             if let Some(rs) = &render_state {
-                let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+                poll_lost_device(&rs.device);
             }
             drop(views);
             drop(capture);
@@ -801,6 +803,27 @@ impl Painter {
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
     }
+}
+
+/// Polls a lost device until it lets go of what it last presented ([`Painter::reset_device`]),
+/// and returns whatever the poll meets. wgpu panics where a lost device's poll fails with anything
+/// but a timeout ("Error in Device::poll: … Parent device is lost", Vulkan on Mesa, #27752), and
+/// that ended the thread before it released the rest and said so: no new device was made and the
+/// app closed. The device is lost either way, so the panic is logged and the release goes on.
+fn poll_lost_device(device: &wgpu::Device) {
+    survive_lost_poll(|| {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    });
+}
+
+/// Runs `poll`, a lost device's poll, and carries on whatever it meets ([`poll_lost_device`]):
+/// `false` when it panicked.
+pub(crate) fn survive_lost_poll(poll: impl FnOnce()) -> bool {
+    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)).is_ok();
+    if !polled {
+        log::warn!("graphics: polling the lost device failed; releasing what was made on it anyway");
+    }
+    polled
 }
 
 /// Records the outcome of a configure in the surface's `config_failed` flag: a refused one

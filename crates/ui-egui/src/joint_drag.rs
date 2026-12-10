@@ -25,9 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::Pos2;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::DragPreview;
 use solidcraft_engine::doc::joints::JointKind;
 use solidcraft_engine::doc::{Document, Mat, ModelState, apply_point, apply_vector, joints, mat_inverse};
@@ -147,22 +147,34 @@ fn turned(v: Vec3, k: Vec3, angle: f64) -> Vec3 {
 /// - with contact sets on, which stop a drag where parts touch: only the command checks that;
 /// - while moves are shown but not captured (a free move, an exploded view that leaves the part
 ///   where it is): shown frames would solve from the design's placements, not the ones shown;
-/// - in a design with more joints than the release's `from` takes, which could not say where the
-///   last frame started;
+/// - in a design with more joints that can move than the release's `from` takes, which could not
+///   say where the last frame started. `from` lists only joints whose values the drag changed, so
+///   rigid joints, which have none, never count: an imported assembly holds its parts with
+///   thousands of them, and running its frames on the design redrew all of it at each one;
 /// - with the assembly's Move handles open, or a component active in its place in the assembly:
 ///   the handles, and the sketches of the active component, are placed from the design.
 fn on_the_design(app: &SolveApp) -> bool {
     let s = &app.session;
     s.doc.assembly.contact_enabled
         || !s.pending_moves.is_empty()
-        || s.doc.assembly.joints.len() > solidcraft_engine::cmd::MAX_REACH_JOINTS
+        || s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS
         || app.viewport.joint_handles.is_some()
         || (s.active_component != 0 && s.active_occurrence_path.is_some())
 }
 
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
-/// neither grounded nor fixed to what is). True when one began.
+/// neither grounded nor fixed to what is). True when the press is on such a part. Parts move only
+/// in Assemble mode (#28099): outside it the press starts no drag and the part stays put (Drive
+/// Joints and the joint's own handles still move it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let began = begin(app, proj, p);
+    if began && !app.session.assembling() {
+        app.viewport.joint_drag = None;
+    }
+    began
+}
+
+fn begin(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
     let Some(occurrence) = crate::dialogs_assembly::occurrence_of_body(s, &body).filter(|o| *o != 0) else { return false };
@@ -456,8 +468,8 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::{Value, json};
-    use solidcore_record::Vec3;
     use solidcraft_engine::Sel;
     use solidcraft_engine::doc::{apply_point, joints};
     use solidcraft_engine::geom::prelude::*;
@@ -497,12 +509,28 @@ mod tests {
         run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
         let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [0, 0, 1]});
         run(&mut h, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Hinge"}));
+        // Parts move by dragging in Assemble mode (#28099).
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.distance = 200.0;
         h.frames(3);
         let end = Vec3::new(55.0, 0.0, 10.0);
         let (a, b) = (screen(&mut h, end), screen(&mut h, Vec3::new(0.0, 55.0, 10.0)));
         (h, end, a, b)
+    }
+
+    /// Outside Assemble mode (#28099) a drag on the hinged arm moves nothing: no joint drag, no undo
+    /// step, the arm where it was.
+    #[test]
+    fn outside_assemble_mode_a_drag_on_a_jointed_part_moves_nothing() {
+        let (mut h, end, a, b) = hinged_arm();
+        run(&mut h, "assemble.finish", json!({}));
+        let undo = h.app.session.undo.len();
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_none(), "no joint drag");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.
@@ -545,13 +573,41 @@ mod tests {
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
     }
 
+    /// A study step previewed through the control channel (`motion.play` with `preview`) is shown
+    /// as a drag's frame and changes nothing in the design. An exploded view shown afterwards
+    /// changes the moves the preview was shown over, without changing the design: the preview
+    /// ends with its frame, so the frame doesn't draw over the exploded parts.
+    #[test]
+    fn a_play_preview_ends_when_the_moves_it_was_shown_over_change() {
+        let (mut h, end, ..) = hinged_arm();
+        run(&mut h, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm", "translate": [0, 0, 20]}]}));
+        let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let r = h.call("engine.execute", json!({"command": "motion.play", "params": {"study": "Swing", "step": 10, "preview": true}}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc) && h.app.session.undo.len() == undo, "a preview changes nothing");
+        assert!(h.app.session.play_preview.is_some() && !h.app.session.drag_moves().is_empty(), "the step is shown");
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "the design keeps the arm where it was");
+        run(&mut h, "explode.show", json!({"view": "Apart"}));
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "showing the view changes the moves only");
+        assert!(h.app.session.play_preview.is_none() && h.app.session.drag_preview.is_none(), "the preview ends with the moves it was shown over");
+    }
+
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
     /// panel (the Bill of Materials), and the release there points the arm at the pointer (#25872).
+    /// In Assemble mode the snap options take the top of the right bar and the Bill of Materials
+    /// floats beside them, over the arm's far end, so the arm is grabbed on its centreline 35 mm
+    /// from the hinge, still on the canvas.
     #[test]
     fn a_jointed_part_keeps_turning_with_the_pointer_over_a_floating_panel() {
-        let (mut h, end, a, _) = hinged_arm();
+        let (mut h, end, ..) = hinged_arm();
         h.call("ui.start", json!({"command": "assembly.bom"}));
         h.frames(3);
+        assert!(h.app.session.assembling(), "opening the Bill of Materials keeps Assemble mode");
+        let a = screen(&mut h, Vec3::new(35.0, 0.0, 10.0));
+        assert!(!crate::shell::covered(&h.app, a), "the drag starts on the canvas");
         let hinge = screen(&mut h, Vec3::new(0.0, 0.0, 10.0));
         let panel = crate::shell::covered_rects(&h.app)
             .into_iter()
@@ -628,6 +684,7 @@ mod tests {
         let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
         run(&mut h, "joint.create", json!({"type": "ball", "a": at("Socket"), "b": at("Ball"), "flip": true, "name": "Ball joint"}));
         run(&mut h, "joint.limits", json!({"joint": "Ball joint", "index": 1, "min": -28, "max": 28}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "front"}));
         h.app.cam.distance = 150.0;
         h.frames(3);
@@ -895,6 +952,15 @@ mod tests {
         h.call("ui.key", json!({"key": "Escape"}));
         assert!(read_pose(&mut h)["pose"].is_null());
 
+        let fixed = [0.0_f32, -20.0, 12.0];
+        run(
+            &mut h,
+            "route.create",
+            json!({"anchors": [
+                {"occurrence": "Base", "point": fixed},
+                {"occurrence": "Arm", "point": [end.x, end.y, end.z]}
+            ]}),
+        );
         let client = std::sync::Arc::new(());
         let drive = |h: &mut Harness, params: Value| {
             let (mut request, reply) = crate::control::ControlRequest::new("control.joint_drive", params);
@@ -912,8 +978,25 @@ mod tests {
         assert_eq!(controlled["pose"]["source"], "control.joint_drive");
         let control_generation = controlled["pose"]["generation"].as_u64().unwrap();
         assert!(control_generation > dialog);
+        let drawn_end = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            scene
+                .overlay
+                .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+                .0
+                .iter()
+                .find_map(|line| {
+                    let read = |i: usize| f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap());
+                    ([read(0), read(1), read(2)] == fixed).then(|| Vec3::new(read(3).into(), read(4).into(), read(5).into()))
+                })
+                .expect("the viewport draws the route")
+        };
+        let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+        assert!(drawn_end(&h).dist(Vec3::new(end.x * cos, end.x * sin, end.z)) < 1e-4);
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "a control preview has not moved the saved arm");
         drive(&mut h, json!({"action": "cancel", "movement": movement}));
         assert!(read_pose(&mut h)["pose"].is_null());
+        assert!(drawn_end(&h).dist(end) < 1e-6, "the cable returns with the arm");
 
         let (a, b) = (screen(&mut h, end), screen(&mut h, Vec3::new(0.0, 55.0, 10.0)));
         press_and_move(&mut h, a, b);
@@ -979,6 +1062,43 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1);
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(end) < 1e-9);
+    }
+
+    #[test]
+    fn saved_route_follows_uncommitted_joint_drag_frames() {
+        let (mut h, end, a, b) = hinged_arm();
+        let fixed = [0.0_f32, -20.0, 12.0];
+        run(
+            &mut h,
+            "route.create",
+            json!({"anchors": [
+                {"occurrence": "Base", "point": fixed},
+                {"occurrence": "Arm", "point": [end.x, end.y, end.z]}
+            ]}),
+        );
+        let drawn_end = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            scene
+                .overlay
+                .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+                .0
+                .iter()
+                .find_map(|line| {
+                    let read = |i: usize| f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap());
+                    ([read(0), read(1), read(2)] == fixed).then(|| Vec3::new(read(3).into(), read(4).into(), read(5).into()))
+                })
+                .expect("the viewport draws the cable from its fixed anchor")
+        };
+        assert!(drawn_end(&h).dist(end) < 1e-6);
+        let key = crate::viewport::highlight_key(&h.app);
+        let doc = h.app.session.doc.clone();
+        press_and_move(&mut h, a, b);
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the frame is shown, not installed in the document");
+        assert!(drawn_end(&h).dist(Vec3::new(0.0, 55.0, 10.0)) < 0.5);
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "the viewport must not reuse the old line");
+        escape(&mut h);
+        assert!(drawn_end(&h).dist(end) < 1e-6, "cancelling the drag restores the line too");
+        release(&mut h, b);
     }
 
     /// #6325: Escape in a drag leaves the design as it was, with no undo step.
@@ -1250,6 +1370,32 @@ mod tests {
         assert!(stopped.y > 10.0 && stopped.y < 40.0, "the arm turned up to the blocker, not through it: {stopped:?}");
     }
 
+    /// An imported assembly holds its parts with thousands of rigid joints. They have no values
+    /// for the release's `from`, so they leave a drag's frames shown: a gantry held by 2,332 of
+    /// them ran each frame on the design and redrew every part, at four frames a second. More
+    /// joints that can move than `from` takes still run the frames on the design.
+    #[test]
+    fn rigid_joints_past_the_reach_limit_leave_a_drags_frames_shown() {
+        let (mut h, ..) = hinged_arm();
+        let hinge = h.app.session.doc.assembly.joints[0].clone();
+        let hinge = &hinge;
+        let copies = |kind: joints::JointKind, from: u64| {
+            (0..=solidcraft_engine::cmd::MAX_REACH_JOINTS as u64).map(move |i| joints::Joint {
+                id: from + i,
+                name: format!("Copy {i}"),
+                kind,
+                values: if kind == joints::JointKind::Rigid { Vec::new() } else { hinge.values.clone() },
+                ..hinge.clone()
+            })
+        };
+        let first = h.app.session.doc.assembly.joints.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Rigid, first));
+        assert!(!super::on_the_design(&h.app), "rigid joints past the limit leave the frames shown");
+        let next = first + solidcraft_engine::cmd::MAX_REACH_JOINTS as u64 + 1;
+        h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Revolute, next));
+        assert!(super::on_the_design(&h.app), "joints that can move past the limit run the frames on the design");
+    }
+
     /// While the view shows a move not captured yet (`occurrence.move` with `capture: false`, an
     /// exploded view that leaves the dragged part in place), shown frames would solve from where
     /// the design has the parts, not where the view shows them. A drag begun then runs its frames
@@ -1334,6 +1480,7 @@ mod tests {
         run(&mut h, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(arm), "flip": true, "name": "Hinge"}));
         run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": group, "translate": [30, 0, 0]}]}));
         run(&mut h, "explode.show", json!({"view": "Apart"}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.distance = 200.0;
         h.frames(3);

@@ -70,6 +70,10 @@ command that was running and didn't finish.
 | Windows | `%LOCALAPPDATA%\SolidCraft\crashes` |
 | macOS | `~/Library/Application Support/SolidCraft/crashes` |
 
+An organization can turn crash reports off with the `AllowCrashReports` policy
+([managed deployment](book/src/guide/managed-deployment.md)): SolidCraft then writes none, and
+reports written before stay in the folder until deleted.
+
 `SOLIDCRAFT_CRASH_DIR` overrides the folder. `solidcraft --crash-log` and
 `solidcraft-cli crashes dir` print it.
 
@@ -166,10 +170,17 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
 
 - **Before a crash:** the app keeps a journal of the top-level commands run on the design on
   screen (`crashes/sessions/*.jsonl`, at most 512 KB). Each command adds two small writes,
-  with no flush to disk. Previews and other scratch sessions are not recorded. Each autosave
-  restarts the journal from the autosaved design. A clean exit deletes it. The journal file
+  with no flush to disk. Each autosave restarts the journal from the autosaved design.
+  A clean exit deletes it. The journal file
   is locked while its app runs, so at the next start, a journal nobody holds belongs to an
   app that died.
+- **During work on a copy:** previews and other commands on copies keep a separate record while
+  a command runs. The report uses the command on the design on screen first. Otherwise, when
+  the journal could still record that command, it looks for the most recently recorded command
+  on a copy. A native crash record that names a thread narrows the search to that thread.
+  The command was active when the process stopped. The local replay holds the copy's parameters
+  when its starting design is known and the work did not use undo or redo. Dropped work on a copy
+  stays out of recovery.
 - **After an update:** a journal of another version whose app had started up, was between
   commands and left no native crash record is only logged, not reported: an update or an
   installer closing the app ends it that way. A journal that stopped recording at its size
@@ -188,7 +199,9 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   commands pay only a check of one atomic flag.
 
 Release builds keep line tables (`debug = "line-tables-only"`), so backtraces name the file
-and line. Stripping a binary (`strip`) removes them, and the function names too.
+and line. Stripping a binary (`strip`) removes them, and the function names too. The macOS, Linux
+and FreeBSD packages ship stripped, so their package scripts build without line tables
+(`CARGO_PROFILE_RELEASE_DEBUG=false`); Windows keeps them for `solidcraft.pdb`.
 
 The shipped app is stripped: on macOS its symbol table was 104 MB of each architecture inside
 SolidCraft.app, and on Linux and FreeBSD the packages strip it too. Those packages carry a symbol

@@ -139,9 +139,7 @@ pub(crate) fn refresh(app: &mut SolveApp, ctx: &egui::Context, fresh_input: bool
     if current && !app.tree.links.again {
         return;
     }
-    let mut copy = app.session.scratch();
-    // A scratch copy has no file: its links are read against this session's.
-    copy.path.clone_from(&app.session.path);
+    let copy = app.session.scratch_for_links();
     let badges = &mut app.tree.links;
     badges.again = false;
     if !current {

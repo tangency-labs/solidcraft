@@ -204,7 +204,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
-                    app.pick_open_for(&["scdwg", "json"], move |app, path| {
+                    app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
                         // belongs to nothing any more.
                         if !app.prefs_window.shell.open {

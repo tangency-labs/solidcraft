@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
@@ -8,8 +8,8 @@ use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::view::{Diagonal, QuarterTurn};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
-use solidcraft_geom::paper::NoPictures;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::{NoPictures, ObjectKind};
 
 use super::*;
 use crate::drawing_scene::tests::{
@@ -77,6 +77,7 @@ pub(crate) fn three_views_of(mut s: Session) -> (Session, [u64; 3]) {
             settings,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -158,7 +159,7 @@ fn inspect_says_where_each_setting_comes_from() {
     let chained = inspect_view(&mut s, top);
     assert_eq!(chained["settings"]["visual_style"], json!({"value": "visible_hidden", "from": "parent", "parent": front_id, "set": null}));
     assert!(chained["direction"].get("named").is_none(), "the right view's top view is no named view: {chained}");
-    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 5);
+    assert_eq!(chained["choices"]["visual_style"].as_array().unwrap().len(), 6, "every style in VisualStyle::ALL, unlit_visible included");
     assert_eq!(chained["choices"]["scale"][0], "50:1");
     assert!(s.execute(INSPECT, &json!({"view": ids::encode(99)})).unwrap_err().to_string().contains("no view"));
 }
@@ -1731,16 +1732,16 @@ fn two_touching_blocks_draw_their_shared_side_once() {
 }
 
 /// Every segment of `v`'s pieces at `visibility`, lines and arcs alike, on the sheet.
-fn drawn(v: &Value, visibility: &str) -> Vec<solidcore_record::Seg2> {
+fn drawn(v: &Value, visibility: &str) -> Vec<cad_values::Seg2> {
     let pieces = v["lines"].as_array().into_iter().flatten().flat_map(|l| l["pieces"].as_array().into_iter().flatten());
     let segs = pieces.filter(|p| p["visibility"] == visibility).flat_map(|p| p["path"].as_array().into_iter().flatten());
     segs.map(|seg| serde_json::from_value(seg.clone()).unwrap()).collect()
 }
 
 /// The points of `seg` furthest out: its ends, and for an arc each quarter-turn point it passes.
-fn reach(seg: &solidcore_record::Seg2) -> Vec<Vec2> {
+fn reach(seg: &cad_values::Seg2) -> Vec<Vec2> {
     let mut out = vec![seg.start(), seg.end()];
-    if let solidcore_record::Seg2::Arc { center, radius, start, sweep } = *seg {
+    if let cad_values::Seg2::Arc { center, radius, start, sweep } = *seg {
         let (lo, span) = if sweep >= 0.0 { (start, sweep) } else { (start + sweep, -sweep) };
         for k in 0..8 {
             let angle = f64::from(k) * std::f64::consts::FRAC_PI_2;
@@ -1754,8 +1755,8 @@ fn reach(seg: &solidcore_record::Seg2) -> Vec<Vec2> {
 
 /// Whether `a` and `b` share a stretch longer than 1e-6 mm: collinear lines that overlap, or arcs
 /// of one circle whose turns overlap.
-fn share_a_stretch(a: &solidcore_record::Seg2, b: &solidcore_record::Seg2) -> bool {
-    use solidcore_record::Seg2::{Arc, Line};
+fn share_a_stretch(a: &cad_values::Seg2, b: &cad_values::Seg2) -> bool {
+    use cad_values::Seg2::{Arc, Line};
     use std::f64::consts::TAU;
     match (*a, *b) {
         (Line { a: p, b: q }, Line { a: c, b: d }) => {
@@ -1968,7 +1969,7 @@ fn each_placements_hole_is_its_own_exact_circle() {
 }
 
 /// Every stroke of `v`'s paper scene: its path, whether it is closed, and its width.
-fn strokes(v: &Value) -> Vec<(Vec<solidcore_record::Seg2>, bool, f64)> {
+fn strokes(v: &Value) -> Vec<(Vec<cad_values::Seg2>, bool, f64)> {
     use solidcraft_geom::paper::{Item, Scene};
     let scene: Scene = serde_json::from_value(v["scene"].clone()).unwrap();
     let items = scene.groups.into_iter().flat_map(|g| g.items);
@@ -2054,7 +2055,7 @@ fn a_holes_rim_is_arcs_in_the_scene() {
     let mut round = 0.0;
     for (path, closed, _) in strokes(&v) {
         for seg in &path {
-            if let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = *seg {
+            if let cad_values::Seg2::Arc { center, radius, sweep, .. } = *seg {
                 assert!(center.dist(Vec2::new(210.0, 148.5)) < 1e-9 && (radius - 5.0).abs() < 1e-9, "{v}");
                 round += radius * sweep.abs();
                 let whole = path.len() == 1 && (sweep.abs() - std::f64::consts::TAU).abs() < 1e-9;
@@ -3237,7 +3238,7 @@ fn a_row_that_cant_be_put_on_the_design_is_a_placeholder() {
     edit_view(&mut s, front, json!({"configuration": "Long"}));
     let drawing = ids::encode(s.open_drawing.unwrap());
     run(&mut s, "drawing.close", json!({}));
-    let row = s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap();
+    let row = std::sync::Arc::make_mut(s.doc_mut().configs.rows.iter_mut().find(|row| row.id == long).unwrap());
     row.cells[0] = "1/".into();
     assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
@@ -3426,6 +3427,68 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     run(&mut opened, "drawing.open", json!({"drawing": drawing}));
     assert!((height(&mut opened, designed) - 40.0).abs() < 1e-6);
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
+}
+
+/// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
+/// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
+/// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.
+#[test]
+fn an_overlay_grows_its_views_boundary_and_projected_views_follow_it() {
+    let (mut s, view, hinge) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6);
+    let steps = s.undo.len();
+    let reply = edit_view(&mut s, view, json!({"overlays": ["designed", [{"joint": "Hinge", "values": [45]}]]}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["overlays"]), steps + 1));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6);
+    let overlays = inspect_view(&mut s, view)["settings"]["overlays"].clone();
+    let saved = json!(["designed", {"joints": [{"joint": hinge, "values": [std::f64::consts::FRAC_PI_4]}]}]);
+    assert_eq!((&overlays["value"], &overlays["from"], &overlays["set"]), (&saved, &json!("this"), &saved), "{overlays}");
+    assert_eq!(overlays["drawn"][0], json!({}), "{overlays}");
+    assert_eq!(overlays["drawn"][1]["drawn"], json!([{"joint": hinge, "name": "Hinge", "values": [45.0]}]), "{overlays}");
+    let (_, below) = create(&mut s, PROJECTED, json!({"parent": ids::encode(view), "side": "below", "place": {"at": [150, 60]}}));
+    let followed = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&followed["value"], &followed["from"]), (&saved, &json!("parent")), "{followed}");
+    edit_view(&mut s, below, json!({"overlays": []}));
+    let own = inspect_view(&mut s, below)["settings"]["overlays"].clone();
+    assert_eq!((&own["value"], &own["from"]), (&json!([]), &json!("this")), "{own}");
+}
+
+/// A base view with no scale is fitted to what it draws, its overlays included, as its boundary
+/// holds them: the hinge posed with its leaf up (40 x 20 mm from the top) with an overlay of the
+/// design's placement (the leaf flat beyond it, off the model's middle) takes a smaller preset than
+/// the posed hinge alone, and its boundary stays inside the sheet's drawing space.
+#[test]
+fn a_base_view_fits_its_overlays_as_well_as_its_own_parts() {
+    let (mut s, ..) = hinge_pair();
+    let up = json!([{"joint": "Hinge", "values": [90]}]);
+    let posed = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up})).0;
+    let overlaid = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "pose": up, "overlays": ["designed"]})).0;
+    let factor = |made: &Value| made["scale"]["factor"].as_f64().unwrap();
+    assert!(factor(&overlaid) < factor(&posed), "{overlaid} {posed}");
+    assert_eq!(overlaid["scale"]["fitted"], true, "{overlaid}");
+    assert!(overlaid.get("outside").is_none(), "{overlaid}");
+}
+
+/// Overlays keep their limits when asked for, as on reading: a 9th is refused before any joint is
+/// looked up, and each is a position `pose` takes. A shaded view doesn't draw overlays yet: an edit
+/// that would give one to it, or make an overlaid view shaded, is refused, and the view is unchanged.
+#[test]
+fn overlays_keep_their_limits_and_shaded_views_refuse_them() {
+    let (mut s, view, _) = hinge_pair();
+    let posed = json!([{"joint": "Hinge", "values": [90]}]);
+    let e = edit_refused(&mut s, view, json!({"overlays": vec![posed.clone(); 9]}));
+    assert!(e.contains("at most 8 overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": vec![posed.clone(); 8]}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [[{"joint": "No such joint", "values": [1]}]]}));
+    assert!(e.contains("No such joint"), "{e}");
+    let e = edit_refused(&mut s, view, json!({"visual_style": "shaded"}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    edit_view(&mut s, view, json!({"overlays": null}));
+    edit_view(&mut s, view, json!({"visual_style": "shaded"}));
+    let e = edit_refused(&mut s, view, json!({"overlays": [posed]}));
+    assert!(e.contains("not supported yet: a shaded view with overlays"), "{e}");
+    assert_eq!(saved(&s, view).settings.overlays, None);
 }
 
 /// Drawing a view in a position of its own changes nothing in the design: the joint keeps its value,
@@ -4220,6 +4283,7 @@ fn section_of(
         settings: ViewOverrides::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -4339,7 +4403,7 @@ fn drawn_lines(s: &Session, id: u64) -> (ShownSet, Extents, crate::drawing_view:
 fn upright(lines: &crate::drawing_view::Lines, visibility: Visibility) -> BTreeSet<i64> {
     let pieces = lines.lines.iter().flat_map(|l| &l.pieces).filter(|p| p.visibility == visibility);
     let segments = pieces.flat_map(|p| &p.path).filter_map(|seg| match seg {
-        solidcore_record::Seg2::Line { a, b } if (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() > 1.0 => Some((a.x * 100.0).round() as i64),
+        cad_values::Seg2::Line { a, b } if (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() > 1.0 => Some((a.x * 100.0).round() as i64),
         _ => None,
     });
     segments.collect()
@@ -4681,7 +4745,7 @@ fn flat_size(s: &mut Session) -> Vec2 {
 
 /// View `id`'s strokes on its sheet, drawn at once: each path with its dash lengths, and the view's
 /// state.
-fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<solidcore_record::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
+fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<cad_values::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
     let d = s.drawing("test").unwrap();
     let sheet = d.view(id).unwrap().sheet;
     let built = crate::drawing_scene::build(s, d, sheet).unwrap();
@@ -4695,9 +4759,9 @@ fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<solidcore_record::Seg2>, Opti
 }
 
 /// The box round the ends of `segs`' lines.
-fn line_box<'a>(segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> Aabb2 {
+fn line_box<'a>(segs: impl Iterator<Item = &'a cad_values::Seg2>) -> Aabb2 {
     segs.filter_map(|seg| match seg {
-        solidcore_record::Seg2::Line { a, b } => Some([*a, *b]),
+        cad_values::Seg2::Line { a, b } => Some([*a, *b]),
         _ => None,
     })
     .flatten()
@@ -4705,12 +4769,12 @@ fn line_box<'a>(segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> Aabb2
 }
 
 /// How far `p` is from the nearest line of `segs`.
-fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a solidcore_record::Seg2>) -> f64 {
+fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a cad_values::Seg2>) -> f64 {
     let from = |a: Vec2, b: Vec2| {
         let t = ((p - a).dot(b - a) / (b - a).dot(b - a)).clamp(0.0, 1.0);
         (a + (b - a) * t - p).len()
     };
-    segs.filter_map(|seg| if let solidcore_record::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
+    segs.filter_map(|seg| if let cad_values::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
 }
 
 /// The issue's plate: a flat view's boundary, and its outline on the sheet, measure the flat size
@@ -4747,10 +4811,10 @@ fn a_round_hole_is_one_circle_on_a_flat_view() {
     let (strokes, _) = flat_strokes(&s, id);
     let solid: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_none()).map(|(path, _)| path).collect();
     assert_eq!(solid.len(), loops, "one stroke per loop");
-    let circle = |path: &&Vec<solidcore_record::Seg2>| {
+    let circle = |path: &&Vec<cad_values::Seg2>| {
         let arcs: Option<Vec<(Vec2, f64, f64)>> = path
             .iter()
-            .map(|seg| if let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = seg { Some((*center, *radius, *sweep)) } else { None })
+            .map(|seg| if let cad_values::Seg2::Arc { center, radius, sweep, .. } = seg { Some((*center, *radius, *sweep)) } else { None })
             .collect();
         arcs.filter(|arcs| arcs.iter().all(|(c, r, _)| (*r - 2.5).abs() < 1e-9 && (*c - arcs[0].0).len() < 1e-9))
             .is_some_and(|arcs| (arcs.iter().map(|(_, _, sweep)| sweep.abs()).sum::<f64>() - std::f64::consts::TAU).abs() < 1e-9)
@@ -4895,7 +4959,7 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
 fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
     let groups = [LineGroup::Mm0_25, LineGroup::Mm0_35, LineGroup::Mm0_5, LineGroup::Mm0_7, LineGroup::Mm1, LineGroup::Mm1_4, LineGroup::Mm2];
-    let path = vec![solidcore_record::Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(1180.0, 830.0) }];
+    let path = vec![cad_values::Seg2::Line { a: Vec2::new(10.0, 10.0), b: Vec2::new(1180.0, 830.0) }];
     for group in groups {
         let d = LineKind::Thin.width_mm(group);
         assert_eq!(bend_dashes_mm(true, group), vec![24.0 * d, 3.0 * d, 0.5 * d, 3.0 * d], "{group:?}");
@@ -4929,7 +4993,7 @@ fn a_bend_line_has_its_long_dash_at_its_middle() {
     for item in built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items) {
         let solidcraft_geom::paper::Item::Stroke { path, pattern: Some(dashes), .. } = item else { continue };
         let period: f64 = dashes.lengths_mm.iter().sum();
-        let length: f64 = path.iter().map(solidcore_record::Seg2::length).sum();
+        let length: f64 = path.iter().map(cad_values::Seg2::length).sum();
         let off = ((dashes.phase_mm + length / 2.0).rem_euclid(period) - dashes.lengths_mm[0] / 2.0).abs();
         assert!(off.min(period - off) < 1e-9, "a {length} mm bend line: {dashes:?}");
         bends += 1;
@@ -4961,7 +5025,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
     let on_sheet = |p: &Value| point(p) - flat.min + point(&view["boundary_mm"]["min"]);
     for bend in bends {
         let dashes = if bend["direction"] == "up" { &up } else { &down };
-        let [solidcore_record::Seg2::Line { a, b }] = drawn(dashes)[0].as_slice() else { panic!("a bend line is one line") };
+        let [cad_values::Seg2::Line { a, b }] = drawn(dashes)[0].as_slice() else { panic!("a bend line is one line") };
         let (start, end) = (on_sheet(&bend["start"]), on_sheet(&bend["end"]));
         let at = |p: Vec2, q: Vec2| (*a - p).len() < 1e-9 && (*b - q).len() < 1e-9;
         assert!(at(start, end) || at(end, start), "{bend}: drawn from {a:?} to {b:?}");
@@ -4973,7 +5037,7 @@ fn bends_up_and_down_draw_in_two_line_types_and_end_on_the_outline() {
         let bend_lines: Vec<_> = strokes.iter().filter(|(_, d)| *d == up || *d == down).map(|(path, _)| path).collect();
         assert_eq!(bend_lines.len(), 2, "{strokes:?}");
         for path in bend_lines {
-            let [solidcore_record::Seg2::Line { a, b }] = path.as_slice() else { panic!("a bend line is one line: {path:?}") };
+            let [cad_values::Seg2::Line { a, b }] = path.as_slice() else { panic!("a bend line is one line: {path:?}") };
             for end in [*a, *b] {
                 assert!(off_lines(end, outline.iter().copied()) < 1e-6, "{end:?} isn't on the outline");
             }
@@ -5479,6 +5543,46 @@ fn a_flat_view_inspects_as_flat() {
     assert_eq!((at["kind"].as_str(), at["why"].as_str()), (Some("none"), Some(refusal)));
 }
 
+/// View `id`'s text on its sheet, drawn at once: each run's text, where its baseline starts and its
+/// direction (radians).
+fn flat_texts(s: &Session, id: u64) -> Vec<(String, Vec2, f64)> {
+    let d = s.drawing("test").unwrap();
+    let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
+    let items = built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items);
+    let text = |item: &solidcraft_geom::paper::Item| match item {
+        solidcraft_geom::paper::Item::Text(run) => Some((run.text.clone(), run.origin, run.angle)),
+        _ => None,
+    };
+    items.filter_map(text).collect()
+}
+
+/// RFC 0025 §4.6: once the model has a note on a bend, a flat view writes the bend's note along its
+/// bend line, as the flat DXF does; without one it writes nothing. The plate's one bend line runs
+/// along x, so its note reads left to right (angle 0), centred on the line's middle, its baseline
+/// half the 3.5 mm text height above the line. Deleting the note takes it off the view again.
+#[test]
+fn a_flat_view_writes_a_bend_note_along_its_bend_line() {
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "no notes in the model: no text on the view");
+    let added = in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let note = added["notes"][0].as_u64().expect("a note");
+    let texts = flat_texts(&s, id);
+    let written: String = texts.iter().map(|(text, ..)| text.as_str()).collect();
+    assert_eq!(written, "B1 UP 90° R1", "{texts:?}");
+    let (strokes, _) = flat_strokes(&s, id);
+    let bend: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_some()).flat_map(|(path, _)| path.iter().copied()).collect();
+    let line = line_box(bend.iter());
+    assert!(line.size().y.abs() < 1e-6, "the bend line runs along x: {line:?}");
+    let (_, start, angle) = texts[0].clone();
+    assert!(angle.abs() < 1e-9, "along the bend line, read from below: {angle}");
+    let above = start.y - line.center().y;
+    assert!((above - 1.75).abs() < 1e-6, "its baseline half the text height above the line: {above}");
+    assert!(start.x < line.center().x && start.x > line.min.x, "it starts left of the middle, on the line: {start:?} {line:?}");
+    in_the_model(&mut s, "bend_note.delete", json!({"id": note}));
+    assert_eq!(flat_texts(&s, id), Vec::new(), "the note deleted: its text is gone");
+}
+
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
 /// draws the same lines.
 #[test]
@@ -5624,17 +5728,65 @@ fn a_default_section_view_moves_on_past_a_view_on_its_place() {
     assert_clear_and_on_the_sheet(&mut s, section, "moved on up");
 }
 
-/// With no clear place along its side, a default section view keeps the place beside its parent and
-/// `drawing.check` lists it, as before (B24, plan A). A 40 x 30 x 60 mm block drilled 10 mm through
+fn view_boundary_in_scene(s: &Session, id: u64) -> Aabb2 {
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(s, drawing, saved(s, id).sheet).unwrap();
+    scene.objects.iter().find(|object| object.object == id && object.kind == ObjectKind::View).unwrap().boundary_mm.unwrap()
+}
+
+#[test]
+fn a_default_section_view_moves_back_inside_the_drawing_space() {
+    // At 1:2 the parent is 50 x 10 and the section is 50 x 25. The 20 mm gap puts the section
+    // 13 mm past the top border or 13 mm into the compact title block. At y=265 the section
+    // would need to come back 28 mm to fit, more than the gap to its parent permits.
+    for (at, projection, min, max, outside) in [
+        ([210.0, 250.0], "third", [185.0, 262.0], [235.0, 287.0], false),
+        ([350.0, 96.0], "first", [325.0, 59.0], [375.0, 84.0], false),
+        ([210.0, 265.0], "third", [185.0, 290.0], [235.0, 315.0], true),
+    ] {
+        let mut s = block();
+        run(&mut s, "drawing.create", json!({"projection": projection}));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
+        let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": at}));
+        let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+        let (_, section) = create(&mut s, SECTION, json!({"parent": ids::encode(parent), "line": line}));
+        let actual = view_boundary_in_scene(&s, section);
+        assert!((actual.min - Vec2::from(min)).len() < EPS && (actual.max - Vec2::from(max)).len() < EPS, "from {at:?}: {actual:?}");
+        let check = run(&mut s, "drawing.check", json!({"sheet": "Sheet 1"}));
+        let findings = check["findings"].as_array().unwrap().iter().filter(|f| f["object"] == json!({"kind": "view", "id": ids::encode(section)}));
+        let kinds: Vec<&str> =
+            findings.filter_map(|f| f["kind"].as_str()).filter(|kind| matches!(*kind, "outside_sheet" | "overlapping_views")).collect();
+        assert_eq!(kinds, if outside { &["outside_sheet"][..] } else { &[] }, "from {at:?}: {check}");
+    }
+}
+
+#[test]
+fn a_default_auxiliary_view_moves_back_inside_the_drawing_space_along_its_projectors() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[60, 15, 40]], "distance": 15, "body": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (_, parent) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [210, 181]}));
+    let (_, aux) = create(&mut s, AUXILIARY, json!({"parent": ids::encode(parent), "face": {"point": [52.5, 15.0, 32.5]}}));
+    // The unfolded lower left is [250, 221]. The 45-degree projectors keep x - y = 29
+    // there as the view slides down and left until its top touches the border.
+    let actual = view_boundary_in_scene(&s, aux);
+    assert!((actual.max.y - 287.0).abs() < EPS && (actual.min.x - actual.min.y - 29.0).abs() < EPS, "{actual:?}");
+    assert_clear_and_on_the_sheet(&mut s, aux, "moved down and left along the projectors");
+}
+
+/// A default section view seeks a clear place along its side and `drawing.check` lists it if none
+/// fits. A 40 x 30 x 60 mm block drilled 10 mm through
 /// along z, its standard views at their fitted scale (third angle on ANSI B, first angle on A3), and
 /// a full section of the top view across the hole. Every section keeps the top view's x range, so it
 /// is never moved sideways off its projectors. Looking toward the front view its place shares paper
 /// with the front view, and the way on past it leaves the drawing space: in third angle 20 mm below
 /// the front view puts the section's 60 mm under the 10 mm border, and in first angle 20 mm above it
 /// puts the section's bottom past the 287 mm top of A3's drawing space. Looking the other way the
-/// place is already off the paper. So all four keep their place and are listed.
+/// default place is outside the border. Closing the gap brings the third-angle section inside,
+/// while the first-angle section still cannot fit on its side.
 #[test]
-fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
+fn a_default_section_view_only_moves_when_there_is_room_on_its_side() {
     for projection in ["third", "first"] {
         for arrows in ["left", "right"] {
             let mut part = Session::default();
@@ -5658,6 +5810,10 @@ fn a_default_section_view_without_room_keeps_its_place_and_is_listed() {
             let theirs = inspect_view(&mut s, top);
             let (their_lo, their_hi) = (point(&theirs["boundary_mm"]["min"]), point(&theirs["boundary_mm"]["max"]));
             assert!((lo.x - their_lo.x).abs() < EPS && (hi.x - their_hi.x).abs() < EPS, "{case}: lined up with the top view: {made} {theirs}");
+            if projection == "third" && arrows == "right" {
+                assert_clear_and_on_the_sheet(&mut s, section, &case);
+                continue;
+            }
             // beside the top view, 20 mm past it, on the side the projection gives
             let gap = if lo.y > their_hi.y { lo.y - their_hi.y } else { their_lo.y - hi.y };
             assert!((gap - 20.0).abs() < EPS, "{case}: kept 20 mm past the top view: {made} {theirs}");
@@ -6022,15 +6178,15 @@ fn hatch_of<'a>(set: &ShownSet, hatches: &'a [crate::drawing_view::BodyHatch], n
 }
 
 /// A hatch stroke's two ends.
-fn stroke_ends(seg: &solidcore_record::Seg2) -> (Vec2, Vec2) {
+fn stroke_ends(seg: &cad_values::Seg2) -> (Vec2, Vec2) {
     match *seg {
-        solidcore_record::Seg2::Line { a, b } => (a, b),
+        cad_values::Seg2::Line { a, b } => (a, b),
         _ => panic!("a hatch stroke is a straight line: {seg:?}"),
     }
 }
 
 /// How far `p` lies from the nearest point of `regions`' outlines, on paper.
-fn off_outline(p: Vec2, regions: &[solidcore_record::Region2]) -> f64 {
+fn off_outline(p: Vec2, regions: &[cad_values::Region2]) -> f64 {
     let pieces = regions.iter().flat_map(|r| r.loops()).flat_map(|l| &l.segs);
     pieces.map(|seg| p.dist(seg.point_at(seg.closest_param(p)))).fold(f64::INFINITY, f64::min)
 }
@@ -6531,6 +6687,7 @@ fn a_view_with_an_auxiliary_view_isnt_turned() {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -6581,7 +6738,7 @@ fn a_section_drawn_from_the_mesh_draws_the_cut_body() {
         pieces
             .filter(|p| {
                 p.path.iter().all(|seg| match seg {
-                    solidcore_record::Seg2::Line { a, b } => [a.x, b.x].iter().all(|x| (2.0..=2.6).contains(&(x * side))),
+                    cad_values::Seg2::Line { a, b } => [a.x, b.x].iter().all(|x| (2.0..=2.6).contains(&(x * side))),
                     _ => false,
                 })
             })
@@ -6772,4 +6929,100 @@ fn a_view_of_a_linked_design_cant_follow_its_eyes() {
     s.doc_mut().put_drawing(Arc::new(d));
     let e = edit_refused(&mut s, view, json!({"shows": "design"}));
     assert!(e.contains("not supported yet: following the eyes of a linked design"), "{e}");
+}
+
+/// The W23 assembly sheet's assembly (#11773) from its command script, and the occurrences the
+/// script names: the plate, the two holders and the block placed in each.
+fn assembly_sheet() -> (Session, [u64; 4]) {
+    let (session, named) = crate::tests::w23_assembly_sheet();
+    (session, ["plate", "first_holder", "second_holder", "block"].map(|name| named[name]))
+}
+
+/// Saved top views of the W23 assembly sheet at 1:1 that choose what they draw (#11873, #11773),
+/// each size worked out by hand in the fixture's `hand_views`. The plate is 120 x 80; a holder's
+/// block is 20 x 20 at x 40..60 and its screws are Ø6 at x 35, so one holder is 28 x 28 and both,
+/// 40 apart along Y, 28 x 68. The second holder moved 30 along Y or deleted changes only the views
+/// that draw it: the one that hides it never changes, and the one that draws only it is a
+/// placeholder once it's gone. The drawing's record never changes with the model; undo, and save
+/// and reopen, give the sizes as made. Every model edit is made with the drawing closed.
+#[test]
+fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
+    let (mut s, [plate, first, second, block]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut base = |at: [f64; 2], choice: Value| {
+        let mut p = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": at});
+        for (key, value) in choice.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        run(&mut s, "drawing.view.base", p)["view"].clone()
+    };
+    let views = [
+        base([100.0, 100.0], json!({})),
+        base([250.0, 100.0], json!({"source": {"occurrences": [[first]]}})),
+        base([350.0, 100.0], json!({"source": {"occurrences": [[first], [second]]}})),
+        base([100.0, 300.0], json!({"hide": [[plate]]})),
+        base([250.0, 300.0], json!({"source": {"occurrences": [[first, block]]}})),
+        base([350.0, 300.0], json!({"source": {"occurrences": [[first]]}, "hide": [[first, block]]})),
+        base([480.0, 100.0], json!({"source": {"occurrences": [[second]]}})),
+        base([480.0, 300.0], json!({"hide": [[second]]})),
+    ];
+    // The hand-worked expectations are defined once in cases.json, checked against
+    // assembly.json by the static fixture validator in the upstream CI job.
+    let contract: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let hand_views = contract["hand_views"]["views"].as_array().unwrap();
+    assert_eq!(hand_views.len(), views.len(), "one expectation for each saved view");
+    let sizes = |when: &str| -> [Option<[f64; 2]>; 8] {
+        std::array::from_fn(|i| {
+            let size = &hand_views[i][when];
+            if size == "placeholder" {
+                None
+            } else {
+                let values = size.as_array().unwrap_or_else(|| panic!("hand_views[{i}].{when} must be a pair or placeholder"));
+                assert_eq!(values.len(), 2, "hand_views[{i}].{when} has exactly two sides");
+                Some([values[0].as_f64().unwrap(), values[1].as_f64().unwrap()])
+            }
+        })
+    };
+    let authored = s.drawing("test").unwrap().to_json().unwrap();
+    // A view's boundary is read from the display mesh, whose chords sit inside a round screw: never
+    // wider than worked out, and within 0.01 mm of it. `None` is a placeholder with nothing chosen.
+    let expect = |s: &mut Session, when: &str, want: [Option<[f64; 2]>; 8]| {
+        for (i, (view, want)) in views.iter().zip(want).enumerate() {
+            let read = run(s, INSPECT, json!({"view": view}));
+            let Some(want) = want else {
+                let extents = (&read["extents"]["status"], &read["extents"]["provenance"]);
+                assert_eq!(extents, (&json!("placeholder"), &json!("nothing_chosen")), "{when}, view {i}: {read}");
+                continue;
+            };
+            let (size, _) = boundary(&read);
+            for (got, want) in [(size.x, want[0]), (size.y, want[1])] {
+                assert!(got <= want + EPS && want - got < 0.01, "{when}, view {i}: {got}, want {want}");
+            }
+        }
+    };
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let as_made = sizes("as_made");
+    expect(&mut s, "as made", as_made);
+
+    // The second holder 30 along Y: its block reaches y 100, its screws y 98.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    let moved = sizes("second_holder_moved");
+    expect(&mut s, "second holder moved", moved);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the record never changes with the model");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "move undone", as_made);
+
+    // The second holder deleted: the corner screws end at y 68, the first holder's start at y 2.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let deleted = sizes("second_holder_deleted");
+    expect(&mut s, "second holder deleted", deleted);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), authored, "the paths stay, for an undo");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    expect(&mut s, "delete undone", as_made);
+
+    // Saved and opened again: the same record and the same sizes.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
+    expect(&mut opened, "opened again", as_made);
 }

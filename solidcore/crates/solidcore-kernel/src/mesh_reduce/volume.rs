@@ -99,11 +99,21 @@ pub fn triangle_solid_angle([a, b, c]: [Vec3; 3], q: Vec3) -> Option<f64> {
         Some(Contact::Beside) => return Some(0.),
         Some(Contact::Off) | None => {}
     }
-    let (a, b, c) = (a - q, b - q, c - q);
+    let (over, under) = solid_angle_terms([a - q, b - q, c - q]);
+    Some(2. * crate::math::det::atan2(over, under))
+}
+
+/// The two terms of the van Oosterom and Strackee formula for the triangle `a b c` given
+/// relative to the point it is seen from: `(over, under)`, with the solid angle
+/// `2 atan2(over, under)`. `over` is the triple product, whose sign says which side of the
+/// triangle's plane the point lies on. Callers that decide contact or that side their own way
+/// ([`triangle_solid_angle`], the mesh repair's winding) share this one formula.
+#[must_use]
+pub fn solid_angle_terms([a, b, c]: [Vec3; 3]) -> (f64, f64) {
     let (la, lb, lc) = (a.length(), b.length(), c.length());
     let over = a.dot(b.cross(c));
     let under = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-    Some(2. * crate::math::det::atan2(over, under))
+    (over, under)
 }
 
 /// Where a point lies against a triangle's plane.

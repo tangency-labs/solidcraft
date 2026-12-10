@@ -30,6 +30,16 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         return; // Sketches are listed in Sketches, not Features.
     }
+    // With "Hide the Features folder" on there is no row to reach here: Find goes to the History
+    // panel instead. (With the History in the Browser, Find uses `reveal_in_history`.)
+    if app.preferences.browser_hide_features_folder && !app.preferences.history_in_browser {
+        app.tree.reveal_feature = None;
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, id);
+        super::request_timeline_reveal(app, id);
+        reveal_shared_panel(app, "history");
+        return;
+    }
     let component = feature.component;
     let Some(source) = crate::open_meshing::session_world(&app.session).body(body).map(|selected| selected.definition_name().to_string()) else {
         return;
@@ -96,6 +106,11 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     // Compact history: every feature of the component, sketches too, in history order with the
     // marker, in place of the timeline.
     let compact = app.preferences.history_in_browser;
+    // "Hide the Features folder": the History panel lists the features. A search returned above, so
+    // it still shows them.
+    if !compact && app.preferences.browser_hide_features_folder {
+        return;
+    }
     let shown = shown_features(app, compact);
     let has_features = match current_model(app) {
         Some(model) if compact => !model.history_features(&app.session, component).is_empty(),
@@ -541,8 +556,13 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
     let key = format!("{}{}", crate::timeline_folders::KEY, folder.id);
     // Closed, it carries the worst mark of its features, as in the vertical History (#8592).
-    let (status, tip) =
-        if open { (None, None) } else { crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id])) };
+    let (status, tip) = if open {
+        (None, None)
+    } else {
+        let features = crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id]));
+        let joints = crate::dialogs_assembly::worst_joint_status(app, &crate::timeline_folders::joints_within(&app.session.doc, folder.id));
+        crate::dialogs_assembly::worse_status(features, joints)
+    };
     let r = node_row(
         rows,
         Spec { key: &key, ..Default::default() },
@@ -1431,7 +1451,7 @@ mod tests {
         let state = h.app.session.world_state().unwrap();
         let faces = solidcraft_engine::doc::naming::face_names(state.body("Plate").unwrap());
         let index = faces.iter().position(|name| name.starts_with(&format!("F{base}:"))).unwrap();
-        h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point: solidcore_record::Vec3::ZERO }];
+        h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point: cad_values::Vec3::ZERO }];
         h.frames(2);
         let passes = h.ctx.cumulative_pass_nr();
         FROM_VIEW_WORKED_OUT.with(|n| n.set(0));
@@ -1450,7 +1470,7 @@ mod tests {
         let model_body = state.body(body).unwrap();
         let names = solidcraft_engine::doc::naming::face_names(model_body);
         let index = names.iter().position(|name| name.starts_with(&format!("F{feature}:"))).unwrap();
-        app.session.selection = vec![Sel::Face { body: body.into(), index, point: solidcore_record::Vec3::ZERO }];
+        app.session.selection = vec![Sel::Face { body: body.into(), index, point: cad_values::Vec3::ZERO }];
         let item = crate::context_menu::items(app, &Target::Viewport).into_iter().find(|item| item.id == "ui.findTimeline").unwrap();
         assert!(item.enabled);
         crate::context_menu::run_item(app, &item, pos2(0.0, 0.0));
@@ -1593,7 +1613,7 @@ mod tests {
     fn browser_find_from_a_body_or_its_face_reveals_the_body() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
-        for pick in [Sel::Body { name: "Plate".into() }, Sel::Face { body: "Plate".into(), index: 0, point: solidcore_record::Vec3::ZERO }] {
+        for pick in [Sel::Body { name: "Plate".into() }, Sel::Face { body: "Plate".into(), index: 0, point: cad_values::Vec3::ZERO }] {
             h.app.tree.reveal = None;
             h.app.session.selection = vec![pick.clone()];
             let item = crate::context_menu::items(&h.app, &Target::Viewport).into_iter().find(|item| item.id == "ui.findBrowser").unwrap();
@@ -1611,7 +1631,7 @@ mod tests {
     }
 
     fn face(body: &str) -> Sel {
-        Sel::Face { body: body.into(), index: 0, point: solidcore_record::Vec3::ZERO }
+        Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO }
     }
 
     fn browser_section_collapsed(app: &SolveApp) -> bool {
@@ -1777,9 +1797,8 @@ mod tests {
     }
 
     /// While the Browser's rows start closed (Preferences › Layout, #8768), Find in Browser
-    /// opens the rows down to the body it finds and no others, and lights them from the path it
-    /// found, without walking the placements again. The next find closes the rows the last one
-    /// opened, but not rows opened or closed by hand since.
+    /// opens the rows down to the body it finds and no others, and lights them. The next find
+    /// closes the rows the last one opened, but not rows opened or closed by hand since.
     #[test]
     fn browser_find_opens_only_the_found_bodys_rows_and_the_next_find_closes_them() {
         let mut h = Harness::new();
@@ -1815,7 +1834,6 @@ mod tests {
         );
         h.app.viewport.hover = None;
         assert_eq!(Lit::of(&mut h.app).paths, std::slice::from_ref(&second), "the rows above the found body are marked");
-        assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "from the path found once");
 
         // By hand: the first Assembly opens, and Part in the second is closed and opened again.
         crate::test_support::click(&mut h, &format!("fold:occurrence:{assembly}"));
@@ -1923,7 +1941,7 @@ mod tests {
         let state = h.app.session.world_state().unwrap();
         let owner = state.body(&name).unwrap().feature;
         assert_ne!(owner, base);
-        h.app.session.selection = vec![Sel::Face { body: name, index: 0, point: solidcore_record::Vec3::ZERO }];
+        h.app.session.selection = vec![Sel::Face { body: name, index: 0, point: cad_values::Vec3::ZERO }];
         for id in ["ui.findTimeline", "ui.editFeature"] {
             let item = crate::context_menu::items(&h.app, &Target::Viewport).into_iter().find(|item| item.id == id).unwrap();
             assert!(!item.enabled || item.params.as_ref().unwrap()["feature"] == json!(owner), "{id}: {item:?}");

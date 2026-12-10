@@ -107,12 +107,14 @@ pub struct Files {
     writing: Cell<bool>,
 }
 
-type SaveOutcome = Result<(), String>;
+pub type SaveOutcome = Result<(), String>;
 
 struct Write {
     path: String,
     bytes: Vec<u8>,
     done: Option<(vfs::Snapshot, Sender<SaveOutcome>)>,
+    /// A renamed design's old name: removed once this write of its copy is stored, never before.
+    replaces: Option<String>,
 }
 
 impl Files {
@@ -420,7 +422,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
         match disk::route(&path) {
-            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None }),
+            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None, replaces: None }),
             disk::WriteTo::Download => {
                 let name = path.strip_prefix(DOWNLOADS).unwrap_or(&path);
                 if let Err(e) = download(name, &bytes) {
@@ -443,7 +445,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
     }
     flush(files);
     let snapshot = vfs::snapshot(&path);
-    enqueue(files, Write { path, bytes, done: Some((snapshot, done)) });
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
     reply
 }
 
@@ -456,7 +458,7 @@ fn enqueue(files: &Rc<Files>, write: Write) {
     spawn_local(async move {
         loop {
             let write = files.writes.borrow_mut().pop_front();
-            let Some(Write { path, bytes, done }) = write else { break };
+            let Some(Write { path, bytes, done, replaces }) = write else { break };
             let result = match disk::route(&path) {
                 disk::WriteTo::Opfs => store_opfs(&files, path.strip_prefix(OPFS).unwrap_or(&path), &bytes).await,
                 disk::WriteTo::Disk => disk::write(&path, &bytes).await,
@@ -465,6 +467,18 @@ fn enqueue(files: &Rc<Files>, write: Write) {
                 // in-memory filesystem only. The regular Save picker never returns one.
                 disk::WriteTo::Memory => Ok(()),
             };
+            // A rename's original goes only once its copy is stored, and in turn with the other
+            // writes: a failed copy leaves the design under its old name. The copy is the design
+            // from then on, even if the old file can't be removed.
+            if let (Ok(()), Some(old)) = (&result, replaces) {
+                match remove_file(&old).await {
+                    Ok(()) => {
+                        let _ = vfs::remove(&format!("{OPFS}{old}"));
+                        files.entries.borrow_mut().retain(|e| e.name != old);
+                    }
+                    Err(e) => files.say(format!("{old}: renamed, but the old file stays: {e}"), true),
+                }
+            }
             if let Some((snapshot, done)) = done {
                 if result.is_ok() {
                     vfs::insert_if_unchanged(&path, snapshot, bytes);
@@ -561,21 +575,26 @@ pub fn delete(files: &Rc<Files>, name: &str) {
     });
 }
 
-/// Rename a stored design (a copy under the new name, then the old one goes: not every browser
-/// can move OPFS files).
-pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<(), String> {
+/// Rename a stored design: a copy under the new name, then the old one goes, but only once the
+/// copy is stored (not every browser can move OPFS files). The reply says whether it was: until
+/// then, and if it fails, the design keeps its old name.
+pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOutcome>, String> {
     let to = to.trim();
-    if to.is_empty() || to.contains('/') || to.contains('\\') || to.len() > 200 {
-        return Err("give a file name without slashes".into());
+    let reserved: Vec<&str> = [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect();
+    if let Some(why) = disk::stored_name_refusal(to, &reserved) {
+        return Err(why);
     }
     if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
     let bytes = vfs::read(&format!("{OPFS}{from}"), solidcraft_engine::io::MAX_DESIGN_BYTES).map_err(|e| e.to_string())?;
-    vfs::write(&format!("{OPFS}{to}"), &bytes).map_err(|e| e.to_string())?;
-    delete(files, from);
+    let (done, reply) = std::sync::mpsc::channel();
+    // What commands wrote before the rename is stored first.
     flush(files);
-    Ok(())
+    let path = format!("{OPFS}{to}");
+    let snapshot = vfs::snapshot(&path);
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
+    Ok(reply)
 }
 
 /// Keep (or drop) the autosave of the open design. A previous asynchronous

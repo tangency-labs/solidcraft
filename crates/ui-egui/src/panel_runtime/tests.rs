@@ -14421,6 +14421,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             title: "Tool library".into(),
             zones: vec![DockZone::Bottom],
             initially_visible: true,
+            default_height: None,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14834,6 +14835,94 @@ fn plugin_panels_declared_hidden_stay_out_of_the_dock_until_the_plugin_shows_the
     package.visibility_revision.insert("tools".into(), 1);
     h.frames(2);
     assert!(h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open, "show-panel(true) docks it");
+}
+
+/// The body height the host gives `instance`'s section this frame, and whether it is collapsed.
+fn plugin_panel_body(h: &crate::scenario::Harness, instance: &InstanceId) -> (f32, bool) {
+    let frame = h.app.panel_runtime.as_ref().unwrap().host().unwrap().frame().unwrap();
+    let card = frame.layout.sections.iter().find(|card| card.instance == *instance).expect("the plugin panel is presented");
+    let collapsed = h.app.panel_runtime().unwrap().layout().layout().containing(instance).unwrap().collapsed;
+    (card.outer.size.height - card.header.size.height, collapsed)
+}
+
+#[test]
+fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
+    // #26931: a second plugin panel docked into the column of a section the user had sized
+    // showed only its title bar.
+    // A short window, as with display scaling on a laptop.
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":600}));
+    h.frames(2);
+    let mut first = plugin_table_snapshot();
+    first.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
+    let mut second = first.clone();
+    second.panel.id = "help".into();
+    second.panel.title = "Help".into();
+    let first_id = InstanceId(super::plugin::registration(&first).unwrap().kind.0);
+    let second_id = InstanceId(super::plugin::registration(&second).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, first);
+    h.frames(3);
+    let sized = h.app.panel_runtime().unwrap().layout().layout().containing(&first_id).unwrap().clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize {
+            section: sized.id.clone(),
+            size: Size { width: sized.size.width, height: 574.4 },
+        }]))
+        .unwrap();
+    h.frames(2);
+    install_plugin_panel(&mut h.app, second);
+    h.frames(3);
+    let (body, collapsed) = plugin_panel_body(&h, &second_id);
+    assert!(!collapsed, "a newly docked plugin panel is open");
+    assert!(body >= 160.0, "a newly docked plugin panel shows its content, got a {body} px body");
+}
+
+#[test]
+fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user_resizes() {
+    // #27008: a bottom panel with a button row over a one-row table opened 320 points tall.
+    let min = solidcraft_theme::Tokens::get().control_height;
+    let max = super::plugin::MAX_DEFAULT_HEIGHT;
+    let mut panel = plugin_table_snapshot();
+    let mut opening = |requested: Option<f32>| {
+        panel.panel.default_height = requested;
+        super::plugin::registration(&panel).unwrap().default_size.height
+    };
+    assert_eq!(opening(None), 320.0, "a panel that names no height keeps the host's height");
+    assert_eq!(opening(Some(160.0)), 160.0);
+    // Hostile values from a stored or hand-made declaration never panic.
+    assert_eq!(opening(Some(-40.0)), min, "too small opens at the smallest height");
+    assert_eq!(opening(Some(0.0)), min);
+    assert_eq!(opening(Some(1.0e9)), max, "too tall opens at the tallest height");
+    assert_eq!(opening(Some(f32::NAN)), 320.0, "not a number keeps the host's height");
+    assert_eq!(opening(Some(f32::INFINITY)), 320.0);
+    let declared = plugin_table_snapshot().panel;
+    assert_eq!(
+        super::plugin::instance_for("machining", &declared).unwrap(),
+        super::plugin::instance_for("machining", &solidcraft_engine::plugin::ui::PanelSpec { default_height: Some(160.0), ..declared.clone() })
+            .unwrap(),
+        "a changed height keeps the user's placement memory"
+    );
+
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut short = plugin_table_snapshot();
+    short.panel.default_height = Some(160.0);
+    let instance = InstanceId(super::plugin::registration(&short).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, short);
+    h.frames(3);
+    let outer = |h: &crate::scenario::Harness| {
+        let frame = h.app.panel_runtime.as_ref().unwrap().host().unwrap().frame().unwrap();
+        frame.layout.sections.iter().find(|card| card.instance == instance).expect("the plugin panel is presented").outer.size.height
+    };
+    let docked = h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().clone();
+    assert_eq!(docked.location.zone(), Zone::Bottom);
+    assert!((outer(&h) - 160.0).abs() < 1.0, "the panel opens at its declared height, got {}", outer(&h));
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize { section: docked.id, size: Size { width: docked.size.width, height: 260.0 } }]))
+        .unwrap();
+    h.frames(3);
+    assert!((outer(&h) - 260.0).abs() < 1.0, "the user's resizing wins over the declared height, got {}", outer(&h));
 }
 
 #[test]
@@ -16980,4 +17069,40 @@ fn designs_opened_one_after_another_keep_their_panels() {
         let count = app.panel_runtime().unwrap().controller_count();
         assert_eq!(*retained.get_or_insert(count), count, "opening {opening}");
     }
+}
+
+#[test]
+fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
+    let mut h = production_content_harness(false, true);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "defaults to true");
+    let action_id = ControlId::new("follow-opened-tabs").unwrap();
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
+    assert_eq!(binding.pressed, Some(true));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
+
+    let control = h
+        .app
+        .universal_panel_frame()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action_id.clone() }))
+        .expect("follow-opened-tabs header button is rendered in Assistant panel")
+        .clone();
+    let at = egui::pos2(control.bounds.origin.x + control.bounds.size.width / 2.0, control.bounds.origin.y + control.bounds.size.height / 2.0);
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(!h.app.preferences.agent_follow_opened_tabs, "clicking header icon toggles follow-opened-tabs off");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(false));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_off_tip"));
+
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 }

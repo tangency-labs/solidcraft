@@ -1,8 +1,8 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
@@ -13,8 +13,40 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 #[test]
+fn command_choices_check_the_argument_each_menu_row_represents() {
+    use crate::cmd::state::{command_choice_checked, common_opacity};
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "cm"}));
+    for (id, key, current, other) in [
+        ("document.units", "units", json!("cm"), json!("mm")),
+        ("layout.apply", "name", json!("Design"), json!("Other")),
+        ("select.mode", "mode", json!("bodies"), json!("faces")),
+        ("select.filter", "mode", json!("body"), json!("face")),
+        ("view.tool", "tool", json!("pan"), json!("zoom")),
+        ("view.visual_style", "style", json!("shaded"), json!("wireframe")),
+        ("browser.opacity", "percent", json!(70), json!(100)),
+    ] {
+        let host = if id == "document.units" { &Value::Null } else { &current };
+        for (choice, checked) in [(&current, true), (&other, false)] {
+            let mut params = json!({});
+            params[key] = choice.clone();
+            assert_eq!(command_choice_checked(&s, id, &params, host), Some(checked), "{id}");
+        }
+    }
+    for on in [true, false] {
+        assert_eq!(command_choice_checked(&s, "view.ribbon_tabs_only", &json!({"on": !on}), &json!(on)), Some(on));
+    }
+    let opacity = std::sync::Arc::make_mut(&mut s.visibility.opacity);
+    opacity.set_body("Block", 70);
+    opacity.set_placement(&[3], 70);
+    assert_eq!(common_opacity(&s, &["Block".into()], &[vec![3]]), Some(70));
+    assert_eq!(common_opacity(&s, &["Block".into()], &[vec![4]]), None);
+    assert_eq!(common_opacity(&s, &[], &[]), None);
+}
+
+#[test]
 fn select_geometry_resolves_points_and_indices_without_changing_history() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"body_name":"Block", "corner":[20,30,40], "length":10, "width":10, "height":10}));
@@ -51,7 +83,7 @@ fn select_geometry_curved_picks_round_trip_and_add_without_duplicates() {
         let index = serde_json::to_value(&s.selection[0]).unwrap()["index"].clone();
         run(&mut s, "select.set", json!({"items":[{"type":kind,"body":"Round","index":index}]}));
         let complete = serde_json::to_value(&s.selection[0]).unwrap();
-        let pick: solidcore_record::Vec3 = serde_json::from_value(complete["point"].clone()).unwrap();
+        let pick: cad_values::Vec3 = serde_json::from_value(complete["point"].clone()).unwrap();
         assert!((pick.x.hypot(pick.y) - 5.0).abs() < 1e-6, "the inferred point lies on the cylinder: {complete}");
         let mut partial = complete.clone();
         partial.as_object_mut().unwrap().remove("index");
@@ -77,7 +109,7 @@ fn select_geometry_uses_the_placed_body_in_world_coordinates() {
         assert_eq!(complete["body"], name);
         run(&mut s, "select.set", json!({"items":[{"type":kind,"body":name,"index":complete["index"]}]}));
         let inferred = serde_json::to_value(&s.selection[0]).unwrap();
-        let pick: solidcore_record::Vec3 = serde_json::from_value(inferred["point"].clone()).unwrap();
+        let pick: cad_values::Vec3 = serde_json::from_value(inferred["point"].clone()).unwrap();
         assert!((pick.z - 4.0).abs() < 1e-9 && (7.0..=10.0).contains(&pick.x) && (20.0..=22.0).contains(&pick.y), "{inferred}");
         assert!(s.execute("select.set", &json!({"items":[{"type":kind,"body":name,"point":[1,1,4]}]})).is_err());
         assert_eq!(serde_json::to_value(&s.selection[0]).unwrap(), inferred);
@@ -371,6 +403,60 @@ fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     let expected = 60.0 * 30.0 * 25.0 - (4.0 - std::f64::consts::PI) * 30.0;
     assert!((volume - expected).abs() < expected * 1e-4, "{volume} != {expected}");
     assert!(s.model.result(old.id).unwrap().warning.is_none());
+}
+
+/// A redefined fillet is built only at its place: its constructor makes the feature without
+/// building a temporary copy (`Session::construct_only`). A radius that is too large is still
+/// refused, by that build, with the kernel's code and the largest radius that fits, as the
+/// constructor's own build gave it before, and the design is left as it was; one that fits
+/// builds the round it should.
+#[test]
+fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"}));
+    let before = (*s.doc).clone();
+    let err = s
+        .execute("timeline.redefine", &json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 25}}))
+        .unwrap_err();
+    assert!(err.error_code().is_some(), "the refusal keeps the kernel call's code: {err:?}");
+    assert!(err.largest_fit().is_some(), "the refusal names the largest radius that fits: {err}");
+    assert_eq!(*s.doc, before, "a refused edit changes nothing");
+    let reply =
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 5}}));
+    assert_eq!(reply["recomputed"].as_u64(), Some(1), "the round, built once and reported: {reply}");
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(s.doc.next_id, before.next_id, "temporary definitions must not consume feature ids");
+    // The rim's round takes the ring outside a quarter circle of radius 5 off the corner: its
+    // area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (big, r) = (20.0_f64, 5.0_f64);
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let centroid = big - r + r / (6.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let expected = std::f64::consts::PI * big * big * 30.0 - 2.0 * std::f64::consts::PI * centroid * area;
+    assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
+}
+
+/// A fillet edited with the history marker rolled back to it, as a window's edit does, is checked
+/// by one build of the round at its place: a radius that does not fit is refused with its code,
+/// and one that fits is reported as built, the feature staying behind the marker until it moves.
+#[test]
+fn a_fillet_redefined_behind_the_marker_is_checked_at_its_place() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"}));
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let before = (*s.doc).clone();
+    let err = s
+        .execute("timeline.redefine", &json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 25}}))
+        .unwrap_err();
+    assert!(err.error_code().is_some() && err.largest_fit().is_some(), "{err:?}");
+    assert_eq!(*s.doc, before, "a refused edit changes nothing");
+    let reply =
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 30]], "radius": 5}}));
+    assert_eq!((reply["rolled_back"].as_bool(), reply["recomputed"].as_u64()), (Some(true), Some(1)), "{reply}");
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    assert_eq!(s.model.last_recomputed, 0, "moving the marker past it takes the round its edit built");
 }
 
 /// A redefine computes the features after the edited one once: its trial's results are kept
@@ -1940,7 +2026,7 @@ fn select_same_look_uses_resolved_looks_without_document_history_edits_and_refus
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
     run(&mut s, "select.same_look", json!({"body":"A"}));
     assert_eq!(s.selection.len(), 3);
-    let point = solidcore_record::Vec3::new(40.0, 5.0, 5.0);
+    let point = cad_values::Vec3::new(40.0, 5.0, 5.0);
     let face = solidcraft_doc::appearance::face_index_at(s.world_state().unwrap().body("C").unwrap(), point).unwrap();
     run(&mut s, "select.set", json!({"items":[Sel::Face {body:"C".into(),index:face,point}]}));
     run(&mut s, "select.same_look", json!({}));
@@ -3334,7 +3420,7 @@ fn select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge() {
             .enumerate()
             .find_map(|(f, face)| {
                 face.loops.iter().skip(1).find_map(|l| match l {
-                    solidcore_record::brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == picked) => {
+                    solidcraft_kernel::api::record::brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == picked) => {
                         Some((f, edges.iter().map(|u| u.edge as usize).collect::<Vec<usize>>()))
                     }
                     _ => None,
@@ -3361,10 +3447,9 @@ fn select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge() {
     let wall = (0..record.faces.len())
         .find(|&f| {
             f != top
-                && record.faces[f]
-                    .loops
-                    .iter()
-                    .any(|l| matches!(l, solidcore_record::brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == picked)))
+                && record.faces[f].loops.iter().any(
+                    |l| matches!(l, solidcraft_kernel::api::record::brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == picked)),
+                )
         })
         .unwrap();
     drop(state);
@@ -3592,6 +3677,107 @@ fn remove_history_saves_and_reopens_the_same_body() {
     same_body_shape(before, body_shape(&reopened, "Block"));
     assert_eq!(feature_names(&reopened), feature_names(&s));
     assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+}
+
+/// A cut splits a block in two; Remove History on the split-off piece keeps the cut (it also
+/// builds the block) and adds a Remove feature for the piece the cut made. Remove History on the
+/// block then takes the cut away: the piece it made is never built, so that Remove feature goes
+/// with it instead of failing from then on (`unknown body`), and both bodies stay as they were,
+/// also when the design is opened again.
+#[test]
+fn remove_history_folds_a_remove_whose_body_only_the_removed_features_made() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 60, "width": 20, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 10, 10]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [28, -5, -5], "length": 4, "width": 30, "height": 20, "operation": "cut", "name": "Split"}));
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Block").expect("the cut splits off a piece");
+    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": piece}));
+    let out = run(&mut s, "body.remove_history", json!({"body": piece}));
+    assert_eq!(out["kept"], json!(["Split"]), "{out}");
+    let remove = out["remove"].as_str().expect("a Remove feature for the piece the cut made").to_string();
+    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": "Block"}));
+    let (block, kept_piece) = (body_shape(&s, "Block"), body_shape(&s, &piece));
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "nothing is left failing: {out}");
+    let removed: Vec<&str> = out["removed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(removed.contains(&"Split") && removed.contains(&remove.as_str()), "{out}");
+    assert!(s.doc.find_feature(&remove).is_none());
+    let failing: Vec<_> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    same_body_shape(block, body_shape(&s, "Block"));
+    same_body_shape(kept_piece, body_shape(&s, &piece));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(block, body_shape(&reopened, "Block"));
+    same_body_shape(kept_piece, body_shape(&reopened, &piece));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+
+    // Undo brings the cut and the Remove feature back as they were.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.find_feature(&remove).is_some() && s.doc.find_feature("Split").is_some());
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// Direct modeling by removing the history again and again: each time the design is saved and
+/// opened again with nothing kept but its file (no model cache), every body comes back as the
+/// session had it, exactly (vertices and faces within tolerance), and no feature fails. A
+/// removed-history body is stored data: replaying it gives the same body every time.
+#[test]
+fn remove_history_again_and_again_reopens_the_same_body_every_time() {
+    fn reopened(s: &Session) -> Session {
+        let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+        reopened.refresh();
+        reopened
+    }
+    fn same_as(s: &Session, reopened: &Session, when: &str) {
+        let (a, b) = (s.model.state(), reopened.model.state());
+        assert_eq!(a.bodies.len(), b.bodies.len(), "{when}");
+        for body in &a.bodies {
+            let differs = crate::cmd::open_saved_model::difference(body, b.body(&body.name));
+            assert!(differs.is_none(), "{when}: {} {differs:?}", body.name);
+        }
+        let failing: Vec<_> = reopened.model.results.iter().filter(|r| r.error.is_some()).map(|r| (r.name.clone(), r.error.clone())).collect();
+        assert!(failing.is_empty(), "{when}: {failing:?}");
+    }
+    let mut s = Session::default();
+    let cycles: [&[(&str, Value)]; 4] = [
+        &[
+            ("solid.box", json!({"body_name": "Block", "length": 60, "width": 40, "height": 20})),
+            ("solid.cylinder", json!({"radius": 5, "height": 40, "base": [15, 20, -10], "operation": "cut"})),
+            ("solid.fillet", json!({"edges": [[60, 0, 10]], "radius": 5})),
+        ],
+        &[
+            ("solid.hole", json!({"position": [45, 20, 20], "diameter": 6, "depth": 10})),
+            ("solid.press_pull", json!({"face": [30, 30, 20], "distance": 3})),
+            ("solid.box", json!({"corner": [30, 0, 23], "length": 10, "width": 10, "height": 8, "operation": "join"})),
+            ("solid.fillet", json!({"edges": [[35, 10, 31]], "radius": 1})),
+        ],
+        &[
+            ("solid.offset_face", json!({"faces": [[15, 25, 10]], "distance": -1})),
+            ("solid.transform_face", json!({"face": [0, 20, 10], "translate": [-4, 0, 0]})),
+        ],
+        &[("solid.chamfer", json!({"edges": [[30, 40, 0]], "distance": 2})), ("solid.shell", json!({"faces": [[30, 20, 0]], "thickness": 2}))],
+    ];
+    for (k, cycle) in cycles.iter().enumerate() {
+        for (command, params) in cycle.iter() {
+            run(&mut s, command, params.clone());
+        }
+        let before = body_shape(&s, "Block");
+        let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+        assert_eq!(out["broken"], json!([]), "cycle {k}: {out}");
+        same_body_shape(before, body_shape(&s, "Block"));
+        let once = reopened(&s);
+        same_as(&s, &once, &format!("cycle {k}, reopened"));
+        // Opened again from what the reopened design saves: still the same.
+        same_as(&s, &reopened(&once), &format!("cycle {k}, reopened twice"));
+    }
+    // Edits after the last removal replay too.
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6, "base": [50, 30, 23], "operation": "join"}));
+    same_as(&s, &reopened(&s), "after the last removal");
 }
 
 /// A design saved in an older format still opens, and Remove History works on it.
@@ -4633,4 +4819,224 @@ fn mixed_face_fillet_replay_keeps_nominal_and_explicit_radii() {
     assert_eq!(replay.len(), 4, "the top face has four boundary edges");
     assert_eq!(replay[0].1, 2.0);
     assert!(replay[1..].iter().all(|(_, r)| *r == 1.0));
+}
+
+#[test]
+fn timeline_reorder_before_sketch_names_the_sketch_and_tracks_rename() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "HolePts"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pts_id = s.doc.find_feature("HolePts").unwrap().id;
+    run(&mut s, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 5, "name": "Holes"}));
+    let holes_id = s.doc.find_feature("Holes").unwrap().id;
+    let err = s.execute("timeline.reorder", &json!({"feature": "Holes", "position": 1})).unwrap_err().to_string();
+    assert!(err.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err}");
+    assert!(!err.contains(&format!("sketch {pts_id}")), "must not leak raw numeric sketch id: {err}");
+
+    run(&mut s, "timeline.reorder", json!({"feature": "Holes", "position": 1, "allow_errors": true}));
+    let err_after = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_after.contains("unknown sketch `HolePts` (it must come earlier in the timeline)"), "{err_after}");
+
+    run(&mut s, "timeline.rename", json!({"feature": "HolePts", "name": "DrillPts"}));
+    let err_renamed = s.model.result(holes_id).unwrap().error.as_deref().unwrap_or_default().to_string();
+    assert!(err_renamed.contains("unknown sketch `DrillPts` (it must come earlier in the timeline)"), "{err_renamed}");
+}
+
+/// `select.set` looks a named body up and an item in the list by hash (#28631): the same reply,
+/// error and selection, in the same order, as the old search through every body and every
+/// listed item, kept here as the reference.
+mod select_set_index {
+    use super::super::select_set_probes::{self, Probes};
+    use super::*;
+    use crate::params::{bad, bool_};
+
+    /// The old `select.set`, counting the bodies and listed items it went through.
+    fn old_select_set(s: &mut Session, p: &Value, probes: &mut Probes) -> Result<usize, String> {
+        let items = p.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+        if items.len() > super::super::MAX_SELECTION {
+            return Err(bad("select.set", "too many items").to_string());
+        }
+        let mut sel: Vec<Sel> = Vec::new();
+        for it in items {
+            let one = super::super::selection_item(s, it).map_err(|e| e.to_string())?;
+            match &one {
+                Sel::Occurrence { path } => {
+                    s.occurrence_bodies(path, true).map_err(|e| bad("select.set", e.to_string()).to_string())?;
+                }
+                other => {
+                    if let Some(name) = other.body_name() {
+                        let world = s.world_state().map_err(|e| e.to_string())?;
+                        let at = world.bodies.iter().position(|b| b.name == name);
+                        probes.bodies_visited += at.map_or(world.bodies.len(), |at| at + 1) as u64;
+                        if at.is_none() {
+                            return Err(bad("select.set", format!("no body `{name}`")).to_string());
+                        }
+                    }
+                }
+            }
+            if let Sel::Drawing { drawing, object } = &one
+                && !s.selectable_in_drawing(*drawing, *object)
+            {
+                let object = solidcraft_doc::ids::encode(*object);
+                return Err(bad("select.set", format!("the drawing open has no selectable object {object}")).to_string());
+            }
+            sel.push(one);
+        }
+        if bool_(p, "add").unwrap_or(false) {
+            if s.all_bodies_selected() {
+                if sel.iter().all(|x| matches!(x, Sel::Body { name } if s.body_visible(name))) {
+                    s.refresh_display();
+                    return s.selected_count().map_err(|e| e.to_string());
+                }
+                s.selection = s.selected_items().map_err(|e| e.to_string())?;
+            }
+        } else {
+            s.selection.clear();
+        }
+        s.selection_all_bodies = false;
+        for x in sel {
+            let at = s.selection.iter().position(|y| *y == x);
+            probes.items_compared += at.map_or(s.selection.len(), |at| at + 1) as u64;
+            if at.is_none() {
+                s.selection.push(x);
+            }
+        }
+        s.refresh_display();
+        Ok(s.selection.len())
+    }
+
+    /// Runs the old and the new `select.set` from the same selection and checks they agree to
+    /// the bit (`{:?}` tells `-0.0` from `0.0` and shows a NaN); returns their counts.
+    fn same(s: &mut Session, p: &Value) -> (Probes, Probes) {
+        let before = (s.selection.clone(), s.selection_all_bodies);
+        let mut old = Probes::default();
+        let want = old_select_set(s, p, &mut old);
+        let want_after = format!("{:?}", (&s.selection, s.selection_all_bodies));
+        (s.selection, s.selection_all_bodies) = before;
+        select_set_probes::take();
+        let got = super::super::select_set(s, p).map(|v| v["selected"].as_u64().unwrap() as usize).map_err(|e| e.to_string());
+        let new = select_set_probes::take();
+        assert_eq!(got, want, "{p}");
+        assert_eq!(format!("{:?}", (&s.selection, s.selection_all_bodies)), want_after, "{p}");
+        (old, new)
+    }
+
+    /// A 10 mm cube patterned `n` × `n`: its bodies' names.
+    fn cubes(s: &mut Session, n: usize) -> Vec<String> {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        run(
+            s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": n, "spacing1": 20, "dir2": [0, 1, 0], "count2": n, "spacing2": 20}),
+        );
+        s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect()
+    }
+
+    #[test]
+    fn select_set_matches_the_old_search_on_random_requests() {
+        let mut s = Session::default();
+        let names = cubes(&mut s, 6);
+        let mut seed = 28_631u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let coords = [0.0, -0.0, 1.5, -2.25];
+        for round in 0..300 {
+            let mut items = Vec::new();
+            for _ in 0..next(40) {
+                let name = names[next(names.len() as u64) as usize].clone();
+                let point = [coords[next(4) as usize], coords[next(4) as usize], coords[next(4) as usize]];
+                let plane = ["XY", "XZ"][next(2) as usize];
+                let missing = format!("Missing {}", next(3));
+                let rare = next(25) == 0;
+                items.push(match next(9) {
+                    0 | 1 => json!({"type": "body", "name": name}),
+                    2 => json!({"type": "face", "body": name, "index": next(6), "point": point}),
+                    3 => json!({"type": "edge", "body": name, "index": next(12), "point": point}),
+                    4 => json!({"type": "vertex", "body": name, "point": point}),
+                    5 => json!({"type": "feature", "id": next(4)}),
+                    6 => json!({"type": "plane", "name": plane}),
+                    7 => json!({"type": "face", "body": "", "index": next(3), "point": point}),
+                    _ if rare => json!({"type": "body", "name": missing}),
+                    _ => json!({"type": "body", "name": name}),
+                });
+            }
+            if round % 7 == 0 {
+                s.selection.clear();
+                s.selection_all_bodies = true;
+            }
+            same(&mut s, &json!({"items": items, "add": next(3) > 0}));
+        }
+    }
+
+    #[test]
+    fn select_set_matches_the_old_search_on_edge_cases() {
+        let mut s = Session::default();
+        let names = cubes(&mut s, 2);
+        let (a, b) = (names[0].as_str(), names[1].as_str());
+        let face = |body: &str, z: f64| json!({"type": "face", "body": body, "index": 1, "point": [0.0, z, -0.0]});
+        let cases = [
+            // Nothing, duplicates within the request, and `0.0` against `-0.0`: one item each.
+            json!({"items": []}),
+            json!({"items": [{"type": "body", "name": b}, {"type": "body", "name": a}, {"type": "body", "name": b}]}),
+            json!({"items": [face(a, 0.0), face(a, -0.0), face(b, 0.0), face(a, 0.0)], "add": true}),
+            // Items already listed, added again; a new one goes last.
+            json!({"items": [{"type": "body", "name": a}, {"type": "feature", "id": 7}, face(a, -0.0)], "add": true}),
+            // A missing body, first or after good ones, ahead of a malformed item: refused, the
+            // selection unchanged.
+            json!({"items": [{"type": "body", "name": "Missing"}, {"type": "nonsense"}], "add": true}),
+            json!({"items": [{"type": "body", "name": a}, face("Missing", 0.0)], "add": true}),
+            json!({"items": [{"type": "vertex", "body": "Missing", "point": [0, 0, 0]}]}),
+            // A face of no body is not checked.
+            json!({"items": [face("", 0.0), face("", -0.0)]}),
+            // More than the limit, all of them duplicates.
+            json!({"items": vec![json!({"type": "body", "name": a}); super::super::MAX_SELECTION + 1]}),
+            json!({"items": vec![json!({"type": "body", "name": a}); super::super::MAX_SELECTION]}),
+        ];
+        for p in &cases {
+            same(&mut s, p);
+        }
+        // A NaN point is equal to nothing, itself included: listed twice, kept twice, and a new
+        // item is still compared with what equals it.
+        let nan = Sel::Face { body: a.into(), index: 1, point: Vec3::new(f64::NAN, 0.0, 0.0) };
+        s.selection = vec![nan.clone(), Sel::Body { name: b.into() }, nan];
+        same(&mut s, &json!({"items": [{"type": "body", "name": b}, face(a, 0.0), {"type": "body", "name": a}], "add": true}));
+        assert_eq!(s.selection.len(), 5);
+        // Select All's scope: shown bodies added keep it; anything else lists its bodies first.
+        for p in [json!({"items": [{"type": "body", "name": a}], "add": true}), json!({"items": [face(a, 0.0)], "add": true})] {
+            s.selection.clear();
+            s.selection_all_bodies = true;
+            same(&mut s, &p);
+        }
+    }
+
+    /// Listing every body of a 20 × 20 grid, then adding them again: each name is looked up once
+    /// and each item compared with the one listed item it equals, where the old search went
+    /// through bodies × items and items².
+    #[test]
+    fn select_set_looks_up_bodies_and_items_instead_of_searching() {
+        let mut s = Session::default();
+        let names = cubes(&mut s, 20);
+        assert_eq!(names.len(), 400);
+        let items: Vec<Value> = names.iter().map(|name| json!({"type": "body", "name": name})).collect();
+        let mut totals = (Probes::default(), Probes::default());
+        for add in [false, true] {
+            let (old, new) = same(&mut s, &json!({"items": items, "add": add}));
+            let counts = (old.bodies_visited, new.bodies_visited, old.items_compared, new.items_compared);
+            println!("select.set add={add}: bodies visited old, new; items compared old, new: {counts:?}");
+            totals.0.bodies_visited += old.bodies_visited;
+            totals.0.items_compared += old.items_compared;
+            totals.1.bodies_visited += new.bodies_visited;
+            totals.1.items_compared += new.items_compared;
+        }
+        assert_eq!(s.selection.len(), 400);
+        let (old, new) = totals;
+        assert_eq!((old.bodies_visited, old.items_compared), (2 * 80_200, 79_800 + 80_200));
+        assert_eq!(new.bodies_visited, 2 * (400 + 400), "the names indexed once per call, one lookup per item");
+        assert!(new.items_compared <= 400 + 8, "one listed item per item added again: {}", new.items_compared);
+        assert!(old.bodies_visited >= 50 * new.bodies_visited && old.items_compared >= 50 * new.items_compared);
+    }
 }

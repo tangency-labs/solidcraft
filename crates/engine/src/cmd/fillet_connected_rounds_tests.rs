@@ -101,17 +101,18 @@ fn a_round_on_an_edge_a_boss_stands_across_ends_at_the_boss() {
 }
 
 /// A 6 mm round on the circle where a 120 mm tube stands on its 180 mm flange, picked across
-/// from a 22 mm pipe that straddles the tube's wall. The round follows the tube's rim across
-/// its seam with the tangent chain on. Both rounds stop at the pipe's sharp crossings
-/// ([T-96](https://tickets.solidcraft.io/t/96), #17591).
+/// from a 22 mm pipe that straddles the tube's wall. The cylinder's seam, 0.6131 radians from
+/// +X, splits the tube's wall and its rim there; it is the surface's parameterisation, not an
+/// edge of the part, so the round follows the rim across it with the tangent chain on or off.
+/// Both rounds stop at the pipe's sharp crossings
+/// ([T-96](https://tickets.solidcraft.io/t/96), #17591, #26811).
 #[test]
 fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
     use std::f64::consts::{FRAC_PI_2, TAU};
 
     let (tube_radius, pipe_radius, pipe_offset, round_radius) = (60.0_f64, 11.0_f64, 66.0_f64, 6.0);
-    // The cylinder's seam is 0.6131 radians from +X. At radius r, the pipe covers angles
-    // within acos((r² + offset² − pipe_radius²) / (2 · r · offset)) of +X.
-    let seam = 0.6131;
+    // At radius r, the pipe covers angles within
+    // acos((r² + offset² − pipe_radius²) / (2 · r · offset)) of +X.
     let steps = 20_000;
     let step = FRAC_PI_2 / f64::from(steps);
 
@@ -136,8 +137,7 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
                 let t = (f64::from(i) + 0.5) * step;
                 let r = tube_radius + round_radius * (1.0 - t.cos());
                 let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
-                let end = if tangent_chain { blocked } else { seam };
-                let span = TAU - blocked - end;
+                let span = TAU - 2.0 * blocked;
                 r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
             })
             .sum::<f64>()
@@ -238,6 +238,31 @@ fn issue18543_the_top_loop_of_a_cylinder_with_a_notch_in_its_rim_is_rounded() {
     }
 }
 
+/// #15487: a 50 x 50 x 10 block with a 40 x 40 pocket 8 deep (floor at z = 2), its four upright
+/// pocket corners rounded 2 mm, then the floor's whole edge loop (four walls and the four corner
+/// arcs) rounded 3 mm, larger than the corners. It was refused; it builds one valid body. The R2
+/// corners add 4 · (1 − π/4) · 2² · 8; the R3 floor round adds (1 − π/4) · 3² along each wall's
+/// 36 mm straight run, and less than that along the four arcs (π mm of floor edge each), whose
+/// section turns about a centre inside the pocket.
+#[test]
+fn a_pocket_floor_round_larger_than_its_corner_rounds_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 2], "length": 40, "width": 40, "height": 9, "operation": "cut", "targets": ["Body1"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-20, -20, 6], [20, -20, 6], [20, 20, 6], [-20, 20, 6]], "radius": 2}));
+    let section = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let corners = valid_volume(&mut s, "Body1");
+    assert!((corners - (12200.0 + 4.0 * section(2.0) * 8.0)).abs() < 1e-6, "{corners}");
+    // The floor's edges: mid-wall points, and the middle of each corner arc (centre 2 in from
+    // both walls, so 2 − √2 in from each wall).
+    let (a, m) = (20.0 - 2.0 + std::f64::consts::SQRT_2, 20.0);
+    let floor = [[-m, 0.0], [0.0, m], [m, 0.0], [0.0, -m], [-a, -a], [a, -a], [a, a], [-a, a]].map(|[x, y]| json!([x, y, 2.0]));
+    run(&mut s, "solid.fillet", json!({"body": "Body1", "radius": "3 mm", "edges": floor}));
+    let added = valid_volume(&mut s, "Body1") - corners;
+    let (walls, arcs) = (4.0 * 36.0 * section(3.0), 4.0 * std::f64::consts::PI * section(3.0));
+    assert!(added > walls && added < walls + arcs, "{added}: walls {walls}, arcs at most {arcs}");
+}
+
 /// A 2 thick wall, 30 x 2 x 10: past 1 mm its two top edges' rounds overlap on the 2 wide top.
 fn wall() -> Session {
     let mut s = Session::default();
@@ -280,9 +305,10 @@ fn a_refused_fillet_carries_the_kernel_calls_code() {
 
 /// #22148: a failure's code carries its class into the timeline JSON. A can (a cylinder of radius
 /// 10, open at its top) shelled thicker than its radius is refused by the operations library
-/// itself, before the kernel builds anything ("the wall is too thick: it leaves no room inside
-/// the body", kind 0, `NoRoom`); solidcore classes only its own errors, so the class is
-/// `unclassed`, in the command's error and in the timeline JSON, in full and in short. (The
+/// itself, before the kernel builds anything ("the wall may be too thick: no room for a cavity
+/// could be shown inside the body", kind 0, `NoRoom`); solidcore classes only its own errors, so
+/// the class is `unclassed`, in the command's error and in the timeline JSON, in full and in
+/// short. (The
 /// kernel's classes reach the code through the same copy: `solidcraft_kernel::failure`'s tests.)
 #[test]
 fn a_failures_class_reaches_the_timeline_json() {
@@ -505,6 +531,39 @@ fn a_pick_on_a_sliver_edge_of_a_tangent_rim_stands_for_that_rim() {
             }
             let Err(e) = super::edge_points(&s, &p, cmd) else { panic!("{cmd} {apart}: the pick is taken") };
             assert!(e.to_string().contains("edges meet"), "{cmd} {apart}: {e}");
+        }
+    }
+}
+
+/// A cylinder (radius 100, height 100) with a slanted flat, the plane y + 0.4 z = 60. The flat
+/// meets the cylinder along two edges that are mirror images in the plane x = 0, and the part is
+/// its own mirror image there, so a round takes the same volume off either edge. The cylinder's
+/// seam, 0.6131 radians from +X, runs from the bottom rim up to the +X edge 6.9 mm from the
+/// edge's lower end, and splits that edge in two there. The +X round was refused from radius 4.91
+/// up as larger than its faces allow, and at every radius with the tangent chain off, because the
+/// picked piece ran on into the piece past the seam (#26811).
+#[test]
+fn a_round_on_a_slanted_flat_s_edge_beside_the_cylinder_seam_equals_its_mirror_image() {
+    let rounded = |x: f64, radius: f64, tangent_chain: bool| {
+        let mut session = Session::default();
+        let s = &mut session;
+        run(s, "solid.cylinder", json!({"radius": 100, "height": 100, "body_name": "Part"}));
+        run(s, "sketch.create", json!({"plane": "YZ", "name": "Side"}));
+        run(s, "sketch.line", json!({"closed": true, "points": [[100, -100], [-20, 200], [200, 200], [200, -100]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Side", "distance": 400, "direction": "symmetric", "operation": "cut", "targets": ["Part"]}));
+        let mut fillet = json!({"body": "Part", "edges": [[x, 40, 50]], "radius": radius});
+        if !tangent_chain {
+            fillet["tangent_chain"] = Value::Bool(false);
+        }
+        run(s, "solid.fillet", fillet);
+        valid_volume(s, "Part")
+    };
+    for radius in [4.91, 10.0] {
+        let mirror = rounded(-91.652, radius, true);
+        for tangent_chain in [true, false] {
+            let got = rounded(91.652, radius, tangent_chain);
+            assert!((got - mirror).abs() < 1e-6 * mirror, "R{radius}, tangent_chain = {tangent_chain}: {got} vs the -X edge's {mirror}");
         }
     }
 }

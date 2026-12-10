@@ -271,11 +271,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_list_judges_each_pick_as_it_is_judged_alone() {
+        let mut good = fixture();
+        let offset = json!({"type":"offset_boundaries","associations":["o1"]});
+        good["features"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"extrude","profiles":{"type":"mixed","picks":[offset, {"type":"indices","indices":[0]}]}}));
+        assert!(validate_raw(&good).is_ok());
+        let damaged_picks = [
+            json!([]),
+            json!(vec![json!({"type":"indices","indices":[0]}); 129]),
+            json!([{"type":"offset_boundaries","associations":["o1", "o1"]}]),
+            json!([{"type":"mixed","picks":[{"type":"indices","indices":[0]}]}]),
+            json!([{"type":"sided_curves","loops":[]}]),
+            json!({"type":"indices","indices":[0]}),
+        ];
+        for picks in damaged_picks {
+            let mut damaged = good.clone();
+            damaged["features"][1]["profiles"]["picks"] = picks.clone();
+            assert!(validate_raw(&damaged).is_err(), "{picks}");
+        }
+        // `picks` beside another kind is a stray key, as before.
+        let mut stray = good.clone();
+        stray["features"][1]["profiles"] = json!({"type":"offset_boundaries","associations":["o1"],"picks":[]});
+        assert!(validate_raw(&stray).is_err());
+    }
+
+    #[test]
     fn formats_one_through_eleven_keep_legacy_offset_geometry_and_ids() {
         let mut sketch = solidcraft_sketch::Sketch::new();
-        let center = sketch.add_point(solidcore_record::Vec2::new(4., 7.), Some("center")).unwrap();
-        sketch.add_circle(solidcore_record::Vec2::new(4., 7.), 10., Some(center), Some("source")).unwrap();
-        sketch.add_circle(solidcore_record::Vec2::new(4., 7.), 9., Some(center), Some("offset")).unwrap();
+        let center = sketch.add_point(cad_values::Vec2::new(4., 7.), Some("center")).unwrap();
+        sketch.add_circle(cad_values::Vec2::new(4., 7.), 10., Some(center), Some("source")).unwrap();
+        sketch.add_circle(cad_values::Vec2::new(4., 7.), 9., Some(center), Some("offset")).unwrap();
         sketch.offsets.push(solidcraft_sketch::OffsetChain {
             sources: vec![("source".into(), true)],
             outputs: vec!["offset".into()],
@@ -309,7 +337,7 @@ mod tests {
     fn missing_boundary_or_defining_sketch_reopens_as_a_model_error_without_retarget() {
         for missing_sketch in [false, true] {
             let mut sketch = solidcraft_sketch::Sketch::new();
-            sketch.add_circle(solidcore_record::Vec2::new(0., 0.), 10., None, Some("unrelated-circle")).unwrap();
+            sketch.add_circle(cad_values::Vec2::new(0., 0.), 10., None, Some("unrelated-circle")).unwrap();
             let mut document = Document::new("repairable lost boundary");
             let id = document.add_feature(FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
             document

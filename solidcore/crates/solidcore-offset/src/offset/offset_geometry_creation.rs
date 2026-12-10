@@ -82,6 +82,7 @@
 //!   fork commit.
 //! - **A smooth vertex, at its image.** `trim_extended_edge` takes the vertex's image as an
 //!   end candidate, as for a lamina edge, at a vertex where every edge is a tangent sector
+//!   or a sheet's free edge
 //!   and every face moves by the one distance (no local operation, no face the shell keeps
 //!   unmoved: `smooth_vertex`): every face's offset passes through that one image, and a
 //!   neighbour's offset meets the curve there tangentially, so its crossing is only found
@@ -921,6 +922,13 @@ pub trait OffsetExecutive<O> {
     /// other face, whose rails are its tangent edges.
     fn strip_rails(&self, face: O) -> Option<[O; 2]> {
         let _ = face;
+        None
+    }
+    /// Not upstream (solidcraft#19904): the rail opposite original edge `edge` where it is a
+    /// rail of a band a local operation's move closes (`set_eliminated_bands`); `None` for
+    /// any other edge.
+    fn band_opposite(&self, edge: O) -> Option<O> {
+        let _ = edge;
         None
     }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
@@ -5363,7 +5371,9 @@ impl OffsetGeometryCreation {
             // offset meets the curve there tangentially: the crossing is found only to about
             // the square root of the residual along the curve (3e-5 mm at a 2 mm wall on an
             // R10 round), and an end placed there leaves the faces' trims a sliver past
-            // their corner, which the validity check refuses as a cusp.
+            // their corner, which the validity check refuses as a cusp. A sheet's free edges
+            // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
+            // the sheet's border): they bound one face each and end at the image themselves.
             let vertex_image = !tan_eus.is_empty()
                 && (brep.edge_is_lamina(base_edge)?
                     || Self::runs_on_between_planes(
@@ -5900,7 +5910,9 @@ impl OffsetGeometryCreation {
             // meet in one point. The offset vertex is two vertices joined by a new edge,
             // and where every edge at the vertex is convex (or every one concave) the edge
             // ends at the one of the two cuts its offset reaches first coming from its
-            // other end. With a vertex of mixed edges the nearest point stays.
+            // other end. Of four edges with one unlike the rest (#10333), the edge across
+            // the vertex from that one ends at the cut it reaches last, the others at the
+            // first. With other mixes the nearest point stays.
             if found && face_solutions.len() == 2 {
                 if let Some(param) = self.first_cut_from_far_end(
                     k,
@@ -6126,12 +6138,14 @@ impl OffsetGeometryCreation {
     /// `TrimExtendedEdge`'s choice at a vertex of more than three faces under WR-666
     /// (the fork's tangency-labs/smlib@2e1bb8c; the split is the only path since
     /// #2981): when every edge at `base_vertex` is convex (or every
-    /// one concave; a lamina, tangent or shell-less edge counts as neither) and each of
+    /// one concave; a lamina, tangent or shell-less edge counts as neither), or four edges
+    /// meet there and one is unlike the other three (#10333), and each of
     /// the two adjacent faces (`face_solutions`, ranges of `solutions`) has a cut nearest
     /// the vertex (not the start already chosen, nor, on an open edge's second end, the
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
     /// cuts are apart, the one nearer along the
-    /// curve to where the base edge's middle drops onto it. `None` keeps the nearest.
+    /// curve to where the base edge's middle drops onto it; for the edge across the vertex
+    /// from the unlike one, the other. `None` keeps the nearest.
     #[allow(clippy::too_many_arguments)]
     fn first_cut_from_far_end<O: ClassObject + SolutionObject>(
         &self,
@@ -6153,46 +6167,67 @@ impl OffsetGeometryCreation {
         let same_tol = 10.0 * self.this_approx_tol_3d;
         let ends_apart = open_second && open_edge_ends_apart(brep, base_edge, same_tol)?;
 
-        let mut convex = true;
-        let mut concave = true;
+        // Each edge at the vertex: convex or not, and whether it bounds one of the base
+        // edge's faces (the one edge that does not is across the vertex from it).
         let v_edges = brep.vertex_edges(base_vertex)?;
         let base_fu = brep
             .edgeuse_faceuse(base_edgeuse)?
             .ok_or(dangling("edge use without face use"))?;
         let shell = brep.faceuse_shell(base_fu)?;
-        for &e in &v_edges {
-            if !(convex || concave) {
-                break;
+        let mut base_faces = Vec::new();
+        for eu in brep.edge_edgeuses(base_edge)? {
+            if let Some(fu) = brep.edgeuse_faceuse(eu)? {
+                base_faces.extend(brep.faceuse_face(fu)?);
             }
+        }
+        let mut kinds: Vec<(bool, bool)> = Vec::new();
+        let mut sided = true;
+        for &e in &v_edges {
             let mut side: Option<O> = None;
+            let mut touches = false;
             for eu in brep.edge_edgeuses(e)? {
-                if side.is_some() {
-                    break;
-                }
                 if let Some(fu) = brep.edgeuse_faceuse(eu)? {
-                    if brep.faceuse_shell(fu)? == shell {
+                    if side.is_none() && brep.faceuse_shell(fu)? == shell {
                         side = Some(eu);
+                    }
+                    if let Some(f) = brep.faceuse_face(fu)? {
+                        touches |= base_faces.contains(&f);
                     }
                 }
             }
             let Some(side) = side else {
-                convex = false;
-                concave = false;
-                continue;
+                sided = false;
+                break;
             };
             if brep.edgeuse_radial(side)? == Some(side)
                 || brep.edgeuse_is_tangent_sector(k, side, tan_tol_deg)?
             {
-                convex = false;
-                concave = false;
-                continue;
+                sided = false;
+                break;
             }
-            if brep.edgeuse_is_convex_radial_sector(k, side, 10)? {
-                concave = false;
-            } else {
-                convex = false;
-            }
+            kinds.push((brep.edgeuse_is_convex_radial_sector(k, side, 10)?, touches));
         }
+        // Whether the edge ends at the cut its offset reaches last from its other end:
+        // with every edge convex (or every one concave) the first. Of four edges with one
+        // unlike the rest (#10333), the offset solid there is the intersection (or union)
+        // of the two faces away from the odd edge with the union (intersection) of the
+        // two at it: an edge whose faces both meet the odd edge only on the far side has
+        // its offset bounded by the union (intersection) and ends at the last cut, every
+        // other edge at the first. Other mixes keep the nearest.
+        let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
+        let last = if !sided {
+            None
+        } else if convex_count == 0 || convex_count == kinds.len() {
+            Some(false)
+        } else if kinds.len() == 4 && (convex_count == 1 || convex_count == 3) {
+            let odd = convex_count == 1;
+            kinds
+                .iter()
+                .find(|&&(convex, _)| convex == odd)
+                .map(|&(_, touches)| !touches)
+        } else {
+            None
+        };
 
         // Each face's cut nearest the vertex, and which comes first from the edge's other
         // end: the cut nearer, along the curve, to the base edge's middle.
@@ -6200,7 +6235,7 @@ impl OffsetGeometryCreation {
         let mut face_found = [false, false];
         let base_point = brep.vertex_point(base_vertex)?;
         for ff in 0..2 {
-            if !(convex || concave) {
+            if last.is_none() {
                 break;
             }
             let &(lo, hi) = face_solutions
@@ -6258,10 +6293,11 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let d_mid = first_sol.start.param(0)?;
-        Ok(Some(if (p0 - d_mid).abs() <= (p1 - d_mid).abs() {
-            p0
-        } else {
+        let p0_first = (p0 - d_mid).abs() <= (p1 - d_mid).abs();
+        Ok(Some(if p0_first == (last == Some(true)) {
             p1
+        } else {
+            p0
         }))
     }
 
@@ -6448,9 +6484,11 @@ impl OffsetGeometryCreation {
     }
 
     /// Not upstream: whether `vertex` is smooth and every face at it moves by the one
-    /// distance to the one point: it has edges, none lamina, it joins two faces or more
+    /// distance to the one point: it has edges, it joins two faces or more
     /// (a vertex of one face only, a sphere's pole or a seam's end, has no neighbour's offset
-    /// to graze), every use of each is a tangent sector within `tol_deg`, the operation is no local operation (whose faces move by
+    /// to graze), every use of each edge that is no sheet's free (lamina) edge is a tangent
+    /// sector within `tol_deg` (a free edge bounds one face, so a cut of a sheet that ends on
+    /// the sheet's border is smooth there too, #23139), the operation is no local operation (whose faces move by
     /// their own distances, or not at all), no face at it is one the shell keeps unmoved,
     /// and every face's own image of it, `V + d n(V)` with that face's normal
     /// ([`Self::offset_vertex_image`]), lies within the body's tolerance at the vertex of
@@ -6479,14 +6517,14 @@ impl OffsetGeometryCreation {
         let shell_faces = executive.shell_faces();
         let mut uses = Vec::new();
         for edge in edges {
-            if brep.edge_is_lamina(edge)? {
-                return Ok(false);
-            }
+            // a sheet's free edge bounds one face and has no sector to be tangent; its own
+            // offset ends at the vertex's image as it is
+            let lamina = brep.edge_is_lamina(edge)?;
             for eu in brep.edge_edgeuses(edge)? {
                 let unmoved = brep
                     .edgeuse_face(eu)?
                     .is_some_and(|face| contains(&shell_faces, &face));
-                if unmoved || !brep.edgeuse_is_tangent_sector(k, eu, tol_deg)? {
+                if unmoved || !(lamina || brep.edgeuse_is_tangent_sector(k, eu, tol_deg)?) {
                     return Ok(false);
                 }
                 // the uses the offset carries (a face's other use, below it, has the image
@@ -6657,6 +6695,12 @@ impl OffsetGeometryCreation {
         edgeuse: O,
         tan_tol_deg: f64,
     ) -> Result<bool> {
+        if brep
+            .edgeuse_edge(edgeuse)?
+            .is_some_and(|e| executive.band_opposite(e).is_some())
+        {
+            return Ok(true);
+        }
         if let Some(rails) = brep
             .edgeuse_face(edgeuse)?
             .and_then(|f| executive.strip_rails(f))
@@ -6666,6 +6710,29 @@ impl OffsetGeometryCreation {
                 .is_some_and(|e| rails.contains(&e)));
         }
         brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)
+    }
+
+    /// Not upstream (solidcraft#19904): where original edge use `edgeuse` is a rail of a band
+    /// a local operation's move closes ([`OffsetExecutive::band_opposite`]), the opposite
+    /// rail's use on the same face use; `None` for any other edge use.
+    fn other_band_rail<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edgeuse: O,
+    ) -> Result<Option<O>> {
+        let Some(other) = brep
+            .edgeuse_edge(edgeuse)?
+            .and_then(|e| executive.band_opposite(e))
+        else {
+            return Ok(None);
+        };
+        let faceuse = brep.edgeuse_faceuse(edgeuse)?;
+        for u in brep.edge_edgeuses(other)? {
+            if brep.edgeuse_faceuse(u)? == faceuse {
+                return Ok(Some(u));
+            }
+        }
+        Ok(None)
     }
 
     /// Not upstream (WR-346, `SmOffsetExecutive::GetEdgeuseAcrossCollapsedFace`): the
@@ -6699,7 +6766,10 @@ impl OffsetGeometryCreation {
             _ => return Ok(None),
         }
         let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
+        let next = if let Some(other) = Self::other_band_rail(brep, executive, edgeuse)? {
+            // a band's rails lie on its two loops
+            Some(other)
+        } else if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
             // a four-sided loop (bounded walk: a fifth step means more sides)
             let mut sides = 1;
             let mut cur = brep

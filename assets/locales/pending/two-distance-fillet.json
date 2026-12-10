@@ -15,8 +15,8 @@
     "ui.fillet_two_distance": "שני מרחקים"
   },
   "ja": {
-    "ui.fillet_flip_sides": "側を入れ替え",
-    "ui.fillet_flip_sides_tip": "距離 1 と距離 2 をどちらの面に適用するかを入れ替えます。距離 1 はより上向きの面から始まります。",
+    "ui.fillet_flip_sides": "面を入れ替え",
+    "ui.fillet_flip_sides_tip": "距離 1 と距離 2 を適用する面を入れ替えます。既定では、より上向きの面に距離 1 が適用されます。",
     "ui.fillet_two_distance": "2 つの距離"
   },
   "vi": {

@@ -201,6 +201,22 @@ pub struct ConfigRowEditParams {
     #[serde(default, deserialize_with = "rule_index", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64", range(min = 0))]
     pub index: Option<u64>,
+    /// What the edit replies with: `full`, the whole table as `config.table` gives it, or
+    /// `short`, an acknowledgment of the one row whose size doesn't grow with the table (for a
+    /// script that adds many rows). Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
+/// How `config.row` replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RowReplyKind {
+    /// The whole table, as `config.table` gives it.
+    #[default]
+    Full,
+    /// An acknowledgment of the row edited.
+    Short,
 }
 
 /// Add, replace, delete or move the configuration table's rules, which drive parameters and
@@ -722,6 +738,30 @@ pub struct ConfigTableRow {
     pub values: BTreeMap<String, String>,
 }
 
+/// What `config.row` returns: the whole table, or with `reply: short` an acknowledgment of the row.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigRowOutput {
+    /// The whole table (the default).
+    Table(ConfigTableReply),
+    /// `reply: short`: the row edited.
+    Short(ConfigRowReply),
+}
+
+/// Compact acknowledgment of a configuration row edit (`reply: short`). Use config.table for cells.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowReply {
+    pub id: u64,
+    pub name: String,
+    /// Zero-based position after the edit; null for deletion.
+    pub index: Option<usize>,
+    pub deleted: bool,
+    pub row_count: usize,
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` and `config.rules` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTableReply {
@@ -777,7 +817,3 @@ pub struct ConfigActivation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "config_tests.rs"]
-mod tests;

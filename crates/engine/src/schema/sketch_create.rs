@@ -15,11 +15,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::{located, parse_issue, whole};
 use super::motion::require;
@@ -564,7 +564,7 @@ impl<'de> Deserialize<'de> for SplineDegree {
         Value::deserialize(d)?
             .as_u64()
             .and_then(|d| u8::try_from(d).ok())
-            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .map(SplineDegree)
             .ok_or_else(|| D::Error::custom(whole("`degree` must be a whole number from 1 to 9")))
     }
@@ -579,7 +579,7 @@ impl JsonSchema for SplineDegree {
             "description": "The spline's degree: 3 is a cubic. A spline with fewer than degree + 1 control points takes the highest degree they allow; a closed one takes degree 3 to 9. Default: 3.",
             "type": "integer",
             "minimum": 1,
-            "maximum": solidcore_record::MAX_BEZIER_DEGREE,
+            "maximum": cad_values::MAX_BEZIER_DEGREE,
             "default": 3
         })
     }
@@ -1589,6 +1589,18 @@ fn text_align_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "pattern": word_pattern(&["left", "center", "centre", "right"])})
 }
 
+/// A text's `vertical_align`: the words the handler takes, either case.
+fn text_vertical_align<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    nullable(d, |v| match v {
+        Value::String(a) if matches!(a.trim().to_ascii_lowercase().as_str(), "baseline" | "top" | "middle" | "center" | "centre" | "bottom") => Ok(a),
+        _ => refuse("`vertical_align` must be baseline, top, middle or bottom"),
+    })
+}
+
+fn text_vertical_align_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "pattern": word_pattern(&["baseline", "top", "middle", "center", "centre", "bottom"])})
+}
+
 /// A text's `letter_spacing`: a number of mm, or an expression.
 fn text_letter_spacing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     nullable(d, |v| if text_number_form(&v) { Ok(v) } else { refuse("`letter_spacing` must be a length in mm, or an expression") })
@@ -1681,6 +1693,11 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_align_schema")]
     pub align: Option<String>,
+    /// The block of lines against `at`, or the path: baseline (the first line's), top, middle (or
+    /// center, centre) or bottom, either case. Default: baseline. When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_vertical_align", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_vertical_align_schema")]
+    pub vertical_align: Option<String>,
     /// Extra space between letters: a number of mm or an expression. Default: 0. When editing,
     /// kept when left out.
     #[serde(default, deserialize_with = "text_letter_spacing", skip_serializing_if = "Option::is_none")]

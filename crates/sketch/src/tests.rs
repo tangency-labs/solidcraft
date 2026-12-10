@@ -1,7 +1,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::*;
 
@@ -43,6 +43,15 @@ thread_local! {
 /// A search of every id in a sketch (is this id taken?) on this thread.
 pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
+    static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A curve `Sketch::chain` looks at as a neighbour of the curve it reached, on this thread.
+pub(crate) fn count_chain_candidate() {
+    CHAIN_CANDIDATES.with(|c| c.set(c.get() + 1));
 }
 
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
@@ -1344,18 +1353,9 @@ fn curves_lying_on_one_another_do_not_chain_past_the_tolerance() {
 
 #[test]
 fn merging_adjacent_regions() {
-    let a = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
-        holes: vec![],
-    };
-    let b = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]),
-        holes: vec![],
-    };
-    let c = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]),
-        holes: vec![],
-    };
+    let a = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]), holes: vec![] };
+    let b = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]), holes: vec![] };
+    let c = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]), holes: vec![] };
     let m = merge_regions(&[a, b, c]);
     assert_eq!(m.len(), 2);
     let mut areas: Vec<f64> = m.iter().map(|r| r.area()).collect();
@@ -1376,8 +1376,8 @@ fn merging_adjacent_regions() {
 fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
     let delta: f64 = 5e-6; // radians on r 10: 5e-5 mm
     let q = v(10.0 * delta.cos(), 10.0 * delta.sin());
-    let quarter = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let quarter = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) },
                 Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
@@ -1386,8 +1386,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
         },
         holes: vec![],
     };
-    let rest = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let rest = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: q, b: v(20.0, 0.0) },
                 Seg2::Line { a: v(20.0, 0.0), b: v(20.0, 20.0) },
@@ -1562,7 +1562,7 @@ fn links_update_in_place_rebuild_and_break() {
 /// end in "face of " with nothing after the "of" (#4929).
 #[test]
 fn a_source_without_a_body_name_names_its_kind_alone() {
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     let at = Vec3::ZERO;
     for (source, expected) in [
         (LinkSource::Edge { body: String::new(), at }, "edge"),
@@ -1627,7 +1627,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Cubic { p0: pts[0], p1: pts[1], p2: pts[2], p3: pts[3] }),
         Some(LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None })
     );
-    let mut p = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().enumerate() {
         *q = v(i as f64, (i % 2) as f64);
     }
@@ -1635,7 +1635,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Bezier { n: 4, p }),
         Some(LinkGeom::Spline { pts: p[..=4].to_vec(), control: true, degree: 4, periodic: false, nurbs: None })
     );
-    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: solidcraft_kernel::api::record::MAX_BEZIER_CTRL as u8, p }), None);
+    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: cad_values::MAX_BEZIER_CTRL as u8, p }), None);
 }
 
 /// Many independent constrained rectangles solve quickly (per-component work).
@@ -1741,7 +1741,7 @@ fn long_connected_chain_solves() {
 /// cut in two by a line through it (each side gets an exact sub-curve ending on the line).
 #[test]
 fn exact_profiles_for_high_degree_and_cut_free_form_curves() {
-    use solidcraft_kernel::api::record::Seg2;
+    use cad_values::Seg2;
     let exact_loop = |p: &Profile| p.region.outer.segs.iter().all(|s| !matches!(s, Seg2::Line { .. }) || s.length() > 1.0);
     let closed = |p: &Profile| p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9);
     // Degree 5 over six points, closed by a line.
@@ -3044,7 +3044,17 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let (point, curve) = (sk.points[a].clone(), sk.curves[line].clone());
     sk.points.extend((0..n).map(|i| SPoint { id: format!("q{i}"), ..point.clone() }));
     sk.curves.extend((0..n).map(|i| Curve { id: format!("c{i}"), ..curve.clone() }));
-    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, text: None };
+    let constraint = |id: String, kind| Constraint {
+        id,
+        kind,
+        param: None,
+        driven: false,
+        driven_param: None,
+        text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
+    };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
@@ -3205,6 +3215,9 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         driven: false,
         driven_param: None,
         text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
         id: format!("pat{i}"),
@@ -5369,4 +5382,253 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
     let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
+
+#[test]
+fn unchanged_sketch_clones_share_point_and_curve_storage() {
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let mut copy = sketch.clone();
+    // One unchanged sketch in history must retain one allocation per array,
+    // independent of the number of document snapshots.
+    assert_eq!(sketch.points.as_ptr(), copy.points.as_ptr());
+    assert_eq!(sketch.curves.as_ptr(), copy.curves.as_ptr());
+    copy.points[1].pos.x = 20.0;
+    assert_ne!(sketch.points[1].pos.x, copy.points[1].pos.x);
+    copy.curves[0].construction = true;
+    assert!(!sketch.curves[0].construction);
+    assert_eq!(serde_json::to_value(&sketch).unwrap(), serde_json::to_value(sketch.clone()).unwrap());
+}
+
+#[test]
+fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_none() {
+    // RFC 0025: one tolerance record for sketch, model and drawing dimensions, saved as drawings
+    // always saved it.
+    let mut c = Constraint {
+        id: "c1".into(),
+        kind: ConstraintKind::Radius { c: 0, value: 5.0 },
+        param: Some("d1".into()),
+        driven: false,
+        driven_param: None,
+        text: None,
+        tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 }),
+        role: DimensionRole::Normal,
+        count: Some(4),
+    };
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["tolerance"], serde_json::json!({"plus": 0.05, "minus": 0.05}));
+    assert_eq!(json["count"], 4);
+    assert!(json.get("role").is_none(), "a normal role is not written: {json}");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    c.role = DimensionRole::Exact;
+    c.tolerance = None;
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["role"], "exact");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    // A constraint an older build saved has none of them.
+    let old: Constraint = serde_json::from_value(serde_json::json!({"id": "c2", "type": "radius", "c": 0, "value": 5.0})).unwrap();
+    assert_eq!((old.tolerance, old.role, old.count), (None, DimensionRole::Normal, None));
+    // Limits and fits write the drawing's shapes.
+    for (t, shape) in [
+        (DimensionTolerance::Limits { upper: 20.1, lower: 19.9 }, serde_json::json!({"upper": 20.1, "lower": 19.9})),
+        (DimensionTolerance::Fit { fit: "H7".into() }, serde_json::json!({"fit": "H7"})),
+    ] {
+        assert_eq!(serde_json::to_value(&t).unwrap(), shape);
+        assert_eq!(serde_json::from_value::<DimensionTolerance>(shape).unwrap(), t);
+    }
+}
+
+#[test]
+fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
+    use crate::tolerance::check_annotation;
+    let pm = |plus, minus| DimensionTolerance::PlusMinus { plus, minus };
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, 0.1)), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, -0.2)), None, false).unwrap_err().contains("greater than"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(2e6, 0.0)), None, false).unwrap_err().contains("at most 1e6"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(f64::NAN, 0.1)), None, false).is_err());
+    assert!(check_annotation(DimensionRole::Exact, Some(&pm(0.1, 0.1)), None, false).unwrap_err().contains("no tolerance"));
+    assert!(check_annotation(DimensionRole::Auxiliary, None, None, false).is_ok());
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, true).unwrap_err().contains("angle"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&DimensionTolerance::Fit { fit: "Hq7".into() }), None, false).is_err());
+    let limits = DimensionTolerance::Limits { upper: 19.9, lower: 20.1 };
+    assert!(check_annotation(DimensionRole::Normal, Some(&limits), None, false).unwrap_err().contains("upper limit"));
+    assert!(check_annotation(DimensionRole::Normal, None, Some(1), false).is_err());
+    assert!(check_annotation(DimensionRole::Normal, None, Some(4), false).is_ok());
+    // Each deviation is written with its own sign; both may lie above (or below) the nominal.
+    let mm = |v: f64| v;
+    assert_eq!(pm(0.05, 0.05).suffix(mm), " ±0.05");
+    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/-0.05");
+    assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
+    assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
+    assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
+}
+
+/// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).
+mod chain_adjacency {
+    use super::*;
+    use crate::union_find::{find, union};
+
+    /// The old `Sketch::chain`, kept as the reference: each curve reached is compared with every
+    /// curve. `pairs` counts those comparisons.
+    fn chain_old(sk: &Sketch, ci: usize, pairs: &mut usize) -> Vec<usize> {
+        if ci >= sk.curves.len() {
+            return Vec::new();
+        }
+        let mut root: Vec<usize> = (0..sk.points.len()).collect();
+        for c in &sk.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        let ends: Vec<Vec<usize>> =
+            sk.curves.iter().map(|c| c.kind.ends().map(|(a, b)| vec![find(&mut root, a), find(&mut root, b)]).unwrap_or_default()).collect();
+        let ellipses: Vec<Vec<usize>> = (0..sk.curves.len())
+            .filter_map(|e| {
+                let (major, minor) = sk.ellipse_axis_lines(e)?;
+                Some(std::iter::once(e).chain(major.map(|(l, _)| l)).chain(minor.map(|(l, ..)| l)).collect())
+            })
+            .collect();
+        let mut seen = vec![false; sk.curves.len()];
+        let (mut stack, mut out) = (vec![ci], Vec::new());
+        while let Some(i) = stack.pop() {
+            if seen.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            seen[i] = true;
+            out.push(i);
+            let mine = ends[i].clone();
+            for (j, e) in ends.iter().enumerate() {
+                *pairs += 1;
+                if !seen[j] && e.iter().any(|p| mine.contains(p)) {
+                    stack.push(j);
+                }
+            }
+            for group in ellipses.iter().filter(|g| g.contains(&i)) {
+                stack.extend(group);
+            }
+        }
+        let first = out[0];
+        out.sort_unstable();
+        out.retain(|x| *x != first);
+        out.insert(0, first);
+        out
+    }
+
+    fn curve(sk: &mut Sketch, kind: CurveKind) -> usize {
+        let id = format!("t{}", sk.curves.len());
+        sk.curves.push(Curve {
+            id,
+            kind,
+            construction: false,
+            reversed: false,
+            link: None,
+            centerline: false,
+            fixed: false,
+            infinite: false,
+            spline_handle_of: None,
+            spline_control_polygon_of: None,
+        });
+        sk.curves.len() - 1
+    }
+
+    fn constraint(sk: &mut Sketch, kind: ConstraintKind, driven: bool) {
+        let id = format!("k{}", sk.constraints.len());
+        sk.constraints.push(Constraint {
+            id,
+            kind,
+            param: None,
+            driven,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: DimensionRole::Normal,
+            count: None,
+        });
+    }
+
+    /// `n` curves over few points, so ends are often shared: every curve kind, ellipses with
+    /// both, one or none of their axes, coincident constraints (some driven, some to a point out
+    /// of range) and lines with an end out of range.
+    fn random_sketch(rnd: &mut Lcg, n: usize) -> Sketch {
+        let mut sk = Sketch::new();
+        let np = n / 2 + 2;
+        for _ in 0..np {
+            sk.add_point(v(rnd.range(-50.0, 50.0), rnd.range(-50.0, 50.0)), None).unwrap();
+        }
+        let pick = |rnd: &mut Lcg, k: usize| ((rnd.next() * k as f64) as usize).min(k - 1);
+        for _ in 0..n {
+            let (a, b, c) = (pick(rnd, np), pick(rnd, np), pick(rnd, np));
+            let spline = |periodic| CurveKind::Spline { pts: vec![a, c, b], control: true, degree: 2, periodic, nurbs: None, handles: Vec::new() };
+            match pick(rnd, 9) {
+                0 | 1 => curve(&mut sk, CurveKind::Line { a, b }),
+                2 => curve(&mut sk, CurveKind::Arc { c, a, b }),
+                3 => curve(&mut sk, CurveKind::Circle { c, r: 2.0 }),
+                4 => curve(&mut sk, CurveKind::Conic { a, b, apex: c, rho: 0.5 }),
+                5 => curve(&mut sk, spline(rnd.next() < 0.3)),
+                6 => curve(&mut sk, CurveKind::Line { a: np + pick(rnd, 3), b }),
+                _ => {
+                    let e = curve(&mut sk, CurveKind::Ellipse { c, m: a, r: 3.0 });
+                    if rnd.next() < 0.7 {
+                        let major = curve(&mut sk, CurveKind::Line { a: b, b: a });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, rnd.next() < 0.1);
+                    }
+                    if rnd.next() < 0.7 {
+                        let q = pick(rnd, np);
+                        let minor = curve(&mut sk, CurveKind::Line { a: q, b: pick(rnd, np) });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: minor }, false);
+                        constraint(&mut sk, ConstraintKind::PointOnCurve { p: q, c: e }, rnd.next() < 0.1);
+                    }
+                    e
+                }
+            };
+        }
+        for _ in 0..n / 4 {
+            let (p, q) = (pick(rnd, np + 3), pick(rnd, np + 3));
+            constraint(&mut sk, ConstraintKind::Coincident { p, q }, rnd.next() < 0.2);
+        }
+        sk
+    }
+
+    #[test]
+    fn chain_matches_the_old_scan() {
+        let mut rnd = Lcg(28657);
+        for round in 0..60 {
+            let sk = random_sketch(&mut rnd, 2 + round % 30);
+            for ci in 0..=sk.curves.len() {
+                assert_eq!(sk.chain(ci), chain_old(&sk, ci, &mut 0), "round {round}, curve {ci}");
+            }
+        }
+        // An empty sketch, and a curve past the end.
+        assert!(Sketch::new().chain(0).is_empty());
+        assert!(random_sketch(&mut rnd, 5).chain(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_outline_looks_at_its_neighbours_only() {
+        // A closed outline of 2000 lines, an ellipse with its axes on it and a circle apart.
+        let n = 2000;
+        let mut sk = Sketch::new();
+        for k in 0..n {
+            let t = k as f64 / n as f64 * std::f64::consts::TAU;
+            sk.add_point(v(100.0 * t.cos(), 100.0 * t.sin()), None).unwrap();
+        }
+        for k in 0..n {
+            sk.add_line_pts(k, (k + 1) % n, None).unwrap();
+        }
+        let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let e = curve(&mut sk, CurveKind::Ellipse { c, m: 0, r: 50.0 });
+        let major = sk.add_line_pts(n / 2, 0, None).unwrap();
+        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, false);
+        sk.add_circle(v(300.0, 0.0), 5.0, None, None).unwrap();
+        let mut pairs = 0;
+        let old = chain_old(&sk, 1, &mut pairs);
+        CHAIN_CANDIDATES.with(|k| k.set(0));
+        assert_eq!(sk.chain(1), old);
+        let candidates = CHAIN_CANDIDATES.with(std::cell::Cell::get);
+        assert_eq!(old.len(), n + 2, "the outline, the ellipse and its axis");
+        assert!(old.contains(&e));
+        assert!(candidates * 200 < pairs, "{candidates} neighbours looked at, the old scan compared {pairs} pairs");
+    }
 }

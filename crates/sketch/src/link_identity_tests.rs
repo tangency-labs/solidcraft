@@ -1798,3 +1798,138 @@ fn a_saved_face_arc_keeps_its_two_curve_ids_when_read_whole() {
     let minor_area = 12.5 * (std::f64::consts::FRAC_PI_2 - 1.0);
     assert!((profiles[0].area - minor_area).abs() < 1e-9);
 }
+
+/// #28652: `update_link_read` numbers the fresh layout's points with a table and finds the held
+/// points by binary search, where it scanned `order` and the link's points for each use.
+mod first_use {
+    use super::*;
+    use crate::tests::Lcg;
+
+    /// The numbering before #28652, kept as the reference: `order` by `contains`, each place by
+    /// `position`. `compared` counts the entries those scans read.
+    fn old_numbering(lay: &Layout, probe: &[usize], compared: &mut usize) -> (Vec<usize>, Vec<usize>) {
+        let mut order: Vec<usize> = Vec::new();
+        let mut find = |order: &[usize], i: usize| {
+            let hit = order.iter().position(|q| *q == i);
+            *compared += hit.map_or(order.len(), |k| k + 1);
+            hit
+        };
+        for c in &lay.curves {
+            let used: Vec<usize> = match *c {
+                LCurve::Line(a, b) => vec![a, b],
+                LCurve::Circle(c, _) => vec![c],
+                LCurve::Arc(c, a, b) => vec![c, a, b],
+                LCurve::Conic(a, b, x, _) => vec![a, b, x],
+                LCurve::Ellipse(c, m, _) => vec![c, m],
+                LCurve::Spline(a, b, f, n, ..) => std::iter::once(a).chain(f..f + n).chain([b]).collect(),
+            };
+            for i in used {
+                if find(&order, i).is_none() {
+                    order.push(i);
+                }
+            }
+        }
+        for i in &lay.lone {
+            if find(&order, *i).is_none() {
+                order.push(*i);
+            }
+        }
+        let places = probe.iter().map(|i| find(&order, *i).unwrap_or(usize::MAX)).collect();
+        (order, places)
+    }
+
+    fn new_numbering(lay: &Layout, probe: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let (order, place) = first_use_order(lay);
+        (order, probe.iter().map(|i| place.get(i).copied().unwrap_or(usize::MAX)).collect())
+    }
+
+    /// Random geometry on a coarse grid, so points are shared, repeated and dropped: every kind
+    /// of curve, lone points on curves and apart, repeated and degenerate lines, non-finite input.
+    fn random_geom(rng: &mut Lcg, n: usize) -> Vec<LinkGeom> {
+        let p = |rng: &mut Lcg| Vec2::new((rng.next() * 8.0).floor(), (rng.next() * 8.0).floor());
+        (0..n)
+            .map(|_| match (rng.next() * 9.0) as usize {
+                0 => LinkGeom::Line(p(rng), p(rng)),
+                1 => LinkGeom::Circle(p(rng), 1.0 + rng.next()),
+                2 => {
+                    let c = p(rng);
+                    LinkGeom::Arc { c, a: c + Vec2::new(2.0, 0.0), b: c + Vec2::new(0.0, 2.0) }
+                }
+                3 => LinkGeom::Conic { a: p(rng), apex: p(rng) + Vec2::new(0.5, 0.5), b: p(rng), rho: 0.5 },
+                4 => LinkGeom::Ellipse { c: p(rng), major: p(rng) + Vec2::new(0.25, 0.0), minor: 0.5 },
+                5 => {
+                    let pts = (0..2 + (rng.next() * 4.0) as usize).map(|_| p(rng) + Vec2::new(rng.next(), rng.next())).collect();
+                    LinkGeom::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None }
+                }
+                6 => LinkGeom::Point(p(rng)),
+                7 => LinkGeom::Line(Vec2::new(f64::NAN, 0.0), p(rng)),
+                _ => LinkGeom::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_table_numbers_points_as_the_scans_did() {
+        let mut rng = Lcg(28652);
+        let mut layouts = 0;
+        for round in 0..300 {
+            let geom = random_geom(&mut rng, 1 + round % 40);
+            for kind in [LinkKind::Project, LinkKind::Intersect] {
+                let Ok(lay) = layout(&geom, kind) else { continue };
+                // Every point, and indices past the end that neither numbering holds.
+                let probe: Vec<usize> = (0..lay.pts.len() + 3).chain([usize::MAX]).collect();
+                assert_eq!(new_numbering(&lay, &probe), old_numbering(&lay, &probe, &mut 0), "round {round} {kind:?}");
+                layouts += 1;
+            }
+        }
+        assert!(layouts > 500);
+        let empty = Layout { pts: Vec::new(), lone: Vec::new(), curves: Vec::new() };
+        assert_eq!(new_numbering(&empty, &[0]), (Vec::new(), vec![usize::MAX]));
+    }
+
+    /// A long chain of conics (a line of text's outline, say) moved: the link keeps its curves
+    /// and points, each at its fresh place, and the numbering looks each use up once.
+    #[test]
+    fn a_moved_long_chain_keeps_its_entities_and_is_numbered_in_linear_work() {
+        let chain = |by: Vec2| -> Vec<LinkGeom> {
+            (0..4000)
+                .map(|k| {
+                    let x = f64::from(k);
+                    LinkGeom::Conic { a: Vec2::new(x, 0.0) + by, apex: Vec2::new(x + 0.5, 0.5) + by, b: Vec2::new(x + 1.0, 0.0) + by, rho: 0.5 }
+                })
+                .collect()
+        };
+        let mut sk = Sketch::new();
+        // A point of the sketch's own first, and a second link after: the link's points are a
+        // run in the middle of the sketch's.
+        sk.add_point(Vec2::new(-5.0, -5.0), None).unwrap();
+        let link = sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Label".into(), at: Vec3::ZERO }, &chain(Vec2::ZERO)).unwrap();
+        sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Other".into(), at: Vec3::ZERO }, &square(50.0)).unwrap();
+        let points = sk.link_points(&link);
+        assert_eq!(points.len(), 8001);
+        for pi in 0..sk.points.len() {
+            assert_eq!(points.binary_search(&pi).ok(), points.iter().position(|q| *q == pi));
+        }
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+        let before = (ids(&sk), sk.link_points(&link));
+        let by = Vec2::new(0.25, 0.75);
+        let fresh = chain(by);
+        ORDER_LOOKUPS.with(|n| n.set(0));
+        let update = sk.update_link_detail(&link, &fresh).unwrap();
+        let lookups = ORDER_LOOKUPS.with(std::cell::Cell::get);
+        assert!(!update.rebuilt && update.dropped.is_empty());
+        assert_eq!((ids(&sk), sk.link_points(&link)), before);
+        for (ci, g) in sk.link_curves(&link).into_iter().zip(&fresh) {
+            let (CurveKind::Conic { a, b, apex, .. }, LinkGeom::Conic { a: fa, apex: fx, b: fb, .. }) = (&sk.curves[ci].kind, g) else { panic!() };
+            assert_eq!((sk.points[*a].pos, sk.points[*b].pos, sk.points[*apex].pos), (*fa, *fb, *fx));
+        }
+        // Three uses per conic, once each; the scans read about half the order per use.
+        let lay = layout(&fresh, LinkKind::Project).unwrap();
+        let mut compared = 0;
+        let probe: Vec<usize> = lay.curves.iter().flat_map(curve_points).collect();
+        assert_eq!(new_numbering(&lay, &probe), old_numbering(&lay, &probe, &mut compared));
+        println!("first-use numbering of 4000 conics: {lookups} table lookups, the scans read {compared} entries");
+        assert_eq!(lookups, 12_000);
+        assert!(compared > 1000 * lookups, "{compared}");
+    }
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>SolidCraft Assembly</title>
+  <path d="M17 4L40 4L52 16L52 55.5Q52 60 47.5 60L16.5 60Q12 60 12 55.5L12 8.5Q12 4 16.5 4Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M40 4L40 13Q40 16 43 16L52 16Z" fill="#c06f00" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.35 27.22L25.5 32.5L25.5 43.06L16.35 37.78Z" fill="#b8c3cf"/>
+  <path d="M34.65 27.22L25.5 32.5L25.5 43.06L34.65 37.78Z" fill="#8e9faf"/>
+  <path d="M25.5 21.94L34.65 27.22L25.5 32.5L16.35 27.22Z" fill="#e2e8ef"/>
+  <path d="M25.5 21.94L34.65 27.22L34.65 37.78L25.5 43.06L16.35 37.78L16.35 27.22Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.35 27.22L25.5 32.5L34.65 27.22" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.5 32.5L25.5 43.06" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.5 32.94L46.65 38.22L46.65 48.78L37.5 54.06L28.35 48.78L28.35 38.22Z" fill="#e2e8ef" stroke="#e2e8ef" stroke-width="5.95" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28.35 38.22L37.5 43.5L37.5 54.06L28.35 48.78Z" fill="#c06f00"/>
+  <path d="M46.65 38.22L37.5 43.5L37.5 54.06L46.65 48.78Z" fill="#a45000"/>
+  <path d="M37.5 32.94L46.65 38.22L37.5 43.5L28.35 38.22Z" fill="#f1d2af"/>
+  <path d="M37.5 32.94L46.65 38.22L46.65 48.78L37.5 54.06L28.35 48.78L28.35 38.22Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28.35 38.22L37.5 43.5L46.65 38.22" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.5 43.5L37.5 54.06" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

@@ -1330,6 +1330,7 @@
   "config.column_filter_empty": "Tidak ada kolom yang cocok",
   "config.rule_parameter_columns": "Hanya parameter yang memiliki kolom di tabel yang dicantumkan. Tambahkan satu dengan Tambah Kolom (+) untuk memakainya di sini.",
   "config.rule_suppression_columns": "Hanya fitur yang memiliki kolom Tekan di tabel yang dicantumkan. Tambahkan satu dengan Tambah Kolom (+) untuk mengendalikannya di sini.",
+  "config.update": "Perbarui",
   "contact.components_count": "{count} komponen",
   "contact.enabled_label": "aktif",
   "coupling.gear_1": "Roda Gigi 1",

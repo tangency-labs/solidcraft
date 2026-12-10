@@ -209,6 +209,15 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
     chain
 }
 
+/// [`occurrence_world`](super::occurrence_world) of every occurrence of `doc`, in their order,
+/// with the lookups made once for all of them instead of a search of the design for each step.
+pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
+    let (index, poses) = (Index::of(doc), Poses::of(doc));
+    #[cfg(test)]
+    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+    doc.occurrences.iter().map(|o| poses.as_ref().map_or_else(|| index.designed(o.id), |poses| poses.along(&index.chain(o.id)))).collect()
+}
+
 /// A design's occurrences by id, and each component's first: what a walk of many placements
 /// needs looked up, where searching the design for each would cost the design every time.
 struct Index<'a> {
@@ -286,6 +295,25 @@ impl<'a> Index<'a> {
             component = x.component;
         }
         Some(m)
+    }
+
+    /// [`occurrence_world_as_designed`], looked up: the same walk, so the same product.
+    fn designed(&self, occurrence: u64) -> Mat {
+        let mut m = IDENTITY;
+        let mut cur = self.at.get(&occurrence).copied();
+        #[cfg(test)]
+        tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            m = mat_mul(&o.transform, &m);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first.get(&o.parent).copied();
+            #[cfg(test)]
+            tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        }
+        m
     }
 
     /// World transform of occurrence `occurrence`, as the world shows it.

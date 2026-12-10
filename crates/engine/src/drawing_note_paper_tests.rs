@@ -309,3 +309,21 @@ fn a_note_whose_text_cant_be_set_draws_nothing_and_says_why() {
     assert!(on.group.items.is_empty(), "{:?}", on.group.items.len());
     assert!(on.why.as_deref().is_some_and(|why| why.contains("a text on paper is at most 4096 characters")), "{:?}", on.why);
 }
+
+/// View label capital height follows the drawing standard: 5.0 mm for ISO (ISO 3098-2) and
+/// 6.0 mm for ASME (ASME Y14.2-2014 Table 1).
+#[test]
+fn view_label_cap_height_follows_drafting_standard() {
+    use solidcraft_geom::gdt::Standard;
+    let fonts = PaperFonts::new("", "en", true);
+    for (standard, want) in [(Standard::Iso1101_2017Iso5459_2024, 5.0), (Standard::AsmeY14_5_2018, 6.0)] {
+        let cap = label_cap_mm(standard);
+        assert!(close(cap, want), "{standard:?}: {cap}");
+        let (on, _) = label_group(4, "VIEW A", cap, &fonts);
+        let texts = runs(&on.group);
+        assert_eq!(texts.len(), 1);
+        let font = on.fonts.iter().find(|f| f.id == texts[0].font).unwrap();
+        let measured = f64::from(font.metrics.cap_height) * texts[0].scale;
+        assert!(close(measured, want), "{standard:?}: measured {measured}, want {want}");
+    }
+}

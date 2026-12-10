@@ -2,8 +2,8 @@
 //! what lies on its positive side, so the part kept is what every plane keeps: two square to
 //! each other keep a quarter. It changes no geometry; each change is an undo step of its own.
 
+use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;

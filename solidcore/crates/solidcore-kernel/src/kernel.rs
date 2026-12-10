@@ -140,11 +140,6 @@ pub struct Caches {
     /// `&Kernel` it takes, and in an [`Arc`] so kernels may share it ([`SharedMemos`]): a
     /// hit is what the analysis computes, on any kernel.
     pub(crate) curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
-    /// Not upstream (#22467): exact-input memo of trim-image gap outcomes
-    /// (`query::curve_surface_gap::TrimBoundMemo`), keyed by the pair's data and bound
-    /// parameters bit for bit. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
-    /// changes no result, only speed. Shared as [`Self::curve_analysis`] is ([`SharedMemos`]).
-    pub(crate) trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     /// Not upstream (#20158): content-keyed memo of [`crate::topology::edgeuse::p3::fit_tolerance`]'s
     /// uncached edge/face gap measurements (`topology::edgeuse::p3::FitGapMemo`). Shared through
     /// an [`Arc`] so boolean worker cache kernels reuse gaps already measured by their parent
@@ -183,6 +178,13 @@ pub struct Caches {
     /// their domains. A [`Cell`] so that test can set it through the `&Kernel` it takes.
     /// Crate-private: not a kernel option.
     pub(crate) refit_raising_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#26422): whether a UV trim built now on an edge
+    /// looser than `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge is fitted
+    /// again, tighter, as in a cover test ([`Self::refit_raising_trims`]). Set while a boolean
+    /// runs ([`Kernel::with_loose_trim_refit`]), which refits the trims of the edges it splits:
+    /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
+    /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) refit_loose_trims: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -199,21 +201,32 @@ pub struct Caches {
     /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_spline_by_analytic: Cell<bool>,
+    /// Not upstream (T349): whether the proof of a new UV trim's distance from its edge
+    /// (`topology::edgeuse::p3::trim_raise_distance`) closes every bisection piece whose bound
+    /// is at most the largest gap it has evaluated, instead of cutting each piece along the
+    /// whole trim until its second-order term is a thousandth of the fit tolerance. Both are
+    /// proved bounds; they differ in their last digits, so the raised tolerance can too. Set
+    /// only while a fillet bead's own faces are stitched into its body
+    /// ([`Kernel::with_trim_proofs_closed_at_largest_gap`]), where each proof took about a
+    /// second; every other trim keeps the bound it had. A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) close_trim_proofs_at_largest_gap: Cell<bool>,
 }
 
 impl Default for Caches {
     fn default() -> Self {
         Self {
             curve_analysis: Arc::default(),
-            trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
+            refit_loose_trims: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
+            close_trim_proofs_at_largest_gap: Cell::new(false),
         }
     }
 }
@@ -226,8 +239,12 @@ impl Caches {
             prove_lazy_trim_raise: self.prove_lazy_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
+            refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
+            close_trim_proofs_at_largest_gap: Cell::new(
+                self.close_trim_proofs_at_largest_gap.get(),
+            ),
             ..Self::default()
         };
     }
@@ -245,6 +262,10 @@ impl Caches {
 #[derive(Debug, Default)]
 pub struct WorkCounters {
     face_pairs: Cell<u64>,
+    ssi_leaf_pairs_apart: Cell<u64>,
+    ssi_apart_pieces: Cell<u64>,
+    ssi_starts_skipped: Cell<u64>,
+    ssi_starts_solved: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
@@ -295,6 +316,9 @@ pub struct WorkCounters {
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
+    cone_net_residuals: Cell<u64>,
+    cone_residual_pieces: Cell<u64>,
+    cone_residual_evaluations: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
@@ -303,6 +327,7 @@ pub struct WorkCounters {
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
+    trim_bisection_pieces: Cell<u64>,
     moved_trims_proved: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
@@ -316,6 +341,35 @@ impl WorkCounters {
     #[must_use]
     pub fn face_pairs(&self) -> u64 {
         self.face_pairs.get()
+    }
+
+    /// Leaf pairs of a surface intersection whose pseudo boxes meet but whose patches the
+    /// hull test proves farther apart than its margin (`AdvSurfaceIntersector::patches_apart`).
+    /// It stops at the first pair it cannot prove apart.
+    #[must_use]
+    pub fn ssi_leaf_pairs_apart(&self) -> u64 {
+        self.ssi_leaf_pairs_apart.get()
+    }
+
+    /// The pieces that hull test measured, over every pair it was asked about: its work.
+    #[must_use]
+    pub fn ssi_apart_pieces(&self) -> u64 {
+        self.ssi_apart_pieces.get()
+    }
+
+    /// Start points of surface intersections not solved because every leaf pair was proved
+    /// apart (`AdvSurfaceIntersector::find_interior_curves`).
+    #[must_use]
+    pub fn ssi_starts_skipped(&self) -> u64 {
+        self.ssi_starts_skipped.get()
+    }
+
+    /// Start points of surface intersections that `AdvSurfaceIntersector::find_interior_curves`
+    /// goes on to solve: with [`Self::ssi_starts_skipped`], every start point its tree search
+    /// found.
+    #[must_use]
+    pub fn ssi_starts_solved(&self) -> u64 {
+        self.ssi_starts_solved.get()
     }
 
     /// Inner loops of a face classified against the new face that a closed loop
@@ -628,7 +682,7 @@ impl WorkCounters {
 
     /// Procedural blends recertified as a record's faces got their definitions back
     /// (`surface::procedural_blend::convert::definition_surface`): each certificate that
-    /// ran, not each blend [`Kernel::recertify_memo`] answered. Not the fork's (a test's
+    /// ran, not each blend [`Kernel::certificates`] answered. Not the fork's (a test's
     /// witness that an unchanged blend is certified once, #17640).
     #[must_use]
     pub fn blends_recertified(&self) -> u64 {
@@ -732,6 +786,30 @@ impl WorkCounters {
         self.fitted_trim_bisections.get()
     }
 
+    /// Enclosures of a cone's (or cylinder's) net against the cone as it evaluates its points
+    /// (`query::curve_surface_gap::cone_residual::cone_net_residual_within`, the residual every
+    /// bound of a trim or curve on the face adds): the sweeps actually run, not the answers the
+    /// kernel's certificates gave back. Not the fork's (#21609).
+    #[must_use]
+    pub fn cone_net_residuals(&self) -> u64 {
+        self.cone_net_residuals.get()
+    }
+
+    /// Pieces of a cone net's sweep partition bounded by bisection inside those enclosures:
+    /// the pieces actually bisected, not the ones whose kept bound was read back. Not the
+    /// fork's.
+    #[must_use]
+    pub fn cone_residual_pieces(&self) -> u64 {
+        self.cone_residual_pieces.get()
+    }
+
+    /// Bounds of single pieces taken in those bisections (each piece and each half bounded).
+    /// Not the fork's.
+    #[must_use]
+    pub fn cone_residual_evaluations(&self) -> u64 {
+        self.cone_residual_evaluations.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -798,6 +876,16 @@ impl WorkCounters {
         self.move_trim_bisection_pieces.get()
     }
 
+    /// Bisection pieces evaluated by the bounds of a trim's distance from its edge
+    /// (`query::curve_surface_gap`'s `bound_trim_pair`: a boolean's carried trims, a moved
+    /// trim's cover, a raised tolerance), so a test can check that a trim along a join of
+    /// its surface's net closes in as many pieces as one beside it
+    /// (tangency-labs/solidcraft#25065). Not the fork's.
+    #[must_use]
+    pub fn trim_bisection_pieces(&self) -> u64 {
+        self.trim_bisection_pieces.get()
+    }
+
     /// Trims a rigid move proved covered again (`topology::edgeuse::p3::cover_moved_trims`),
     /// counted per trim whose proof ran, whether its bound settled at once or bisected, so a
     /// far-origin boolean test can check that a cut proves only the trims it makes, not those
@@ -835,6 +923,10 @@ impl WorkCounters {
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
+        self.ssi_leaf_pairs_apart.set(0);
+        self.ssi_apart_pieces.set(0);
+        self.ssi_starts_skipped.set(0);
+        self.ssi_starts_solved.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
@@ -885,6 +977,9 @@ impl WorkCounters {
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
+        self.cone_net_residuals.set(0);
+        self.cone_residual_pieces.set(0);
+        self.cone_residual_evaluations.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
@@ -893,6 +988,7 @@ impl WorkCounters {
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
+        self.trim_bisection_pieces.set(0);
         self.moved_trims_proved.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
@@ -915,6 +1011,13 @@ impl WorkCounters {
     pub(crate) fn add_move_trim_bisection_pieces(&self, pieces: u64) {
         self.move_trim_bisection_pieces
             .set(self.move_trim_bisection_pieces.get().saturating_add(pieces));
+    }
+
+    /// Counts `pieces` bisection pieces evaluated while bounding a trim's distance from its
+    /// edge.
+    pub(crate) fn add_trim_bisection_pieces(&self, pieces: u64) {
+        self.trim_bisection_pieces
+            .set(self.trim_bisection_pieces.get().saturating_add(pieces));
     }
 
     /// Counts one ball section solved square to a blended edge.
@@ -1015,6 +1118,24 @@ impl WorkCounters {
             .set(self.fitted_trim_bisections.get().saturating_add(1));
     }
 
+    /// Counts one enclosure of a cone's net against the cone that runs its sweep.
+    pub(crate) fn add_cone_net_residual(&self) {
+        self.cone_net_residuals
+            .set(self.cone_net_residuals.get().saturating_add(1));
+    }
+
+    /// Counts one piece of a cone net's sweep partition bisected.
+    pub(crate) fn add_cone_residual_piece(&self) {
+        self.cone_residual_pieces
+            .set(self.cone_residual_pieces.get().saturating_add(1));
+    }
+
+    /// Counts one piece bound taken in a cone net's bisection.
+    pub(crate) fn add_cone_residual_evaluation(&self) {
+        self.cone_residual_evaluations
+            .set(self.cone_residual_evaluations.get().saturating_add(1));
+    }
+
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
     pub(crate) fn add_seam_test(&self) {
         self.seam_tests.set(self.seam_tests.get().saturating_add(1));
@@ -1035,6 +1156,30 @@ impl WorkCounters {
     /// Counts one face pair examined for intersection.
     pub(crate) fn add_face_pair(&self) {
         self.face_pairs.set(self.face_pairs.get().saturating_add(1));
+    }
+
+    /// Counts one leaf pair proved apart.
+    pub(crate) fn add_ssi_leaf_pair_apart(&self) {
+        self.ssi_leaf_pairs_apart
+            .set(self.ssi_leaf_pairs_apart.get().saturating_add(1));
+    }
+
+    /// Counts `n` pieces measured by the leaf pair hull test.
+    pub(crate) fn add_ssi_apart_pieces(&self, n: u64) {
+        self.ssi_apart_pieces
+            .set(self.ssi_apart_pieces.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points not solved.
+    pub(crate) fn add_ssi_starts_skipped(&self, n: u64) {
+        self.ssi_starts_skipped
+            .set(self.ssi_starts_skipped.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points solved.
+    pub(crate) fn add_ssi_starts_solved(&self, n: u64) {
+        self.ssi_starts_solved
+            .set(self.ssi_starts_solved.get().saturating_add(n));
     }
 
     /// Counts one inner loop classified against a new face.
@@ -1101,6 +1246,195 @@ impl WorkCounters {
     pub(crate) fn add_mass_closure_evaluation(&self) {
         self.mass_closure_evaluations
             .set(self.mass_closure_evaluations.get().saturating_add(1));
+    }
+
+    /// Adds every count `other` holds (a worker's, for work it did beside the caller's
+    /// kernel that the caller takes as its own) to this kernel's.
+    pub(crate) fn add_all_of(&self, other: &WorkCounters) {
+        // every counter, by name: a new counter must be added here to compile
+        let Self {
+            face_pairs,
+            ssi_leaf_pairs_apart,
+            ssi_apart_pieces,
+            ssi_starts_skipped,
+            ssi_starts_solved,
+            loops_classified,
+            wall_body_copies,
+            keep_feature_creases,
+            proto_edge_intersections,
+            shell_traversal_faces,
+            proto_vertex_point_solves,
+            merge_record_visits,
+            infinite_region_searches,
+            face_extreme_control_points,
+            feet_tm_coefficients,
+            mass_iso_evaluations,
+            mass_closure_evaluations,
+            coincident_curves_classified,
+            containment_edge_drops,
+            loop_walks,
+            loop_walk_edge_uses,
+            target_record_seedings,
+            classification_snapshots,
+            orient_boxes,
+            ball_certified_roots,
+            curved_edge_runs,
+            blends_recertified,
+            vertex_drops,
+            seam_tests,
+            line_scratch_boxes,
+            line_roots_added,
+            line_leaves_not_run,
+            line_leaves_finished,
+            line_leaves_at_limit,
+            line_roots_unshown,
+            line_exclusion_boxes,
+            line_exclusions_out_of_budget,
+            line_solves,
+            line_solves_at_limit,
+            line_searches_reused,
+            line_components,
+            line_strips,
+            line_strip_boxes,
+            line_strips_at_limit,
+            line_drop_enclosures,
+            line_boxes_dropped,
+            line_boxes_dropped_across,
+            contact_stretch_certifications,
+            uv_trim_builds,
+            trim_deviation_bounds,
+            split_face_classifications,
+            fillet_split_face_classifications,
+            face_intersections,
+            same_parameter_bisections,
+            fitted_trim_bisections,
+            cone_net_residuals,
+            cone_residual_pieces,
+            cone_residual_evaluations,
+            band_face_solves,
+            band_edge_solves,
+            band_pairs_sampled,
+            shells,
+            booleans,
+            apart_unions,
+            volume_sign_decisions,
+            move_trim_bisection_pieces,
+            trim_bisection_pieces,
+            moved_trims_proved,
+            edge_tight_box_solves,
+            fit_gap_calcs,
+            ball_sections,
+        } = self;
+        let add = |mine: &Cell<u64>, theirs: &Cell<u64>| {
+            mine.set(mine.get().saturating_add(theirs.get()));
+        };
+        add(face_pairs, &other.face_pairs);
+        add(ssi_leaf_pairs_apart, &other.ssi_leaf_pairs_apart);
+        add(ssi_apart_pieces, &other.ssi_apart_pieces);
+        add(ssi_starts_skipped, &other.ssi_starts_skipped);
+        add(ssi_starts_solved, &other.ssi_starts_solved);
+        add(loops_classified, &other.loops_classified);
+        add(wall_body_copies, &other.wall_body_copies);
+        add(keep_feature_creases, &other.keep_feature_creases);
+        add(proto_edge_intersections, &other.proto_edge_intersections);
+        add(shell_traversal_faces, &other.shell_traversal_faces);
+        add(proto_vertex_point_solves, &other.proto_vertex_point_solves);
+        add(merge_record_visits, &other.merge_record_visits);
+        add(infinite_region_searches, &other.infinite_region_searches);
+        add(
+            face_extreme_control_points,
+            &other.face_extreme_control_points,
+        );
+        add(feet_tm_coefficients, &other.feet_tm_coefficients);
+        add(mass_iso_evaluations, &other.mass_iso_evaluations);
+        add(mass_closure_evaluations, &other.mass_closure_evaluations);
+        add(
+            coincident_curves_classified,
+            &other.coincident_curves_classified,
+        );
+        add(containment_edge_drops, &other.containment_edge_drops);
+        add(loop_walks, &other.loop_walks);
+        add(loop_walk_edge_uses, &other.loop_walk_edge_uses);
+        add(target_record_seedings, &other.target_record_seedings);
+        add(classification_snapshots, &other.classification_snapshots);
+        add(orient_boxes, &other.orient_boxes);
+        add(ball_certified_roots, &other.ball_certified_roots);
+        add(curved_edge_runs, &other.curved_edge_runs);
+        add(blends_recertified, &other.blends_recertified);
+        add(vertex_drops, &other.vertex_drops);
+        add(seam_tests, &other.seam_tests);
+        add(line_scratch_boxes, &other.line_scratch_boxes);
+        add(line_roots_added, &other.line_roots_added);
+        add(line_leaves_not_run, &other.line_leaves_not_run);
+        add(line_leaves_finished, &other.line_leaves_finished);
+        add(line_leaves_at_limit, &other.line_leaves_at_limit);
+        add(line_roots_unshown, &other.line_roots_unshown);
+        add(line_exclusion_boxes, &other.line_exclusion_boxes);
+        add(
+            line_exclusions_out_of_budget,
+            &other.line_exclusions_out_of_budget,
+        );
+        add(line_solves, &other.line_solves);
+        add(line_solves_at_limit, &other.line_solves_at_limit);
+        add(line_searches_reused, &other.line_searches_reused);
+        add(line_components, &other.line_components);
+        add(line_strips, &other.line_strips);
+        add(line_strip_boxes, &other.line_strip_boxes);
+        add(line_strips_at_limit, &other.line_strips_at_limit);
+        add(line_drop_enclosures, &other.line_drop_enclosures);
+        add(line_boxes_dropped, &other.line_boxes_dropped);
+        add(line_boxes_dropped_across, &other.line_boxes_dropped_across);
+        add(
+            contact_stretch_certifications,
+            &other.contact_stretch_certifications,
+        );
+        add(uv_trim_builds, &other.uv_trim_builds);
+        add(trim_deviation_bounds, &other.trim_deviation_bounds);
+        add(
+            split_face_classifications,
+            &other.split_face_classifications,
+        );
+        add(
+            fillet_split_face_classifications,
+            &other.fillet_split_face_classifications,
+        );
+        add(face_intersections, &other.face_intersections);
+        add(same_parameter_bisections, &other.same_parameter_bisections);
+        add(fitted_trim_bisections, &other.fitted_trim_bisections);
+        add(cone_net_residuals, &other.cone_net_residuals);
+        add(cone_residual_pieces, &other.cone_residual_pieces);
+        add(cone_residual_evaluations, &other.cone_residual_evaluations);
+        add(band_face_solves, &other.band_face_solves);
+        add(band_edge_solves, &other.band_edge_solves);
+        add(band_pairs_sampled, &other.band_pairs_sampled);
+        add(shells, &other.shells);
+        add(booleans, &other.booleans);
+        add(apart_unions, &other.apart_unions);
+        add(volume_sign_decisions, &other.volume_sign_decisions);
+        add(
+            move_trim_bisection_pieces,
+            &other.move_trim_bisection_pieces,
+        );
+        add(trim_bisection_pieces, &other.trim_bisection_pieces);
+        add(moved_trims_proved, &other.moved_trims_proved);
+        add(edge_tight_box_solves, &other.edge_tight_box_solves);
+        add(fit_gap_calcs, &other.fit_gap_calcs);
+        add(ball_sections, &other.ball_sections);
+    }
+
+    /// Adds the mass-property evaluations `other` counted (a worker's, made beside the
+    /// caller's kernel) to this kernel's.
+    pub(crate) fn add_mass_evaluations_of(&self, other: &WorkCounters) {
+        self.mass_iso_evaluations.set(
+            self.mass_iso_evaluations
+                .get()
+                .saturating_add(other.mass_iso_evaluations.get()),
+        );
+        self.mass_closure_evaluations.set(
+            self.mass_closure_evaluations
+                .get()
+                .saturating_add(other.mass_closure_evaluations.get()),
+        );
     }
 
     /// Counts `n` series coefficients a feet Taylor model computed.
@@ -1503,6 +1837,16 @@ impl CancelToken {
         own.or_else(|| self.also.as_deref().and_then(CancelToken::out_of_fuel))
     }
 
+    /// Whether a poll of this token is counted or observed (a poll count or a fuel tank,
+    /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
+    /// it was joined with: work polled on several threads at once would count its polls in
+    /// another order, so such work runs on one thread.
+    pub(crate) fn counts_polls(&self) -> bool {
+        self.polls.is_some()
+            || self.proof_observer.is_some()
+            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+    }
+
     /// Not upstream: how many times this token has been polled since it was made or last
     /// [`Self::reset`], for a token made by [`Self::after_polls`]; `None` for one made by
     /// [`Self::new`], which counts nothing. A token made by [`Self::either`] counts as the
@@ -1736,14 +2080,16 @@ pub struct Kernel {
     /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
-    /// Not upstream: the memo of the procedural blends this kernel recertified as it gave a
-    /// record's faces their definitions back
-    /// ([`crate::surface::procedural_blend::convert::RecertifyMemo`]), on with
-    /// [`Kernel::memoize_curve_caches`]. Shared through an [`Arc`] (a kernel a boolean
-    /// copies for its workers keeps the certificates the parent finished: a hit returns
-    /// what recertifying the same blend again returns, so sharing it changes no answer),
-    /// and a [`Mutex`], as the copies run on their own threads.
-    pub recertify_memo: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    /// Not upstream (check-once): the kernel's certificates, one store for every proof whose
+    /// answer is a fact about content ([`crate::geom::certificates`]): a blend or offset face's
+    /// record recertified, an offset net's distance from its offset. Each answer is kept by the
+    /// digest of everything its proof reads, so the proof runs once and the record's writer, its
+    /// reader and the next operation read the answer. On with [`Kernel::memoize_curve_caches`].
+    /// Shared through an [`Arc`] (a kernel a boolean copies for its workers keeps the
+    /// certificates the parent finished: a hit returns what proving the same numbers again
+    /// returns, so sharing it changes no answer), and a [`Mutex`], as the copies run on their
+    /// own threads.
+    pub certificates: crate::geom::certificates::SharedCertificates,
     /// Not upstream: the fork's `thread_local` count of open blend operation scopes
     /// (`t_lOperationScopes`; [`crate::blend::fillet_section::section::OperationScope`]).
     /// Shared, so that a scope can outlive a borrow of the kernel (a fillet session holds
@@ -1819,13 +2165,13 @@ impl Default for Kernel {
 }
 
 /// Not upstream: the memos whose entries are facts about content, true on any kernel, so
-/// that kernels may share them: the procedural blends recertified
-/// ([`Kernel::recertify_memo`]), the loop area signs certified
+/// that kernels may share them: the certificates ([`Kernel::certificates`]: the records
+/// recertified, the offset nets proved and the trim gap bounds), the loop area signs certified
 /// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
-/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
-/// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
-/// reads: the content it answers for, and the kernel inputs where it reads any (the trim gap
-/// bounds evaluate their pure NURBS pair only, and so carry none). A hit on a kernel that did
+/// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses and the
+/// edge/face fit gaps. Each entry is keyed by every bit of what its answer reads: the content it
+/// answers for, and the kernel inputs where it reads any (the trim gap bounds evaluate their pure
+/// NURBS pair only, and so carry none). A hit on a kernel that did
 /// not make it so returns what working it out again there returns. An application whose work moves between the kernels
 /// of a pool (an operation on one, the check of its result on another) gives each kernel
 /// the same [`SharedMemos`] ([`Kernel::share_memos`]); otherwise each kernel meets only what
@@ -1833,11 +2179,10 @@ impl Default for Kernel {
 /// stations a blend solved last) stays its own.
 #[derive(Debug, Default)]
 pub struct SharedMemos {
-    recertify: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    certificates: crate::geom::certificates::SharedCertificates,
     loop_area: crate::mass::loop_area::LoopAreaMemo,
     check_clean: crate::geom::check_memo::CleanDigests,
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
-    trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
@@ -1847,11 +2192,10 @@ impl Clone for SharedMemos {
     /// The same memos: what a kernel holding either works out, both answer.
     fn clone(&self) -> Self {
         SharedMemos {
-            recertify: Arc::clone(&self.recertify),
+            certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area.shared(),
             check_clean: Arc::clone(&self.check_clean),
             curve_analysis: Arc::clone(&self.curve_analysis),
-            trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
@@ -1865,11 +2209,10 @@ impl Kernel {
     #[must_use]
     pub fn shared_memos(&self) -> SharedMemos {
         SharedMemos {
-            recertify: Arc::clone(&self.recertify_memo),
+            certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area_memo.borrow().shared(),
             check_clean: self.check_memo.borrow().clean_digests(),
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
-            trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
@@ -1879,11 +2222,10 @@ impl Kernel {
     /// Reads and keeps the entries of `memos` from now on, in place of this kernel's own
     /// ([`SharedMemos`]). Its per-call state is untouched.
     pub fn share_memos(&mut self, memos: &SharedMemos) {
-        self.recertify_memo = Arc::clone(&memos.recertify);
+        self.certificates = Arc::clone(&memos.certificates);
         *self.loop_area_memo.get_mut() = memos.loop_area.shared();
         self.check_memo.get_mut().share_clean(&memos.check_clean);
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
-        self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
@@ -1916,8 +2258,12 @@ impl Kernel {
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
-                trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                // (a boolean's workers build trims as the boolean does)
+                refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                close_trim_proofs_at_largest_gap: Cell::new(
+                    k.caches.close_trim_proofs_at_largest_gap.get(),
+                ),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -1946,7 +2292,7 @@ impl Kernel {
             )),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
-            recertify_memo: Arc::clone(&k.recertify_memo),
+            certificates: Arc::clone(&k.certificates),
             // (inside the caller's operation: a scope opened on the copy keeps its memo)
             blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
@@ -1988,6 +2334,58 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// `work` started on a worker thread with its own view of this kernel
+    /// ([`Kernel::metadata_view`]: the shared memos, whose hits are what working them out
+    /// gives, and local records), as the setback search's attempts run
+    /// (`blend_setback::scale`). Its polls are this kernel's token's polls; dropping the
+    /// [`Beside`] unjoined also stops it at its next poll, and it finishes unread. Callers
+    /// keep their results the same whichever thread runs what, and run the work themselves
+    /// where [`Beside::join`] has none.
+    pub fn spawn_beside<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Kernel) -> T + Send + 'static,
+    ) -> Beside<T> {
+        /// The worker's stack, as the setback search's.
+        const STACK: usize = 16 << 20;
+        let stop = CancelToken::new();
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = Some(match &self.cancel {
+            Some(token) => token.either(&stop),
+            None => stop.clone(),
+        });
+        let worker = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || work(&view))
+            .ok();
+        Beside { worker, stop }
+    }
+}
+
+/// Work running beside the caller ([`Kernel::spawn_beside`]).
+#[derive(Debug)]
+pub struct Beside<T> {
+    worker: Option<std::thread::JoinHandle<T>>,
+    stop: CancelToken,
+}
+
+impl<T> Beside<T> {
+    /// The work's answer; `None` where its thread did not start or did not finish.
+    #[must_use]
+    pub fn join(mut self) -> Option<T> {
+        self.worker.take().and_then(|w| w.join().ok())
+    }
+}
+
+impl<T> Drop for Beside<T> {
+    /// Unjoined: the work is not wanted; it stops at its next poll.
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.stop.cancel();
+        }
+    }
+}
+
+impl Kernel {
     /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
     /// [`Kernel::certify_geometry`].
     #[must_use]
@@ -2022,7 +2420,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
-            recertify_memo: Arc::default(),
+            certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,
@@ -2053,6 +2451,30 @@ impl Kernel {
         self.caches.prove_lazy_trim_raise = false;
         let out = f(self);
         self.caches.prove_lazy_trim_raise = proved;
+        out
+    }
+
+    /// Runs `f` as a boolean runs, with a UV trim built on an edge looser than
+    /// `topology::edgeuse::p3`'s `LOOSE_EDGE` that would raise the edge fitted again, tighter
+    /// ([`Caches::refit_loose_trims`]), then restores the previous mode, whether `f` returns a
+    /// value or an error (tangency-labs/solidcraft#26422).
+    pub fn with_loose_trim_refit<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.refit_loose_trims.replace(true);
+        let out = f(self);
+        self.caches.refit_loose_trims.set(held);
+        out
+    }
+
+    /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
+    /// it has evaluated ([`Caches::close_trim_proofs_at_largest_gap`]), then restores the
+    /// previous mode, whether `f` returns a value or an error (T349).
+    pub(crate) fn with_trim_proofs_closed_at_largest_gap<T>(
+        &mut self,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> T {
+        let held = self.caches.close_trim_proofs_at_largest_gap.replace(true);
+        let out = f(self);
+        self.caches.close_trim_proofs_at_largest_gap.set(held);
         out
     }
 
@@ -2312,6 +2734,35 @@ mod tests {
         let cd = c.either(&d);
         assert!(cd.is_cancelled() && cd.is_cancelled());
         assert_eq!((c.polls(), d.polls()), (Some(2), Some(2)));
+    }
+
+    /// Work beside the caller answers through `join`, counts its polls on the caller's token,
+    /// and, dropped unjoined, stops at its next poll without the caller's token firing.
+    #[test]
+    fn work_beside_answers_counts_its_polls_and_stops_when_dropped() {
+        let mut k = Kernel::default();
+        assert_eq!(k.spawn_beside(|_| 7).join(), Some(7));
+
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        let polled = k.spawn_beside(|view| view.check_cancelled("kernel::test"));
+        assert_eq!(polled.join(), Some(Ok(())));
+        assert_eq!(counted.polls(), Some(1));
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let beside = k.spawn_beside(move |view| {
+            let _ = started.send(());
+            while view.check_cancelled("kernel::test").is_ok() {
+                std::thread::yield_now();
+            }
+            let _ = stopped.send(());
+        });
+        ready.recv().unwrap();
+        drop(beside);
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(!k.is_cancelled());
     }
 
     #[test]

@@ -1,0 +1,45 @@
+# App-crate functions and types named like a piece of solidcore's maths today, one a line:
+# `<path>:<name> named like <the solidcore item, from xtask/maths-names.txt>`. Most are copies; a
+# few on the kernel side (crates/kernel, crates/kernel-solidcore) wrap the solidcore item under its
+# own name and leave when the router and adapter stop exporting maths. Sorted. `cargo xtask
+# maths-copies` (xtask/src/maths_copies.rs) fails on a definition this list does not name and on a
+# listed one that is gone: the pull request that deletes it removes its line. Never add a line: call
+# the solidcore item instead (one maths library, docs/design/kernel-layer.md). `--print` writes the
+# lines below.
+apps/solidcraft-cli/src/kernel_cases.rs:polygon_area named like solidcore-ops/src/mid_sheet.rs:polygon_area
+crates/cadmpeg/src/usd_meshes.rs:det3 named like cad-geom/src/vector.rs:triple_product
+crates/doc/src/appearance.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
+crates/doc/src/project.rs:circumcircle named like cad-geom/src/constraint.rs:circumcenter
+crates/doc/src/project.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
+crates/dynamics/src/loads.rs:orthonormal named like cad-geom/src/vector.rs:unit_ortho_vectors
+crates/engine/src/cmd/component_matrix.rs:axis_angle named like cad-geom/src/affine.rs:rotation
+crates/engine/src/cmd/component_matrix.rs:orthonormal named like cad-geom/src/vector.rs:unit_ortho_vectors
+crates/engine/src/cmd/face.rs:circumcircle named like cad-geom/src/constraint.rs:circumcenter
+crates/engine/src/cmd/mass_properties.rs:det3 named like cad-geom/src/vector.rs:triple_product
+crates/engine/src/cmd/sketch.rs:circumcircle named like cad-geom/src/constraint.rs:circumcenter
+crates/engine/src/cmd/sketch_inspect.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
+crates/feature-frames/src/prism_member.rs:line_line_closest_point named like solidcore-kernel/src/geom/geom_utility/p1.rs:line_line_closest_point
+crates/feature-frames/src/prism_member.rs:line_plane_intersect named like solidcore-ops/src/measure.rs:line_plane_point
+crates/feature-holes/src/bore_copies.rs:angle_between named like cad-geom/src/vector.rs:angle_between
+crates/feature-mesh-fit/src/ops/scan_align.rs:fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
+crates/feature-mesh-fit/src/scan_frame.rs:best_fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
+crates/feature-mesh-fit/src/scan_frame.rs:fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
+crates/feature-mesh-fit/src/untessellator/fit.rs:fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
+crates/feature-mesh-fit/src/untessellator/paint.rs:perpendicular_basis named like cad-geom/src/vector.rs:unit_ortho_vectors
+crates/geom/src/bspline.rs:find_span named like cad-nurbs/src/knot_span.rs:find_span
+crates/geom/src/bspline.rs:insert_knot named like cad-nurbs/src/knot_cut.rs:insert_knot
+crates/geom/src/compare.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
+crates/io/src/blend/mesh.rs:axis_angle named like cad-geom/src/affine.rs:rotation
+crates/io/src/gltf_in.rs:det3 named like cad-geom/src/vector.rs:triple_product
+crates/kernel-solidcore/src/bead.rs:angle_between named like cad-geom/src/vector.rs:angle_between
+crates/kernel-solidcore/src/heal.rs:point_on_line named like cad-geom/src/constraint.rs:point_on_line
+crates/kernel-solidcore/src/polyhedron.rs:det3 named like cad-geom/src/vector.rs:triple_product
+crates/kernel-solidcore/src/topo.rs:polygon_area named like solidcore-ops/src/mid_sheet.rs:polygon_area
+crates/kernel/src/affine.rs:distance_along named like cad-geom/src/affine.rs:distance_along
+crates/kernel/src/affine.rs:linear_determinant named like cad-geom/src/affine.rs:linear_determinant
+crates/kernel/src/planar.rs:three_point_circle named like solidcore-ops/src/sketch_arc.rs:three_point_circle
+crates/kernel/src/points.rs:best_fit_plane named like solidcore-ops/src/measure.rs:best_fit_plane
+crates/kernel/src/points.rs:line_plane_point named like solidcore-ops/src/measure.rs:line_plane_point
+crates/ui-egui/src/gizmo.rs:axis_angle named like cad-geom/src/affine.rs:rotation
+crates/ui-egui/src/sketch_dims.rs:three_point_circle named like solidcore-ops/src/sketch_arc.rs:three_point_circle
+crates/ui-egui/src/space_mouse_model.rs:orthonormal named like cad-geom/src/vector.rs:unit_ortho_vectors

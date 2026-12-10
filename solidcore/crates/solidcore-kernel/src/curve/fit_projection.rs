@@ -687,14 +687,9 @@ pub fn bezier_scalar_range(
     Ok(outer)
 }
 
-/// Reverse explicit spline metadata by reflecting the knot domain about zero.
-/// Negation preserves narrow intervals beside large finite endpoints exactly.
-pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    (
-        knots.iter().rev().map(|k| -k).collect(),
-        weights.iter().rev().copied().collect(),
-    )
-}
+/// Reverse explicit spline metadata by reflecting the knot domain about zero (the neutral
+/// `cad-nurbs`', moved there unchanged).
+pub use cad_nurbs::reversed_metadata;
 
 /// Maximum number of active control points per planar B-spline span (`MAX_DEGREE + 1`).
 pub const MAX_BSPLINE_COLS: usize = MAX_DEGREE + 1;

@@ -7,7 +7,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGridMode, Direction, FeatureKind, MAX_CUT_CELLS, SketchId};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
 use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
@@ -114,6 +114,31 @@ fn refuse_voronoi_params(p: &Value, cmd: &str) -> Result<()> {
     for key in ["seed", "irregularity", "corner_radius"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for `shape: voronoi`; this grid's shape is another one")));
+        }
+    }
+    Ok(())
+}
+
+/// A voronoi parameter the edit itself gives for cells that are not voronoi is refused, as the
+/// command refuses it. One the grid already held is dropped when the edit changes its shape.
+pub(super) fn check_edit(old: &FeatureKind, new: &mut FeatureKind, set: &Value) -> Result<()> {
+    let (
+        FeatureKind::CellGrid { shape: was, cell_sketch: had_sketch, .. },
+        FeatureKind::CellGrid { shape, cell_sketch, seed, irregularity, corner_radius, .. },
+    ) = (old, new)
+    else {
+        return Ok(());
+    };
+    if cell_sketch.is_none() && *shape == solidcraft_feature_cell_grid::data::CellShape::Voronoi {
+        return Ok(());
+    }
+    let reshaped = shape != was || cell_sketch != had_sketch;
+    for (key, value) in [("seed", seed), ("irregularity", irregularity), ("corner_radius", corner_radius)] {
+        if value.is_some() && set.get(key).is_some() {
+            return Err(bad("timeline.edit", format!("`{key}` is for `shape: voronoi`; this grid's shape is another one")));
+        }
+        if reshaped {
+            *value = None;
         }
     }
     Ok(())
@@ -357,7 +382,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown direction `{o}`"))),
     };
     let targets = string_list(cmd, p, "targets")?;
-    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { sketch_profiles(s, p, sketch, cmd)? };
     add_feature(
         s,
         p,
@@ -394,7 +419,3 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         },
     )
 }
-
-#[cfg(test)]
-#[path = "cell_grid_tests.rs"]
-mod tests;

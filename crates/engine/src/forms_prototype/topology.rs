@@ -1,6 +1,6 @@
 //! Topology operations that intentionally materialize a local evaluator do so explicitly.
 use super::*;
-use solidcraft_geom::subdivision::{
+use solidcraft_feature_forms::{
     hierarchy::{AlignedLoop, Hierarchy},
     symmetry::Symmetry,
 };
@@ -341,7 +341,7 @@ impl Form {
         let old = source.hierarchy.as_ref().ok_or_else(|| error("missing original aligned hierarchy"))?;
         let next = self.hierarchy.as_ref().ok_or_else(|| error("missing continued aligned hierarchy"))?;
         let levels = next.depth.checked_sub(old.depth).ok_or_else(|| error("aligned insertion discarded source depth"))?;
-        if levels > solidcraft_geom::subdivision::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
+        if levels > solidcraft_feature_forms::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
             return Err(error("aligned source preservation exceeds its evaluator budget"));
         }
         if self.placement != source.placement
@@ -353,7 +353,7 @@ impl Form {
         }
         let order = source.matching.as_ref().map_or(Ok(0), |matching| matching.evaluation_order(&source.cage, Some(old)))?;
         let expected = if order == 2 {
-            solidcraft_geom::subdivision::matching::refine_g2(&source.cage, levels).map_err(error)?
+            solidcraft_feature_forms::matching::refine_g2(&source.cage, levels).map_err(error)?
         } else {
             source.cage.refined(levels).map_err(error)?
         };

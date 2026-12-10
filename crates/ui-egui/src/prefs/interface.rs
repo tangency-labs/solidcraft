@@ -127,7 +127,8 @@ impl AppearanceHost for SolveApp {
 }
 
 /// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,
-/// or the Light or Dark theme's (#4146), its background, a picture behind the model and the logo.
+/// or the Light or Dark theme's (#4146), its background, a picture behind the model, the logo and
+/// the width of the edge under the pointer.
 fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     // The view's background: the theme's gradient, one colour of the user's (#7688), or a
@@ -253,6 +254,8 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.logo_accent = selected == 1;
         }
     });
+    // The width of the edge under the pointer (#22042): 2 pt as before, up to 6 for a thicker hover.
+    setting::hover_edge_width(app, ui);
 }
 
 /// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.

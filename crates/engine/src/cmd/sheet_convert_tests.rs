@@ -1333,7 +1333,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
 /// Count actual LINE geometry on an owned layer after the shared layered read.
@@ -1896,7 +1896,7 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
         // each, so each circle is counted once.
         if shape == "round" {
             let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
-            let mut arcs: Vec<(solidcore_record::Vec2, f64)> = Vec::new();
+            let mut arcs: Vec<(cad_values::Vec2, f64)> = Vec::new();
             for g in solidcraft_io::read_dxf(&dxf).unwrap_or_default() {
                 if let solidcraft_io::Geom2::Arc { c, a, .. } = g {
                     let rr = a.dist(c);
@@ -1906,12 +1906,10 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
                 }
             }
             assert_eq!(arcs.len(), 4, "{arcs:?}");
-            let lo = solidcore_record::Vec2::new(
-                arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min),
-                arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min),
-            );
+            let lo =
+                cad_values::Vec2::new(arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min), arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min));
             for (x, y) in [(0.0, 0.0), (92.0 + ba, 0.0), (92.0 + ba, 52.0 + ba), (0.0, 52.0 + ba)] {
-                let at = lo + solidcore_record::Vec2::new(x, y);
+                let at = lo + cad_values::Vec2::new(x, y);
                 assert!(arcs.iter().any(|(c, r)| c.dist(at) < 1e-6 && (r - 4.0).abs() < 1e-6), "({x}, {y}): {arcs:?}");
             }
         }
@@ -2306,7 +2304,7 @@ fn converted_plate_attachment_ref(s: &Session, sketch: u64) -> &solidcraft_doc::
 
 fn check_converted_plate_side(s: &Session, attached: u64, fixed: u64, axis: usize, expected: f64, initial: f64) {
     use solidcraft_doc::FaceAttachmentStatus;
-    let on_axis = |p: solidcore_record::Vec3| if axis == 0 { p.x } else { p.y };
+    let on_axis = |p: cad_values::Vec3| if axis == 0 { p.x } else { p.y };
     let plane = s.model.state().sketch(attached).unwrap().plane;
     assert!((on_axis(plane.origin) - expected).abs() < 1e-6, "attached: {plane:?}; expected axis {axis} at {expected}");
     assert!(on_axis(plane.normal()) > 1.0 - 1e-9, "{plane:?}");
@@ -2422,10 +2420,12 @@ fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> 
 }
 
 /// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
-/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls standing
-/// apart at a corner of the opening would run into each other in the opening's corner when laid
-/// flat: Convert refuses them, as Unfold of such a sheet did, saying so, and makes no sheet. A
-/// closed ring of walls converts with its corners cut on the diagonal (see
+/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
+/// corner of the opening, one ending further short of it than the sheet's thickness, would run
+/// into each other in the opening's corner when laid flat: Convert refuses them, as Unfold of
+/// such a sheet did, saying so, and makes no sheet. Walls standing apart there by the sheet's
+/// thickness, and a closed ring of walls, convert with their corners cut on the diagonal (see
+/// `walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_diagonal` and
 /// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`).
 #[test]
 fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
@@ -2438,11 +2438,114 @@ fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_c
         assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
         run(&mut s, "sheet.unfold", json!({}));
     }
+    // The wall on the west edge, and one on the south edge that ends 2 short of the opening's
+    // corner: 2.8 short of where its line crosses the west wall's.
     let mut s = Session::default();
-    let bends = collar_solid(&mut s, &["S", "W"], false);
+    let mut bends = collar_solid(&mut s, &["W"], false);
+    run(&mut s, "solid.box", json!({"corner": [-48, -40.8, 0.8], "length": 98, "width": 0.8, "height": 20, "operation": "join"}));
+    bends.push([0.0, -40.8, 0.8]);
     let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
     assert!(e.contains("two flanges at a corner of a hole run into each other when laid flat"), "{e}");
     assert!(s.model.state().surface_sheets.is_empty(), "no sheet");
+}
+
+/// #11903's open corners: walls 0.8 thick and 20 high standing on the edges of the 100 x 80
+/// opening, each its own box as long as its edge, so two at a corner stand apart there by the
+/// sheet's thickness, each ending on the other's inner face (GI_0.8T: R 0.5, K 0.44, gap 0.5).
+/// Their lines on the plate, its top face along their outer feet, stop 0.8 short of where they
+/// cross, and the plate's 0.8 x 0.8 square between their ends lies past both. Laid flat in the
+/// opening the walls would both take its corner: the corner is cut as a closed ring's is (see
+/// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`), at the
+/// point where the lines cross, the square going with the slit. The slit's side crosses each line
+/// a = 0.5 / √2 + δ = 0.691872 from that point (δ = BA − 2 R = 0.338318, BA = (π/2)(R + K T)),
+/// c = 0.8 − a = 0.108128 before the wall's end: each wall runs on to it, its bend c longer, and
+/// is cut at 45° from there, carried on across its bend. A wall's end gives up (20 − c)² / 2 and
+/// takes on c² / 2 at its foot: 200 − 20 c. A corner gives up T (2 (200 − 20 c) + T²) =
+/// 317.052 mm³, as the note says, and the sheet is one shell. With walls apart at all four
+/// corners it is the ring's sheet: its bends as long, and as much metal. Laid flat, each bend's
+/// zone is BA long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ −
+/// K) of the bends' length less, and it folds back as it was. Before, Convert refused walls apart
+/// at a corner ("run into each other when laid flat").
+#[test]
+fn walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_diagonal() {
+    let c = 0.8 - (0.5 / 2f64.sqrt() + std::f64::consts::FRAC_PI_2 * (0.5 + 0.44 * 0.8) - 1.0);
+    // The walls, the corners where two stand apart, what the note says they give up, and the
+    // bends' lengths: each c longer at each corner it reaches.
+    let cases: [(&[&str], usize, &str, Vec<f64>); 2] = [
+        (&["S", "W"], 1, "317.052 mm³ less", vec![80.0 + c, 100.0 + c]),
+        (&["S", "N", "W", "E"], 4, "1268.208 mm³ less", vec![80.0 + 2.0 * c, 80.0 + 2.0 * c, 100.0 + 2.0 * c, 100.0 + 2.0 * c]),
+    ];
+    let mut four = f64::NAN;
+    for (walls, corners, given, want) in cases {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, false);
+        let r = run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+        let note = r["warning"].as_str().unwrap_or_default();
+        let counted = if corners == 1 { "1 corner where walls round an opening meet".to_string() } else { format!("{corners} corners where walls") };
+        assert!(note.contains(&counted) && note.contains(given), "{walls:?}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{walls:?}: {m}");
+        let folded = volume(&mut s);
+        four = folded;
+        let f = flat(&mut s);
+        let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+        let made = f["bends"].as_array().cloned().unwrap_or_default();
+        assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 0.5).abs() < 1e-9), "{walls:?}: {made:?}");
+        let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+        lengths.sort_by(f64::total_cmp);
+        assert!(lengths.len() == want.len() && lengths.iter().zip(&want).all(|(l, w)| (l - w).abs() < 1e-6), "{walls:?}: {lengths:?} vs {want:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+        let laid = volume(&mut s);
+        let less = std::f64::consts::FRAC_PI_2 * 0.8 * 0.8 * (0.5 - 0.44) * want.iter().sum::<f64>();
+        assert!((folded - laid - less).abs() < 1e-6, "{walls:?}: folded {folded}, flat {laid}, want {less} less");
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((volume(&mut s) - folded).abs() < 1e-6, "{walls:?}: {} vs {folded}", volume(&mut s));
+    }
+    // Apart at all four corners, the ring's sheet.
+    let mut s = Session::default();
+    let bends = collar_solid(&mut s, &["S", "N", "W", "E"], true);
+    run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+    let ring = volume(&mut s);
+    assert!((four - ring).abs() < 1e-6, "walls apart {four}, ring {ring}");
+}
+
+/// Walls standing apart at a corner of the plate's outline, not of an opening, are no opening's
+/// corner: a 200 x 150 plate 0.8 thick (GI_0.8T) with walls 0.8 thick and 20 high on its south
+/// and west edges, their outer faces on the edges, each ending `gap` short of the other's inner
+/// face. Their lines on the plate's top face stop `gap` short of where they cross, and the plate's
+/// square between their ends lies past both, as round an opening's corner; but the plate runs on
+/// past the square, and the walls lie flat outward, away from each other. They convert as they
+/// did before walls standing apart round an opening did: as walls standing further apart than the
+/// sheet's thickness, which no corner of an opening reaches, with nothing cut at the corner.
+/// Walls apart by 0.5 or 0.8 were refused for a while ("the slit that parts two walls at a corner
+/// of an opening would cut the sheet apart").
+#[test]
+fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_further_apart_do() {
+    let tray = |gap: f64| {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tray"}));
+        run(&mut s, "solid.box", json!({"corner": [-99.2 + gap, -75, 0.8], "length": 199.2 - gap, "width": 0.8, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-100, -74.2 + gap, 0.8], "length": 0.8, "width": 149.2 - gap, "height": 20, "operation": "join"}));
+        let r = run(&mut s, "sheet.convert", json!({"body": "Tray", "face": [0, 0, 0.8], "bends": [[0, -74.2, 0.8], [-99.2, 0, 0.8]]}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let f = flat(&mut s);
+        let mut lengths: Vec<f64> =
+            f["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+        lengths.sort_by(f64::total_cmp);
+        (r["warning"].clone(), m["bodies"][0]["kernel"]["shells"].clone(), volume(&mut s), lengths)
+    };
+    let (warning, shells, folded, lengths) = tray(2.0);
+    assert!(warning.is_null() && shells == 1 && lengths.len() == 2, "{warning} {shells} {lengths:?}");
+    for gap in [0.5, 0.8] {
+        let (w, sh, v, l) = tray(gap);
+        assert!(w.is_null() && sh == 1, "{gap}: {w} {sh}");
+        assert!(
+            (v - folded).abs() < 1e-6 && l.len() == lengths.len() && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{gap}: {v} {l:?} vs {folded} {lengths:?}"
+        );
+    }
 }
 
 /// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed
