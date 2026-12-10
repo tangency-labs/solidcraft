@@ -529,6 +529,19 @@ impl RailSolvers<'_> {
         }
     }
 
+    /// [`Self::solver`] where this caller holds it; `None` for an adjacent solver a live
+    /// caller does not hold (whose geometry's own offset surfaces stand for it).
+    fn held(&self, id: FilletSolverId) -> Result<Option<&FilletSolver>> {
+        match self {
+            Self::Indexed(_) => self.solver(id).map(Some),
+            Self::Live(key, solver) => Ok((*key == id).then(|| solver.solver())),
+            Self::LiveSet(solvers) => Ok(solvers
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, solver)| solver.solver())),
+        }
+    }
+
     fn solver_mut(&mut self, id: FilletSolverId) -> Result<&mut FilletSolver> {
         Ok(self.solver_ops_mut(id)?.solver_mut())
     }
@@ -4048,12 +4061,10 @@ impl FilletBrep {
         if let Some(off_srf) = solvers.offset_surface(self, first, 0)? {
             // (#13710) a chamfer of setbacks' rail 0 stands its first setback off the edge
             let offset = off_srf.offset_distance();
-            let rad = stand_off(
-                solvers.solver(RailSolvers::geom_solver(self, first)?)?,
-                0,
-                offset,
-                OP,
-            )?;
+            let rad = match solvers.held(RailSolvers::geom_solver(self, first)?)? {
+                Some(fs) => stand_off(fs, 0, offset, OP)?,
+                None => offset.abs(),
+            };
             if side_edge_length > rad / 2.0 {
                 let mut frac = rad / side_edge_length;
                 if !from_start {
