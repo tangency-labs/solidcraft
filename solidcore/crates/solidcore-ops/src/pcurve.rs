@@ -205,9 +205,15 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
                 let Some(&[lo, hi]) = intervals.get(u.edge as usize) else {
                     continue;
                 };
-                let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-                    &mut u.pcurve;
-                solidcore::eval::pcurve::snap_end_knots(knots, [lo, hi], ROUNDING);
+                use solidcore::eval::pcurve::snap_end_knots;
+                match &mut u.pcurve {
+                    Curve2::Spline { knots, points } => {
+                        snap_end_knots(knots, points, [lo, hi], ROUNDING);
+                    }
+                    Curve2::RationalSpline { knots, homogeneous } => {
+                        snap_end_knots(knots, homogeneous, [lo, hi], ROUNDING);
+                    }
+                }
             }
         }
     }
