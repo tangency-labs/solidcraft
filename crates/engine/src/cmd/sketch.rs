@@ -909,26 +909,24 @@ fn shrink_message(sk: &Sketch, curve: &str) -> String {
     }
 }
 
-/// The radius of the full round made by the two arcs that end where line `curve` was squeezed to
-/// a point in `sk` (#29573): two fillets side by side whose radius reached half the width. The
-/// Fillet tool makes it by removing the line; a solve cannot remove a curve.
+/// The radius of the full round made by the arcs on both ends of line `curve`, which a solve
+/// squeezed to a point in `sk` (#29573): two fillets side by side whose radius reached half the
+/// width. The Fillet tool makes it by removing the line; a solve cannot remove a curve. The arcs
+/// are found by the end points they share with the line, not by where they lie.
 fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
-    let line = sk.curves.iter().position(|c| c.id == curve)?;
-    let (at, _) = line_pts(sk, line)?;
-    let radii: Vec<f64> = sk
-        .curves
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| match c.kind {
-            CurveKind::Arc { a, b, .. } if [a, b].iter().any(|&q| sk.point(q).is_some_and(|p| p.dist(at) < 1e-5)) => sk.radius(i),
+    let line = sk.curves.iter().find(|c| c.id == curve)?;
+    let CurveKind::Line { a: start, b: end } = line.kind else { return None };
+    let arc_at = |q: usize| {
+        sk.curves.iter().enumerate().find_map(|(i, c)| match c.kind {
+            CurveKind::Arc { a, b, .. } if a == q || b == q => Some(i),
             _ => None,
         })
-        .filter(|r| *r > 1e-3)
-        .collect();
-    match radii.as_slice() {
-        [r0, r1] => Some(r0.max(*r1)),
-        _ => None,
+    };
+    let (first, second) = (arc_at(start)?, arc_at(end)?);
+    if first == second {
+        return None;
     }
+    Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
