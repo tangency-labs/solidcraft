@@ -7,6 +7,7 @@
 
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
+use cad_geom::sketch::{corner_at_width, width_across};
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
@@ -249,9 +250,7 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
         ("sketch.rectangle.three_point", 2) => match lk("Width") {
             Some(w) => {
                 let first = t.pts.first().map_or(a, |p| p.0);
-                let u = dir_or_x(a - first);
-                let n = u.perp();
-                first + u * u.dot(h - first) + n * (w * sign(n.dot(h - first)))
+                corner_at_width(first, a, h, w)
             }
             None if square_rectangle(t) => {
                 let first = t.pts.first().map_or(a, |p| p.0);
@@ -563,7 +562,7 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
         // (#29733), as the Edge-Center Rectangle shows it.
         ("sketch.rectangle.three_point", 2) => {
             let n = dir_or_x(a - first).perp();
-            let w = n.dot(e - first);
+            let w = width_across(first, a, e);
             vec![(w.abs(), e + n * (sign(w) * 2.5 * off))]
         }
         ("sketch.circle.center", 1) => vec![(2.0 * (e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],

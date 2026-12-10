@@ -2518,9 +2518,9 @@ crates/ui-egui/src/sketch_dims.rs:centre_guides components=2
 crates/ui-egui/src/sketch_dims.rs:construction_offset_at dot=2,normalized=1
 crates/ui-egui/src/sketch_dims.rs:construction_offset_live dot=1,normalized=1
 crates/ui-egui/src/sketch_dims.rs:dir_or_x normalized=1
-crates/ui-egui/src/sketch_dims.rs:effective components=1,dot=5
+crates/ui-egui/src/sketch_dims.rs:effective dot=3
 crates/ui-egui/src/sketch_dims.rs:line_input_positions components=5,dot=4
-crates/ui-egui/src/sketch_dims.rs:live components=14,cross=3,dot=4,powi=1
+crates/ui-egui/src/sketch_dims.rs:live components=14,cross=3,dot=3,powi=1
 crates/ui-egui/src/sketch_dims.rs:off_pointer components=2
 crates/ui-egui/src/sketch_dims.rs:on_curve_axis dot=1
 crates/ui-egui/src/sketch_dims.rs:polygon_input_positions components=4
