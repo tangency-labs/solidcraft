@@ -878,9 +878,9 @@ impl crate::Brep {
         r
     }
 
-    /// Import the stock for a screw cut with its written cylinder labels, where
-    /// SMLib can certify them on their forms. Other stocks use the ordinary import.
-    pub fn from_record_for_screw_cut(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<Option<Self>> {
+    /// Import round shaft stock with its written cylinder labels, where SMLib
+    /// can certify them on their forms. Other stock uses the ordinary import.
+    pub fn from_round_shaft_record(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<Option<Self>> {
         if !is_round_shaft(brep) {
             return Ok(None);
         }

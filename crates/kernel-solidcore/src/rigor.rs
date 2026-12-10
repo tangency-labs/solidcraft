@@ -235,11 +235,11 @@ impl crate::Body {
         solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
     }
 
-    /// A disposable SMLib stock for a screw cut, preserving its certified cylinders.
-    pub(crate) fn smlib_import_for_screw_cut(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
+    /// Disposable SMLib round shaft stock, preserving its certified cylinders.
+    pub(crate) fn smlib_import_round_shaft(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
         let own = self.own().unwrap_or(self);
         let fast = own.unchecked_faces();
-        let shaft = solidcraft_smlib::Brep::from_record_for_screw_cut(own.record(), true, &fast)?;
+        let shaft = solidcraft_smlib::Brep::from_round_shaft_record(own.record(), true, &fast)?;
         if shaft.is_some() && !fast.is_empty() {
             CARRIED.with(|c| c.set(true));
         }

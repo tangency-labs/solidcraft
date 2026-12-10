@@ -278,7 +278,7 @@ fn all_lateral_faces_of_a_partial_thread_offset_together() {
     let outer_radius = 5.0;
     let stock_profile = [Curve::Arc { center: [0.0; 3], axis, reference: [1.0, 0.0, 0.0], radius: outer_radius, start: seam, end: seam + TAU }];
     let stock = Brep::extrude(&stock_profile, axis, 60.0, 0.0, DraftCorner::default(), true).unwrap();
-    let stock = Brep::from_record_for_screw_cut(&stock.to_native().unwrap(), true, &[]).unwrap().expect("a single round shaft");
+    let stock = Brep::from_round_shaft_record(&stock.to_native().unwrap(), true, &[]).unwrap().expect("a single round shaft");
     // The groove section has the modeled thread's 2.5 mm pitch and continues beyond the shaft.
     let section =
         polygon(&[[0.0, root_radius, 39.6875], [0.0, 5.125, 38.834081216351294], [0.0, 5.125, 41.165918783648706], [0.0, root_radius, 40.3125]]);
