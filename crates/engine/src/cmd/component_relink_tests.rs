@@ -376,9 +376,8 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
     let file = dir.join("part.sc");
     let mut source = Session::default();
     run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Plate"}));
-    let top = run(&mut source, "canvas.insert", json!({"path": png(20, 10), "plane": "XY", "width": 10, "name": "Top print"}))["canvas"]
-        .as_u64()
-        .unwrap();
+    let top =
+        run(&mut source, "canvas.insert", json!({"path": png(20, 10), "plane": "XY", "width": 10, "name": "Top print"}))["canvas"].as_u64().unwrap();
     run(&mut source, "file.save", json!({"path": file}));
 
     let mut s = Session::default();
@@ -388,9 +387,7 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
     run(&mut s, "component.activate", json!({"component": component}));
     run(&mut s, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 5, "name": "Hand print"}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    let names = |s: &Session| -> Vec<String> {
-        s.doc.canvases.iter().filter(|c| c.component == component).map(|c| c.name.clone()).collect()
-    };
+    let names = |s: &Session| -> Vec<String> { s.doc.canvases.iter().filter(|c| c.component == component).map(|c| c.name.clone()).collect() };
     let before = names(&s);
     assert!(before.iter().any(|n| n == "Top print") && before.iter().any(|n| n == "Hand print"), "{before:?}");
 
