@@ -282,7 +282,7 @@ pub fn products_with_face_names(
     // good as it is and not as good as the loosest body beside it.
     let uncertainty = reached.iter().flat_map(|(_, p)| &p.bodies).map(|b| accuracy(b.record)).fold(MIN_UNCERTAINTY, f64::max);
 
-    let mut w = Writer::new();
+    let mut w = Writer::after(head(header));
     let app = w.add_distinct("APPLICATION_CONTEXT", &[s("managed model based 3d engineering")]);
     w.add_distinct(
         "APPLICATION_PROTOCOL_DEFINITION",
@@ -464,6 +464,13 @@ pub fn products_with_face_names(
         w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(assigned)]);
     }
 
+    let mut text = w.into_text();
+    text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    Ok(Exported { text, face_ids, edge_ids, vertex_ids })
+}
+
+/// The file up to its first entity.
+fn head(header: &Header) -> String {
     let mut text = String::new();
     text.push_str("ISO-10303-21;\nHEADER;\n");
     let _ = writeln!(text, "FILE_DESCRIPTION(({}),'2;1');", string(&header.description));
@@ -478,9 +485,7 @@ pub fn products_with_face_names(
         string(&header.originating_system)
     );
     text.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
-    text.push_str(&w.data());
-    text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(Exported { text, face_ids, edge_ids, vertex_ids })
+    text
 }
 
 /// A body's accuracy: the loosest tolerance of its record, edges and vertices, at least
