@@ -4875,7 +4875,7 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_rounded_triangle_pocket_
     // whose middle lies CORNER from the corner along the bisector (its centre is 2·CORNER away).
     let toward = |from: [f64; 2], to: [f64; 2], d: f64| {
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
-        let l = dx.hypot(dy);
+        let l = dx.det_hypot(dy);
         [from[0] + dx / l * d, from[1] + dy / l * d]
     };
     let centroid = [0.0, TOP - height / 3.0];
@@ -4920,7 +4920,7 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_rounded_triangle_pocket_
     // DEPTH² / 2 times the outline's length at the rim.
     let area = 3f64.sqrt() / 4.0 * SIDE * SIDE - 3.0 * CORNER * CORNER * (3f64.sqrt() - std::f64::consts::PI / 3.0);
     let outline = 3.0 * (SIDE - 2.0 * tangent) + 2.0 * std::f64::consts::PI * CORNER;
-    let pocket = area / R * (R * R - (R - DEPTH).powi(2)) / 2.0;
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
     let fill_bound = DEPTH * DEPTH / 2.0 * outline;
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
 }
