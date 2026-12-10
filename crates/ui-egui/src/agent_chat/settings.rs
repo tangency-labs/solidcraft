@@ -785,6 +785,8 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 solidcraft_ui_registry::publish_handle("prefs:agent_shared_session", response.rect.center());
                 if !was && app.preferences.agent_shared_session {
                     crate::documents::disconnect_background_chats(app, false);
+                } else if was && !app.preferences.agent_shared_session {
+                    crate::documents::close_all_dedicated_chats(app);
                 }
             });
             ui_kit::row(ui, "", |ui| {

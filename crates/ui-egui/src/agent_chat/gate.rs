@@ -203,6 +203,10 @@ const FILE_PATH_COMMANDS: &[&str] = &[
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
 /// each change is an undo step.
+pub(crate) fn is_read_only_command(id: &str) -> bool {
+    reads_only(id)
+}
+
 fn reads_only(id: &str) -> bool {
     // The engine finds a command ignoring case, so the plugin readers are matched the same way.
     id.eq_ignore_ascii_case("plugin.inspect")

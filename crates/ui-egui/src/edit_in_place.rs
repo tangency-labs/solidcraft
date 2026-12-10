@@ -361,9 +361,9 @@ pub(crate) fn command_ran(app: &mut SolveApp, result: &Value) -> Result<bool, St
     // Leaving the tab would stop the design's agent in the middle of its turn unless the assistant
     // shares one session across design tabs (Part of #23624). Asked by a per-tab agent (a command,
     // which it sends during its turn), the part opens once the turn ends.
-    if app.agent_chat.state() == crate::agent_chat::State::Busy
-        && (ask || !app.preferences.agent_shared_session || !app.agent_chat.following_document)
-    {
+    let caller_following = crate::agent_chat::active_tool_caller_following(app);
+    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy;
+    if chat_busy && (ask || !app.preferences.agent_shared_session || !caller_following) {
         if ask {
             return Err(tr!("ui.edit_in_place_agent_busy").to_string());
         }
@@ -400,9 +400,9 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     let part = context.part.clone();
     app.edit_in_place.last_attach_error = None;
     app.edit_in_place.pending = Some(context);
-    if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
+    if !ask && crate::agent_chat::active_tool_caller_following(app) && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
-        request.chat_turn = app.agent_chat.active_turn();
+        request.chat_turn = crate::agent_chat::active_tool_caller_turn(app);
         request.app_only = app.docs.app_only_caller;
         if let Err(e) = crate::file_load::begin_request(app, request) {
             app.edit_in_place.pending = None;
@@ -487,6 +487,14 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
     let Some(part) = link["file"].as_str().map(str::to_string) else {
         return Err(app.tr_label("ui.relink_not_linked").to_string());
     };
+    if crate::agent_chat::is_main_following_document(app) && crate::agent_chat::path_is_dedicated_locked(app, &part) {
+        return Err(crate::agent_chat::dedicated_write_lock_refusal(Some(&file_name(&part))));
+    }
+    if let Some(owner_tab) = crate::agent_chat::active_tool_caller_dedicated_owner(app)
+        && let Some(refusal) = crate::agent_chat::check_dedicated_path_write(app, owner_tab, &part)
+    {
+        return Err(refusal);
+    }
     if crate::documents::same_path(&assembly, &part) {
         return Err(format!("Cannot edit {} in place inside itself", file_name(&part)));
     }
@@ -1027,9 +1035,9 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     // Leaving the tab would stop the part's agent in the middle of its turn unless the assistant
     // shares one session across design tabs (Part of #23624). Asked by a per-tab agent (a command,
     // which it can only send during its turn), the edit finishes once the turn ends.
-    if app.agent_chat.state() == crate::agent_chat::State::Busy
-        && (save || !app.preferences.agent_shared_session || !app.agent_chat.following_document)
-    {
+    let caller_following = crate::agent_chat::active_tool_caller_following(app);
+    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy;
+    if chat_busy && (save || !app.preferences.agent_shared_session || !caller_following) {
         if save {
             return Err(tr!("ui.edit_in_place_agent_busy").to_string());
         }

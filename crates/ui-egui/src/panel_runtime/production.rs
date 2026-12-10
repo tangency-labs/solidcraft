@@ -245,6 +245,7 @@ impl Product {
             }
             Self::Assistant => vec![
                 ("follow-opened-tabs", "ui.agent_follow_opened_tabs_tip", "eye"),
+                ("dedicated-assistant", "ui.agent_chat_open_dedicated_tip", "status_pin"),
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
@@ -319,8 +320,10 @@ impl Product {
             Self::Assistant => self
                 .header_actions()
                 .into_iter()
+                .filter(|action| action.id.0 != "dedicated-assistant" || app.preferences.agent_shared_session)
                 .map(|action| {
                     let follow_action = action.id.0 == "follow-opened-tabs";
+                    let dedicated_action = action.id.0 == "dedicated-assistant";
                     let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
                         "ui.agent_follow_opened_tabs_off_tip"
                     } else {
@@ -330,12 +333,23 @@ impl Product {
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
                     let enabled = true;
+                    let label = if dedicated_action && app.docs.active_dedicated_chat {
+                        tr!("ui.agent_chat_view_dedicated_tip")
+                    } else {
+                        solidcraft_ui_text::tr_by_id(label_key)
+                    };
                     RuntimeAction {
                         id: action.id,
-                        label: solidcraft_ui_text::tr_by_id(label_key).into(),
+                        label: label.into(),
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
-                        pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
+                        pressed: if follow_action {
+                            Some(app.preferences.agent_follow_opened_tabs)
+                        } else if dedicated_action {
+                            Some(app.docs.active_dedicated_chat)
+                        } else {
+                            None
+                        },
                     }
                 })
                 .collect(),
@@ -701,7 +715,12 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
+    drain_production_actions_with_ctx(app, None)
+}
+
+pub(crate) fn drain_production_actions_with_ctx(app: &mut crate::SolveApp, ctx: Option<&egui::Context>) -> PanelResult<()> {
     let Some(state) = app.panel_runtime.as_ref().and_then(|integration| integration.production.clone()) else { return Ok(()) };
     let (actions, visibility) = {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel actions are borrowed"))?;
@@ -733,6 +752,13 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
             Product::Assistant => match action.action.0.as_str() {
                 "follow-opened-tabs" => {
                     app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
+                }
+                "dedicated-assistant" => {
+                    if app.docs.active_dedicated_chat {
+                        crate::agent_chat::switch_chat_view(app, !app.docs.viewing_dedicated);
+                    } else {
+                        crate::agent_chat::open_dedicated_chat(app, ctx);
+                    }
                 }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
                 #[cfg(not(target_arch = "wasm32"))]

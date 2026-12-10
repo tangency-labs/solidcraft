@@ -149,6 +149,9 @@ pub struct Request {
     /// Whether this queued request belongs to a confined caller acting on the active design, so
     /// `start` re-checks the shown design's path against `scope` before running (#26031).
     pub confined_active_design: bool,
+    /// Open from a background dedicated assistant: opens/reuses a tab in the background without
+    /// stealing the foreground window tab.
+    pub(crate) dedicated_background: bool,
     /// Control-channel cancellation ticket so `control.cancel` / disconnect can stop this load.
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
 }
@@ -189,6 +192,7 @@ impl Request {
             choose_configuration: false,
             configuration_document: None,
             confined_active_design: false,
+            dedicated_background: false,
             ticket: None,
         }
     }
@@ -1116,6 +1120,41 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
     if request.kind != Kind::Open || request.plugin_import {
         return None;
     }
+    if request.dedicated_background {
+        let reused: std::result::Result<Option<usize>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
+            solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
+            let only_auto_verify =
+                request.auto_verify && request.options.len() == 1 && request.options.get("verify").and_then(Value::as_bool) == Some(true);
+            if !request.options.is_empty() && !only_auto_verify {
+                return Ok(None);
+            }
+            if solidcraft_engine::io::is_step_path(&request.path) || solidcraft_engine::io::is_mesh_path(&request.path) {
+                return Ok(None);
+            }
+            let sessions = crate::documents::open_sessions(app);
+            let idx = sessions.iter().position(|s| s.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &request.path)));
+            Ok(idx)
+        });
+        return match reused {
+            Ok(None) => None,
+            Ok(Some(idx)) => {
+                if let Some(tab_id) = crate::documents::tab_id_at_index(app, idx) {
+                    crate::agent_chat::retarget_dedicated_turn(app, request.chat_turn.as_ref(), tab_id);
+                }
+                let sessions = crate::documents::open_sessions(app);
+                if let Some(s) = sessions.get(idx) {
+                    request.answer(Ok(json!({"path": request.path, "features": s.doc.features.len(),
+                        "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name})));
+                }
+                Some(Ok(()))
+            }
+            Err(e) => {
+                app.set_status(e.clone(), true);
+                request.answer(Err(e.clone()));
+                Some(Err(e))
+            }
+        };
+    }
     let reused: Result<Option<(String, bool)>, String> = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
@@ -1282,9 +1321,12 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // A value that is no boolean stays in the options, for the engine's own check of them.
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
+    let dedicated_owner = crate::agent_chat::dedicated_owner_tab_for_turn(app, req.chat_turn.as_ref());
+    let dedicated_background = kind == Kind::Open && dedicated_owner.is_some();
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
     let background_open = kind == Kind::Open && req.chat_turn.is_some() && !app.preferences.agent_follow_opened_tabs;
-    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
+    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !dedicated_background && !background_open)
+        .then(|| app.docs.active_tab());
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
@@ -1313,6 +1355,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         choose_configuration: false,
         configuration_document: None,
         confined_active_design,
+        dedicated_background,
         ticket: Some(Arc::clone(&req.ticket)),
     };
     req.ticket.computing(request.kind.exports());
@@ -2488,6 +2531,13 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         return if tab != app.docs.current_tab() || quiet(app, r) { Land::Now } else { Land::Wait };
     }
     match r.request.kind {
+        Kind::Open if r.request.dedicated_background => {
+            if r.request.reply.is_some() {
+                Land::Behind
+            } else {
+                Land::Wait
+            }
+        }
         Kind::Open if !opens_own_tab && r.request.chat_turn.is_some() && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) => {
             if r.request.reply.is_some() { Land::Behind } else { Land::Wait }
         }
@@ -2536,6 +2586,13 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let opened_turn = request.chat_turn.clone();
     match opened {
         Ok(()) => {
+            if let Some(turn) = request.chat_turn.as_ref()
+                && crate::agent_chat::turn_is_dedicated(app, Some(turn))
+                && let Some(new_tab_id) = crate::documents::tab_id_for_uid(app, uid)
+            {
+                crate::agent_chat::record_dedicated_opened_tab(app, turn, new_tab_id);
+                crate::agent_chat::retarget_dedicated_turn(app, Some(turn), new_tab_id);
+            }
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
@@ -2756,10 +2813,13 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         } else {
                             crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| match request.new_tab_at {
                                 Some(at) => crate::documents::open_tab_at(app, made.session, at).map_err(|e| app.set_status(e, true)).is_ok(),
-                                None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
+                                None if request.new_tab || crate::agent_chat::turn_is_dedicated(app, request.chat_turn.as_ref()) => {
+                                    crate::documents::adopt_in_new_tab(app, made.session)
+                                }
                                 None if app.preferences.agent_shared_session
                                     && request.chat_turn.is_some()
-                                    && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                                    && !crate::agent_chat::turn_is_dedicated(app, request.chat_turn.as_ref())
+                                    && !crate::agent_chat::main_chat(app).target_tab().is_none_or(|tab| tab == app.docs.current_tab()) =>
                                 {
                                     crate::documents::adopt_in_new_tab(app, made.session)
                                 }
@@ -2792,6 +2852,14 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             break 'open;
                         }
                         if request.kind == Kind::Open {
+                            if app.docs.count() > tabs
+                                && let Some(turn) = request.chat_turn.as_ref()
+                                && crate::agent_chat::turn_is_dedicated(app, Some(turn))
+                            {
+                                let new_tab_id = app.docs.active_tab();
+                                crate::agent_chat::record_dedicated_opened_tab(app, turn, new_tab_id);
+                                crate::agent_chat::retarget_dedicated_turn(app, Some(turn), new_tab_id);
+                            }
                             app.home.add_recent(&request.path);
                         }
                     }
