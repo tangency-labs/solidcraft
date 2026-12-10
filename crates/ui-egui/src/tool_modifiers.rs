@@ -522,7 +522,14 @@ pub fn selection_click(held: Held, shift_add_only: bool) -> (bool, bool) {
 /// (`selection_click_adds`, #24826) a click without a selection modifier adds and may take an
 /// item off, as Ctrl/Cmd+click does. The keys keep their meaning in both modes.
 pub fn selection_click_for(held: Held, prefs: &crate::prefs::Prefs) -> (bool, bool) {
-    let (add, allow_toggle) = selection_click(held, prefs.selection_shift_add_only);
+    in_add_mode(selection_click(held, prefs.selection_shift_add_only), prefs)
+}
+
+/// The Add-mode fallback (#24826) of a click's `(add, allow_toggle)` from [`selection_click`]:
+/// with no selection key held, a click adds and may take an item off; a key keeps its meaning.
+/// Apply it once, to the keys of every event of the click combined: Select Other combines the
+/// keys held when its list opened with those of the pick, so a Shift pick stays add-only.
+pub fn in_add_mode((add, allow_toggle): (bool, bool), prefs: &crate::prefs::Prefs) -> (bool, bool) {
     if prefs.selection_click_adds && !add { (true, true) } else { (add, allow_toggle) }
 }
 

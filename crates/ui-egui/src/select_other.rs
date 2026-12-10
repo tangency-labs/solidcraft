@@ -977,13 +977,13 @@ pub fn is_open(app: &SolveApp) -> bool {
 
 /// Pick row `i` of the open list and close it.
 ///
-/// `add` / `toggle` match viewport selection (Shift pure-add, Primary toggle when
-/// `selection_shift_add_only` is on); the keys held when the list opened add too.
+/// `add` / `toggle` are the pick's own keys as viewport selection reads them (Shift pure-add,
+/// Primary toggle when `selection_shift_add_only` is on); the keys held when the list opened add
+/// too, and Add mode applies to the two together ([`crate::tool_modifiers::in_add_mode`]).
 pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<Row, String> {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return Err("Select Other is not open".into()) };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click_for(p.held, &app.preferences);
-    let (add, toggle) = (add || opened_add, toggle || opened_toggle);
+    let (add, toggle) = with_opening_keys(app, p.held, add, toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
     let shift = p.held.shift;
     close(app);
@@ -999,12 +999,17 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     Ok(row)
 }
 
+/// A pick's `(add, toggle)` with the keys held when the list opened, then Add mode on the two.
+fn with_opening_keys(app: &SolveApp, opened: Held, add: bool, toggle: bool) -> (bool, bool) {
+    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(opened, app.preferences.selection_shift_add_only);
+    crate::tool_modifiers::in_add_mode((add || opened_add, toggle || opened_toggle), &app.preferences)
+}
+
 /// Select a component occurrence directly from its tree node and close the popup.
 fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool) {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click_for(p.held, &app.preferences);
-    let (add, toggle) = (add || opened_add, toggle || opened_toggle);
+    let (add, toggle) = with_opening_keys(app, p.held, add, toggle);
     let sel = Sel::Occurrence { path };
     close(app);
     crate::viewport::select(app, Some(sel.clone()), add, toggle);
@@ -1900,11 +1905,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (pressed, pointer, mods) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.modifiers));
     if let Some(i) = picked {
         let held = Held::from_modifiers(mods);
-        let (add, toggle) = crate::tool_modifiers::selection_click_for(held, &app.preferences);
+        let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
         let _ = choose(app, i, add, toggle);
     } else if let Some(path) = picked_occ {
         let held = Held::from_modifiers(mods);
-        let (add, toggle) = crate::tool_modifiers::selection_click_for(held, &app.preferences);
+        let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
         choose_occurrence(app, path, add, toggle);
     } else if pressed && !pointer.is_some_and(|q| resp.response.rect.contains(q)) {
         // A press elsewhere only closes the list.

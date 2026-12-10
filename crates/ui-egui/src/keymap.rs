@@ -1622,6 +1622,26 @@ mod tests {
         assert!(!crate::agent_chat::assistant_tip(&h.app, crate::agent_chat::AssistantMark::Ready).contains("(J)"));
     }
 
+    /// #24826: in Add mode a plain click adds to the selection, so it is cleared by a key: Esc
+    /// clears it as it always has, and so does a key the user gives Clear Selection (Space here,
+    /// as some CAD programs use). This guards what Add mode relies on rather than new code: both
+    /// keys cleared the selection before it.
+    #[test]
+    fn esc_and_a_key_given_clear_selection_clear_it_in_add_mode() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.selection_click_adds = true;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+        let reply = h.call("ui.shortcut", json!({"command": "select.clear", "key": "Space"}));
+        assert_eq!(reply["result"]["keys"], json!(["Space"]), "{reply}");
+        for key in ["Space", "Escape"] {
+            h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+            h.frames(1);
+            h.call("ui.key", json!({"key": key}));
+            assert!(h.app.session.selection.is_empty(), "{key} leaves {:?}", h.app.session.selection);
+        }
+    }
+
     /// #18233: Ctrl+A (Cmd+A) is Select All in the view, but a focused text field keeps its own.
     #[test]
     fn ctrl_a_selects_all_except_in_a_text_field() {

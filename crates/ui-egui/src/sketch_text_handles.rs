@@ -437,6 +437,24 @@ mod tests {
         }
     }
 
+    /// #24826: in Add mode a double-click on a letter still opens its text. The second click of
+    /// the double-click must not take the text off again, or Edit Text finds nothing selected.
+    #[test]
+    fn in_add_mode_double_clicking_a_letter_opens_its_text_for_editing() {
+        let (mut h, link) = setup();
+        h.app.preferences.selection_click_adds = true;
+        h.app.session.selection.clear();
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let inside = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[0].centroid;
+        h.step(&json!({"click":{"sketch":[inside.x,inside.y]},"double":true})).unwrap();
+        h.frames(2);
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(crate::dialogs::Kind::Text(tx)) => assert_eq!(tx.link, link),
+            other => panic!("Edit Text is not open in Add mode: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_point_of_a_letter_stands_for_its_text() {
         let (mut h, link) = setup();

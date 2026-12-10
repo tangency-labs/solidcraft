@@ -11686,7 +11686,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Selection chords via resolve (add-only Shift is a preference; default both toggle).
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
-    let (add, allow_toggle) = crate::tool_modifiers::selection_click_for(held_mods, &app.preferences);
+    let keys = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
+    let (add, allow_toggle) = crate::tool_modifiers::in_add_mode(keys, &app.preferences);
+    // In Add mode the second click of a double-click keeps what its first click selected: the
+    // double-click's own action (editing a text, taking a chain or a loop) reads that selection.
+    let allow_toggle = allow_toggle && !(resp.double_clicked() && add && !keys.0);
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
