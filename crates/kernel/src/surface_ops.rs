@@ -58,6 +58,7 @@ fn held_one(
 /// # Errors
 /// The run was cancelled, or the kernel's refusal (a face out of range, a map it cannot make).
 pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Body, control_face: usize, options: &MorphOptions) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     if adapter::watch::cancelled() {
         return Err(adapter::watch::cancelled_error("morph"));
     }
@@ -85,6 +86,7 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
 /// # Errors
 /// The kernel's refusal (no loop picked, one it cannot fill).
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     if let Some(made) = held_one(body, "patch", || checks::patch_edges(at), |k, h| k.patch_edges(h, at)) {
         return made;
     }
@@ -97,6 +99,7 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (picks or a tolerance out of range, a rim not on the face).
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     let bodies = [body, support];
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
         let ids = adopt::face_ids(support, k.backend().0, &[face])?;
@@ -115,6 +118,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 /// # Errors
 /// The kernel's refusal (no faces picked).
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     if let Some(made) = held_one(body, "copy faces", || checks::copy_faces(at), |k, h| k.copy_faces(h, at)) {
         return made;
     }
@@ -127,6 +131,7 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a body of one face).
 pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| k.unstitch(*held.first()?, at);
     let adopt = |(pieces, rest): (Vec<Arc<dyn HeldBody>>, Option<Arc<dyn HeldBody>>)| {
         Ok((adopt::pieces(pieces, body)?, rest.map(|m| adopt::made_from(m, body)).transpose()?))
@@ -142,6 +147,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// # Errors
 /// The kernel's refusal (a solid, whose faces face out).
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     let check = || checks::reverse_faces(body.is_surface());
     if let Some(made) = held_one(body, "reverse normal", check, |k, h| k.reverse_faces(h, at)) {
         return made;
@@ -155,6 +161,7 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no faces given, or every face).
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.remove_faces(h, &adopt::face_ids(body, k.backend().0, faces)?);
     if let Some(made) = held_one(body, "delete face", || checks::remove_faces(faces), ask) {
         return made;
@@ -167,6 +174,7 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no bodies, or ones it cannot sew).
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     checks::stitch(bodies.len())?;
     if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
         return made;
@@ -179,6 +187,7 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a distance not positive, a surface it cannot extend).
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     if let Some(made) = held_one(body, "extend", || checks::extend(distance), |k, h| k.extend_edges(h, at, distance)) {
         return made;
     }
@@ -203,6 +212,7 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Surface);
     let bodies = [a, b];
     let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
