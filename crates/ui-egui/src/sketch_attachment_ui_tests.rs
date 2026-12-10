@@ -863,8 +863,9 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
     assert!(h.app.session.model.result(made.id).unwrap().error.is_none());
     let (_, _, turned) =
         solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(id, _, _)| *id == made.id).expect("the plane is shown");
-    let tilt = turned.normal().dot(cad_values::Vec3::Z).abs().acos().to_degrees();
-    assert!((tilt - 30.0).abs() < 1e-6, "turned 30 degrees from the face's plane: {tilt}");
+    // Turned 30 degrees from the face's plane: the normals meet at cos 30 = 0.8660254...
+    let cos = turned.normal().dot(cad_values::Vec3::Z).abs();
+    assert!((cos - 0.866_025_403_784_438_6).abs() < 1e-6, "turned 30 degrees from the face's plane: cos {cos}");
 
     // Edit Feature keeps the fixed plane it was made from, not the face lying at its origin
     // (which can't keep an attachment): only the angle changes.
