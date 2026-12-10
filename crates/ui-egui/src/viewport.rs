@@ -11060,6 +11060,7 @@ impl ViewportState {
         self.pick_bounds = Default::default();
         self.body_tree = Default::default();
         self.lod_bodies = Default::default();
+        self.failed_sketches = Default::default();
         self.sketch_bounds = Default::default();
         self.plane_faces = Default::default();
         self.feature_names = Default::default();
