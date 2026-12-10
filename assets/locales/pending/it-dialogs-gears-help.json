@@ -99,6 +99,7 @@
     "help.connect_found_note": "Gli assistenti IA trovati su questo computer. Collega aggiunge il server di SolidCraft alle impostazioni dell'assistente e conserva il vecchio file come .bak. Poi riavvia l'assistente per caricarlo.",
     "help.connect_none": "Nessun assistente supportato trovato su questo computer.",
     "help.connect_other": "Altri assistenti",
-    "help.connect_other_note": "Per un assistente non in elenco, aggiungi questo server alle sue impostazioni MCP. La maggior parte legge questo formato mcpServers; controlla nella documentazione dell'assistente dove si trova il file delle impostazioni."
+    "help.connect_other_note": "Per un assistente non in elenco, aggiungi questo server alle sue impostazioni MCP. La maggior parte legge questo formato mcpServers; controlla nella documentazione dell'assistente dove si trova il file delle impostazioni.",
+    "ui.end_plate.edge_limit": "Limite dal bordo del foro"
   }
 }
