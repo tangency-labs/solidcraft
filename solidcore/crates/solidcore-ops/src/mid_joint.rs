@@ -202,7 +202,7 @@ impl Answer for PlanesAngle {}
 /// ([`solidcore::surface::mid_joint::planes_angle`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of a normal that is not finite or of zero
+/// [`crate::Error::Refused`], the kernel's refusal of a normal that is not finite or of zero
 /// length.
 pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
     run("mid_joint::planes_angle", |k| {
@@ -221,10 +221,11 @@ pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
 /// fewer than two walls is left out.
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of too many sheets or meetings, a meeting
+/// [`crate::Error::Refused`], the kernel's refusal of too many sheets or meetings, a meeting
 /// naming more sheets than are given or a sheet past them, a sheet with fewer than three or too
 /// many corners, a corner, plane or line that is not finite, or a normal or direction of zero
-/// length.
+/// length. [`crate::Error::Cancelled`] or [`crate::Error::OutOfFuel`] when the work is stopped
+/// while it reads.
 pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<JointLine>> {
     run("mid_joint::joint_lines", |k| {
         // The counts first: nothing too large is copied before the kernel would refuse it.
@@ -608,15 +609,26 @@ mod tests {
         );
         let angle = planes_angle(&floor, &wall).unwrap();
         assert!(angle.square, "{angle:?}");
-        // A meeting naming a sheet past those given is the kernel's refusal.
-        assert!(joint_lines(
-            &sheets,
-            &[Meeting {
-                line,
-                sheets: vec![2]
-            }]
-        )
-        .is_err());
+        // A meeting naming a sheet past those given, or a normal of zero length, is the
+        // kernel's refusal: `Error::Refused`, as documented.
+        assert!(matches!(
+            joint_lines(
+                &sheets,
+                &[Meeting {
+                    line,
+                    sheets: vec![2]
+                }]
+            ),
+            Err(crate::Error::Refused { .. })
+        ));
+        let zero = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            planes_angle(&floor, &zero),
+            Err(crate::Error::Refused { .. })
+        ));
         // Too many corners (MAX_CORNERS + 1) or too many meetings (MAX_SHEETS + 1) are the
         // kernel's refusal, read from the counts before anything is copied.
         let big = SheetOnPlane {
