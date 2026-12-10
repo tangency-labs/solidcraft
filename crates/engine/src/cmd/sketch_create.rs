@@ -841,22 +841,13 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let want = crate::params::bool_(p, "value");
     let (n, info) = edit(s, p, cmd, false, |sk, _| {
-        for id in &ids {
-            let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-            if sk.is_control_polygon_segment(c) {
-                return Err(bad(cmd, "control polygon segments stay finite construction lines"));
-            }
-            let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
-            if !matches!(cu.kind, CurveKind::Line { .. }) {
-                return Err(bad(cmd, format!("`{id}` is not a line")));
-            }
+        switch_line_type(sk, &ids, cmd, |cu| {
             cu.centerline = want.unwrap_or(!cu.centerline);
             if cu.centerline {
                 cu.construction = false;
                 cu.infinite = false;
             }
-        }
-        Ok(ids.len())
+        })
     })?;
     reply(LineTypeResult { changed: n, sketch: info, created: None, param_warnings: Vec::new() })
 }
@@ -869,23 +860,37 @@ fn infinite_line(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let want = crate::params::bool_(p, "value");
     let (n, info) = edit(s, p, cmd, false, |sk, _| {
-        for id in &ids {
-            let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-            if sk.is_control_polygon_segment(c) {
-                return Err(bad(cmd, "control polygon segments stay finite construction lines"));
-            }
-            let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
-            if !matches!(cu.kind, CurveKind::Line { .. }) {
-                return Err(bad(cmd, format!("`{id}` is not a line")));
-            }
+        switch_line_type(sk, &ids, cmd, |cu| {
             // Infinite lines are construction geometry (never in a profile); off, a normal line.
             cu.infinite = want.unwrap_or(!cu.infinite);
             cu.construction = cu.infinite;
             cu.centerline = false;
-        }
-        Ok(ids.len())
+        })
     })?;
     reply(LineTypeResult { changed: n, sketch: info, created: None, param_warnings: Vec::new() })
+}
+
+/// Switch each line of `ids` once with `switch` (a line listed twice is switched once), and say
+/// how many of them changed: a line already of the type asked for is not counted.
+fn switch_line_type(sk: &mut Sketch, ids: &[String], cmd: &str, switch: impl Fn(&mut solidcraft_sketch::Curve)) -> Result<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = 0;
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        if sk.is_control_polygon_segment(c) {
+            return Err(bad(cmd, "control polygon segments stay finite construction lines"));
+        }
+        let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
+        if !matches!(cu.kind, CurveKind::Line { .. }) {
+            return Err(bad(cmd, format!("`{id}` is not a line")));
+        }
+        let before = (cu.centerline, cu.construction, cu.infinite);
+        switch(cu);
+        if (cu.centerline, cu.construction, cu.infinite) != before {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1251,7 +1256,7 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
 fn conic(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.conic";
     let on_sheet = s.sheet_sketching();
-    let rho = num(p, "rho").unwrap_or(0.5);
+    let rho = super::sketch::number_or(p, "rho", 0.5, cmd)?;
     if !(rho > 1e-6 && rho < 1.0 - 1e-6) {
         return Err(bad(cmd, "`rho` must be between 0 and 1"));
     }

@@ -15,6 +15,9 @@ versions. Two preferences opt into holding the model:
   the turn begins. A faint ball marks that point until the cap is back at rest. Over empty space,
   the pivot is the middle of the bodies in view. Device apps use the same preference, and keep
   the point until rest as the cap does.
+- With **Classic** (the default), the cap turns around what **Orbit around** names, as a drag does:
+  the view's centre, the world origin, or the model point under the pointer when the turn begins
+  (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target

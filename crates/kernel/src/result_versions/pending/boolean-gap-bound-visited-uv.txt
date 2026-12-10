@@ -1,0 +1,1 @@
+boolean: a curve's gap to a cone face is bounded over the UV box it visits, so a trim raise can be lowered further and a vertex can be carried along a span on a cone face (#25720)
