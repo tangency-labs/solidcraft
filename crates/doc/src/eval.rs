@@ -23146,10 +23146,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         // Where each occurrence is in the design, by id (a design's ids are unique). Until the
         // leftovers are removed below, placements are only added, at the end, so a placement kept
         // from before is looked up here: searching the design for each one cost seconds on every
-        // refresh of a design with patterns of many placements.
-        let mut at = std::collections::HashMap::with_capacity(doc.occurrences.len());
-        for (i, o) in doc.occurrences.iter().enumerate() {
-            at.entry(o.id).or_insert(i);
+        // refresh of a design with patterns of many placements. A pattern with nothing to look up
+        // (no placements from before, nothing patterned again) does not gather them.
+        let looks_up = !previous.is_empty()
+            || matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| pattern_all_occurrences.get(&f.0).is_some_and(|o| !o.is_empty())));
+        let mut at = std::collections::HashMap::new();
+        if looks_up {
+            at.reserve(doc.occurrences.len());
+            for (i, o) in doc.occurrences.iter().enumerate() {
+                at.entry(o.id).or_insert(i);
+            }
         }
         match kind {
             ComponentPatternPlan::Direct { components } => {

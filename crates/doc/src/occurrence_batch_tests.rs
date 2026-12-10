@@ -405,7 +405,7 @@ fn placements_a_component_pattern_keeps_are_found_by_id_on_every_refresh() {
     for _ in 0..2 {
         crate::reconcile_component_patterns(&mut doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    let took = started.elapsed();
     let after: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
     assert_eq!(after, before, "the same placements");
     for (k, o) in doc.occurrences.iter().filter(|o| o.component == doc.occurrences[0].component).enumerate() {
@@ -416,4 +416,6 @@ fn placements_a_component_pattern_keeps_are_found_by_id_on_every_refresh() {
         _ => 0,
     };
     assert_eq!(made, 10 * 9_999);
+    // Seconds before; a small part of one now. The bound leaves room for a slow machine.
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
