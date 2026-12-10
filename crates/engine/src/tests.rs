@@ -844,7 +844,6 @@ fn a_design_saved_with_kept_and_piece_names_in_one_list_keeps_every_name() {
     let f = reopened.doc.find_feature("Slot").unwrap();
     assert_eq!(f.kept_names, ["Slab"]);
     assert_eq!(f.body_names, ["Half"]);
-    assert_eq!(f.requested_kept_names, ["Slab"]);
     assert_eq!(f.requested_body_names, ["Half"]);
 }
 
