@@ -734,6 +734,8 @@ fn build_to(
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         f.component = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        // A copied insert made the copy of the component its original made, or nothing copied.
+        f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.

@@ -82,6 +82,8 @@ impl Family {
             | OpKind::Runtime
             | OpKind::Profiles
             | OpKind::ControlNets
+            | OpKind::Datum
+            | OpKind::Measure
             | OpKind::MeshFit => None,
         }
     }
