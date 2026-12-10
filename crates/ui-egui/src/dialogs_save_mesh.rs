@@ -2023,7 +2023,7 @@ mod tests {
         crate::i18n::install();
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
         let seed_orca = |h: &mut crate::scenario::Harness| {
             h.app.slicer_menu.detected = vec![slicers::Slicer {
