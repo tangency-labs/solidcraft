@@ -717,10 +717,45 @@ enum Ref {
     Nothing,
 }
 
+/// How an element's `viewBox` is fitted to its box (SVG 1.1, 7.8 `preserveAspectRatio`).
+enum Fit {
+    /// `none`: stretched to fill the box, x and y each by its own scale.
+    Stretch,
+    /// Scaled alike along x and y, to fit inside the box (`meet`) or to cover it (`slice`), and
+    /// aligned in it along x and y: 0 at the start, 0.5 in the middle, 1 at the end.
+    Keep { x: f64, y: f64, slice: bool },
+}
+
+/// The element's `preserveAspectRatio`. The default, `xMidYMid meet`, is also what a value that
+/// does not follow the grammar gives.
+fn fit(a: &[(String, String)]) -> Fit {
+    let default = Fit::Keep { x: 0.5, y: 0.5, slice: false };
+    let Some(value) = attr(a, "preserveAspectRatio") else { return default };
+    let mut words = value.split_whitespace().skip_while(|w| *w == "defer");
+    let (align, slice) = match (words.next(), words.next(), words.next()) {
+        (Some(align), None, None) => (align, false),
+        (Some(align), Some("meet"), None) => (align, false),
+        (Some(align), Some("slice"), None) => (align, true),
+        _ => return default,
+    };
+    if align == "none" {
+        return Fit::Stretch;
+    }
+    let along = |part: Option<&str>, axis: &str| match part?.strip_prefix(axis)? {
+        "Min" => Some(0.0),
+        "Mid" => Some(0.5),
+        "Max" => Some(1.0),
+        _ => None,
+    };
+    match (along(align.get(..4), "x"), along(align.get(4..), "Y")) {
+        (Some(x), Some(y)) => Fit::Keep { x, y, slice },
+        _ => default,
+    }
+}
+
 /// The transformation that draws the element a reference points at: a `symbol` or `svg` is drawn
-/// in the box the reference gives it, its `viewBox` scaled to fit the box and centred in it
-/// (SVG 1.1 `preserveAspectRatio`, which we do not read). A box of no size, or a `viewBox` of no
-/// size, draws nothing.
+/// in the box the reference gives it, its `viewBox` fitted to the box as its `preserveAspectRatio`
+/// says ([`fit`]). A box of no size, or a `viewBox` of no size, draws nothing.
 fn reference_tf(a: &[(String, String)], px_mm: f64, r: Reference) -> Ref {
     let box_ = instance_box(a, px_mm, r);
     // A box of no size holds nothing: the shapes it would hold are left out.
@@ -734,13 +769,17 @@ fn reference_tf(a: &[(String, String)], px_mm: f64, r: Reference) -> Ref {
     }
     let w = box_.width.unwrap_or(vb[2]);
     let h = box_.height.unwrap_or(vb[3]);
-    // The box keeps its shape: the viewBox is scaled to fit it and centred in it.
-    let k = (w / vb[2]).min(h / vb[3]);
-    let tx = (w - vb[2] * k) / 2.0 - vb[0] * k;
-    let ty = (h - vb[3] * k) / 2.0 - vb[1] * k;
+    let (sx, sy, tx, ty) = match fit(a) {
+        Fit::Stretch => (w / vb[2], h / vb[3], 0.0, 0.0),
+        // The drawing keeps its shape, scaled to fit the box or to cover it, and is aligned in it.
+        Fit::Keep { x, y, slice } => {
+            let k = if slice { (w / vb[2]).max(h / vb[3]) } else { (w / vb[2]).min(h / vb[3]) };
+            (k, k, (w - vb[2] * k) * x, (h - vb[3] * k) * y)
+        }
+    };
     // What the element holds is measured in the `viewBox`'s units, so a percentage in it is of
     // the `viewBox`, not of the box that is given in the units outside (SVG 1.1, 7.10).
-    Ref::Draw(Tf::translate(tx, ty).mul(Tf::scale(k, k)), Viewport { width: Some(vb[2]), height: Some(vb[3]) })
+    Ref::Draw(Tf::translate(tx - vb[0] * sx, ty - vb[1] * sy).mul(Tf::scale(sx, sy)), Viewport { width: Some(vb[2]), height: Some(vb[3]) })
 }
 
 /// The sheet of an SVG drawing in millimetres, in the coordinates its geometry comes out in: the
@@ -1895,6 +1934,49 @@ mod tests {
             let g = read(&format!(r#"{svg}<line x1="0" y1="0" x2="10" y2="10"/></svg>"#));
             assert!(g.is_empty(), "{svg}: {g:?}");
         }
+    }
+
+    /// SVG 1.1, 7.8: a nested `svg` or a `symbol` fits its `viewBox` to its box as its
+    /// `preserveAspectRatio` says: `none` stretches it, `meet` fits it inside, `slice` covers the
+    /// box, each aligned at the start, the middle or the end along x and y.
+    #[test]
+    fn a_viewbox_is_fitted_to_its_box_as_preserve_aspect_ratio_says() {
+        // A user unit of the outer drawing is a millimetre; y is flipped.
+        let read = |body: &str| read_svg(&format!(r##"<svg width="200mm" height="100mm" viewBox="0 0 200 100">{body}</svg>"##)).unwrap();
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        // A 10 by 10 `viewBox` drawn in a box 40 wide and 20 high; the line runs from (0, 5) to (10, 10).
+        let nested = |ratio: &str| {
+            let g = read(&format!(
+                r#"<svg width="40" height="20" viewBox="0 0 10 10" preserveAspectRatio="{ratio}"><line x1="0" y1="5" x2="10" y2="10"/></svg>"#
+            ));
+            match g.as_slice() {
+                [Geom2::Line(a, b)] => (*a, *b),
+                other => panic!("{ratio}: expected one line, got {other:?}"),
+            }
+        };
+        // `none`: four to the unit along x, two along y.
+        let (a, b) = nested("none");
+        assert!(near(a, 0.0, -10.0) && near(b, 40.0, -20.0), "none: {a:?} {b:?}");
+        // `meet`: two to the unit, at the left, the middle or the right.
+        for (ratio, left) in [("xMinYMid meet", 0.0), ("xMidYMid", 10.0), ("xMaxYMin", 20.0), ("defer xMaxYMax meet", 20.0)] {
+            let (a, b) = nested(ratio);
+            assert!(near(a, left, -10.0) && near(b, left + 20.0, -20.0), "{ratio}: {a:?} {b:?}");
+        }
+        // `slice`: four to the unit, the 40 high drawing cut to the box at the top, middle or bottom.
+        for (ratio, shift) in [("xMidYMin slice", 0.0), ("xMidYMid slice", -10.0), ("xMinYMax slice", -20.0)] {
+            let (a, b) = nested(ratio);
+            assert!(near(a, 0.0, -(20.0 + shift)) && near(b, 40.0, -(40.0 + shift)), "{ratio}: {a:?} {b:?}");
+        }
+        // A value that does not follow the grammar is the default, `xMidYMid meet`.
+        for ratio in ["", "stretch", "xMidYMid fit", "xMidYMidx", "xmidymid", "none meet slice"] {
+            let (a, b) = nested(ratio);
+            assert!(near(a, 10.0, -10.0) && near(b, 30.0, -20.0), "{ratio:?}: {a:?} {b:?}");
+        }
+        // A symbol says it too: drawn 20 by 10 with `none`, its 10 by 10 square is twice as wide.
+        let g = read(
+            r##"<defs><symbol id="s" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0 0 L10 10"/></symbol></defs><use href="#s" width="20" height="10"/>"##,
+        );
+        assert!(matches!(g[..], [Geom2::Line(a, b)] if near(a, 0.0, 0.0) && near(b, 20.0, -10.0)), "{g:?}");
     }
 
     /// #15538: a reference that gives the element it points at a box of no size, or an element
