@@ -335,7 +335,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
-pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
+pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
