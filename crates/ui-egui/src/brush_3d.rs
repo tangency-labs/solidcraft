@@ -619,7 +619,7 @@ impl ShapeDrag {
         let plane = Plane { origin: surface, x: self.plane.x_axis.into(), y: self.plane.y_axis.into() };
         let Some(point) = points::line_plane_point(&plane, origin, direction) else { return };
         let point = Vec3::from(affine::parallelogram_point(point.into(), self.lift, [0.0; 3], 1.0, 0.0));
-        let constrained = shift.then(|| brush_shapes::constrained(self.shape, self.from.into(), point.into(), self.plane)).flatten();
+        let constrained = shift.then(|| brush_shapes::constrained(self.shape, self.from.into(), point.into(), self.plane).ok()).flatten();
         self.to = constrained.map_or(point, Vec3::from);
     }
 
@@ -628,7 +628,7 @@ impl ShapeDrag {
         if (self.tip - self.press).length() < LEAST_SHAPE_DRAG {
             return None;
         }
-        brush_shapes::shape_strokes(self.shape, self.from.into(), self.to.into(), self.plane, self.diameter)
+        brush_shapes::shape_strokes(self.shape, self.from.into(), self.to.into(), self.plane, self.diameter).ok()
     }
 
     fn params(&self) -> Value {
@@ -682,12 +682,13 @@ fn shape_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, inside: bool, shape: Br
                     drag.tip = pos;
                 }
             }
-            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers } => {
                 if let Some(mut drag) = app.tool.as_mut().and_then(|tool| tool.brush.shape.take()) {
                     if drag.view.rect.contains(pos) {
                         drag.tip = pos;
                     }
-                    drag.aim(shift);
+                    // Shift as it was at the release, which the frame's last state may no longer show.
+                    drag.aim(modifiers.shift);
                     commit_shape(app, &drag);
                 }
             }
@@ -727,7 +728,13 @@ fn start_shape(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, 
         color,
     };
     let tool = app.tool.as_ref()?;
-    let face = tool.brush.face.clone().map(|face| (face, None)).or_else(|| {
+    // A face kept from before the brush started: the press found on it, as a freehand stroke finds
+    // its points, so a curved face gets the same lifted start as one picked by the press.
+    let face = tool.brush.face.clone().map(|face| {
+        let hit = kept_face_hit(app, &face, ray);
+        (face, hit)
+    });
+    let face = face.or_else(|| {
         if !app.preferences.brush_draw_on_faces {
             return None;
         }
@@ -759,6 +766,15 @@ fn start_shape(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, 
     Some(drag(from, facing, [0.0; 3]))
 }
 
+/// Where `ray` first meets the kept `face` of its body (any face of a mesh body), if it does.
+fn kept_face_hit(app: &SolveApp, face: &BrushFace, ray: (Vec3, Vec3)) -> Option<Vec3> {
+    let world = crate::open_meshing::shown_world(app);
+    let body = &world.body(&face.body)?.body;
+    let mesh = body.is_mesh();
+    let hit = body.fire_rays(&[ray]).into_iter().next()?.ok().flatten()?;
+    (mesh || hit.face == face.face).then_some(hit.point)
+}
+
 /// Where `ray` meets the flat `face`, lifted by `lift` toward the viewer, the face's plane and the
 /// lift as a vector along the face normal. `None` for a curved face, a mesh body, a face that is
 /// gone or a ray along the face.
@@ -782,11 +798,16 @@ fn commit_shape(app: &mut SolveApp, drag: &ShapeDrag) {
     if drag.strokes().is_none() {
         return;
     }
-    if let Some(tool) = app.tool.as_mut() {
-        tool.brush.depth = Some(Depth::Point(drag.from));
-    }
     match app.run(SHAPE, drag.params()) {
-        Ok(_) => app.set_tool_hint(tr!("sketch.hint.brush_3d_shape").to_owned()),
+        Ok(reply) => {
+            // The next stroke in empty space starts at this shape's depth, once the shape is in the
+            // sketch: not for a reply that waits for the agent's turn to end.
+            let added = reply["curves"].as_array().is_some_and(|curves| !curves.is_empty()) && reply.get("queued").is_none();
+            if added && let Some(tool) = app.tool.as_mut() {
+                tool.brush.depth = Some(Depth::Point(drag.from));
+            }
+            app.set_tool_hint(tr!("sketch.hint.brush_3d_shape").to_owned());
+        }
         Err(error) => app.set_status(error, true),
     }
 }
@@ -1841,12 +1862,15 @@ mod tests {
     fn shape_drag(h: &mut Harness, proj: &Proj, from: Vec3, to: Vec3, shift: bool) -> Vec<Vec<Vec3>> {
         let (start, end) = (proj.to_screen(from).unwrap(), proj.to_screen(to).unwrap());
         let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
         let events = vec![
             Event::ModifiersChanged(modifiers),
-            button(start, true),
+            press(start, true),
             Event::PointerMoved(start + (end - start) * 0.5),
             Event::PointerMoved(end),
-            button(end, false),
+            press(end, false),
+            // Shift let go in the same frame, after the release: the shape keeps it.
+            Event::ModifiersChanged(egui::Modifiers::NONE),
         ];
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
@@ -1904,6 +1928,48 @@ mod tests {
             }),
             "the head points along the drag: {strokes:?}"
         );
+    }
+
+    #[test]
+    fn a_shape_on_a_curved_face_picked_before_the_brush_starts_at_the_press() {
+        let mut h = Harness::new();
+        let (proj, facing) = cylinder_view(&mut h);
+        let press = Vec3::new(10.0 * facing.cos(), 10.0 * facing.sin(), 10.0);
+        let at = proj.to_screen(press).unwrap();
+        let Some(Hit::Face { body, index, point }) = depth_at(&h.app, &proj, at, &h.ctx, None) else {
+            panic!("the side that faces the view is under the pointer")
+        };
+        h.app.session.selection = vec![Sel::Face { body, index, point }];
+        h.app.ink_shape = Some(BrushShape::Line);
+        h.app.start(COMMAND);
+        assert!(h.app.tool.as_ref().is_some_and(|tool| tool.brush.kept_face()));
+        let hint = h.app.status.as_ref().map(|(text, ..)| text.clone());
+        assert_eq!(hint.as_deref(), Some(tr!("sketch.hint.brush_3d_shape")), "the shape's hint, which names Shift");
+        let strokes = shape_drag(&mut h, &proj, press, Vec3::new(press.x, press.y, 16.0), false);
+        // The line starts on the side at the press, lifted half the 1 mm brush toward the viewer,
+        // not on the sheet through the brush's depth.
+        let (_, toward_scene) = proj.ray(at);
+        let length = (toward_scene.x.powi(2) + toward_scene.y.powi(2) + toward_scene.z.powi(2)).sqrt();
+        let want = press - toward_scene * (0.5 / length);
+        let start = strokes[0][0];
+        assert!([start.x - want.x, start.y - want.y, start.z - want.z].iter().all(|d| d.abs() < 1e-3), "{start:?} != {want:?}");
+    }
+
+    #[test]
+    fn a_refused_shape_leaves_the_brush_depth_as_it_was() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let proj = projection(&mut h, [0.0, 0.0, 0.0]);
+        h.app.ink_shape = Some(BrushShape::Rectangle);
+        h.app.start(COMMAND);
+        let kept = Vec3::new(1.0, 2.0, 3.0);
+        h.app.tool.as_mut().unwrap().brush.depth = Some(Depth::Point(kept));
+        // A brush with no width: the preview draws the rectangle, the command refuses it.
+        h.app.ink_diameter = 0.0;
+        let strokes = shape_drag(&mut h, &proj, Vec3::new(-10.0, -5.0, 3.0), Vec3::new(10.0, 5.0, 3.0), false);
+        assert!(strokes.is_empty(), "{strokes:?}");
+        let depth = h.app.tool.as_ref().and_then(|tool| tool.brush.depth.clone());
+        assert!(matches!(depth, Some(Depth::Point(point)) if point == kept), "{depth:?}");
     }
 
     #[test]

@@ -6479,6 +6479,7 @@ dependencies = [
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
+ "solidcraft-feature-ink-shapes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
@@ -6602,6 +6603,14 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-ink-shapes"
+version = "0.58.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
 ]
 
 [[package]]

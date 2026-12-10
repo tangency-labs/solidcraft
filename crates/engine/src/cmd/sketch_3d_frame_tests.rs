@@ -2059,8 +2059,22 @@ fn brush_shape_with_no_size_is_refused_and_changes_nothing() {
     }
     let e = s.execute("sketch.brush_shape", &json!({"shape":"rectangle","from":[0,0,0],"to":[10,0,0]})).unwrap_err().to_string();
     assert!(e.contains("no size"), "{e}");
+    // Too small for a sketch curve: refused here as the brush's preview refuses it, not by the
+    // sketch after part of the shape was added.
+    let e = s.execute("sketch.brush_shape", &json!({"shape":"ellipse","from":[0,0,0],"to":[2e-9,2e-9,0]})).unwrap_err().to_string();
+    assert!(e.contains("no size"), "{e}");
+    let e = s.execute("sketch.brush_shape", &json!({"shape":"arrow","from":[0,0,0],"to":[1.5e-9,0,0]})).unwrap_err().to_string();
+    assert!(e.contains("no size"), "{e}");
+    // A plane that is not two directions names the axes, not the size.
+    for axes in [json!({"x_axis":[0,0,0]}), json!({"x_axis":[1,0,0],"y_axis":[2,0,0]})] {
+        let mut params = json!({"shape":"line","from":[0,0,0],"to":[10,0,0]});
+        params.as_object_mut().unwrap().extend(axes.as_object().unwrap().clone());
+        let e = s.execute("sketch.brush_shape", &params).unwrap_err().to_string();
+        assert!(e.contains("x_axis") && !e.contains("no size"), "{e}");
+    }
+    let e = s.execute("sketch.brush_shape", &json!({"shape":"line","from":[0,0,0],"to":[1e300,0,0]})).unwrap_err().to_string();
+    assert!(e.contains("1e9"), "{e}");
     assert!(s.execute("sketch.brush_shape", &json!({"shape":"star","from":[0,0,0],"to":[10,5,0]})).is_err());
-    assert!(s.execute("sketch.brush_shape", &json!({"shape":"line","from":[0,0,0],"to":[1e300,0,0]})).is_err());
     assert_eq!(s.doc.to_json(), before);
 }
 

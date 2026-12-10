@@ -4091,10 +4091,11 @@ impl SolveApp {
             sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
-            if kept_face {
-                self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_face").to_owned());
-            } else if id == brush_3d::COMMAND && self.ink_shape.is_some() {
+            // A shape's hint first: it names Shift, and a shape lies on a kept face anyway.
+            if id == brush_3d::COMMAND && self.ink_shape.is_some() {
                 self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_shape").to_owned());
+            } else if kept_face {
+                self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_face").to_owned());
             } else {
                 self.set_tool_hint(tools::hint(id));
             }

@@ -73,6 +73,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-fabrication", Class::Layer(1)),
     ("feature-frames", Class::Layer(1)),
     ("feature-holes", Class::Layer(1)),
+    // the 3D Brush shapes: the ink strokes of a line, an arrow, a rectangle or an ellipse
+    ("feature-ink-shapes", Class::Layer(1)),
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
