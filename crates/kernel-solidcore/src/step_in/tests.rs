@@ -2353,6 +2353,65 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
 }
 
+/// A part the file declares a surface (a surface model of open shells, as PCB exports write
+/// silkscreen and soldermask: one open shell of one planar face) is open by definition: it comes
+/// in as a surface body with no open-body note. The note is for a shell the file calls closed
+/// whose faces do not close: the same face in a CLOSED_SHELL still gets it.
+#[test]
+fn a_declared_surface_model_is_no_open_body_defect() {
+    // One 10 x 10 mm square face at z = 0 (#45), the shell `#46` lists it.
+    let sheet = |shell: &str, rest: &str| {
+        let mut t = String::from(HEAD);
+        let corners = [(0, 0), (10, 0), (10, 10), (0, 10)];
+        for (i, (x, y)) in corners.iter().enumerate() {
+            t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=VERTEX_POINT('',#{});\n", 1 + i, 5 + i, 1 + i);
+        }
+        let mut oes = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            t += &format!(
+                "#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n",
+                10 + 2 * i,
+                (b.0 - a.0) / 10,
+                (b.1 - a.1) / 10,
+                11 + 2 * i,
+                10 + 2 * i
+            );
+            t += &format!("#{}=LINE('',#{},#{});\n", 20 + i, 1 + i, 11 + 2 * i);
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 25 + i, 5 + i, 5 + (i + 1) % 4, 20 + i);
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 30 + i, 25 + i);
+            oes.push(format!("#{}", 30 + i));
+        }
+        t += &format!("#35=EDGE_LOOP('',({}));\n#36=FACE_OUTER_BOUND('',#35,.T.);\n", oes.join(","));
+        t += "#40=DIRECTION('',(0.,0.,1.));\n#41=AXIS2_PLACEMENT_3D('',#1,#40,$);\n#42=PLANE('',#41);\n";
+        t += &format!("#45=ADVANCED_FACE('',(#36),#42,.T.);\n#46={shell}('',(#45));\n{rest}");
+        t += &context(60, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += TAIL;
+        t
+    };
+    let model = "#47=SHELL_BASED_SURFACE_MODEL('Silk',(#46));\n#50=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#47),#60);\n";
+    // (shell, what lists it, whether the file declares it a surface)
+    let cases = [
+        ("OPEN_SHELL", model, true),
+        // A shell no representation lists: a surface on its own.
+        ("OPEN_SHELL", "", true),
+        // The file calls the one-face shell closed: a shell that fails to close.
+        ("CLOSED_SHELL", model, false),
+    ];
+    for (shell, rest, surface) in cases {
+        let imp = step_import(&sheet(shell, rest)).unwrap_or_else(|e| panic!("{shell}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{shell}: {:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(!b.closed && b.refused.is_none() && b.body.is_surface() && b.body.face_count() == 1, "{shell}: {:?}", imp.warnings);
+        assert!(rel(measure(&b.body).unwrap().area, 100.0) < 1e-9, "{shell}");
+        let open: Vec<_> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::OpenBody).collect();
+        assert_eq!(open.len(), usize::from(!surface), "{shell} listed by {rest:?}: {:?}", imp.warnings);
+        if surface {
+            assert!(imp.warnings.is_empty(), "{shell} listed by {rest:?}: {:?}", imp.warnings);
+        }
+    }
+}
+
 /// A surface model whose shells are all OPEN_SHELLs, one of them closed all the same (a unit
 /// cube) beside a sheet of two faces, the first used against its plane (as SolidWorks 2011 wrote
 /// a vendor part): SMLib's export walks that face as its plane faces and numbers the edges and
@@ -2922,6 +2981,38 @@ fn bodies_know_their_product_and_instance() {
     );
     // The same product's two placements are two occurrences, told apart by their names.
     assert_eq!(imp.tree[0].children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Plate", "Post", "Post"]);
+}
+
+/// Each placement in the tree keeps the name of the usage that places it (a board tool writes a
+/// footprint's reference designator there, `R1`), else the usage's id; a placeholder is no name:
+/// a label a writer makes from its own document's tree (`=>[0:1:1:9]`), and a bare number.
+#[test]
+fn occurrences_keep_their_usage_names_and_skip_placeholders() {
+    let usual = two_instance_assembly();
+    let usage = |k: u64| format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','Block:{k}'");
+    let with = |first: &str, second: &str| {
+        usual
+            .replace(&usage(0), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({first}"))
+            .replace(&usage(1), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({second}"))
+    };
+    for (first, second, expected) in [
+        // The names.
+        ("'1','R1'", "'2','C7'", [Some("R1"), Some("C7")]),
+        // A writer's label gives way to the id, an empty name too.
+        ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
+        // Neither says anything: no name.
+        ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+    ] {
+        let text = with(first, second);
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.occurrence, None, "a root is placed by no usage");
+        assert_eq!([root.children[0].occurrence.as_deref(), root.children[1].occurrence.as_deref()], expected, "{first} {second}");
+        assert_eq!([imp.bodies[0].instance.as_deref(), imp.bodies[1].instance.as_deref()], expected, "{first} {second}");
+    }
+    assert!(writer_label("=>[0:1:1:9]") && writer_label(" =>[12] "));
+    assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
@@ -4364,9 +4455,9 @@ fn extruded_ellipse_patch_crossing_profile_seam_stays_trimmed() {
             let text = text.replacen(&old, &surface, 1);
             let imported = step_import(&text).unwrap();
             // Against its loop (same_sense false) the face is turned over, and the import says so.
-            let open = "solid 'Strip': imported as an open body (the shell is not closed)";
+            // The strip is a surface model of an open shell: open by definition, with no note.
             let turned = "solid 'Strip': 1 faces turned over: their loops disagree with their same_sense";
-            let want: &[&str] = if sense { &[open] } else { &[turned, open] };
+            let want: &[&str] = if sense { &[] } else { &[turned] };
             assert_eq!(imported.warnings, want, "sense={sense}, outer={outer}, radius={radius}");
             assert_eq!(imported.bodies.len(), 1);
             let body = &imported.bodies[0].body;
@@ -8984,6 +9075,29 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         let m = measure(body).unwrap();
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
+}
+
+#[test]
+fn a_failed_step_import_names_each_rejected_solid_despite_a_property_warning() {
+    let text = format!(
+        "{HEAD}#1=MANIFOLD_SOLID_BREP('First',#2);\n\
+         #2=CLOSED_SHELL('',());\n\
+         #3=PROPERTY_DEFINITION('finish','',#1);\n\
+         #4=PROPERTY_DEFINITION_REPRESENTATION(#3,#5);\n\
+         #5=REPRESENTATION('',(),$);\n\
+         #6=MANIFOLD_SOLID_BREP('Second',#7);\n\
+         #7=CLOSED_SHELL('',());\n\
+         #8=SHAPE_REPRESENTATION('',(#1,#6),$);\n{TAIL}"
+    );
+    let error = step_import_shared(&text).expect_err("both shells are empty").to_string();
+    assert!(error.contains("STEP import: no bodies"), "{error}");
+    assert!(error.contains("solid 'First': not imported: shell #2 has no faces"), "{error}");
+    assert!(error.contains("solid 'Second': not imported: shell #7 has no faces"), "{error}");
+
+    let selected = step_import_selection_shared(&text, Some(1)).expect_err("the second shell is empty").to_string();
+    assert!(selected.contains("body_index 1"), "{selected}");
+    assert!(selected.contains("solid 'Second': not imported: shell #7 has no faces"), "{selected}");
+    assert!(!selected.contains("solid 'First'"), "{selected}");
 }
 
 /// `body_index` selects one body occurrence: an index past the last is refused, a selection is

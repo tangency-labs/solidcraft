@@ -2,6 +2,7 @@
 //! record): evaluation, derivatives, lengths, areas, containment, polylines and triangles.
 //! Sketches produce profiles; the kernel turns them into faces.
 
+use std::cell::OnceCell;
 use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -1045,7 +1046,7 @@ impl Loop2Geom for Loop2 {
             .collect()
     }
     fn contains(&self, p: Vec2) -> bool {
-        self.polyline(1e-3).contains(p)
+        self.polyline(CONTAINS_TOL).contains(p)
     }
     fn centroid(&self) -> Vec2 {
         let poly = self.polyline(1e-3);
@@ -1083,6 +1084,9 @@ pub trait Region2Geom {
     fn interior_point(&self) -> Vec2;
     /// Whether `p` lies inside the region.
     fn contains(&self, p: Vec2) -> bool;
+    /// The region ready to test many points: [`Region2Geom::contains`] makes its loops' polylines
+    /// again for each.
+    fn prepared(&self) -> PreparedRegion2<'_>;
     /// The radius of the largest circle inside the region: how far its sides can move inwards
     /// before they meet (a taper going in closes it there). Found by a grid search refined
     /// around the best point, to about `tol`.
@@ -1093,6 +1097,28 @@ pub trait Region2Geom {
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
     /// The region's centre of area.
     fn centroid(&self) -> Vec2;
+}
+
+/// The chord error of the polylines a point is tested against.
+const CONTAINS_TOL: f64 = 1e-3;
+
+/// A region ready to test many points ([`Region2Geom::prepared`]): each loop's polyline is made
+/// once, a hole's when a point inside the outer loop first needs it.
+#[derive(Clone, Debug)]
+pub struct PreparedRegion2<'a> {
+    outer: Ring<Vec2>,
+    holes: Vec<(&'a Loop2, OnceCell<Ring<Vec2>>)>,
+}
+
+impl PreparedRegion2<'_> {
+    /// Whether `p` lies inside the region.
+    pub fn contains(&self, p: Vec2) -> bool {
+        self.outer.contains(p)
+            && !self
+                .holes
+                .iter()
+                .any(|(h, poly)| poly.get_or_init(|| h.polyline(CONTAINS_TOL)).contains(p))
+    }
 }
 
 impl Region2Geom for Region2 {
@@ -1144,7 +1170,13 @@ impl Region2Geom for Region2 {
         c
     }
     fn contains(&self, p: Vec2) -> bool {
-        self.outer.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+        self.prepared().contains(p)
+    }
+    fn prepared(&self) -> PreparedRegion2<'_> {
+        PreparedRegion2 {
+            outer: self.outer.polyline(CONTAINS_TOL),
+            holes: self.holes.iter().map(|h| (h, OnceCell::new())).collect(),
+        }
     }
     fn inradius(&self, tol: f64) -> f64 {
         let loops: Vec<Ring<Vec2>> = self.loops().map(|l| l.polyline(tol)).collect();
@@ -1979,6 +2011,71 @@ mod tests {
             assert!(tris.len() > 100);
             assert_eq!(tris, every_edge(r, tol));
         }
+    }
+
+    #[test]
+    fn a_prepared_region_answers_as_its_loops_polylines_do() {
+        // A plate with two round holes and a triangular one, and a disc, at random points (fixed
+        // seed), at each loop's polyline corners and on its segments, at the holes' centres, and
+        // at points that are not finite or huge.
+        let holes = vec![
+            Loop2::circle(Vec2::new(10.0, 10.0), 3.0),
+            Loop2::circle(Vec2::new(25.0, 15.0), 2.5),
+            Loop2::polygon(&[
+                Vec2::new(30.0, 22.0),
+                Vec2::new(36.0, 22.0),
+                Vec2::new(33.0, 27.0),
+            ]),
+        ];
+        let regions = [
+            Region2 {
+                outer: square(0.0, 0.0, 40.0),
+                holes,
+            },
+            Region2 {
+                outer: Loop2::circle(Vec2::new(5.0, 5.0), 4.0),
+                holes: vec![],
+            },
+        ];
+        let mut seed = 29_950_u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut points: Vec<Vec2> = (0..400)
+            .map(|_| Vec2::new(50.0 * unit() - 5.0, 50.0 * unit() - 5.0))
+            .collect();
+        for r in &regions {
+            for l in r.loops() {
+                points.extend(l.polyline(1e-3).iter().copied());
+                points.extend(
+                    l.segs
+                        .iter()
+                        .flat_map(|s| [0.0, 0.25, 0.5].map(|t| s.point_at(t))),
+                );
+            }
+        }
+        points.extend([
+            Vec2::new(10.0, 10.0),
+            Vec2::new(25.0, 15.0),
+            Vec2::new(f64::NAN, 1.0),
+            Vec2::new(f64::INFINITY, 1.0),
+            Vec2::new(1e300, 1.0),
+        ]);
+        let mut inside = 0;
+        for r in &regions {
+            let prepared = r.prepared();
+            for p in &points {
+                let want = r.outer.polyline(1e-3).contains(*p)
+                    && !r.holes.iter().any(|h| h.polyline(1e-3).contains(*p));
+                assert_eq!(prepared.contains(*p), want, "{p:?}");
+                assert_eq!(r.contains(*p), want, "{p:?}");
+                inside += usize::from(want);
+            }
+        }
+        assert!(inside > 50, "{inside}");
     }
 
     #[test]
