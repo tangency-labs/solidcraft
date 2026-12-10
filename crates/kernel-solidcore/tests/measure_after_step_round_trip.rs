@@ -35,3 +35,20 @@ fn a_tube_measures_the_same_after_a_step_round_trip() {
         assert!(off < 1e-6 * len, "read back at {base:?}: centre {:?} against {:?}", back.centroid, built.centroid);
     }
 }
+
+#[test]
+fn tiny_ellipsoid_step_round_trip_far_from_origin() {
+    use solidcraft_kernel::{sphere, transform_matrix};
+    let expected = 4.0 / 3.0 * std::f64::consts::PI * 0.001 * 1.25;
+    for shift in [100_000.0, 0.0] {
+        let ball = sphere(Vec3::new(0.0, 0.0, 0.0), 0.1).unwrap();
+        let scaled = transform_matrix(&ball, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.25, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        let body =
+            transform_matrix(&scaled, [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [shift, shift, shift, 1.0]]).unwrap();
+        let read = step_import(&step_export(&[&body], "ellipsoid").unwrap()).unwrap();
+        assert_eq!(read.bodies.len(), 1);
+        let mass = measure_mass(&read.bodies[0].body).unwrap();
+        eprintln!("shift={shift}: volume={}, expected={expected}", mass.volume);
+        assert!((mass.volume - expected).abs() <= expected * 1e-9);
+    }
+}
