@@ -1,0 +1,14 @@
+{
+  "en": {
+    "cmd.plugin.associations": "Plugin File Associations",
+    "cmd.plugin.set_associations": "Set Plugin File Associations",
+    "ui.plugin_associations_add": "Add to Open with",
+    "ui.plugin_associations_heading": "Open with SolidCraft",
+    "ui.plugin_associations_not_now": "Not now",
+    "ui.plugin_associations_offer": "Add these file types to Open with? SolidCraft does not become their default program.",
+    "ui.plugin_associations_unavailable": "File associations are not available here. Use File > Open.",
+    "ui.plugin_import_always": "Always use this for .{extension}",
+    "ui.plugin_import_chooser": "Choose an importer",
+    "ui.plugin_import_clear": "Clear remembered choice"
+  }
+}

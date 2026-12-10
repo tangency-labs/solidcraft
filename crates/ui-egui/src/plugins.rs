@@ -527,6 +527,7 @@ pub(crate) enum PackageAction {
     Describe { path: String },
     Install,
     Remove,
+    Associations,
     Control { request: crate::control::ControlRequest, level: Option<solidcraft_engine::schema::ParamCheck> },
 }
 
@@ -783,8 +784,17 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
             reply["param_check"] = serde_json::json!(level.name());
         }
         let _ = request.reply.send(reply);
-    } else if let Err(error) = result {
-        app.set_status(error, true);
+    } else if let Err(error) = &result {
+        app.set_status(error.clone(), true);
+    } else if matches!(job.action, PackageAction::Associations) {
+        if let Ok(reply) = result
+            && let Some(warnings) = reply.get("warnings").and_then(|v| v.as_array())
+        {
+            let text = warnings.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ");
+            if !text.is_empty() {
+                app.set_status(text, false);
+            }
+        }
     }
     ctx.request_repaint();
 }
@@ -800,8 +810,9 @@ pub(crate) fn offload_control(
         return Some(request);
     }
     let Ok(execute) = crate::control_params::parse::<crate::control_params::Execute>(&request.params) else { return Some(request) };
-    let Some(command) =
-        solidcraft_engine::find_command(&execute.command).map(|spec| spec.id).filter(|id| matches!(*id, "plugin.install" | "plugin.remove"))
+    let Some(command) = solidcraft_engine::find_command(&execute.command)
+        .map(|spec| spec.id)
+        .filter(|id| matches!(*id, "plugin.install" | "plugin.remove" | "plugin.set_associations"))
     else {
         return Some(request);
     };
@@ -1153,9 +1164,11 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         if on {
             app.preferences.disabled_plugins.remove(&plugin.id);
         } else if app.preferences.disabled_plugins.len() < MAX_DISABLED {
+            crate::plugin_associations::apply(app, &plugin.id, Default::default());
             app.preferences.disabled_plugins.insert(plugin.id.clone());
         }
     }
+    crate::plugin_associations::card(app, ui, plugin);
     if let Some(update) = update {
         crate::scenario::publish_target(&format!("prefs:plugin:{}:update", plugin.id), update.rect);
         if update.clicked() {

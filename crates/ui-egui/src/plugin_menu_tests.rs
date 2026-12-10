@@ -5530,3 +5530,56 @@ fn every_plugin_dialog_message_has_text() {
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
+
+#[test]
+fn associations_importer_ambiguity_has_an_interactive_chooser_and_scripts_still_need_format() {
+    let mut h = Harness::new();
+    let root = h.dir.join("association-importers");
+    for id in ["first", "second"] {
+        let folder = root.join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.json"),
+            json!({
+                "id":id,"name":id,"version":"1","capabilities":["formats@0.1"],
+                "runtime":{"module":"importer.wasm","commands":[],"entries":[
+                    {"name":"convert","label":"Convert","kind":"importer","extensions":["smp"]}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    h.app.session.plugin_state.plugins_dir = Some(root);
+    h.app.session.plugin_state.user.user_settings_dir = Some(h.dir.join("association-settings"));
+    let path = h.dir.join("sample.smp").to_string_lossy().into_owned();
+    std::fs::write(&path, b"U").unwrap();
+    assert!(offer_import(&mut h.app, &path));
+    let chooser = h.app.plugin_menu.chooser.as_ref().unwrap();
+    assert_eq!(chooser.candidates.len(), 2);
+    assert!(!chooser.always);
+    assert!(offer_import(&mut h.app, &path));
+    assert_eq!(h.app.plugin_menu.chooser_waiting.len(), 1);
+    h.app.preferences.plugin_importer_choice.insert("smp".into(), "first.convert".into());
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    let restored: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.plugin_importer_choice["smp"], "first.convert");
+    let failure = h.app.session.execute("doc.open", &json!({"path":path})).unwrap_err().to_string();
+    assert!(failure.contains("format"), "{failure}");
+    h.app.plugin_menu.chooser = None;
+    h.app.plugin_menu.chooser_waiting.clear();
+}
+
+#[test]
+fn association_offer_defaults_and_declined_extensions_survive_preferences_storage() {
+    assert!(!crate::plugin_associations::default_selected("asm"));
+    assert!(!crate::plugin_associations::default_selected("prt"));
+    assert!(crate::plugin_associations::default_selected("sldprt"));
+    let mut preferences = crate::prefs::Prefs::default();
+    let old = BTreeSet::from(["sldprt".to_string(), "asm".to_string()]);
+    preferences.plugin_association_offers.insert("sample".into(), old.clone());
+    let encoded = serde_json::to_value(&preferences).unwrap();
+    let restored: crate::prefs::Prefs = serde_json::from_value(encoded).unwrap();
+    let updated = BTreeSet::from(["sldprt".to_string(), "asm".to_string(), "sldasm".to_string()]);
+    assert_eq!(updated.difference(&restored.plugin_association_offers["sample"]).cloned().collect::<Vec<_>>(), ["sldasm"]);
+}

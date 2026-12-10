@@ -127,6 +127,11 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     } else {
         None
     };
+    if s.plugin_state.user_settings_dir().is_some() {
+        for warning in super::associations::set(s, id, Default::default())? {
+            log::warn!("{warning}");
+        }
+    }
     s.plugin_state.refresh_stored();
     // The approvals go first: a store that cannot be written leaves the package installed, with
     // nothing granted in this session, and the error is reported. A record left behind could

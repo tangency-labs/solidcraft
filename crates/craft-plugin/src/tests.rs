@@ -2595,3 +2595,30 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
+
+/// RFC 0028 section 7, case 6: association consent belongs to the host even when
+/// a plugin requests the exact command or also requests a command-group grant.
+#[test]
+fn association_commands_are_refused_at_manifest_load() {
+    for command in ["plugin.associations", "plugin.set_associations"] {
+        for groups in [json!([]), json!(["plugin"])] {
+            let mut value = manifest();
+            value["runtime"]["commands"] = json!([command]);
+            value["runtime"]["permissions"] = json!({"command_groups": groups});
+            assert!(
+                matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+                if field == "runtime.commands" && reason.contains("host-only")),
+                "{command}"
+            );
+        }
+    }
+    assert!(parse(&manifest()).is_ok());
+}
+
+#[test]
+fn associations_capability_is_advertised_and_optional_for_importers() {
+    assert!(CAPABILITIES.contains(&("associations", (0, 1))));
+    let mut value = importer();
+    value["optional_capabilities"] = json!(["associations@0.1"]);
+    assert!(parse(&value).unwrap().granted_capabilities().contains(&"associations@0.1".to_string()));
+}

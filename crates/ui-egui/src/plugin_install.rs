@@ -360,6 +360,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let valid = crate::plugins::valid_grants(&ask.grants) && !crate::plugins::busy(app);
     let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
     let mut browse = None;
+    let mut association_selection = Default::default();
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install"), "import", &title)
         .tone(if replaces.is_some() { ui_kit::Tone::Warning } else { ui_kit::Tone::Info })
         .actions(&install, &cancel, None)
@@ -440,6 +441,25 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 let entries: Vec<solidcraft_engine::plugin::Entry> =
                     plugin.get("entry_points").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+                association_selection =
+                    crate::plugin_associations::offer(app, ui, &text(plugin, "id"), &crate::plugin_associations::extensions(&entries));
+                let unseen = crate::plugin_associations::extensions(&entries).iter().any(|extension| {
+                    !app.preferences.plugin_association_offers.get(&text(plugin, "id")).is_some_and(|seen| seen.contains(extension))
+                });
+                if unseen && solidcraft_engine::plugin::associations::supported() {
+                    let id = text(plugin, "id");
+                    let mut approved = app.plugin_menu.association_approved.contains(&id);
+                    ui_kit::checkbox(ui, tr!("ui.plugin_associations_add"), &mut approved);
+                    if ui.button(tr!("ui.plugin_associations_not_now")).clicked() {
+                        approved = false;
+                    }
+                    if approved {
+                        app.plugin_menu.association_approved.insert(id);
+                    } else {
+                        app.plugin_menu.association_approved.remove(&id);
+                        association_selection.clear();
+                    }
+                }
                 if !entries.is_empty() {
                     ui_kit::text(ui, tr!("prefs.plugin_entries"), ui_kit::Text::Report("plugin_entries", false));
                 }
@@ -476,7 +496,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
         });
     match action {
-        ui_kit::Action::Ok => install_now(app, &ask),
+        ui_kit::Action::Ok => {
+            let entries: Vec<solidcraft_engine::plugin::Entry> =
+                ask.plugin.get("entry_points").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+            app.plugin_menu
+                .association_installs
+                .insert(text(&ask.plugin, "id").into(), (crate::plugin_associations::extensions(&entries), association_selection));
+            install_now(app, &ask);
+        }
         ui_kit::Action::Cancel => {}
         _ if closed => {}
         _ => {
@@ -516,6 +543,20 @@ pub(crate) fn install_now(app: &mut SolveApp, ask: &Ask) {
 }
 
 pub(crate) fn installed(app: &mut SolveApp, plugin: &Value) {
+    let id = text(plugin, "id");
+    if let Some((claims, selected)) = app.plugin_menu.association_installs.remove(&id) {
+        app.plugin_menu.association_drafts.remove(&id);
+        app.plugin_menu.association_approved.remove(&id);
+        app.preferences.plugin_association_offers.entry(id.clone()).or_default().extend(claims);
+        {
+            let mut added = solidcraft_engine::plugin::associations::status(&app.session, &id)
+                .ok()
+                .map(|s| s.extensions.into_iter().filter(|e| e.added).map(|e| e.extension).collect::<std::collections::BTreeSet<_>>())
+                .unwrap_or_default();
+            added.extend(selected);
+            crate::plugin_associations::apply(app, &id, added);
+        }
+    }
     let shown = std::format!("{} {}", text(plugin, "name"), text(plugin, "version"));
     app.set_status(tr!("plugin_install.done", plugin = &shown), false);
 }
