@@ -2817,6 +2817,38 @@ mod tests {
         assert!(s.world_state().unwrap().body("Q").unwrap().is_closed());
     }
 
+    /// #21969 through the file: a design saved with its model opens with that model, nothing
+    /// evaluated, and the closed full turn in it is still a surface body there. The saved model
+    /// used to leave out what kind of body a surface operation made, so the turn opened as a
+    /// solid of 750π mm³ that a boolean took, until something made it evaluate again.
+    #[test]
+    fn a_closed_surface_opened_from_its_saved_model_is_still_a_surface() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "name": "Turn", "body_name": "R"}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 4, "height": 4, "corner": [6, -2, 2], "body_name": "Block"}));
+        let path = std::env::temp_dir().join(format!("solidcraft-closed-surface-{}.solidcraft", std::process::id()));
+        std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+        let mut t = Session::default();
+        let opened = t.execute("doc.open", &json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        assert_eq!(t.model.results.len(), s.model.results.len());
+        assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        let kind = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let b = st.body("R").unwrap();
+            (b.is_surface(), b.is_closed())
+        };
+        assert_eq!(kind(&t), (true, false), "the closed full turn opens as the surface body it was saved as");
+        let measured = run(&mut t, "inspect.measure", json!({"bodies": ["R"]}));
+        assert!(measured["bodies"][0]["volume_mm3"].is_null(), "{measured}");
+        let err = t.execute("solid.combine", &json!({"target": "Block", "tools": ["R"], "operation": "cut"})).unwrap_err().to_string();
+        assert!(err.contains("R is a surface body: Stitch it into a solid first."), "{err}");
+    }
+
     /// #21969, the other surface operations that can close: a circle of radius 2 swept round a
     /// circle of radius 10 is a closed torus, and an offset of that torus's face by 1 another
     /// closed one; each stays a surface body with no volume. Stitch makes the solid torus,

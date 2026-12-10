@@ -3774,6 +3774,33 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(full_check.is_valid(), "{}", full_check.text);
 }
 
+/// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
+/// swept along a helix on its side face, the profile starting on the helix. The path is a
+/// spline fitted to 0.01, so the two bead edges that should lie on the cylinder weave about
+/// it by a few thousandths, crossing it several times; the cylinder cut a chain of slivers
+/// off the bead's faces beside them and the join failed ("the intersection loop is left
+/// open across the cut"). The edges now take those curves. The result is one valid solid;
+/// the bead's round profile straddles the cylinder's surface, so the join adds a part of
+/// the bead's volume that is neither a tenth of it nor nine tenths (loose bounds on purpose:
+/// the overlap has no closed form here), to the cylinder's pi 40^2 6.
+#[test]
+fn a_bead_whose_edges_weave_about_a_cylinder_joins_to_it() {
+    all_fixes();
+    let body = traced_operands("issue_29376_bead_on_cylinder_r40");
+    let (core, bead) = (body("core"), body("bead"));
+    let (core_volume, bead_volume) = (volume(&core), volume(&bead));
+    assert!(near(core_volume, PI * 40.0 * 40.0 * 6.0), "{core_volume}");
+    let joined = boolean(core, bead, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = volume(&joined);
+    assert!(
+        v > core_volume + 0.1 * bead_volume && v < core_volume + 0.9 * bead_volume,
+        "volume {v}, cylinder {core_volume}, bead {bead_volume}"
+    );
+}
+
 /// #16237's cut as SolidCraft passed it: the block less a stadium sketched with its bottom
 /// 3.756e-11 below z = 12, less the rectangle cut from z = 12 up, flush with the block's top and
 /// back. It failed in the merge; it is the closed form of the block, the stadium and the cut.
