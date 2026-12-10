@@ -502,9 +502,8 @@ fn to_object_takes_a_construction_point() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{}", volume(&h));
-    // A point is saved by its name, so it shows with it, as for Extrude.
+    // Edit Feature shows the point again, kept by its id (#28953), as for Extrude.
     open(&mut h);
     let d = h.app.dialog.as_ref().unwrap();
-    let shown = solidcraft_engine::Sel::ConstructionPoint { name: "Stop".into(), feature: None };
-    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&shown));
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&point));
 }
