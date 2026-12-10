@@ -621,16 +621,20 @@ impl MeshGeom for Mesh {
     }
 
     fn measure(&self) -> MeshMeasure {
+        // The tetrahedra run from a corner of the mesh, not the coordinate origin: from there
+        // their volumes are on the scale of the part, however far from the origin it lies
+        // (as `cad_geom::mass::closed_mesh_mass_properties` takes them).
+        let origin = self.positions.first().copied().unwrap_or(Vec3::ZERO);
         let (mut v6, mut area, mut c) = (0.0, 0.0, Vec3::ZERO);
         for t in &self.triangles {
-            let Some([a, b, cc]) = self.tri(t) else { continue };
+            let Some([a, b, cc]) = self.tri(t).map(|corners| corners.map(|p| p - origin)) else { continue };
             let d = a.dot(b.cross(cc));
             v6 += d;
             c += (a + b + cc) * d;
             area += (b - a).cross(cc - a).len() * 0.5;
         }
         let volume = v6 / 6.0;
-        let centroid = if v6.abs() > 1e-12 { c / (4.0 * v6) } else { self.bounds().center() };
+        let centroid = if v6.abs() > 1e-12 { origin + c / (4.0 * v6) } else { self.bounds().center() };
         MeshMeasure { volume, area, centroid }
     }
 

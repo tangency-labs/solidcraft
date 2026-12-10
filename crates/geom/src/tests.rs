@@ -122,6 +122,28 @@ fn cube_measure() {
     assert!(m.centroid.dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-12);
 }
 
+/// A part far from the origin (an imported scan or site model) measures as it does at the origin:
+/// a 10 mm cube 1 km away holds 1000 mm³ with its centre 5 mm in from each corner.
+#[test]
+fn cube_measure_far_from_the_origin() {
+    for far in [1.0e5, 1.0e6, 1.0e7] {
+        let corner = Vec3::new(far + 0.37, 0.7 * far + 0.11, 0.3 * far + 0.53);
+        let mut cube = cube_mesh(10.0);
+        let mut turned = cube.positions.clone();
+        // Turned about z, so the corners are not whole numbers that multiply exactly.
+        let (sin, cos) = (0.6, 0.8);
+        for p in &mut turned {
+            *p = corner + Vec3::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z);
+        }
+        cube.positions = turned;
+        let m = cube.measure();
+        assert!((m.volume - 1000.0).abs() < 1e-6, "{far}: volume {}", m.volume);
+        assert!((m.area - 600.0).abs() < 1e-6, "{far}: area {}", m.area);
+        let centre = corner + Vec3::new(cos * 5.0 - sin * 5.0, sin * 5.0 + cos * 5.0, 5.0);
+        assert!(m.centroid.dist(centre) < 1e-6, "{far}: centroid {:?}, expected {centre:?}", m.centroid);
+    }
+}
+
 #[test]
 fn raycast_hits_front_face() {
     let m = cube_mesh(2.0);
