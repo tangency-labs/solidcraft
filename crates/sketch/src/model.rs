@@ -453,6 +453,13 @@ pub enum TwoCircles {
     /// One inside the other: the narrowest gap between the inner one and the outer one,
     /// `|ra − rb| − distance`.
     Nested,
+    /// From the far edge of `a` to the far edge of `b`: the overall extent of the two,
+    /// `distance + ra + rb` (#26202).
+    Overall,
+    /// From the far edge of `a` to the near edge of `b`: `distance + ra − rb` (#26202).
+    FarA,
+    /// From the near edge of `a` to the far edge of `b`: `distance − ra + rb` (#26202).
+    FarB,
 }
 
 impl TwoCircles {
@@ -477,6 +484,20 @@ impl TwoCircles {
             TwoCircles::Apart => distance - ra - rb,
             TwoCircles::Crossing => ra + rb - distance,
             TwoCircles::Nested => (ra - rb).abs() - distance,
+            TwoCircles::Overall => distance + ra + rb,
+            TwoCircles::FarA => distance + ra - rb,
+            TwoCircles::FarB => distance - ra + rb,
+        }
+    }
+    /// What a dimension with these edges reads as the circles lie: the distance between its two
+    /// edge points. As [`Self::gap`], except that a far edge and a near one stay a distance apart
+    /// when the circles have since moved one inside the other, where the signed gap turns
+    /// negative (radii 1 and 10, centres 2 apart: the far edge of the small one is 7 from the
+    /// near edge of the large one, not -7).
+    pub fn measured(self, distance: f64, ra: f64, rb: f64) -> f64 {
+        match self {
+            TwoCircles::FarA | TwoCircles::FarB => self.gap(distance, ra, rb).abs(),
+            _ => self.gap(distance, ra, rb),
         }
     }
     /// How far apart the centres are when the gap is `value` (the inverse of [`Self::gap`]).
@@ -485,7 +506,29 @@ impl TwoCircles {
             TwoCircles::Apart => ra + rb + value,
             TwoCircles::Crossing => ra + rb - value,
             TwoCircles::Nested => (ra - rb).abs() - value,
+            TwoCircles::Overall => value - ra - rb,
+            TwoCircles::FarA => value - ra + rb,
+            TwoCircles::FarB => value + ra - rb,
         }
+    }
+    /// Which edges a dimension between circles of radii `ra` and `rb` with centres `distance`
+    /// apart measures: the near edges as the circles lie ([`Self::of`]), or the far edge of
+    /// each circle `far_a` / `far_b` says, the edge that faces away from the other circle.
+    pub fn picked(distance: f64, ra: f64, rb: f64, far_a: bool, far_b: bool) -> TwoCircles {
+        match (far_a, far_b) {
+            (true, true) => TwoCircles::Overall,
+            (true, false) => TwoCircles::FarA,
+            (false, true) => TwoCircles::FarB,
+            (false, false) => TwoCircles::of(distance, ra, rb),
+        }
+    }
+    /// Whether the edge of circle `a` measured from goes to its far side.
+    pub fn far_a(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarA)
+    }
+    /// Whether the edge of circle `b` measured to goes to its far side.
+    pub fn far_b(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarB)
     }
 }
 
@@ -624,13 +667,17 @@ pub enum ConstraintKind {
     /// Distance from line `l` to the edge of circle or arc `c`, along the line's normal: the
     /// gap `|distance from the centre to the line| − radius` while the line misses the circle,
     /// or, `inside`, how far the edge reaches past the line, `radius − |distance|`, while the
-    /// line cuts it. Zero is tangency either way. An arc is measured to its whole circle.
+    /// line cuts it. Zero is tangency either way. With `far`, the distance from the line to the
+    /// far edge of the circle, the side that faces away from the line: `|distance| + radius`
+    /// (#26202). An arc is measured to its whole circle.
     LineCircleDistance {
         l: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
     },
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
@@ -646,7 +693,8 @@ pub enum ConstraintKind {
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
-    /// case. Arcs are measured to their whole circles.
+    /// case. `circles` can also take either circle to its far edge, up to the overall extent of
+    /// the two. Arcs are measured to their whole circles.
     CircleCircleDistance {
         a: usize,
         b: usize,

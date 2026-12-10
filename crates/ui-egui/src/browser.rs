@@ -308,6 +308,11 @@ pub(crate) fn forget_found(app: &mut SolveApp) {
     app.tree.found = None;
 }
 
+/// The design the tree was last read from is let go of: the tree reads the one shown again.
+pub(crate) fn forget_model(app: &mut SolveApp) {
+    app.tree.model = None;
+}
+
 /// The placement a body (by its world name) is in: its component, its name in that component and
 /// the placement's path. One look through the placements.
 fn body_placement(app: &SolveApp, body: &str) -> Option<(u64, String, Vec<u64>)> {

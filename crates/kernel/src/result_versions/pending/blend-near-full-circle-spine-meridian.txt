@@ -1,1 +1,0 @@
-blend: keep the exact positive offset radius for circle-class meridians within tolerance so near-full rim rounds recertify after rigid motions (#29930)
