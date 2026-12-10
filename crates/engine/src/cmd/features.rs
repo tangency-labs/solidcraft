@@ -1285,6 +1285,16 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
+    // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
+    // one with a control character leaves a design that does not save once an Emboss keeps it.
+    let mut given_names =
+        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
+        return Err(EngineError::Other(format!(
+            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
+            super::browser::MAX_BODY_NAME
+        )));
+    }
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
