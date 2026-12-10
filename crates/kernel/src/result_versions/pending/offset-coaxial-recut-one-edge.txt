@@ -1,1 +1,0 @@
-offset: a shell whose internal boolean meets a tool face on the analytic surface of a face it touches, such as an opening at a through-hole wall, no longer makes a second edge along that face's neighbour; counts, volume and area unchanged (tangency-labs/solidcore#3655)

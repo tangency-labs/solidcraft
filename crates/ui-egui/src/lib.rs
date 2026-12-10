@@ -64,8 +64,6 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
-pub mod creative_mode;
-pub(crate) mod creative_tools;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -123,7 +121,6 @@ mod dimension_create_ui_tests;
 mod dock_dialog_ui_tests;
 pub mod documents;
 pub mod drag_extrude;
-pub mod drag_fillet;
 pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
@@ -475,6 +472,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
 pub(crate) mod test_boat;
@@ -3659,7 +3657,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" {
+        if id == "inspect.colored_components" || id == "inspect.surface_types" {
             drop(self.run(id, serde_json::json!({})));
             return;
         }
@@ -6321,8 +6319,6 @@ impl SolveApp {
         if render_workspace::active(self) {
             render_workspace::inspector_panel::owner_overlays(self, ui.ctx());
             render_ui::overlays(self, ui);
-        } else {
-            creative_mode::overlays(self, ui);
         }
         // Refresh persistent chrome before the host's early confirmation pair.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());

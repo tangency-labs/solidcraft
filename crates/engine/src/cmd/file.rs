@@ -2550,12 +2550,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A window (which is given a stale model to show) opens another build's model at once, and
     // is shown a signed file's.
     let windowed = s.open_stale.is_some();
-    let file = read_design(s, path, verify, windowed)?;
+    let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
     let disk = file.disk;
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2565,6 +2565,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
+    // The file's cache from another build is used below only when this build kept no model for
+    // the design, or did not take it: it is read then (#29815).
+    if !kept_current {
+        read_stale(&mut file.stale, &mut unread);
+    }
     // Leap before you look: in a window, the model another build computed for this design (its
     // file's cache, else one an earlier build kept here) is the design's model at once, and this
     // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
@@ -2606,6 +2611,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
+    if !kept_taken {
+        read_stale(&mut file.stale, &mut unread);
+    }
     let keep = kept.and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
@@ -2668,18 +2676,19 @@ pub(super) struct OpenedEvaluation {
 }
 
 impl OpenedEvaluation {
-    /// The kept evaluation of `doc`, the design read from `path`, before anything changes it.
-    /// `None` when the file keeps a model this build takes (`has_model`, or a signed file, whose
-    /// signature covers no cache), or no local cache is kept. One an earlier build kept is taken
-    /// only in a window (`windowed`) and as [`stale_model_taken`] says: a script's open evaluates
-    /// with this build.
-    pub(super) fn find(path: &str, doc: &Document, has_model: bool, windowed: bool) -> Option<Self> {
+    /// The kept evaluation of the design read from `path`, named by what its file holds
+    /// (`content`, [`solidcraft_io::DesignFile::content`]): the design is never written out
+    /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
+    /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
+    /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
+    /// [`stale_model_taken`] says: a script's open evaluates with this build.
+    pub(super) fn find(path: &str, content: Option<&str>, has_model: bool, windowed: bool) -> Option<Self> {
         if has_model {
             return None;
         }
         let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
         let file = super::design_link::absolute(std::path::Path::new(path));
-        let key = solidcraft_io::ImportCache::design_key(doc.to_json().as_bytes(), &file.to_string_lossy());
+        let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
             Some((model, true)) => (Some(model), true),
             Some((model, false)) if windowed && stale_model_taken() => (Some(model), false),
@@ -2859,19 +2868,32 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
 
 /// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own.
 /// With `show`, for a window: a signed file's model cache is read too, to show
-/// ([`solidcraft_io::DesignFile::shown`]).
-fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<solidcraft_io::DesignFile> {
+/// ([`solidcraft_io::DesignFile::shown`]). Another build's model cache comes unread, for the open
+/// to read where it uses it ([`read_stale`]).
+fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
     let preview = s.open_preview.take();
-    let file = if show {
-        solidcraft_io::read_design_file_to_show(path, preview, verify)
-    } else {
-        solidcraft_io::read_design_file_once(path, preview, verify)
-    };
-    let mut file = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
+    let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
+    let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e.to_string()))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }
-    Ok(file)
+    Ok((file, unread))
+}
+
+/// Read another build's model cache the open left unread into `stale`, as reading the file at
+/// once would have given it (#29815).
+fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) {
+    if let Some(unread) = unread.take() {
+        #[cfg(test)]
+        STALE_READS.with(|n| n.set(n.get() + 1));
+        *stale = unread.read();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // How many stale model caches opens read (`read_stale`).
+    static STALE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The checks performed on the staged open worker before the design lands in the session.
@@ -10499,5 +10521,45 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(s.is_dirty(), "concurrent edit made while saving must stay dirty (#6003)");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design another build saved, opened again once this build kept its model (#29815): the
+    /// open takes the kept model and leaves the file's stale cache unread, since it would use it
+    /// for nothing, in a script, a window and the stepped open alike; the design opens as the
+    /// first open left it. An open that does not take the kept model (another check mode) reads
+    /// the stale cache and compares its rebuild with it, as before.
+    #[test]
+    fn a_reopen_taking_the_kept_model_leaves_the_stale_cache_unread() {
+        use solidcraft_kernel::Validation;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 50, "operation": "join"})).unwrap();
+        let path = with_stale_model(dir.path(), "another-build.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+        let open = |mut opened: Session, validation| {
+            opened.set_validation(validation);
+            STALE_READS.with(|n| n.set(0));
+            let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+            (opened, reply, STALE_READS.with(|n| n.get()))
+        };
+        let (first, first_reply, read) = open(Session::default(), Validation::default());
+        assert_eq!((first.model.recomputed > 0, read), (true, 1), "the first open rebuilds and compares with the stale cache");
+        let (again, reply, read) = open(Session::default(), Validation::default());
+        assert_eq!((again.model.recomputed, read), (0, 0), "the kept model is taken, the stale cache left unread");
+        assert_eq!((reply, volumes(&again)), (first_reply.clone(), volumes(&first)));
+        let window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let (window, reply, read) = open(window, Validation::default());
+        assert_eq!((window.model.recomputed, read, window.rechecking()), (0, 0, false));
+        assert_eq!((reply, volumes(&window)), (first_reply, volumes(&first)));
+        STALE_READS.with(|n| n.set(0));
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), Validation::default()).unwrap().unwrap();
+        assert!(steps.take_provisional().is_none());
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        assert_eq!((stepped.model.recomputed, STALE_READS.with(|n| n.get())), (0, 0));
+        assert_eq!(volumes(&stepped), volumes(&first));
+        let (other, _, read) = open(Session::default(), Validation::Off);
+        assert_eq!((other.model.recomputed > 0, read), (true, 1), "a kept model not taken: the stale cache is read and compared");
+        assert_eq!(volumes(&other), volumes(&first));
     }
 }

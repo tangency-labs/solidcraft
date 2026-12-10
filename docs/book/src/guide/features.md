@@ -59,7 +59,19 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass |
+| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+
+**Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
+the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
+torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
+it to see where a face became a spline instead of staying a plane, cylinder or other analytic
+surface. Your appearances, materials and component colours are not shown while it is on, and
+nothing in the design changes. A legend names the kinds the model has. Resting the pointer on a
+face shows what the kernel holds for it: its kind and surface data, its loops, edges and vertices,
+the curves its edges lie on, its area, tolerance and parameter domain, and the feature that made
+it with how long that feature took to build (the kernel keeps no time per face). Each view keeps
+its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
+it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
@@ -183,7 +195,9 @@ to the sketch ends the extrusion on it. A plane at a slant cuts the end along it
 face does. A plane the extrusion runs along gives no end, so it can't be picked. A point ends
 the extrusion on the plane through it, parallel to the sketch. Editing the extrusion shows the
 plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target"}` (or just the
-plane's name) and `to: {construct_point: "P1"}`, and the same for `from`.
+plane's name) and `to: {construct_point: "P1"}`, and the same for `from`. With **Two Sides**,
+scripts and MCP give the second side's To Object the same way, as `to2`. The second side ends on
+a level, so it takes a plane parallel to the sketch or a point; a plane at a slant is refused.
 
 **To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
 way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped
@@ -373,13 +387,12 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
-Scripts and MCP can drill a hole to a construction plane or point: `to: {plane: "Floor"}` (or
-just the plane's name) drills to where the hole's axis meets the plane, and
-`to: {construct_point: "P1"}` drills level with the point, along the axis. The hole follows the
-plane or the point when a parameter moves it. A pattern's copies drill to the plane or the point
-moved with each copy, as they do to a picked point. A plane the hole runs
-along gives no end, so it is refused. The Hole dialog doesn't offer these picks yet; editing such
-a hole in the dialog keeps its plane or point unless you pick another target.
+**To Object** also takes an origin or construction plane, or a construction point. A plane
+drills to where the hole's axis meets it, and a point drills level with it, along the axis. The
+hole follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
+Scripts and MCP use `to: {plane: "Floor"}` (or just the plane's name) and
+`to: {construct_point: "P1"}`. A pattern's copies drill to the plane or the point moved with each
+copy, as they do to a picked point. A plane the hole runs along gives no end, so it is refused.
 
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the

@@ -649,6 +649,27 @@ fn move_features_re_expresses_a_square_to_line_planes_picks() {
     assert!(after.normal().dist(before.normal()) < 1e-9, "the plane turned: {before:?} -> {after:?}");
 }
 
+/// A Move of bodies moved into a turned component keeps moving them the same way in the world:
+/// its distance turns into the component's axes with it, as its pivot and axis do.
+#[test]
+fn move_features_turns_a_moves_distance_into_a_turned_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [10, 0, 0], "name": "Shift"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    // Part turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    // The 10 mm cube at the origin, moved 10 mm along X.
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]]);
+    run(&mut s, "component.move_features", json!({"features": ["BoxA", "Shift"], "component": part}));
+    assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
