@@ -142,8 +142,9 @@ mod tests {
         assert!(conforms(&schema, &schema, &reply));
     }
     /// W42 (#24180): the design's weld standard is set, read, kept when set again (no undo step),
-    /// taken by a new weld that names none while one that names its own keeps it, cleared, saved
-    /// only when set, and an unknown standard is refused, or dropped when read from a file.
+    /// rewrites every existing weld when set or changed, taken by a new weld that names none,
+    /// cleared without touching existing welds, saved only when set, and an unknown standard is
+    /// refused, or dropped when read from a file.
     #[test]
     fn weld_standard_is_the_design_s_and_new_welds_take_it() {
         let mut s = Session::default();
@@ -164,7 +165,7 @@ mod tests {
         s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","symbol_standard":"iso2553_2019_b"})).unwrap();
         let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
-        assert_eq!(standards, ["iso2553_2019_a", "aws_a2_4_2020", "iso2553_2019_b"], "the first weld keeps its own");
+        assert_eq!(standards, ["aws_a2_4_2020", "aws_a2_4_2020", "iso2553_2019_b"], "setting aws rewrote the first weld's; a weld named its own at creation keeps it");
         let undo = s.undo.len();
         s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
         s.execute("weld.standard", &json!({})).unwrap();
@@ -175,11 +176,43 @@ mod tests {
         let r = s.execute("weld.standard", &json!({"clear":true})).unwrap();
         assert_eq!(r["standard"], json!(null), "{r}");
         assert!(saved(&s).get("weld_standard").is_none(), "not saved while unset");
+        let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
+        assert_eq!(standards, ["aws_a2_4_2020", "aws_a2_4_2020", "iso2553_2019_b"], "clearing leaves existing welds alone");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.weld_standard.as_deref(), Some("aws_a2_4_2020"), "undone");
         let mut v = saved(&s);
         v["weld_standard"] = json!("gost_2_312");
         assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_standard, None, "an unknown standard is dropped");
+    }
+    /// The standard is one per design: setting or changing it rewrites every existing weld's
+    /// symbol_standard, in one undo step (ISO 2553:2019 4.7.2.1, Table 5: system A and B mark the
+    /// side differently, so a drawing that mixes them misreads). The built symbol is untouched;
+    /// the tolerance family moves with the standard (Family::of_weld), which this pins too.
+    #[test]
+    fn weld_standard_rewrites_existing_welds_symbol_and_tolerance_family() {
+        use solidcraft_doc::weld_tolerance::{Deviation, Joint, Level, Sizes};
+        let mut s = Session::default();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"5 mm"}})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"6 mm"}})).unwrap();
+        let symbol_before: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
+        let sizes = Sizes { a: Some(5.0), ..Sizes::default() };
+        let band_before = s.doc.welds[0].settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::default()).unwrap();
+        assert!(band_before.source.contains("ISO 5817"), "{}", band_before.source);
+        let undo = s.undo.len();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert_eq!(s.undo.len(), undo + 1, "one undo step for the whole design");
+        for weld in &s.doc.welds {
+            assert_eq!(weld.settings.symbol_standard, "aws_a2_4_2020", "every weld's standard was rewritten");
+        }
+        let symbol_after: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
+        assert_eq!(symbol_after, symbol_before, "the built symbol is untouched");
+        let band_after = s.doc.welds[0].settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::default()).unwrap();
+        assert!(band_after.source.contains("AWS"), "{}", band_after.source);
+        assert_ne!(band_before.source, band_after.source, "the tolerance family moved with the standard");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.weld_standard.is_none(), "one undo step back");
+        let standards: Vec<&str> = s.doc.welds.iter().map(|w| w.settings.symbol_standard.as_str()).collect();
+        assert_eq!(standards, ["iso2553_2019_a", "iso2553_2019_a"], "the undo step restores every weld");
     }
     /// W43 (#24180): the design's execution class is set, read, kept when set again (no undo
     /// step), undone, cleared, saved only when set, and an unknown class is refused.

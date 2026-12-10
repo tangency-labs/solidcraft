@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
     CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
         .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
-        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard, which a new weld takes when it names none (existing welds keep theirs); clear?: true removes it (new welds then take the panel's preference); neither: reads it → standard (null when none)"),
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, and a new weld takes it when it names none; clear?: true removes only the design default (existing welds keep their standards, new welds then take the panel's preference); neither: reads it → standard (null when none)"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -279,8 +279,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.doc_mut().welds.remove(index);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
-/// The design's weld symbol standard (#24180 W42): set, cleared or read. Setting the standard it
-/// already has changes nothing (no undo step). Welds made before keep their own standard.
+/// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
+/// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
+/// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
+/// drawing that mixes them misreads. Clearing removes only the design default: existing welds
+/// keep their standards, and new welds fall back to the panel's preference. Setting the standard
+/// it already has, or reading it, changes nothing (no undo step).
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::weld::SYMBOL_STANDARDS;
     const CMD: &str = "weld.standard";
@@ -293,6 +297,11 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         (None, false) => s.doc.weld_standard.clone(),
     };
     if s.doc.weld_standard != standard {
+        if let Some(name) = &standard {
+            for weld in s.doc_mut().welds.iter_mut() {
+                weld.settings.symbol_standard = name.clone();
+            }
+        }
         s.doc_mut().weld_standard = standard.clone();
     }
     serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))

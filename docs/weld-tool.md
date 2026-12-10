@@ -68,10 +68,14 @@ Butt keeps face, side and process even when penetration `s` is empty.
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
 (default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
 as unavailable. A design can have a standard of its own (`weld.standard`, which
-sets, clears or reads it): new welds in that design take it, and the panel starts
-on it instead of the preference. Each new graphic saves `symbol_standard`, so
-changing the preference or the design's standard does not reinterpret existing
-graphics. The panel uses the same
+sets, clears or reads it): the panel starts on it instead of the preference, a
+new weld takes it when it names none, and setting or changing it rewrites every
+existing weld's `symbol_standard` in one undo step — one standard per design
+keeps a drawing from mixing ISO's system A and B, which ISO 2553:2019 (4.7.2.1,
+Table 5) marks differently, so a mixed drawing misreads. Clearing removes only
+the design default: existing welds keep their standards and new welds fall back
+to the preference. The preference itself reinterprets nothing: each new graphic
+saves `symbol_standard` when it is made. The panel uses the same
 convention: ISO A puts the identification line above for arrow side and below
 for other side. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed
