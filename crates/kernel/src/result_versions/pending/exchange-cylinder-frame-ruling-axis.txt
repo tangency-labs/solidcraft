@@ -1,0 +1,1 @@
+exchange: a tall small-radius cylinder or cone far from the origin keeps its axis perpendicular to X on recognition (#29848)

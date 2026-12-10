@@ -13679,8 +13679,8 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
     let work = counted(|| {
         assert!(join_pieces_added(&before, &after_first_plain).is_empty());
         assert_eq!(join_pieces_added(&before, &after_first_two), vec![("Dup".to_string(), 2)]);
-        super::note_cut_cavity(&before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
-        super::note_cut_cavity(&before, &after_first_cavity, cut_feature, &mut warn_cavity);
+        super::note_cut_cavity(&doc, &before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
+        super::note_cut_cavity(&doc, &before, &after_first_cavity, cut_feature, &mut warn_cavity);
     });
     assert_eq!(work.body_searches, 0, "indexed notice helpers must not linearly scan bodies: {work:?}");
     assert!(warn_plain.is_none(), "first match has no cavity: {warn_plain:?}");
@@ -13922,7 +13922,7 @@ fn bench_multibody_cut_join_eval_scaling() {
     let helper_counts = counted(|| {
         for _ in 0..200 {
             let mut warn = None;
-            super::note_cut_cavity(&before, &after, cut_feature, &mut warn);
+            super::note_cut_cavity(&full_doc, &before, &after, cut_feature, &mut warn);
             assert!(warn.is_none());
             assert!(join_pieces_added(&before, &after).is_empty());
         }

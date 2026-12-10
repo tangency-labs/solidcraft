@@ -397,7 +397,9 @@ impl Out {
         if text.is_empty() {
             return Ok(());
         }
-        let k = t.uniform().unwrap_or(1.0);
+        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`), the
+        // scale along its up direction.
+        let k = t.uniform().unwrap_or_else(|| t.vec(Vec2::Y).len());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -731,7 +733,9 @@ enum Fit {
 fn fit(a: &[(String, String)]) -> Fit {
     let default = Fit::Keep { x: 0.5, y: 0.5, slice: false };
     let Some(value) = attr(a, "preserveAspectRatio") else { return default };
-    let mut words = value.split_whitespace().skip_while(|w| *w == "defer");
+    let mut words = value.split_whitespace().peekable();
+    // One `defer` may come first.
+    words.next_if_eq(&"defer");
     let (align, slice) = match (words.next(), words.next(), words.next()) {
         (Some(align), None, None) => (align, false),
         (Some(align), Some("meet"), None) => (align, false),
@@ -1968,10 +1972,13 @@ mod tests {
             assert!(near(a, 0.0, -(20.0 + shift)) && near(b, 40.0, -(40.0 + shift)), "{ratio}: {a:?} {b:?}");
         }
         // A value that does not follow the grammar is the default, `xMidYMid meet`.
-        for ratio in ["", "stretch", "xMidYMid fit", "xMidYMidx", "xmidymid", "none meet slice"] {
+        for ratio in ["", "stretch", "xMidYMid fit", "xMidYMidx", "xmidymid", "none meet slice", "defer defer none"] {
             let (a, b) = nested(ratio);
             assert!(near(a, 10.0, -10.0) && near(b, 30.0, -20.0), "{ratio:?}: {a:?} {b:?}");
         }
+        // Text in a stretched drawing takes the scale along its height: a font size of 1 is 2 high here.
+        let g = read(r#"<svg width="40" height="20" viewBox="0 0 10 10" preserveAspectRatio="none"><text x="1" y="5" font-size="1">A</text></svg>"#);
+        assert!(matches!(&g[..], [Geom2::Text { at, height, .. }] if near(*at, 4.0, -10.0) && (height - 1.4).abs() < 1e-9), "{g:?}");
         // A symbol says it too: drawn 20 by 10 with `none`, its 10 by 10 square is twice as wide.
         let g = read(
             r##"<defs><symbol id="s" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0 0 L10 10"/></symbol></defs><use href="#s" width="20" height="10"/>"##,
