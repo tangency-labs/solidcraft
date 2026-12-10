@@ -19290,10 +19290,10 @@ fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
         let check = b.check(CheckLevel::All).unwrap();
         assert!(check.is_valid(), "{label}: check failed: {check}");
         assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold");
-        let vol = b.volume(1e-7).unwrap();
+        let vol = b.volume(1e-9).unwrap();
         let want = corner_vol(size[0], size[1], size[2], r, all_twelve);
         assert!(
-            rel(vol, want) < 1e-8,
+            (vol - want).abs() <= 1e-8 * want.abs(),
             "{label}: volume {vol:.12} != expected {want:.12}"
         );
     }

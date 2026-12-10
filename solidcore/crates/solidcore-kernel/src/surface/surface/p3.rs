@@ -788,6 +788,166 @@ impl Surface {
         Ok(found)
     }
 
+    /// Representation-level exact-pole check for clamped natural NURBS boundaries (`#29999`).
+    ///
+    /// Evaluating a rational NURBS surface far from the origin divides `sum(N_i w_i P_i)` by
+    /// `sum(N_i w_i)`, which introduces `O(eps * |P|)` rounding across sample points even when
+    /// every control point on the clamped boundary represents the same point `P`. Checking the
+    /// boundary control points directly avoids evaluation-sum drift and applies zero
+    /// coordinate-scale allowance to non-rational surfaces (so a translated, genuinely separated
+    /// boundary remains approximate-only). On rational boundaries, storing `(fl(w_i P), w_i)`
+    /// and recovering `p0 = fl(H_0 / w_0)` satisfies `|H_i.a - w_i p0.a| <= w_i * 4u * |p0.a|`
+    /// per axis (`u = eps / 2`, Higham 2002 §3.1 Theorem 3.1; `8u = 4 * eps` after one rigid
+    /// transform or knot refinement).
+    fn clamped_boundary_is_exact_pole(
+        &self,
+        k: &Kernel,
+        side_idx: usize,
+        const_uv: f64,
+        exact_tol: f64,
+    ) -> Result<bool> {
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+        let bspline = match self.kind() {
+            SurfaceKind::BSpline(s) => Some(s),
+            SurfaceKind::BallPatch(s) => Some(s.net()),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => None,
+        };
+        let Some(bspline) = bspline else {
+            return Ok(false);
+        };
+        let Some(nurb) = bspline.gw_nurb() else {
+            return Ok(false);
+        };
+
+        let is_clamped_start = |knots: &[f64], order: usize| -> bool {
+            let Some(head) = knots.get(..order) else {
+                return false;
+            };
+            let Some(&k0) = head.first() else {
+                return false;
+            };
+            (const_uv - k0).abs() <= EFF_ZERO && head.iter().all(|&t| t == k0)
+        };
+        let is_clamped_end = |knots: &[f64], order: usize| -> bool {
+            let Some(start) = knots.len().checked_sub(order) else {
+                return false;
+            };
+            let Some(tail) = knots.get(start..) else {
+                return false;
+            };
+            let Some(&kn) = tail.last() else {
+                return false;
+            };
+            (const_uv - kn).abs() <= EFF_ZERO && tail.iter().all(|&t| t == kn)
+        };
+
+        let cpts: Vec<CPoint> = match side_idx {
+            0 => {
+                if !is_clamped_start(nurb.u_knots(), nurb.p() + 1) {
+                    return Ok(false);
+                }
+                nurb.row(0)?.to_vec()
+            }
+            1 => {
+                if !is_clamped_start(nurb.v_knots(), nurb.q() + 1) {
+                    return Ok(false);
+                }
+                let mut col = Vec::new();
+                for row in nurb.rows() {
+                    let Some(&c) = row.first() else {
+                        return Ok(false);
+                    };
+                    col.push(c);
+                }
+                col
+            }
+            2 => {
+                if !is_clamped_end(nurb.u_knots(), nurb.p() + 1) {
+                    return Ok(false);
+                }
+                nurb.row(nurb.n())?.to_vec()
+            }
+            _ => {
+                if !is_clamped_end(nurb.v_knots(), nurb.q() + 1) {
+                    return Ok(false);
+                }
+                let m = nurb.m();
+                let mut col = Vec::new();
+                for row in nurb.rows() {
+                    let Some(&c) = row.get(m) else {
+                        return Ok(false);
+                    };
+                    col.push(c);
+                }
+                col
+            }
+        };
+
+        let Some(&first) = cpts.first() else {
+            return Ok(false);
+        };
+        if cpts.len() < 2 {
+            return Ok(false);
+        }
+        let rational = bspline.is_rational() || cpts.iter().any(|c| c.w != NOW);
+        if !rational {
+            if first.z == NOZ
+                || !first.x.is_finite()
+                || !first.y.is_finite()
+                || !first.z.is_finite()
+            {
+                return Ok(false);
+            }
+            let p0 = Vec3::new(first.x, first.y, first.z);
+            return Ok(cpts.iter().all(|c| {
+                c.z != NOZ
+                    && c.x.is_finite()
+                    && c.y.is_finite()
+                    && c.z.is_finite()
+                    && (Vec3::new(c.x, c.y, c.z) - p0).length() <= exact_tol
+            }));
+        }
+
+        let w0 = if first.w == NOW { 1.0 } else { first.w };
+        if first.z == NOZ || !w0.is_finite() || w0 <= 0.0 {
+            return Ok(false);
+        }
+        let p0 = Vec3::new(first.x / w0, first.y / w0, first.z / w0);
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p0.z.is_finite() {
+            return Ok(false);
+        }
+        // Higham (2002) §3.1 Theorem 3.1: storing H_i = (fl(w_i P), w_i) and projecting
+        // p0 = fl(H_0 / w_0) bounds |H_i.a - w_i p0.a| <= w_i * 4u * |p0.a| (8u = 4 * eps
+        // after one rigid transform or knot refinement).
+        let rel_bound = 4.0 * f64::EPSILON;
+        let tol_x = exact_tol + rel_bound * p0.x.abs();
+        let tol_y = exact_tol + rel_bound * p0.y.abs();
+        let tol_z = exact_tol + rel_bound * p0.z.abs();
+        Ok(cpts.iter().all(|c| {
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            c.z != NOZ
+                && w.is_finite()
+                && w > 0.0
+                && c.x.is_finite()
+                && c.y.is_finite()
+                && c.z.is_finite()
+                && (c.x - w * p0.x).abs() <= w * tol_x
+                && (c.y - w * p0.y).abs() <= w * tol_y
+                && (c.z - w * p0.z).abs() <= w * tol_z
+        }))
+    }
+
     /// `GetSingularities`: the search [`Surface::get_singularities`] describes, run in full.
     fn find_singularities(
         &self,
@@ -915,15 +1075,12 @@ impl Surface {
             if singular || approx_singular {
                 // make an extra 3d check on the size of the boundary curve
                 let edge_max_length = edge_box.max_length();
-                // Rational homogeneous evaluation at an exact pole carries O(eps * |P|)
-                // rounding from storing (w_i * P, w_i) and dividing back by sum(N_i * w_i),
-                // which scales with the pole's coordinate magnitude rather than the
-                // patch's intrinsic size (#29999).
-                let pole_rounding = 128.0 * f64::EPSILON * edge_box.max_dimension();
+                let exact_tol = EFF_ZERO * (1.0 + size_along);
 
                 approx_singular &= edge_max_length <= approx_tol;
                 if approx_singular {
-                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along) + pole_rounding;
+                    singular &= edge_max_length <= exact_tol
+                        || self.clamped_boundary_is_exact_pole(k, ii, const_uv, exact_tol)?;
                 } else {
                     singular = false;
                 }
@@ -3640,11 +3797,12 @@ mod tests {
     }
 
     /// #29999: a rational B-spline surface whose boundary row is an exact pole far from the
-    /// origin (`(100000, -200000, 50000)`) with varying weights carries `O(eps * |P|)`
-    /// evaluation rounding across the pole row; `get_singularities` must classify that side
-    /// as both `singular` and `approx_singular` (no false `Bad Surf Pole Approximation`),
-    /// while a boundary genuinely split by `1e-6` mm (within `approx_tol = 5e-6`, well past
-    /// coordinate rounding) must still be reported as `approx_singular` only.
+    /// origin (`(100000, -200000, 50000)` or `x = 2^27`) with varying weights carries
+    /// `O(eps * |P|)` evaluation rounding across the pole row; `get_singularities` must
+    /// classify that side as both `singular` and `approx_singular` (no false `Bad Surf Pole
+    /// Approximation`), while genuinely separated boundaries — including the non-rational
+    /// bilinear patch `S(u, v) = (2^27 + 2^-20 u, v, 0)` and its rational weighted version —
+    /// must remain `approx_singular` only.
     #[test]
     fn rational_pole_far_from_origin_is_singular_while_split_pole_is_approx_only() {
         use crate::nurbs::b_spline_curve::KnotType;
@@ -3712,5 +3870,87 @@ mod tests {
             0,
             "1e-6 split pole must NOT be classified as an exact pole: {sing_split:?}"
         );
+
+        // Translated non-rational bilinear patch S(u, v) = (2^27 + 2^-20 u, v, 0): real
+        // boundary length ~9.54e-7 must stay approx_singular only, identical to at the origin.
+        let x_far = f64::from(1_i32 << 27);
+        let gap = 1.0 / f64::from(1_i32 << 20);
+        let bilinear_pts = [
+            Point3::new(x_far, 0.0, 0.0),
+            Point3::new(x_far, 1.0, 0.0),
+            Point3::new(x_far + gap, 0.0, 0.0),
+            Point3::new(x_far + gap, 1.0, 0.0),
+        ];
+        let knots = [0.0, 1.0];
+        let nonrational = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &bilinear_pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &knots,
+                v_knots: &knots,
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let sing_nr = nonrational.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_nr.approx_singular,
+            SS_VMIN | SS_VMAX,
+            "translated non-rational strip must stay approx_singular on VMIN/VMAX: {sing_nr:?}"
+        );
+        assert_eq!(
+            sing_nr.singular, SS_NONE,
+            "translated non-rational strip with 2^-20 separation must NOT be singular: {sing_nr:?}"
+        );
+
+        // Same 2^-20 separation at x = 2^27 on a rational patch with non-uniform weights
+        // must also remain approx_singular only, while 0.0 separation IS singular.
+        let make_far_rational = |sep: f64| {
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = [
+                Point3::new(x_far, 0.0, 0.0),
+                Point3::new(x_far, 1.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 0.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 1.0, 0.0),
+                Point3::new(x_far + sep, 0.0, 0.0),
+                Point3::new(x_far + sep, 1.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &pts,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let sing_rat_sep = make_far_rational(gap)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_sep.approx_singular, SS_VMIN | SS_VMAX);
+        assert_eq!(
+            sing_rat_sep.singular, SS_NONE,
+            "translated rational strip with 2^-20 separation must NOT be singular: {sing_rat_sep:?}"
+        );
+        let sing_rat_exact = make_far_rational(0.0)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
+        assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
     }
 }
