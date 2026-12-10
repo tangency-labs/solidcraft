@@ -4471,6 +4471,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         file_sha256: Some(read),
         step_names: None,
         importer: record,
+        canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
     };
     s.doc_mut().links.insert(comp, link);
@@ -4495,7 +4496,10 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         hide_hidden_source_placements(s, comp, id, &properties, &source_tree.hidden, None);
     }
-    add_design_images(s, comp, &name, images)?;
+    let brought = add_design_images(s, comp, &name, images)?;
+    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
+        kept.canvases = Some(brought);
+    }
     s.refresh();
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| b.feature == id || Some(b.feature) == mesh_feature).map(|b| b.name.clone()).collect();
@@ -4652,14 +4656,19 @@ pub(super) fn flexible_inside_refusal(s: &Session, component: u64) -> Option<Str
     ))
 }
 
-/// The linked design's canvases and decals ([`design_images`]) added to its new component
-/// `comp`, so its images come into the assembly on its bodies. Each gets an id of this design and
-/// keeps its name, or takes `<name> (<component>)` when this design already has an image so named.
-fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<()> {
+/// The linked design's canvases and decals ([`design_images`]) added to its component `comp`, so
+/// its images come into the assembly on its bodies. Each gets an id of this design and keeps its
+/// name, or takes `<name> (<component>)` when this design already has an image so named. Returns
+/// what was added, as (the image's id in the linked design, its id here), which the link keeps
+/// ([`DesignLink::canvases`]).
+fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(u64, u64)>> {
+    let mut brought = Vec::with_capacity(images.len());
     for mut image in images {
         let doc = s.doc_mut();
+        let from = image.id;
         image.id = doc.allocate_id()?;
         image.component = comp;
+        brought.push((from, image.id));
         let taken = |n: &str| doc.canvases.iter().any(|c| c.name == n);
         if taken(&image.name) {
             let base = format!("{} ({component})", image.name);
@@ -4670,7 +4679,43 @@ fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<so
         }
         doc.canvases.push(image);
     }
-    Ok(())
+    Ok(brought)
+}
+
+/// The linked design's canvases and decals ([`design_images`]) made the component's own again, as
+/// Update Links reads the design: the ones the design gained are added ([`add_design_images`]) and
+/// the ones it no longer has are taken away. Only the images this link brought go with it
+/// ([`DesignLink::canvases`]), and only while they are still the component's, so a canvas added
+/// to the component by hand stays; a link that records none leaves every canvas as it is. Returns
+/// whether the component's images changed, with what could not be carried as it is.
+fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: LinkedImages) -> Result<(bool, Vec<String>)> {
+    let (images, warnings) = images;
+    let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
+        return Ok((false, warnings));
+    };
+    let now: std::collections::BTreeSet<u64> = images.iter().map(|image| image.id).collect();
+    // What the link brought and the design still has keeps its place; the rest leaves with the
+    // design.
+    let mut next: Vec<(u64, u64)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
+    let gone: Vec<u64> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
+    let mut changed = false;
+    if !gone.is_empty() {
+        let doc = s.doc_mut();
+        let before = doc.canvases.len();
+        doc.canvases.retain(|c| !(gone.contains(&c.id) && c.component == comp));
+        changed = doc.canvases.len() != before;
+    }
+    let fresh: Vec<solidcraft_doc::canvas::Canvas> =
+        images.into_iter().filter(|image| !brought.iter().any(|(source, _)| *source == image.id)).collect();
+    if !fresh.is_empty() {
+        let added = add_design_images(s, comp, component, fresh)?;
+        changed = changed || !added.is_empty();
+        next.extend(added);
+    }
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.canvases = Some(next);
+    }
+    Ok((changed, warnings))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -4700,6 +4745,9 @@ struct EvaluatedLink {
     /// The design's components and occurrences as the feature keeps them, for a link that keeps
     /// them; empty for a link that keeps the design in one component.
     source: tree::SourceTree,
+    /// The design's canvases and decals as this read found them ([`design_images`]), with what
+    /// could not be carried as it is.
+    images: LinkedImages,
 }
 
 impl EvaluatedLink {
@@ -4716,11 +4764,17 @@ impl EvaluatedLink {
             properties,
             meshes,
             source: tree::SourceTree::default(),
+            images: (Vec::new(), Vec::new()),
         }
     }
 
     fn with_source(mut self, source: tree::SourceTree) -> Self {
         self.source = source;
+        self
+    }
+
+    fn with_images(mut self, images: LinkedImages) -> Self {
+        self.images = images;
         self
     }
 }
@@ -4818,7 +4872,7 @@ fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation)
         ..Default::default()
     };
     source_bodies(&job.file, &job.bytes, &probe, job.step_mode, validation, job.structure, job.joints)
-        .map(|((_, sf, faces, metadata, properties, meshes, repair_notes), source, _)| EvaluatedLink {
+        .map(|((_, sf, faces, metadata, properties, meshes, repair_notes), source, images)| EvaluatedLink {
             kind: sf.kind,
             body_names: sf.body_names,
             warnings: sf.warnings,
@@ -4829,6 +4883,7 @@ fn eval_job_sequential(job: &EvalJob, validation: solidcraft_kernel::Validation)
             properties,
             meshes,
             source,
+            images,
         })
         .map_err(|e| e.to_string())
 }
@@ -4851,6 +4906,12 @@ fn apply_evaluated_link(
     ctx.kept_imports.push(eval.import);
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
+    // The design's canvases and decals follow it, as its bodies do.
+    let (images_changed, image_warnings) = reconcile_design_images(ctx.s, comp, &cname, eval.images)?;
+    ctx.link_warnings[slot].extend(image_warnings);
+    if images_changed {
+        *ctx.needs_first_refresh = true;
+    }
     let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
     let mesh_changed = set_link_meshes(ctx.s, comp, link.feature, &cname, &file.display().to_string(), eval.meshes)?;
@@ -4876,13 +4937,13 @@ fn apply_evaluated_link(
         if keep.structure() {
             ctx.tree_queue.push((slot, comp, link.feature, eval.source, keep, None));
         }
-        ctx.post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties: eval.properties, changed: took });
+        ctx.post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties: eval.properties, changed: took || images_changed });
         ctx.read_components.push(comp);
         return Ok(());
     }
     // The same bodies, their faces named for the first time (a link made before names were
     // kept): nothing a reference finds changes. Names the design gave other faces since do.
-    let changed = !same || kept.is_some_and(|k| !k.is_empty()) || took;
+    let changed = !same || kept.is_some_and(|k| !k.is_empty()) || took || images_changed;
     // The design's occurrences, read once for the three lookups below: nothing changes them
     // between the first and the last.
     let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
@@ -5371,8 +5432,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     read_components.push(comp);
                     continue;
                 }
-                let (linked, source) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
-                    Ok((read_linked, source, _)) => (read_linked, source),
+                let (linked, source, images) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
+                    Ok((read_linked, source, images)) => (read_linked, source, images),
                     Err(e) if go_on => {
                         let error = e.to_string();
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
@@ -5406,7 +5467,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     &old,
                     &file,
                     before,
-                    EvaluatedLink::from_linked(linked).with_source(source),
+                    EvaluatedLink::from_linked(linked).with_source(source).with_images(images),
                     keep,
                 )?;
             }
