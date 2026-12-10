@@ -85,6 +85,8 @@ cam.op.face  CAM: toolpaths, setups and the tool library, tested in crates/engin
 cam.op.move  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.pocket  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.remove  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.set_enabled  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.vcarve  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.post  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.setup.create  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.setup.edit  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs

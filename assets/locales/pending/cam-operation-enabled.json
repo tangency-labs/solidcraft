@@ -1,1 +1,62 @@
-{"en": {"cmd.cam_op_set_enabled": "Enable or Disable Operation"}}
+{
+  "en": {
+    "cmd.cam.op.set_enabled": "Enable or Disable Operation",
+    "ui.cam_disabled": "Disabled",
+    "ui.cam_enable": "Enable",
+    "ui.cam_disable": "Disable",
+    "ui.cam_tip_enable": "Cut this operation again",
+    "ui.cam_tip_disable": "Leave this operation out of the program",
+    "ui.cam_recalculate_all": "Recalculate All",
+    "ui.cam_tip_recalculate": "Work every setup's toolpaths out again"
+  },
+  "ar": {
+    "ui.cam_disabled": "معطّلة",
+    "ui.cam_enable": "تفعيل",
+    "ui.cam_disable": "تعطيل",
+    "ui.cam_tip_enable": "اقطع هذه العملية مرة أخرى",
+    "ui.cam_tip_disable": "استبعد هذه العملية من البرنامج",
+    "ui.cam_recalculate_all": "إعادة حساب الكل",
+    "ui.cam_tip_recalculate": "احسب مسارات أدوات كل الإعدادات مرة أخرى",
+    "cmd.cam.op.set_enabled": "تفعيل العملية أو تعطيلها"
+  },
+  "he": {
+    "ui.cam_disabled": "מושבתת",
+    "ui.cam_enable": "הפעלה",
+    "ui.cam_disable": "השבתה",
+    "ui.cam_tip_enable": "חתוך את הפעולה הזו שוב",
+    "ui.cam_tip_disable": "השאר את הפעולה הזו מחוץ לתוכנית",
+    "ui.cam_recalculate_all": "חשב הכל מחדש",
+    "ui.cam_tip_recalculate": "חשב מחדש את מסלולי הכלי של כל ההגדרות",
+    "cmd.cam.op.set_enabled": "הפעלת פעולה או השבתתה"
+  },
+  "ja": {
+    "ui.cam_disabled": "無効",
+    "ui.cam_enable": "有効にする",
+    "ui.cam_disable": "無効にする",
+    "ui.cam_tip_enable": "このオペレーションをもう一度切削します",
+    "ui.cam_tip_disable": "このオペレーションをプログラムから外します",
+    "ui.cam_recalculate_all": "すべて再計算",
+    "ui.cam_tip_recalculate": "すべてのセットアップのツールパスを計算し直します",
+    "cmd.cam.op.set_enabled": "オペレーションの有効・無効"
+  },
+  "vi": {
+    "ui.cam_disabled": "Đã tắt",
+    "ui.cam_enable": "Bật",
+    "ui.cam_disable": "Tắt",
+    "ui.cam_tip_enable": "Cắt lại nguyên công này",
+    "ui.cam_tip_disable": "Để nguyên công này ra ngoài chương trình",
+    "ui.cam_recalculate_all": "Tính lại tất cả",
+    "ui.cam_tip_recalculate": "Tính lại đường chạy dao của mọi thiết lập",
+    "cmd.cam.op.set_enabled": "Bật hoặc tắt nguyên công"
+  },
+  "zh": {
+    "ui.cam_disabled": "已禁用",
+    "ui.cam_enable": "启用",
+    "ui.cam_disable": "禁用",
+    "ui.cam_tip_enable": "再次切削此工序",
+    "ui.cam_tip_disable": "不把此工序写入程序",
+    "ui.cam_recalculate_all": "全部重新计算",
+    "ui.cam_tip_recalculate": "重新计算每个装夹的刀具路径",
+    "cmd.cam.op.set_enabled": "启用或禁用工序"
+  }
+}

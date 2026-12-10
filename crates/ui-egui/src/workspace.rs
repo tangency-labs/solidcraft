@@ -979,7 +979,7 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     // Manufacturing: the machine's tool library and the setups, then the operations that cut.
     Section { tab: "MANUFACTURE", panel: "SETUP", promoted: 2, ids: &["cam.setup.create", "cam.library.list"] },
-    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket"] },
+    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve"] },
     Section { tab: "MANUFACTURE", panel: "DRILLING", promoted: 2, ids: &["cam.op.drill"] },
     Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post"] },
     Section {

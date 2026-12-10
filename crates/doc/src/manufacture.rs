@@ -6,6 +6,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_cam::{Side, Tool};
 
+use crate::Expr;
 use crate::ProfileSel;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

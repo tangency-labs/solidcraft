@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
-use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult, VCarveParams as VCarveContract, VCarveResult};
+use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult, VCarveResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, toollib};
 
@@ -48,7 +48,7 @@ const SETUP_DOC: &str = "name?; axis?: +x|-x|+y|-y|+z|-z or [x, y, z], the direc
      the object: the stock's top at its lowest X and Y; default without `origin`: the world origin); post?: rs274|grbl|lnc|lnc_atc (default \
      rs274) → setup: id, name";
 
-const VCARVE_CONTRACT: TypedContract<crate::schema::cam::VCarveParams> = TypedContract::new();
+const VCARVE_CONTRACT: TypedContract<crate::schema::manufacture::VCarveParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.tool.define", "Define Tool", tool_define).icon("cam_tool")
@@ -1292,7 +1292,7 @@ fn op_vcarve(s: &mut Session, p: &Value) -> Result<Value> {
         depth_limit,
         step,
         clearance_tool: None,
-        clearance_stock: mm(0.0),
+        clearance_stock: Expr::new(mm(0.0)),
         clearance_stepover: None,
         clearance_stepdown: None,
         inlay: InlayMode::None,
@@ -1406,9 +1406,9 @@ fn op_edit(s: &mut Session, p: &Value) -> Result<Value> {
             (CamOperationKind::Drill { dwell, .. }, "dwell") => {
                 *dwell = num(p, k).filter(|d| (0.0..=3600.0).contains(d)).ok_or_else(|| bad(cmd, "`dwell` must be 0 to 3600 seconds"))?
             }
-            (CamOperationKind::VCarve { depth_limit, .. }, "depth_limit") => *depth_limit = checked(k, Kind::Length)?,
+            (CamOperationKind::VCarve { depth_limit, .. }, "depth_limit") => *depth_limit = checked(k, Kind::Length)?.into(),
             (CamOperationKind::VCarve { step, .. }, "step") => {
-                *step = if p.get(k).is_some_and(Value::is_null) { None } else { Some(checked(k, Kind::Length)?) }
+                *step = if p.get(k).is_some_and(Value::is_null) { None } else { Some(checked(k, Kind::Length)?.into()) }
             }
             _ => return Err(unknown(k)),
         }

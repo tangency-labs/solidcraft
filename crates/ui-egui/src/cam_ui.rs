@@ -1306,26 +1306,26 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                     if f.sketch != old_sketch {
                         f.profiles.clear();
                     }
-                    ui.label(tr("ui.profiles"));
-                    ui.horizontal(|ui| {
-                        ui.label(if f.profiles.is_empty() {
-                            tr("ui.cam_profiles_all").to_string()
-                        } else if f.profiles.len() == 1 {
-                            tr("ui.cam_profiles_one").to_string()
-                        } else {
-                            trf("ui.cam_profiles_many", &[("count", &f.profiles.len().to_string())])
+                    ui_kit::row(ui, tr("ui.profiles"), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(if f.profiles.is_empty() {
+                                tr("ui.cam_profiles_all").to_string()
+                            } else if f.profiles.len() == 1 {
+                                tr("ui.cam_profiles_one").to_string()
+                            } else {
+                                trf("ui.cam_profiles_many", &[("count", &f.profiles.len().to_string())])
+                            });
+                            if ui_kit::button(ui, tr("ui.cam_profiles_all"), ui_kit::Button::Small).clicked() {
+                                f.profiles.clear();
+                            }
+                            if ui_kit::button(ui, tr("ui.cam_profiles_use_selected"), ui_kit::Button::Enabled(selected_profiles.is_some())).clicked()
+                                && let Some((sketch, profiles)) = selected_profiles
+                            {
+                                f.sketch = sketch.clone();
+                                f.profiles = profiles.clone();
+                            }
                         });
-                        if ui.small_button(tr("ui.cam_profiles_all")).clicked() {
-                            f.profiles.clear();
-                        }
-                        if ui.add_enabled(selected_profiles.is_some(), egui::Button::new(tr("ui.cam_profiles_use_selected")).small()).clicked()
-                            && let Some((sketch, profiles)) = selected_profiles
-                        {
-                            f.sketch = sketch.clone();
-                            f.profiles = profiles.clone();
-                        }
                     });
-                    ui.end_row();
                 }
             } else {
                 ui_kit::row(ui, "Faces", |ui| {
@@ -1690,10 +1690,13 @@ fn manufacture_window(
                 if cam.stock.is_some() {
                     ui_kit::checkbox(ui, "Simulated stock", &mut cam.show_stock);
                 }
-                if ui
-                    .add_enabled(listed["setups"].as_array().is_some_and(|setups| !setups.is_empty()), egui::Button::new("Recalculate All"))
-                    .on_hover_text("Work every setup's toolpaths out again")
-                    .clicked()
+                if ui_kit::button(
+                    ui,
+                    "Recalculate All",
+                    ui_kit::Button::Enabled(listed["setups"].as_array().is_some_and(|setups| !setups.is_empty())),
+                )
+                .on_hover_text("Work every setup's toolpaths out again")
+                .clicked()
                 {
                     asked.recalculate = true;
                 }

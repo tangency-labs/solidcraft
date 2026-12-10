@@ -10,6 +10,15 @@ appearance.paste .faces<FaceSpots>[].point Point3
 assembly.constraint.edit .offset LengthExpr
 body.print_face .point Point3
 body.repair .gap LengthExpr
+cam.op.vcarve .bottom LengthExpr
+cam.op.vcarve .clearance LengthExpr
+cam.op.vcarve .depth_limit LengthExpr
+cam.op.vcarve .faces[]<CamFace>.point Point3
+cam.op.vcarve .profiles<Profiles>[].point Point2
+cam.op.vcarve .retract LengthExpr
+cam.op.vcarve .step LengthExpr
+cam.op.vcarve .stepdown LengthExpr
+cam.op.vcarve .top LengthExpr
 canvas.calibrate .a Point2
 canvas.calibrate .b Point2
 canvas.decal .at Point3
