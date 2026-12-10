@@ -5166,6 +5166,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => None,
         };
     }
+    // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
+    if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
+        return Some("base");
+    }
     if let Kind::Construct {
         command:
             "construct.plane.axis_point"
@@ -10405,8 +10409,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::AnglePlane { direction_only, through_axis, .. } => {
             // With no plane picked, a body edge as the axis is enough: the command measures the
             // angle from a flat face along the edge (#20233).
-            let edge_only = sels(d, 0).is_empty() && matches!(sels(d, 1).first(), Some(Sel::Edge { .. }));
-            if !edge_only {
+            // An edited plane made from a fixed plane keeps it until another Plane is picked (#29494).
+            let saved_base = d.extra.get("base").filter(|_| sels(d, 0).is_empty()).cloned();
+            let edge_only = saved_base.is_none() && sels(d, 0).is_empty() && matches!(sels(d, 1).first(), Some(Sel::Edge { .. }));
+            if !edge_only && saved_base.is_none() {
                 need(0, "a plane")?;
             }
             let axis = match sels(d, 1).first() {
@@ -10422,7 +10428,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             };
             let mut p = json!({"axis": axis, "direction_only": direction_only});
             if !edge_only {
-                p["base"] = plane_arg(app, sels(d, 0).first())?;
+                p["base"] = match saved_base {
+                    Some(saved) => saved,
+                    None => plane_arg(app, sels(d, 0).first())?,
+                };
                 // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
                 if angle_plane_fixed(d)
                     && let Some(face) = p["base"].as_object_mut()
@@ -11283,7 +11292,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // Plane at Angle's "Use fixed plane" goes on the face pick (`base`, above).
-            if matches!(d.kind, Kind::AnglePlane { .. }) && k == ANGLE_FIXED_FACE {
+            if matches!(d.kind, Kind::AnglePlane { .. }) && (k == ANGLE_FIXED_FACE || k == ANGLE_FIXED_OFFER) {
                 continue;
             }
             // Join goes with bodies, the copy's kind and whether it follows with components.
@@ -12390,6 +12399,10 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
 /// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
 pub(crate) const ANGLE_FIXED_FACE: &str = "fixed_face";
 
+/// The face whose refusal the Plane at Angle panel last saw: "Use fixed plane" shows once the
+/// refusal has stood a frame with that face picked.
+const ANGLE_FIXED_OFFER: &str = "fixed_offer";
+
 /// What a construction-plane command says when a face can't keep an attachment and a fixed plane
 /// would do: the refusal that "Use fixed plane" answers.
 const ATTACHMENT_FIXED_REMEDY: &str = "\"fixed\": true to the face pick";
@@ -12414,19 +12427,27 @@ pub(crate) fn angle_plane_fixed(d: &Dialog) -> bool {
 pub(crate) fn angle_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     use crate::tool_form::Field;
     use tool_body::render;
-    // An edited plane keeps the base it was made from: no new face pick to fix.
-    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.editing.is_some() {
+    // An edited plane made from a fixed plane keeps it (`extra.base`): no face pick to fix.
+    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.extra.contains_key("base") {
         return;
     }
     let explained = || Field::hint("fixed_plane_explanation", tr!("ui.angle_plane_use_fixed_plane_explained"));
     if angle_plane_fixed(d) {
+        d.extra.remove(ANGLE_FIXED_OFFER);
         render(host, [explained()]);
         return;
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
     d.extra.remove(ANGLE_FIXED_FACE);
-    let Some(face) = angle_plane_face(d) else { return };
-    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(ATTACHMENT_FIXED_REMEDY)) {
+    let refused = d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(ATTACHMENT_FIXED_REMEDY));
+    let Some(face) = angle_plane_face(d).filter(|_| refused) else {
+        d.extra.remove(ANGLE_FIXED_OFFER);
+        return;
+    };
+    // The preview's refusal can still be the one for the face picked before, until the next frame
+    // previews the new pick: the button waits for a refusal that stands a frame with this face.
+    if d.extra.insert(ANGLE_FIXED_OFFER.into(), face.clone()).as_ref() != Some(&face) {
+        host.request_repaint();
         return;
     }
     render(
@@ -14198,8 +14219,15 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, axis_origin, axis_dir, line, direction_only, pivot, .. } } => {
             let mut d = start("construct.plane.at_angle")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            if let Some(inp) = d.inputs.first_mut() {
-                inp.items = plane_sel(s, base).into_iter().collect();
+            match &**base {
+                // A fixed plane ("Use fixed plane", #29494) stays as saved until another Plane is
+                // picked: a face that happens to lie at its origin is not what it was made from.
+                PlaneRef::Custom { .. } => refill_plane_input(s, &mut d, f.component, base, 0, "base"),
+                _ => {
+                    if let Some(inp) = d.inputs.first_mut() {
+                        inp.items = plane_sel(s, base).into_iter().collect();
+                    }
+                }
             }
             // The line's origin goes back as stored: numbers, or the length expressions it follows.
             let at_zero = axis_origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));

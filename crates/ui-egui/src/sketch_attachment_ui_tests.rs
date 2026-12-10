@@ -836,8 +836,7 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
         }
     }
     // Plane at Angle previews as it goes: the preview is refused, and the panel offers the way out.
-    h.settle();
-    h.frames(4);
+    h.frames_after_preview(4);
     let refusal = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
     let refused = refusal(&h).expect("the face can't keep an attachment");
     assert!(refused.contains("can't keep an attachment"), "{refused}");
@@ -845,9 +844,9 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
     assert_eq!(h.app.session.doc.to_json(), before);
     assert_eq!(h.app.session.undo.len(), undo);
     h.step(&json!({"widget":"Use fixed plane"})).unwrap();
-    h.settle();
-    h.frames(4);
+    h.frames_after_preview(4);
     assert_eq!(refusal(&h), None, "chosen: the refusal is answered");
+    assert_eq!(h.app.preview.answer(), Some(Ok(())), "the fixed plane previews");
     assert!(h.widget("Use fixed plane").is_none(), "chosen: the button goes, its explanation stays");
     assert!(matches!(picked(&h), Some(solidcraft_engine::Sel::Face { .. })), "the face stays picked");
     h.step(&json!({"key":"Enter"})).unwrap();
@@ -862,12 +861,25 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
     };
     assert!((fixed.origin.z - 10.0).abs() < 1e-7, "the face's plane as it is now");
     assert!(h.app.session.model.result(made.id).unwrap().error.is_none());
-    let (_, _, turned) = solidcraft_engine::view::construction_planes(&h.app.session)
-        .into_iter()
-        .find(|(id, _, _)| *id == made.id)
-        .expect("the plane is shown");
+    let (_, _, turned) =
+        solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(id, _, _)| *id == made.id).expect("the plane is shown");
     let tilt = turned.normal().dot(Vec3::Z).abs().acos().to_degrees();
     assert!((tilt - 30.0).abs() < 1e-6, "turned 30 degrees from the face's plane: {tilt}");
+
+    // Edit Feature keeps the fixed plane it was made from, not the face lying at its origin
+    // (which can't keep an attachment): only the angle changes.
+    let id = made.id;
+    let mut edit = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
+    assert!(edit.inputs[0].items.is_empty(), "no face stands in for the fixed plane: {:?}", edit.inputs[0].items);
+    if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut edit.kind {
+        *angle = "45 deg".into();
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, &edit).expect("the edit builds");
+    let base = commands
+        .iter()
+        .find_map(|(_, p)| p.get("base").or_else(|| p.get("params").and_then(|q| q.get("base"))))
+        .expect("the base goes with the edit");
+    assert!(base.get("face").is_none() && base.get("x_dir").is_some(), "the saved fixed plane: {base}");
 }
 
 /// Another refusal with a face picked (no attachment problem) offers no fixed plane on Plane at
