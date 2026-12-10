@@ -39,6 +39,10 @@
 //!   vertex from the arriving curve (`next_round_the_vertex`, the fork's
 //!   `sm_NextRoundTheVertex`) instead of the first by index, turning about one normal
 //!   for the whole list (`loops_turn_normal`, tangency-labs/smlib b0ee3f9).
+//! - **Not upstream (solidcore#3659).** [`order_curves_into_loops`] sums each loop's
+//!   normal about the loop's first point instead of the origin, and adds the loops'
+//!   area vectors instead of averaging their unit normals, so a sliver hole whose ends
+//!   miss by under the tolerance does not tip the plane.
 //! - **Object model.** Faces, loops and edge uses are ids into a [`Brep`]; the static
 //!   methods are free functions taking the B-rep (and the [`Kernel`] where tolerances or
 //!   solves are read). Out-params are return values. A UV trim curve is the
@@ -2015,34 +2019,46 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         out.loop_counts.push(loop_edges);
 
         // for every current-loop point pair - gather loop point sum and the normal sum
+        // Not upstream (solidcore#3659): each pair adds `(p1 - b) x (p2 - b)` about the
+        // loop's first point `b`, not Newell's sum about the origin. Over an exactly
+        // closed loop both are twice its area vector; where its curve ends miss each
+        // other by up to the tolerance, the origin's sum lacks the closing pair's term,
+        // as large as the miss times its distance from the origin (on the plane
+        // `z = c`, x is short by `2 c (y_end - y_start)`), which tips a sliver's
+        // normal on a plane away from the origin. About `b`, every term is square to a
+        // plane through `b`, gaps or not.
+        let base = at(&loop_points, 0)?;
         let mut loop_normal = Vec3::new(0.0, 0.0, 0.0);
         let mut jj = 0;
         while jj < loop_points.len() {
             let p1 = at(&loop_points, jj)?;
             let p2 = at(&loop_points, jj + 1)?;
-            loop_normal = Vec3::new(
-                loop_normal.x + (p1.y - p2.y) * (p1.z + p2.z),
-                loop_normal.y + (p1.z - p2.z) * (p1.x + p2.x),
-                loop_normal.z + (p1.x - p2.x) * (p1.y + p2.y),
-            );
+            loop_normal += (p1 - base).cross(p2 - base);
             out.plane_point += p1;
             plane_base_count += 1;
             jj += 2;
         }
-        let loop_normal = loop_normal.unitize().map_err(|_| {
-            failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
-        })?;
 
         // Update the plane data for all loops
+        // Not upstream (solidcore#3659): the loops' area vectors add, each taken the
+        // way of the sum so far, where upstream averages the unit normals pairwise:
+        // a sliver of almost no area no longer weighs as much as the outline (Newell's
+        // normal of a polygon with holes, the sum of its loops' area vectors). A closed
+        // loop with no area adds nothing, where upstream refuses the call for it; an
+        // open one is refused as upstream, and so is a call where no loop has an area
+        // (below).
+        if !out.closed && loop_normal.unitize().is_err() {
+            return Err(failure_with_status(
+                TopologyFailure::LoopWithoutNormal,
+                SM_ERR_INVALID_INPUT,
+            ));
+        }
         if out.loop_counts.len() == 1 {
             out.plane_normal = loop_normal;
+        } else if out.plane_normal.dot(loop_normal) < 0.0 {
+            out.plane_normal -= loop_normal;
         } else {
-            let discr = out.plane_normal.dot(loop_normal);
-            out.plane_normal = if discr < 0.0 {
-                (out.plane_normal - loop_normal) * 0.5
-            } else {
-                (out.plane_normal + loop_normal) * 0.5
-            };
+            out.plane_normal += loop_normal;
         }
     }
 
@@ -2056,10 +2072,13 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     );
 
     // Now we can create the plane from normal, basepoint, extents
-    out.plane_normal = out
-        .plane_normal
-        .unitize()
-        .map_err(|_| failure(TopologyFailure::NoCurveGiven))?;
+    out.plane_normal = out.plane_normal.unitize().map_err(|_| {
+        if out.loop_counts.is_empty() {
+            failure(TopologyFailure::NoCurveGiven)
+        } else {
+            failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
+        }
+    })?;
 
     // test every curve to see if it's on the plane
     for c in curves {
