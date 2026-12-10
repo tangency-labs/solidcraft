@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -30,7 +31,7 @@ fn painted_radius(session: &Session, name: &str, radius: f64) -> usize {
         if painted.iter().any(|(index, _)| *index == *face as usize) {
             for vertex in mesh.tri(triangle).unwrap() {
                 let vertex = solidcraft_doc::apply_point(&inverse, vertex);
-                assert!((vertex.x.hypot(vertex.y) - radius).abs() < 1e-7, "{name}: {vertex:?}");
+                assert!((vertex.x.det_hypot(vertex.y) - radius).abs() < 1e-7, "{name}: {vertex:?}");
             }
         }
     }

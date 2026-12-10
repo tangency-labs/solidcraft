@@ -69,6 +69,7 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -1323,7 +1324,7 @@ impl Curved {
             (Curved::Cylinder(a), Curved::Cylinder(b)) => same_cylinder(a, b, tol),
             (Curved::Sphere(a), Curved::Sphere(b)) => a.center.dist(b.center) < tol && (a.radius - b.radius).abs() < tol,
             (Curved::Cone(a), Curved::Cone(b)) => {
-                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).cos() > SAME_WAY
+                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).det_cos() > SAME_WAY
             }
             _ => false,
         }
@@ -1374,7 +1375,7 @@ impl OnCylinder {
     /// a triangle of them lies across it.
     fn covers(&self, way: Vec3) -> bool {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).atan2((p - origin).dot(way));
+        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).det_atan2((p - origin).dot(way));
         self.corners.iter().any(|t| straddles(t.map(round), self.tol / radius.max(self.tol)))
     }
 
@@ -1926,7 +1927,7 @@ impl<'a> Lookup<'a> {
             let c_axis = Vec3::from(c.axis);
             let from = c.start - c.center;
             let whole = c.angle >= TAU - SAME_ANGLE;
-            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
+            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).det_atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
             for p in [c.start, c.end]
                 .into_iter()
                 .chain([along, -along].into_iter().map(|side| side * c.radius).filter(|u| on_arc(*u)).map(|u| c.center + u))
@@ -2520,7 +2521,7 @@ fn needed_decimals(display_val: f64) -> u8 {
     let abs = display_val.abs();
     let tol = 1e-9 * abs.max(1.0);
     for p in 0..=MAX_DECIMALS {
-        let factor = 10_f64.powi(i32::from(p));
+        let factor = 10_f64.det_powi(i32::from(p));
         let rounded = (abs * factor).round() / factor;
         if (abs - rounded).abs() <= tol {
             return p;
