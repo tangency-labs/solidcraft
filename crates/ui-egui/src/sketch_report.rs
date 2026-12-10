@@ -1,13 +1,15 @@
 //! The Sketch report window (#6262): what `sketch.inspect` says about the active sketch, for
 //! people. The solver status and degrees of freedom left, how many curves, points and
 //! constraints the sketch has, and which curves and points are not fully constrained yet.
-//! A click on one of those rows selects it and brings it into view. Copy JSON puts the whole `sketch.inspect` result on the clipboard. `ui.start` of
-//! `sketch.inspect` (its ribbon button) opens it; `engine.execute` still only returns the JSON.
+//! A click on one of those rows selects it and brings it into view. Copy JSON puts the whole
+//! `sketch.inspect` result on the clipboard. `ui.start` of `sketch.inspect` (its ribbon
+//! button) opens it; `engine.execute` still only returns the JSON.
 //! The report follows edits while it is open.
 
 use serde_json::Value;
 
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::ui_kit;
