@@ -2051,23 +2051,36 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         })?;
 
         // Update the plane data for all loops
-        // Not upstream (solidcore#3659): from the second loop on, the plane normal is
-        // the sum of the loops' `loop_area` vectors, each taken the way of the sum so
-        // far, where upstream averages the unit normals pairwise. For loops in one
-        // plane the sum points along the plane's normal and each loop counts by its
-        // area; the average gives a sliver hole of almost no area, whose normal a
-        // sub-tolerance miss can tip, as much weight as the outline. A single loop's
-        // normal, and the refusal of a loop with none, are upstream's.
+        // Not upstream (solidcore#3659): `area_sum` sums the loops' `loop_area`
+        // vectors, each taken the way of the sum so far (used below)
         if out.loop_counts.len() == 1 {
             out.plane_normal = loop_normal;
             area_sum = loop_area;
         } else {
+            let discr = out.plane_normal.dot(loop_normal);
+            out.plane_normal = if discr < 0.0 {
+                (out.plane_normal - loop_normal) * 0.5
+            } else {
+                (out.plane_normal + loop_normal) * 0.5
+            };
             area_sum += if area_sum.dot(loop_area) < 0.0 {
                 -1.0 * loop_area
             } else {
                 loop_area
             };
-            out.plane_normal = area_sum;
+        }
+    }
+
+    // Not upstream (solidcore#3659): for several loops the plane normal is `area_sum`,
+    // where upstream averages the loops' unit normals pairwise (`out.plane_normal`
+    // above). For loops in one plane the sum points along the plane's normal and each
+    // loop counts by its area; the average gives a sliver hole of almost no area,
+    // whose normal a sub-tolerance miss can tip, as much weight as the outline. Loops
+    // with no area between them (collinear curves) keep upstream's average, and a
+    // single loop keeps upstream's normal.
+    if out.loop_counts.len() > 1 {
+        if let Ok(n) = area_sum.unitize() {
+            out.plane_normal = n;
         }
     }
 
@@ -2081,15 +2094,10 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     );
 
     // Now we can create the plane from normal, basepoint, extents
-    // Not upstream (solidcore#3659): several loops none of which spans an area about
-    // its first point (collinear curves) give no normal
-    out.plane_normal = out.plane_normal.unitize().map_err(|_| {
-        if out.loop_counts.len() > 1 {
-            failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
-        } else {
-            failure(TopologyFailure::NoCurveGiven)
-        }
-    })?;
+    out.plane_normal = out
+        .plane_normal
+        .unitize()
+        .map_err(|_| failure(TopologyFailure::NoCurveGiven))?;
 
     // test every curve to see if it's on the plane
     for c in curves {
