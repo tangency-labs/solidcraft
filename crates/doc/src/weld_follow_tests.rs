@@ -473,14 +473,7 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
     let welds = welds
         .into_iter()
         .zip(1u32..)
-        .map(|(settings, n)| WeldRecord {
-            id: u64::from(n),
-            number: n,
-            label: None,
-            settings,
-            symbol: None,
-            symbol_place: None,
-        })
+        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();

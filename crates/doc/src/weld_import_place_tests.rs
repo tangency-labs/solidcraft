@@ -45,14 +45,7 @@ fn failed(rows: &[PointRow], st: &ModelState, welds: &[WeldRecord]) -> Vec<Strin
 }
 
 fn record(number: u32, settings: &WeldSettings) -> WeldRecord {
-    WeldRecord {
-        id: u64::from(number) + 100,
-        number,
-        label: None,
-        settings: settings.clone(),
-        symbol: None,
-        symbol_place: None,
-    }
+    WeldRecord { id: u64::from(number) + 100, number, label: None, settings: settings.clone(), symbol: None, symbol_place: None }
 }
 
 #[test]
