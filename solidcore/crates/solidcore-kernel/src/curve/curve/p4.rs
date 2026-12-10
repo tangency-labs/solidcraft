@@ -1195,16 +1195,7 @@ impl Curve {
         match self.kind() {
             CurveKind::BSpline(c) => c.is_degenerate(k, tol3d, interval),
             CurveKind::Hyperbola(c) => c.base().is_degenerate(k, tol3d, interval),
-            CurveKind::Ellipse(e) => {
-                if e.is_degenerate(tol3d) {
-                    Ok(true)
-                } else if interval.is_some_and(|i| !i.are_equal(&e.base().natural_interval(), 0.0))
-                {
-                    is_degenerate_base(k, self, tol3d, interval)
-                } else {
-                    Ok(false)
-                }
-            }
+            CurveKind::Ellipse(e) => e.is_degenerate_on_interval(tol3d, interval),
             CurveKind::Parabola(c) => c.base().is_degenerate(k, tol3d, interval),
             CurveKind::Line(l) => Ok(l.is_degenerate(tol3d, interval)),
             _ => is_degenerate_base(k, self, tol3d, interval),
@@ -2647,5 +2638,32 @@ mod tests {
         let half =
             Extent1d::from_min_max(tiny.natural_interval().min(), tiny.natural_interval().mid());
         assert!(tiny.is_degenerate(&k, tol, Some(&half)).unwrap());
+
+        // An out-of-domain sub-interval is conservatively not degenerate.
+        let outside = Extent1d::from_min_max(nat.max() + 0.1, nat.max() + 0.2);
+        assert!(!full.is_degenerate(&k, tol, Some(&outside)).unwrap());
+
+        // An eccentric ellipse near its major-axis apex (short move in Y) vs minor-axis apex
+        // (long move in X): the control-polygon enclosure bounds both without sampling.
+        let ecc = Curve::from(
+            Ellipse::new(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                100.0,
+                1e-4,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let ecc_nat = ecc.natural_interval();
+        let tiny_flat = Extent1d::from_min_max(ecc_nat.min(), ecc_nat.evaluate(1e-4));
+        assert!(ecc.is_degenerate(&k, 1e-4, Some(&tiny_flat)).unwrap());
+        let steep = Extent1d::from_min_max(ecc_nat.evaluate(0.25), ecc_nat.evaluate(0.251));
+        assert!(!ecc.is_degenerate(&k, 1e-4, Some(&steep)).unwrap());
+        let ecc_rest = Extent1d::from_min_max(ecc_nat.evaluate(1e-4), ecc_nat.max());
+        assert!(!ecc.is_degenerate(&k, 1e-4, Some(&ecc_rest)).unwrap());
     }
 }
