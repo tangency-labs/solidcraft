@@ -652,15 +652,22 @@ impl Problem {
             .collect();
         let floor = 1e-9 * scale;
         let mut pairs = Vec::new();
+        // A span of no length (two anchors at one point) has no direction of its own: the cable
+        // bends from the span before it straight into the span after, whichever way the route
+        // lies. Joined to its directions, it pulled the cable towards world +X there.
+        let mut before: Option<(usize, f64)> = None;
         for s in 0..spans {
+            if !(held[s] > 0.0) {
+                continue;
+            }
             let h = (held[s] / n[s] as f64).max(floor);
             for i in 0..n[s] - 1 {
                 pairs.push(Pair { a: (s, i), b: (s, i + 1), inv_h: 1.0 / h });
             }
-            if s + 1 < spans {
-                let next = (held[s + 1] / n[s + 1] as f64).max(floor);
-                pairs.push(Pair { a: (s, n[s] - 1), b: (s + 1, 0), inv_h: 2.0 / (h + next) });
+            if let Some((b, h_b)) = before {
+                pairs.push(Pair { a: (b, n[b] - 1), b: (s, 0), inv_h: 2.0 / (h_b + h) });
             }
+            before = Some((s, h));
         }
         Ok(Self {
             anchors: points,
@@ -723,7 +730,8 @@ impl Problem {
         let chord = self.chords[s];
         let d = chord.len();
         let h = self.lengths[s] / n as f64;
-        let incoming = self.fixed_start[s].or_else(|| if s > 0 { self.chords[s - 1].normalized() } else { None });
+        // The way it came in: past spans of no length, which have no direction.
+        let incoming = self.fixed_start[s].or_else(|| self.chords[..s].iter().rev().find_map(|c| c.normalized()));
         let fallback = Vec3::new(0.0, 0.0, 1.0);
         let (c, b) = match chord.normalized() {
             Some(c) => {
@@ -1082,6 +1090,18 @@ impl Problem {
                 *last = self.anchors[s + 1];
             }
             spans.push(SpanShape { length_mm: self.lengths[s], points, tangents: st.t[s].clone() });
+        }
+        // A span of no length runs the way the cable does there, so its directions add no turn
+        // to the arcs swept along it.
+        for s in 0..spans.len() {
+            if spans[s].length_mm > 0.0 {
+                continue;
+            }
+            let before = spans[..s].iter().rev().find(|sp| sp.length_mm > 0.0).and_then(|sp| sp.tangents.last().copied());
+            let after = || spans[s + 1..].iter().find(|sp| sp.length_mm > 0.0).and_then(|sp| sp.tangents.first().copied());
+            if let Some(along) = before.or_else(after) {
+                spans[s].tangents.iter_mut().for_each(|t| *t = along);
+            }
         }
         Shape { spans, energy: self.energy(st), iterations, taut: self.taut }
     }
@@ -1633,6 +1653,36 @@ mod tests {
         let arcs = solved.arcs(0.2).unwrap();
         assert!(!arcs.is_empty() && arcs.iter().all(|p| !matches!(p, PathSpan::Line { a, b } if a == b)), "{arcs:?}");
         assert_eq!(arcs.first().map(|p| end_of(p).0.y > 0.0), Some(true), "{arcs:?}");
+    }
+
+    #[test]
+    fn a_span_of_no_length_in_the_middle_changes_nothing_whichever_way_the_route_lies() {
+        // A slack cable through a clip at (0, 10, 0), given once or twice: the cable is the same,
+        // and turned a quarter about z it bends as much. Before, the doubled clip pulled the
+        // cable towards world +X: its tightest bend went from 4.5 mm to 2.2 mm, or to 0.5 mm and
+        // out of its plane with the route turned.
+        let points = [v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 20.0, 0.0)];
+        let mut tightest = None;
+        for turn in [false, true] {
+            let at = |p: Vec3| if turn { v(-p.y, p.x, p.z) } else { p };
+            let once = shape(&points.map(|p| tied(at(p))), &[12.0, 12.0], None, ShapeOptions::default()).unwrap();
+            let twice = [tied(at(points[0])), tied(at(points[1])), tied(at(points[1])), tied(at(points[2]))];
+            let solved = shape(&twice, &[12.0, 0.0, 12.0], None, ShapeOptions::default()).unwrap();
+            assert!((solved.energy - once.energy).abs() < 1e-9 * once.energy, "turned {turn}: {} against {}", solved.energy, once.energy);
+            let bend = solved.tightest().unwrap().radius_mm;
+            let want = *tightest.get_or_insert(once.tightest().unwrap().radius_mm);
+            assert!((bend - want).abs() < 1e-6 * want, "turned {turn}: {bend} against {want}");
+            // The span of no length adds only points at its anchor.
+            let mut got = solved.points();
+            got.dedup();
+            let want = once.points();
+            assert_eq!(got.len(), want.len());
+            for (p, q) in got.iter().zip(&want) {
+                assert!((*p - *q).len() < 1e-6, "turned {turn}: {p:?} against {q:?}");
+            }
+            // Its arcs turn no more than the cable's do.
+            assert_eq!(solved.arcs(0.2).map(|a| a.len()), once.arcs(0.2).map(|a| a.len()), "turned {turn}");
+        }
     }
 }
 
