@@ -12362,7 +12362,10 @@ pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut
     if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
         return;
     }
-    render(host, [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))]);
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
     render(host, [explained()]);
     let mut use_fixed = false;
     render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
