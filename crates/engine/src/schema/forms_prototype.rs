@@ -190,6 +190,11 @@ pub struct Empty {}
 pub struct Commit {
     pub name: Option<String>,
     pub operation: Option<String>,
+    /// `true` makes the Form in its own component; `false` takes an edited Form out of the
+    /// component it started.
+    pub new_component: Option<bool>,
+    /// The name of the component `new_component` makes.
+    pub component_name: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,
@@ -402,6 +407,10 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Retained authoring data whose external support needs explicit reattachment (null when
+    /// there is none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<String>,
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,

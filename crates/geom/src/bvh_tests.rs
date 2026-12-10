@@ -328,3 +328,59 @@ fn point_cloud_index_reports_every_point_within_cone_and_handles_hostile_inputs(
     dirty.visit_near_ray(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.5, 0.0, &mut cap, |i, _| seen.push(i));
     assert_eq!(seen, vec![1]);
 }
+
+/// `nearest_boxes` meets the items at a finite gap in the order of the list of every gap sorted by
+/// (gap, item), whether walked at once or in steps of a growing bound, with ties, points, empty and
+/// non-finite boxes (left out of the hierarchy).
+#[test]
+fn nearest_boxes_meets_the_items_as_sorting_every_gap_does() {
+    let mut rng = Lcg(29);
+    for round in 0..200 {
+        let coarse = |rng: &mut Lcg| (rng.range(0.0, 24.0).floor()) * 0.5;
+        let corner = |rng: &mut Lcg| Vec3::new(coarse(rng), coarse(rng), coarse(rng));
+        let boxes: Vec<Aabb3> = (0..rng.range(0.0, 60.0) as usize)
+            .map(|_| match (rng.next() * 12.0) as usize {
+                0 => Aabb3::EMPTY,
+                1 => Aabb3 { min: Vec3::new(f64::NAN, 0.0, 0.0), max: Vec3::new(1.0, 1.0, 1.0) },
+                2 => Aabb3 { min: Vec3::new(f64::NEG_INFINITY, 0.0, 0.0), max: Vec3::new(1.0, 1.0, 1.0) },
+                _ => {
+                    let lo = corner(&mut rng);
+                    let grow = (rng.next() * 5.0).floor() * 0.5;
+                    Aabb3 { min: lo, max: lo + Vec3::new(grow, grow, grow) }
+                }
+            })
+            .collect();
+        let lo = corner(&mut rng);
+        let target = Aabb3 { min: lo, max: lo + Vec3::new(1.0, 0.5, 0.0) };
+        let bvh = Bvh::new(&boxes);
+        let mut want: Vec<(u64, u32)> = Vec::new();
+        for (i, b) in boxes.iter().enumerate() {
+            let finite = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].iter().all(|v| v.is_finite());
+            let gap = box_gap(&target, b);
+            if finite && !b.is_empty() && gap.is_finite() {
+                want.push((gap.to_bits(), i as u32));
+            }
+        }
+        want.sort_by(|x, y| f64::from_bits(x.0).total_cmp(&f64::from_bits(y.0)).then(x.1.cmp(&y.1)));
+        let mut walk = bvh.nearest_boxes(&boxes, target);
+        let all: Vec<(u64, u32)> = std::iter::from_fn(|| walk.next_within(f64::INFINITY)).map(|(g, i)| (g.to_bits(), i)).collect();
+        assert_eq!(all, want, "round {round}");
+        // In steps: nothing past a bound is met, and the next one is past it.
+        let mut walk = bvh.nearest_boxes(&boxes, target);
+        let mut stepped: Vec<(u64, u32)> = Vec::new();
+        for bound in [0.0, 0.5, 2.0, 2.0, 4.5, f64::INFINITY] {
+            while let Some((g, i)) = walk.next_within(bound) {
+                assert!(g <= bound, "round {round}: {g} past {bound}");
+                stepped.push((g.to_bits(), i));
+            }
+            if let Some(&(g, _)) = want.get(stepped.len()) {
+                assert!(f64::from_bits(g) > bound, "round {round}: stopped short of {bound}");
+            }
+        }
+        assert_eq!(stepped, want, "round {round}");
+    }
+    // An empty hierarchy, and an empty target, meet nothing.
+    assert_eq!(Bvh::new(&[]).nearest_boxes(&[], Aabb3::EMPTY).next_within(f64::INFINITY), None);
+    let one = [Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) }];
+    assert_eq!(Bvh::new(&one).nearest_boxes(&one, Aabb3::EMPTY).next_within(f64::INFINITY), None);
+}

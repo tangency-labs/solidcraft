@@ -1,0 +1,34 @@
+{
+  "en": {
+    "file_load.elapsed": "{time} so far",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "ar": {
+    "file_load.elapsed": "{time} حتى الآن",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "de": {
+    "file_load.elapsed": "bisher {time}",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "fr": {
+    "file_load.elapsed": "{time} jusqu'ici",
+    "file_load.plugin_step": "{plugin} : {step}"
+  },
+  "he": {
+    "file_load.elapsed": "{time} עד כה",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "ja": {
+    "file_load.elapsed": "経過 {time}",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "vi": {
+    "file_load.elapsed": "{time} đến giờ",
+    "file_load.plugin_step": "{plugin}: {step}"
+  },
+  "zh": {
+    "file_load.elapsed": "已用 {time}",
+    "file_load.plugin_step": "{plugin}：{step}"
+  }
+}

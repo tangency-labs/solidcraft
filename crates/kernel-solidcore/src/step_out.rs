@@ -4,8 +4,16 @@
 
 use solidcore_step::write::product::{self, Colour, ExportError};
 
+use solidcore_record::brep::Brep;
+
 use crate::body::{Body, colour_name};
 use crate::{KernelError, Result};
+
+mod pmi;
+pub use pmi::{
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+};
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
 pub struct ExportBody<'a> {
@@ -43,6 +51,12 @@ pub struct StepExport {
     /// `ADVANCED_FACE` ids indexed by input body, then source record face.
     /// A face used by no shell has id 0.
     pub face_ids: Vec<Vec<u64>>,
+    /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
+    /// face uses.
+    pub edge_ids: Vec<Vec<u64>>,
+    /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
+    /// written edge ends at.
+    pub vertex_ids: Vec<Vec<u64>>,
 }
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
@@ -123,12 +137,32 @@ pub fn step_export_bodies_with_face_names(
     let written =
         product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
-    Ok(StepExport { text: written.text, face_ids })
+    let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
+    let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
+    Ok(StepExport { text: written.text, face_ids, edge_ids, vertex_ids })
+}
+
+/// [`step_export_bodies_with_face_names`] with AP242 semantic PMI (datums, geometric tolerances
+/// and dimensions) on the faces and edges written, addressed by body and source record index, and
+/// the export's `EDGE_CURVE` and `VERTEX_POINT` ids. Refused, with nothing written, when a PMI record cannot be
+/// written as given ([`pmi::write_pmi`]).
+pub fn step_export_bodies_with_pmi(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
+    let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
+    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
+    let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
+    let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
+    Ok(StepExport { text, ..written })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_step::p21;
     use solidcraft_geom::prelude::*;
@@ -315,7 +349,7 @@ mod tests {
 
         let r = 5.0_f64;
         let side = 40.0_f64;
-        let expected = side.powi(3) - 2.0 * PI * r * r * side + 16.0 * r.powi(3) / 3.0;
+        let expected = side.det_powi(3) - 2.0 * PI * r * r * side + 16.0 * r.det_powi(3) / 3.0;
 
         // Case 1: primitive cylinders along Z and X through the block centre.
         let block = crate::box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
@@ -383,6 +417,790 @@ mod tests {
             assert_eq!(imp.bodies[0].body.face_count(), body.face_count(), "{label}");
             let vol = crate::measure(&imp.bodies[0].body).unwrap().volume;
             assert!((vol - expected).abs() < 1e-3, "{label}: got volume {vol}, expected {expected}");
+        }
+    }
+
+    /// The box's record face on `axis` at its low or high end.
+    fn box_face(body: &Body, axis: u8, high: bool) -> usize {
+        let sources = body.face_sources().unwrap();
+        sources.iter().position(|s| matches!(s.as_ref(), Some(crate::FaceSource::Box { axis: a, high: h, .. }) if *a == axis && *h == high)).unwrap()
+    }
+
+    /// The PMI the round-trip test and the sample file write on a 40 × 30 × 10 block: datum A on
+    /// the bottom, datum B on the left end; flatness on A, perpendicularity of the right end to A,
+    /// Ø position Ⓜ of the top to A and B Ⓜ, and circular runout of the front to A.
+    fn sample_pmi(body: &Body) -> StepPmi {
+        let face = |axis, high| PmiItem::Face(PmiFace { body: 0, face: box_face(body, axis, high) });
+        let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
+        let tolerance = |kind, name: &str, value_mm, zone, material, datums, faces| PmiTolerance {
+            kind,
+            name: name.into(),
+            value_mm,
+            zone,
+            material,
+            datums,
+            items: faces,
+        };
+        StepPmi {
+            datums: vec![PmiDatum { label: "A".into(), items: vec![face(2, false)] }, PmiDatum { label: "B".into(), items: vec![face(0, false)] }],
+            tolerances: vec![
+                tolerance(PmiToleranceKind::Flatness, "F1", 0.05, PmiZone::Width, None, vec![], vec![face(2, false)]),
+                tolerance(PmiToleranceKind::Perpendicularity, "F2", 0.1, PmiZone::Width, None, vec![to("A", None)], vec![face(0, true)]),
+                tolerance(
+                    PmiToleranceKind::Position,
+                    "F3",
+                    0.2,
+                    PmiZone::Diameter,
+                    Some(PmiMaterial::Maximum),
+                    vec![to("A", None), to("B", Some(PmiMaterial::Maximum))],
+                    vec![face(2, true)],
+                ),
+                tolerance(PmiToleranceKind::CircularRunout, "F4", 0.02, PmiZone::Width, None, vec![to("A", None)], vec![face(1, false)]),
+            ],
+            dimensions: vec![],
+        }
+    }
+
+    fn sample_export() -> (Body, StepExport) {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let header = StepHeader { file_name: "pmi-block.step".into(), ..Default::default() };
+        let pmi = sample_pmi(&body);
+        let written =
+            step_export_bodies_with_pmi(&[ExportBody { name: "Block".into(), body: &body, color: None }], &header, |_, _| String::new(), &pmi)
+                .unwrap();
+        (body, written)
+    }
+
+    /// Semantic PMI round trip (RFC 0025 S3): every record the PMI adds reads back from the file,
+    /// points at the very ADVANCED_FACE the export wrote for its face, and names only entities the
+    /// file has; the geometry still imports as it did.
+    #[test]
+    fn semantic_pmi_is_written_on_the_exported_faces_and_reads_back() {
+        let (body, written) = sample_export();
+        let plain = step_export_bodies(
+            &[ExportBody { name: "Block".into(), body: &body, color: None }],
+            &StepHeader { file_name: "pmi-block.step".into(), ..Default::default() },
+        )
+        .unwrap();
+        let text = &written.text;
+        // The geometry part of the file is the plain export's, unchanged.
+        let data_end = plain.rfind("ENDSEC;").unwrap();
+        assert_eq!(&text[..data_end], &plain[..data_end]);
+        let ex = p21::parse(text).unwrap();
+        // Every reference in the file resolves.
+        fn refs(p: &[p21::Param], out: &mut Vec<u64>) {
+            for x in p {
+                match x {
+                    p21::Param::Ref(id) => out.push(*id),
+                    p21::Param::List(v) | p21::Param::Typed(_, v) => refs(v, out),
+                    _ => {}
+                }
+            }
+        }
+        for (id, e) in &ex.entities {
+            let mut out = Vec::new();
+            for rec in &e.records {
+                refs(&rec.params, &mut out);
+            }
+            assert!(out.iter().all(|r| ex.get(*r).is_some()), "#{id} names a missing entity");
+        }
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        // Datums: each datum feature's usage identifies the face's own ADVANCED_FACE.
+        let datums: Vec<_> = named("DATUM");
+        assert_eq!(datums.iter().map(|(_, e)| e.params()[4].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        let usage_face = |aspect: u64| -> Vec<u64> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, e)| e.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, e)| e.params()[4].as_ref_id().unwrap())
+                .collect()
+        };
+        let ids = &written.face_ids[0];
+        let features = named("DATUM_FEATURE");
+        assert_eq!(features.iter().map(|(_, e)| e.params()[0].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(usage_face(features[0].0), [ids[box_face(&body, 2, false)]]);
+        assert_eq!(usage_face(features[1].0), [ids[box_face(&body, 0, false)]]);
+        // Each usage names the B-rep representation that holds its face.
+        for (_, u) in named("GEOMETRIC_ITEM_SPECIFIC_USAGE") {
+            let rep = ex.get(u.params()[3].as_ref_id().unwrap()).unwrap();
+            assert_eq!(rep.name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+            assert_eq!(ex.get(u.params()[4].as_ref_id().unwrap()).unwrap().name(), "ADVANCED_FACE");
+        }
+        // Tolerances: kind, value, controlled face, datum system in precedence order, modifiers.
+        // A tolerance is a simple instance when its records are one supertype chain, else complex.
+        let leaf = |e: &p21::Entity| e.records.iter().map(|r| r.name.clone()).find(|n| n.ends_with("_TOLERANCE") && n != "GEOMETRIC_TOLERANCE");
+        let tolerances: Vec<&p21::Entity> = ex.entities.values().filter(|e| leaf(e).is_some()).collect();
+        let kinds: Vec<String> = tolerances.iter().map(|e| leaf(e).unwrap()).collect();
+        assert_eq!(kinds, ["FLATNESS_TOLERANCE", "PERPENDICULARITY_TOLERANCE", "POSITION_TOLERANCE", "CIRCULAR_RUNOUT_TOLERANCE"]);
+        assert_eq!(
+            tolerances.iter().map(|e| e.is_complex()).collect::<Vec<_>>(),
+            [false, false, true, false],
+            "only the Ⓜ position needs a complex instance"
+        );
+        for e in &tolerances {
+            let names: Vec<&str> = e.records.iter().map(|r| r.name.as_str()).collect();
+            let mut sorted = names.clone();
+            sorted.sort_unstable();
+            assert_eq!(names, sorted, "a complex instance lists its records in alphabetical order");
+        }
+        // The geometric tolerance's own attributes: name, description, magnitude, toleranced aspect.
+        let gt = |e: &p21::Entity| e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).to_vec();
+        assert_eq!(tolerances[1].params().len(), 5, "perpendicularity carries its datum system");
+        assert_eq!(tolerances[3].params().len(), 6, "circular runout: datum system and its unset angle");
+        assert_eq!(tolerances[3].params()[5], p21::Param::Null);
+        let value = |e: &p21::Entity| {
+            let m = ex.get(gt(e)[2].as_ref_id().unwrap()).unwrap();
+            assert_eq!(m.name(), "LENGTH_MEASURE_WITH_UNIT");
+            let p21::Param::Typed(kind, v) = &m.params()[0] else { panic!("a typed length measure") };
+            assert_eq!(kind, "LENGTH_MEASURE");
+            v[0].as_f64().unwrap()
+        };
+        assert_eq!(tolerances.iter().map(|e| value(e)).collect::<Vec<_>>(), [0.05, 0.1, 0.2, 0.02]);
+        let toleranced = |e: &p21::Entity| usage_face(gt(e)[3].as_ref_id().unwrap());
+        assert_eq!(toleranced(tolerances[2]), [ids[box_face(&body, 2, true)]]);
+        let position = tolerances[2];
+        assert_eq!(
+            position.record("GEOMETRIC_TOLERANCE_WITH_MODIFIERS").unwrap()[0].as_list().unwrap()[0].as_enum(),
+            Some("MAXIMUM_MATERIAL_REQUIREMENT")
+        );
+        let system =
+            ex.get(position.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE").unwrap()[0].as_list().unwrap()[0].as_ref_id().unwrap()).unwrap();
+        assert_eq!(system.name(), "DATUM_SYSTEM");
+        let compartments: Vec<&p21::Entity> = system.params()[4].as_list().unwrap().iter().map(|c| ex.get(c.as_ref_id().unwrap()).unwrap()).collect();
+        let letters: Vec<&str> =
+            compartments.iter().map(|c| ex.get(c.params()[4].as_ref_id().unwrap()).unwrap().params()[4].as_str().unwrap()).collect();
+        assert_eq!(letters, ["A", "B"]);
+        assert_eq!(compartments[0].params()[5], p21::Param::Null);
+        assert_eq!(
+            compartments[1].params()[5],
+            p21::Param::List(vec![p21::Param::Typed(
+                "SIMPLE_DATUM_REFERENCE_MODIFIER".into(),
+                vec![p21::Param::Enum("MAXIMUM_MATERIAL_REQUIREMENT".into())]
+            )])
+        );
+        assert_eq!(tolerances[0].params().len(), 4, "flatness has no datum system");
+        assert_eq!(toleranced(tolerances[0]), [ids[box_face(&body, 2, false)]]);
+        // Only the Ø position has a zone form.
+        let zones = named("TOLERANCE_ZONE");
+        assert_eq!(zones.len(), 1);
+        assert_eq!(ex.get(zones[0].1.params()[5].as_ref_id().unwrap()).unwrap().params()[0].as_str(), Some("cylindrical or circular"));
+        // The geometry reads back as before.
+        let read = crate::step_import(text).unwrap();
+        assert_eq!(read.bodies.len(), 1);
+        assert!((crate::measure(&read.bodies[0].body).unwrap().volume - 12_000.0).abs() < 1e-6);
+    }
+
+    /// A 40 × 30 × 10 block and a Ø10 × 10 pin beside it, and the dimensions the dimension tests
+    /// write on them: the pin's Ø10 +0.1/-0.05 on its cylinder face, 40 ±0.2 between the block's
+    /// two bottom edges along y, and 30 between its front and back faces.
+    fn dimension_export(edit: impl Fn(&mut StepPmi)) -> (Body, Body, Result<StepExport>) {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let pin = crate::cylinder(Vec3::new(60.0, 15.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+        let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+        let (left, right) = (bottom_edge_along_y(&block, 0.0), bottom_edge_along_y(&block, 40.0));
+        let mut pmi = StepPmi {
+            dimensions: vec![
+                PmiDimension {
+                    measured: PmiMeasured::Size { size: PmiSize::Diameter, items: vec![PmiItem::Face(PmiFace { body: 1, face: side })] },
+                    value: 10.0,
+                    deviations: Some([0.1, -0.05]),
+                    qualifier: None,
+                    fit: None,
+                    datum: None,
+                },
+                PmiDimension {
+                    measured: PmiMeasured::Distance {
+                        from: vec![PmiItem::Edge(PmiEdge { body: 0, edge: left })],
+                        to: vec![PmiItem::Edge(PmiEdge { body: 0, edge: right })],
+                    },
+                    value: 40.0,
+                    deviations: Some([0.2, -0.2]),
+                    qualifier: None,
+                    fit: None,
+                    datum: None,
+                },
+                PmiDimension {
+                    measured: PmiMeasured::Distance {
+                        from: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, 1, false) })],
+                        to: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, 1, true) })],
+                    },
+                    value: 30.0,
+                    deviations: None,
+                    qualifier: None,
+                    fit: None,
+                    datum: None,
+                },
+            ],
+            ..StepPmi::default()
+        };
+        edit(&mut pmi);
+        let bodies = [ExportBody { name: "Block".into(), body: &block, color: None }, ExportBody { name: "Pin".into(), body: &pin, color: None }];
+        let written = step_export_bodies_with_pmi(&bodies, &StepHeader::default(), |_, _| String::new(), &pmi);
+        (block, pin, written)
+    }
+
+    /// The block's record edge on its bottom (z = 0) along y at `x`.
+    fn bottom_edge_along_y(body: &Body, x: f64) -> usize {
+        let r = body.record();
+        let at = |v: u32| r.vertices[v as usize].point;
+        r.edges
+            .iter()
+            .position(|e| {
+                e.vertices.iter().all(|v| (at(*v)[0] - x).abs() < 1e-9 && at(*v)[2].abs() < 1e-9) && at(e.vertices[0])[1] != at(e.vertices[1])[1]
+            })
+            .unwrap()
+    }
+
+    /// Dimension round trip (RFC 0025 S3): each record edge has the writer's `EDGE_CURVE` id; a
+    /// size and two distances read back on those very
+    /// faces and edges, with their nominal values and limits; every reference resolves and the
+    /// geometry still imports.
+    #[test]
+    fn dimensions_are_written_on_the_exported_faces_and_edges_and_read_back() {
+        let (block, pin, written) = dimension_export(|_| {});
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        // Edge ids: the writer's EDGE_CURVE of each record edge (solidcore-step tests that each
+        // runs between its record vertices).
+        for (body, ids) in [&block, &pin].into_iter().zip(&written.edge_ids) {
+            assert_eq!(ids.len(), body.record().edges.len());
+            assert!(ids.iter().all(|id| ex.get(*id).map(|x| x.name()) == Some("EDGE_CURVE")));
+        }
+        for (id, e) in &ex.entities {
+            let mut out = Vec::new();
+            for rec in &e.records {
+                collect_refs(&rec.params, &mut out);
+            }
+            assert!(out.iter().all(|r| ex.get(*r).is_some()), "#{id} names a missing entity");
+        }
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        // The items each shape aspect's usages identify, each through the representation holding it.
+        let items = |aspect: u64| -> Vec<u64> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, u)| {
+                    assert_eq!(ex.get(u.params()[3].as_ref_id().unwrap()).unwrap().name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+                    u.params()[4].as_ref_id().unwrap()
+                })
+                .collect()
+        };
+        let sizes = named("DIMENSIONAL_SIZE");
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0].1.params()[1].as_str(), Some("diameter"));
+        let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+        assert_eq!(items(sizes[0].1.params()[0].as_ref_id().unwrap()), [written.face_ids[1][side]]);
+        let locations = named("DIMENSIONAL_LOCATION");
+        assert_eq!(locations.len(), 2);
+        let ends = |e: &p21::Entity| [items(e.params()[2].as_ref_id().unwrap()), items(e.params()[3].as_ref_id().unwrap())];
+        assert_eq!(locations[0].1.params()[0].as_str(), Some("linear distance"));
+        let edges = &written.edge_ids[0];
+        assert_eq!(ends(locations[0].1), [vec![edges[bottom_edge_along_y(&block, 0.0)]], vec![edges[bottom_edge_along_y(&block, 40.0)]]]);
+        assert_eq!(
+            ends(locations[1].1),
+            [vec![written.face_ids[0][box_face(&block, 1, false)]], vec![written.face_ids[0][box_face(&block, 1, true)]]]
+        );
+        assert!(ends(locations[0].1).iter().flatten().all(|id| ex.get(*id).unwrap().name() == "EDGE_CURVE"));
+        // A length item's value and name.
+        let length = |id: u64| -> (f64, String) {
+            let e = ex.get(id).unwrap();
+            let p21::Param::Typed(kind, v) = &e.record("MEASURE_WITH_UNIT").unwrap()[0] else { panic!("a typed length measure") };
+            assert_eq!(kind, "LENGTH_MEASURE");
+            assert!(e.has("LENGTH_MEASURE_WITH_UNIT") && e.has("MEASURE_REPRESENTATION_ITEM"));
+            (v[0].as_f64().unwrap(), e.record("REPRESENTATION_ITEM").unwrap()[0].as_str().unwrap().to_owned())
+        };
+        // Nominal values, in the context of the representation the dimensioned items are in.
+        let nominal = |dimension: u64| -> f64 {
+            let (_, dcr) =
+                named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").into_iter().find(|(_, d)| d.params()[0].as_ref_id() == Some(dimension)).unwrap();
+            let shape = ex.get(dcr.params()[1].as_ref_id().unwrap()).unwrap();
+            assert_eq!(shape.name(), "SHAPE_DIMENSION_REPRESENTATION");
+            let context = ex.get(shape.params()[2].as_ref_id().unwrap()).unwrap();
+            assert!(context.has("GEOMETRIC_REPRESENTATION_CONTEXT"));
+            let (value, name) = length(shape.params()[1].as_list().unwrap()[0].as_ref_id().unwrap());
+            assert_eq!(name, "nominal value");
+            value
+        };
+        assert_eq!([nominal(sizes[0].0), nominal(locations[0].0), nominal(locations[1].0)], [10.0, 40.0, 30.0]);
+        // Limits: lower then upper, on the dimensions that have them.
+        let limits = |dimension: u64| -> Option<[(f64, String); 2]> {
+            let (_, t) = named("PLUS_MINUS_TOLERANCE").into_iter().find(|(_, t)| t.params()[1].as_ref_id() == Some(dimension))?;
+            let range = ex.get(t.params()[0].as_ref_id().unwrap()).unwrap();
+            assert_eq!(range.name(), "TOLERANCE_VALUE");
+            Some([length(range.params()[0].as_ref_id().unwrap()), length(range.params()[1].as_ref_id().unwrap())])
+        };
+        assert_eq!(limits(sizes[0].0), Some([(-0.05, String::from("lower limit")), (0.1, String::from("upper limit"))]));
+        assert_eq!(limits(locations[0].0), Some([(-0.2, String::from("lower limit")), (0.2, String::from("upper limit"))]));
+        assert_eq!(limits(locations[1].0), None);
+        // The geometry reads back as before.
+        let read = crate::step_import(&written.text).unwrap();
+        assert_eq!(read.bodies.len(), 2);
+    }
+
+    /// Datums and tolerances on edges (RFC 0025 S3): a datum feature and a straightness tolerance
+    /// each name the very `EDGE_CURVE` the export wrote for their record edge, in the B-rep
+    /// representation that holds the edge's faces; an edge the export did not write refuses it.
+    #[test]
+    fn datums_and_tolerances_on_edges_name_the_exported_edge_curves() {
+        let on_edges = |p: &mut StepPmi| {
+            let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+            let (left, right) = (bottom_edge_along_y(&block, 0.0), bottom_edge_along_y(&block, 40.0));
+            p.datums.push(PmiDatum { label: "A".into(), items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: left })] });
+            p.tolerances.push(PmiTolerance {
+                kind: PmiToleranceKind::Straightness,
+                name: "F1".into(),
+                value_mm: 0.02,
+                zone: PmiZone::Width,
+                material: None,
+                datums: vec![],
+                items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: right })],
+            });
+        };
+        let (block, _, written) = dimension_export(on_edges);
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let usages = |aspect: u64| -> Vec<(u64, u64)> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, e)| e.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, e)| (e.params()[3].as_ref_id().unwrap(), e.params()[4].as_ref_id().unwrap()))
+                .collect()
+        };
+        let ids = &written.edge_ids[0];
+        let feature = named("DATUM_FEATURE");
+        let [(feature, _)] = feature.as_slice() else { panic!("one datum feature") };
+        let datum_uses = usages(*feature);
+        assert_eq!(datum_uses.iter().map(|u| u.1).collect::<Vec<_>>(), [ids[bottom_edge_along_y(&block, 0.0)]]);
+        let tolerance = named("STRAIGHTNESS_TOLERANCE");
+        let [(_, tolerance)] = tolerance.as_slice() else { panic!("one straightness tolerance") };
+        let tolerance_uses = usages(tolerance.params()[3].as_ref_id().unwrap());
+        assert_eq!(tolerance_uses.iter().map(|u| u.1).collect::<Vec<_>>(), [ids[bottom_edge_along_y(&block, 40.0)]]);
+        for (rep, item) in datum_uses.iter().chain(&tolerance_uses) {
+            assert_eq!(ex.get(*item).unwrap().name(), "EDGE_CURVE");
+            assert_eq!(ex.get(*rep).unwrap().name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+        }
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        let refused = dimension_export(|p| {
+            on_edges(p);
+            p.tolerances[0].items[0] = PmiItem::Edge(PmiEdge { body: 0, edge: 99 });
+        });
+        assert!(matches!(refused.2, Err(KernelError::Invalid(_))));
+    }
+
+    /// Basic and reference dimensions and ISO 286 classes (RFC 0025 S3): the pin's Ø10 as H7
+    /// reads back as a `PLUS_MINUS_TOLERANCE` of `LIMITS_AND_FITS('H','hole','7','')`, the 40 as a
+    /// basic dimension and the 30 as a reference one each carry their `dimensional note` in their
+    /// value's representation, with no tolerance; a basic dimension with a tolerance, a fit with
+    /// deviations, or a class that isn't one refuses the export.
+    #[test]
+    fn basic_and_reference_dimensions_and_fits_are_written_as_the_recommended_practice_says() {
+        let qualified = |p: &mut StepPmi| {
+            p.dimensions[0].deviations = None;
+            p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
+            p.dimensions[1].deviations = None;
+            p.dimensions[1].qualifier = Some(PmiQualifier::Theoretical);
+            p.dimensions[2].qualifier = Some(PmiQualifier::Auxiliary);
+        };
+        let (_, _, written) = dimension_export(qualified);
+        let text = written.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let fits = named("LIMITS_AND_FITS");
+        let [(fit, class)] = fits.as_slice() else { panic!("one class\n{text}") };
+        assert_eq!(class.params().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>(), ["H", "hole", "7", ""]);
+        let tolerances = named("PLUS_MINUS_TOLERANCE");
+        let [(_, tolerance)] = tolerances.as_slice() else { panic!("only the class is a tolerance\n{text}") };
+        assert_eq!(tolerance.params()[0].as_ref_id(), Some(*fit));
+        assert_eq!(ex.get(tolerance.params()[1].as_ref_id().unwrap()).unwrap().name(), "DIMENSIONAL_SIZE");
+        // Each dimension's note, read through its characteristic representation.
+        let note = |kind: &str| -> Vec<String> {
+            let (dimension, _) = named(kind).into_iter().next().unwrap();
+            named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                .iter()
+                .filter(|(_, c)| c.params()[0].as_ref_id() == Some(dimension))
+                .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                .filter_map(|item| {
+                    let item = ex.get(item.as_ref_id().unwrap()).unwrap();
+                    (item.name() == "DESCRIPTIVE_REPRESENTATION_ITEM").then(|| {
+                        assert_eq!(item.params()[0].as_str(), Some("dimensional note"));
+                        item.params()[1].as_str().unwrap().to_owned()
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(note("DIMENSIONAL_SIZE"), Vec::<String>::new());
+        let locations: Vec<Vec<String>> = named("DIMENSIONAL_LOCATION")
+            .iter()
+            .map(|(id, _)| {
+                named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                    .iter()
+                    .filter(|(_, c)| c.params()[0].as_ref_id() == Some(*id))
+                    .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                    .filter_map(|item| ex.get(item.as_ref_id().unwrap()).unwrap().params().get(1).and_then(|p| p.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(locations, [vec!["theoretical".to_owned()], vec!["auxiliary".to_owned()]]);
+        assert_eq!(crate::step_import(&text).unwrap().bodies.len(), 2);
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 6] = [
+            ("basic with a tolerance", &|p| p.dimensions[1].deviations = Some([0.1, -0.1])),
+            ("fit and deviations", &|p| p.dimensions[0].deviations = Some([0.1, -0.1])),
+            ("not a class", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "x".into() })),
+            ("mixed case", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "Js".into(), grade: "6".into() })),
+            ("grade past 18", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "19".into() })),
+            ("grade with a leading zero", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "07".into() })),
+        ];
+        for (what, edit) in refused {
+            let result = dimension_export(|p| {
+                qualified(p);
+                edit(p);
+            });
+            assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
+        }
+    }
+
+    /// Angles (RFC 0025 S3): an angle between two faces reads back as an `ANGULAR_LOCATION`
+    /// between their shape aspects, its nominal value and limits as plane angle items in the
+    /// export's radian unit, and its angle selection `.SMALL.` under 180°, `.EQUAL.` at 180° and
+    /// `.LARGE.` above; an angle out of (0, 360°) or with an ISO 286 class refuses the export.
+    #[test]
+    fn angles_are_written_as_angular_locations_in_the_exports_angle_unit() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let with_angle = |value: f64| {
+            move |p: &mut StepPmi| {
+                let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+                let face = |axis, high| vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, axis, high) })];
+                p.dimensions = vec![PmiDimension {
+                    measured: PmiMeasured::Angle { from: face(2, false), to: face(0, false) },
+                    value,
+                    deviations: Some([0.5f64.to_radians(), -0.25f64.to_radians()]),
+                    qualifier: None,
+                    fit: None,
+                    datum: None,
+                }];
+            }
+        };
+        let (block, _, written) = dimension_export(with_angle(FRAC_PI_2));
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let angles = named("ANGULAR_LOCATION");
+        let [(angle, location)] = angles.as_slice() else { panic!("one angle\n{}", written.text) };
+        assert_eq!(location.params()[0].as_str(), Some("angular location"));
+        assert_eq!(location.params()[4], p21::Param::Enum("SMALL".into()));
+        let items = |aspect: u64| -> Vec<u64> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+                .collect()
+        };
+        let ends = [items(location.params()[2].as_ref_id().unwrap()), items(location.params()[3].as_ref_id().unwrap())];
+        assert_eq!(ends, [vec![written.face_ids[0][box_face(&block, 2, false)]], vec![written.face_ids[0][box_face(&block, 0, false)]]]);
+        // Each plane angle item: its value, its unit (the export's radian) and its name.
+        let unit = ex.entities.iter().find(|(_, e)| e.has("PLANE_ANGLE_UNIT")).map(|(id, _)| *id).unwrap();
+        assert!(ex.get(unit).unwrap().record("SI_UNIT").is_some_and(|p| p[1] == p21::Param::Enum("RADIAN".into())));
+        let angle_item = |id: u64| -> (f64, String) {
+            let e = ex.get(id).unwrap();
+            assert!(e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") && e.has("MEASURE_REPRESENTATION_ITEM"));
+            let m = e.record("MEASURE_WITH_UNIT").unwrap();
+            let p21::Param::Typed(kind, v) = &m[0] else { panic!("a typed angle measure") };
+            assert_eq!((kind.as_str(), m[1].as_ref_id()), ("PLANE_ANGLE_MEASURE", Some(unit)));
+            (v[0].as_f64().unwrap(), e.record("REPRESENTATION_ITEM").unwrap()[0].as_str().unwrap().to_owned())
+        };
+        let (_, dcr) =
+            named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").into_iter().find(|(_, d)| d.params()[0].as_ref_id() == Some(*angle)).unwrap();
+        let shape = ex.get(dcr.params()[1].as_ref_id().unwrap()).unwrap();
+        assert_eq!(angle_item(shape.params()[1].as_list().unwrap()[0].as_ref_id().unwrap()), (FRAC_PI_2, "nominal value".to_owned()));
+        let tolerances = named("PLUS_MINUS_TOLERANCE");
+        let [(_, tolerance)] = tolerances.as_slice() else { panic!("one tolerance") };
+        assert_eq!(tolerance.params()[1].as_ref_id(), Some(*angle));
+        let range = ex.get(tolerance.params()[0].as_ref_id().unwrap()).unwrap();
+        assert_eq!(angle_item(range.params()[0].as_ref_id().unwrap()), (-0.25f64.to_radians(), "lower limit".to_owned()));
+        assert_eq!(angle_item(range.params()[1].as_ref_id().unwrap()), (0.5f64.to_radians(), "upper limit".to_owned()));
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        // The angle selection follows the value: straight and reflex angles.
+        for (value, selection) in [(PI, "EQUAL"), (1.5 * PI, "LARGE")] {
+            let text = dimension_export(with_angle(value)).2.unwrap().text;
+            let ex = p21::parse(&text).unwrap();
+            let (_, location) = ex.entities.iter().find(|(_, e)| e.name() == "ANGULAR_LOCATION").unwrap();
+            assert_eq!(location.params()[4], p21::Param::Enum(selection.into()), "{value}");
+        }
+        for value in [0.0, -FRAC_PI_2, 2.0 * PI, f64::NAN] {
+            assert!(matches!(dimension_export(with_angle(value)).2, Err(KernelError::Invalid(_))), "{value}");
+        }
+        let fitted = dimension_export(|p| {
+            with_angle(FRAC_PI_2)(p);
+            p.dimensions[0].deviations = None;
+            p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
+        });
+        assert!(matches!(fitted.2, Err(KernelError::Invalid(_))), "a class on an angle");
+    }
+
+    /// A size whose feature is a datum (RFC 0025 S3): the pin's Ø10 with datum A is one
+    /// `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` naming the pin's cylinder face, related to datum A,
+    /// with its own value; a frame may name A. A datum on a distance, or a letter used twice,
+    /// refuses the export.
+    #[test]
+    fn a_size_on_a_datum_feature_is_one_dimensional_size_with_datum_feature() {
+        let with_datum = |p: &mut StepPmi| {
+            p.dimensions[0].datum = Some("A".into());
+            let pin = crate::cylinder(Vec3::new(60.0, 15.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+            let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+            p.tolerances.push(PmiTolerance {
+                kind: PmiToleranceKind::Coaxiality,
+                name: "F1".into(),
+                value_mm: 0.05,
+                zone: PmiZone::Diameter,
+                material: None,
+                datums: vec![PmiDatumRef { label: "A".into(), material: None }],
+                items: vec![PmiItem::Face(PmiFace { body: 1, face: side })],
+            });
+        };
+        let (_, pin, written) = dimension_export(with_datum);
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        assert!(named("DIMENSIONAL_SIZE").is_empty() && named("DATUM_FEATURE").is_empty(), "{}", written.text);
+        let sized = named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE");
+        let [(feature, entity)] = sized.as_slice() else { panic!("one size with datum feature\n{}", written.text) };
+        let p = entity.params();
+        assert_eq!((p[0].as_str(), p[3].as_enum(), &p[4], p[5].as_str()), (Some("A"), Some("T"), &p21::Param::Derived, Some("diameter")));
+        let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+        let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(*feature))
+            .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+            .collect();
+        assert_eq!(faces, [written.face_ids[1][side]]);
+        let datums = named("DATUM");
+        let [(datum, _)] = datums.as_slice() else { panic!("one datum") };
+        assert!(
+            named("SHAPE_ASPECT_RELATIONSHIP")
+                .iter()
+                .any(|(_, r)| r.params()[2].as_ref_id() == Some(*feature) && r.params()[3].as_ref_id() == Some(*datum))
+        );
+        assert!(named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").iter().any(|(_, d)| d.params()[0].as_ref_id() == Some(*feature)));
+        assert!(named("PLUS_MINUS_TOLERANCE").iter().any(|(_, t)| t.params()[1].as_ref_id() == Some(*feature)));
+        let compartments = named("DATUM_REFERENCE_COMPARTMENT");
+        assert_eq!(compartments.iter().map(|(_, c)| c.params()[4].as_ref_id()).collect::<Vec<_>>(), [Some(*datum)]);
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 2] = [
+            ("datum on a distance", &|p| p.dimensions[1].datum = Some("B".into())),
+            ("letter used twice", &|p| p.datums.push(PmiDatum { label: "A".into(), items: vec![PmiItem::Face(PmiFace { body: 1, face: 0 })] })),
+        ];
+        for (what, edit) in refused {
+            let result = dimension_export(|p| {
+                with_datum(p);
+                edit(p);
+            });
+            assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
+        }
+    }
+
+    /// Vertex ends (RFC 0025 S3): a distance from the block's corner at the origin to its right
+    /// bottom edge names the very `VERTEX_POINT` the export wrote for that record vertex, in the
+    /// representation holding its faces; a vertex the export did not write refuses it.
+    #[test]
+    fn a_distance_from_a_vertex_names_the_exported_vertex_point() {
+        let corner = |block: &Body| block.record().vertices.iter().position(|v| (0..3).all(|i| v.point[i].abs() < 1e-9)).unwrap();
+        let from_corner = |vertex: Option<usize>| {
+            move |p: &mut StepPmi| {
+                let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+                let vertex = vertex.unwrap_or_else(|| corner(&block));
+                if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                    from[0] = PmiItem::Vertex(PmiVertex { body: 0, vertex });
+                }
+            }
+        };
+        let (block, _, written) = dimension_export(from_corner(None));
+        let written = written.unwrap();
+        assert_eq!(written.vertex_ids[0].len(), block.record().vertices.len());
+        let ex = p21::parse(&written.text).unwrap();
+        let (_, location) = ex.entities.iter().find(|(_, e)| e.name() == "DIMENSIONAL_LOCATION").unwrap();
+        let aspect = location.params()[2].as_ref_id().unwrap();
+        let usages: Vec<_> = ex
+            .entities
+            .values()
+            .filter(|e| e.name() == "GEOMETRIC_ITEM_SPECIFIC_USAGE" && e.params()[2].as_ref_id() == Some(aspect))
+            .map(|u| (u.params()[3].as_ref_id().unwrap(), u.params()[4].as_ref_id().unwrap()))
+            .collect();
+        let [(rep, item)] = usages.as_slice() else { panic!("one usage") };
+        assert_eq!(*item, written.vertex_ids[0][corner(&block)]);
+        assert_eq!(ex.get(*item).unwrap().name(), "VERTEX_POINT");
+        assert_eq!(ex.get(*rep).unwrap().name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        assert!(matches!(dimension_export(from_corner(Some(99))).2, Err(KernelError::Invalid(_))));
+    }
+
+    /// A dimension the writer cannot write as given refuses the whole export.
+    #[test]
+    fn dimensions_that_cannot_be_written_refuse_the_export() {
+        assert!(dimension_export(|_| {}).2.is_ok());
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 5] = [
+            ("edge not written", &|p| {
+                if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                    from[0] = PmiItem::Edge(PmiEdge { body: 0, edge: 99 });
+                }
+            }),
+            ("no feature at one end", &|p| {
+                if let PmiMeasured::Distance { to, .. } = &mut p.dimensions[1].measured {
+                    to.clear();
+                }
+            }),
+            ("zero value", &|p| p.dimensions[0].value = 0.0),
+            ("upper below lower", &|p| p.dimensions[0].deviations = Some([-0.1, 0.1])),
+            ("not a number", &|p| p.dimensions[2].deviations = Some([f64::NAN, 0.0])),
+        ];
+        for (what, edit) in refused {
+            assert!(matches!(dimension_export(edit).2, Err(KernelError::Invalid(_))), "{what}");
+        }
+    }
+
+    /// One size of like features is a `DIMENSIONAL_SIZE` on a `COMPOSITE_GROUP_SHAPE_ASPECT`
+    /// described as `pattern of features`, related to one shape aspect per feature, each with its
+    /// face's usage (CAx-IF PMI recommended practice 4.1, §6.4 and §6.4.1).
+    #[test]
+    fn a_size_of_like_features_is_written_on_a_pattern_of_features() {
+        let side = |p: &StepPmi| match &p.dimensions[0].measured {
+            PmiMeasured::Size { items, .. } => items.clone(),
+            _ => panic!("the first dimension is a size"),
+        };
+        let pattern = move |p: &mut StepPmi| {
+            let pin = side(p);
+            let face = vec![PmiItem::Face(PmiFace { body: 0, face: 0 })];
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin, face] };
+        };
+        let text = dimension_export(pattern).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let groups = named("COMPOSITE_GROUP_SHAPE_ASPECT");
+        let [(group, g)] = groups.as_slice() else { panic!("one pattern\n{text}") };
+        assert_eq!(g.params()[1].as_str(), Some("pattern of features"));
+        let members: Vec<u64> = named("SHAPE_ASPECT_RELATIONSHIP")
+            .iter()
+            .filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group))
+            .map(|(_, r)| r.params()[3].as_ref_id().unwrap())
+            .collect();
+        assert_eq!(members.len(), 2, "{text}");
+        for m in &members {
+            assert_eq!(ex.get(*m).unwrap().name(), "SHAPE_ASPECT");
+            let usages = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(*m)).count();
+            assert_eq!(usages, 1, "{text}");
+        }
+        let sizes: Vec<_> = named("DIMENSIONAL_SIZE").into_iter().map(|(_, d)| d.params()[0].as_ref_id()).collect();
+        assert!(sizes.contains(&Some(*group)), "{text}");
+        // One feature is no pattern, and a pattern does not establish a datum here.
+        let one = move |p: &mut StepPmi| {
+            let pin = side(p);
+            p.dimensions[0].measured = PmiMeasured::PatternSize { size: PmiSize::Diameter, features: vec![pin] };
+        };
+        assert!(matches!(dimension_export(one).2, Err(KernelError::Invalid(_))));
+        let datum = move |p: &mut StepPmi| {
+            pattern(p);
+            p.dimensions[0].datum = Some("A".into());
+        };
+        assert!(matches!(dimension_export(datum).2, Err(KernelError::Invalid(_))));
+    }
+
+    /// A distance from a hole's or boss's centre ends on a `CENTRE_OF_SYMMETRY` derived from a shape
+    /// aspect of its cylinder face and identified with the cylinder's axis as supplemental
+    /// geometry (CAx-IF PMI recommended practice 4.1, §5.1.4).
+    #[test]
+    fn a_distance_from_a_centre_ends_on_the_axis_derived_from_its_cylinder() {
+        let from_centre = |p: &mut StepPmi| {
+            let pin = match &p.dimensions[0].measured {
+                PmiMeasured::Size { items, .. } => items[0],
+                _ => panic!("the first dimension is a size"),
+            };
+            let PmiItem::Face(pin) = pin else { panic!("the pin's face") };
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(pin)];
+            }
+        };
+        let text = dimension_export(from_centre).2.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let centres = named("CENTRE_OF_SYMMETRY");
+        let [(centre, _)] = centres.as_slice() else { panic!("one centre\n{text}") };
+        let locations = named("DIMENSIONAL_LOCATION");
+        assert_eq!(locations[0].1.params()[2].as_ref_id(), Some(*centre), "{text}");
+        // Derived from a shape aspect of the pin's cylinder face.
+        let deriving = named("SHAPE_ASPECT_DERIVING_RELATIONSHIP");
+        let [(_, d)] = deriving.as_slice() else { panic!("one derivation\n{text}") };
+        assert_eq!(d.params()[2].as_ref_id(), Some(*centre));
+        let source = d.params()[3].as_ref_id().unwrap();
+        let usage =
+            |aspect: u64| named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(aspect)).unwrap().1;
+        let face = ex.get(usage(source).params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(ex.get(face.params()[2].as_ref_id().unwrap()).unwrap().name(), "CYLINDRICAL_SURFACE");
+        // Identified with the pin's axis, x 60 y 15 along z, in supplemental geometry.
+        let centre_usage = usage(*centre);
+        assert_eq!(ex.get(centre_usage.params()[3].as_ref_id().unwrap()).unwrap().name(), "CONSTRUCTIVE_GEOMETRY_REPRESENTATION");
+        let axis = ex.get(centre_usage.params()[4].as_ref_id().unwrap()).unwrap();
+        assert_eq!(axis.name(), "AXIS1_PLACEMENT");
+        let numbers = |id: u64| -> Vec<f64> { ex.get(id).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+        let point = numbers(axis.params()[1].as_ref_id().unwrap());
+        let direction = numbers(axis.params()[2].as_ref_id().unwrap());
+        assert!((point[0] - 60.0).abs() < 1e-9 && (point[1] - 15.0).abs() < 1e-9, "{point:?}");
+        assert!(direction[0].abs() < 1e-12 && direction[1].abs() < 1e-12 && (direction[2].abs() - 1.0).abs() < 1e-12, "{direction:?}");
+        assert_eq!(named("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP").len(), 1, "{text}");
+        // A plane has no axis, and a centre is an end on its own.
+        let on_plane = |p: &mut StepPmi| {
+            if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                *from = vec![PmiItem::Centre(PmiFace { body: 0, face: 0 })];
+            }
+        };
+        assert!(matches!(dimension_export(on_plane).2, Err(KernelError::Invalid(_))));
+        let with_more = move |p: &mut StepPmi| {
+            from_centre(p);
+            if let PmiMeasured::Distance { from, to } = &mut p.dimensions[1].measured {
+                from.push(to[0]);
+            }
+        };
+        assert!(matches!(dimension_export(with_more).2, Err(KernelError::Invalid(_))));
+    }
+
+    fn collect_refs(p: &[p21::Param], out: &mut Vec<u64>) {
+        for x in p {
+            match x {
+                p21::Param::Ref(id) => out.push(*id),
+                p21::Param::List(v) | p21::Param::Typed(_, v) => collect_refs(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// The checked-in sample (docs/formats/samples/pmi-block.step) is what the writer writes today.
+    #[test]
+    fn the_semantic_pmi_sample_file_is_current() {
+        let (_, written) = sample_export();
+        let sample = include_str!("../../../docs/formats/samples/pmi-block.step");
+        assert!(written.text == sample, "the sample is out of date; it is now:\n{}", written.text);
+    }
+
+    /// A record the writer cannot write as given refuses the whole export.
+    #[test]
+    fn pmi_that_cannot_be_written_refuses_the_export() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
+        let try_with = |edit: &dyn Fn(&mut StepPmi)| {
+            let mut pmi = sample_pmi(&body);
+            edit(&mut pmi);
+            step_export_bodies_with_pmi(&bodies, &StepHeader::default(), |_, _| String::new(), &pmi).map(|_| ())
+        };
+        assert!(try_with(&|_| {}).is_ok());
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 6] = [
+            ("unknown datum", &|p| p.tolerances[1].datums[0].label = "C".into()),
+            ("face not written", &|p| p.datums[0].items[0] = PmiItem::Face(PmiFace { body: 0, face: 99 })),
+            ("body not written", &|p| p.tolerances[0].items[0] = PmiItem::Face(PmiFace { body: 1, face: 0 })),
+            ("datum on a form tolerance", &|p| p.tolerances[0].datums.push(PmiDatumRef { label: "A".into(), material: None })),
+            ("no datum where one is needed", &|p| p.tolerances[1].datums.clear()),
+            ("zero zone", &|p| p.tolerances[0].value_mm = 0.0),
+        ];
+        for (what, edit) in refused {
+            assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
     }
 }

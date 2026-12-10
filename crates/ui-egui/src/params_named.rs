@@ -70,9 +70,10 @@ pub(super) fn readers(graph: &Value) -> BTreeMap<String, Vec<String>> {
     reverse.into_iter().map(|(name, readers)| (name, readers.into_iter().collect())).collect()
 }
 
-/// Share the revision's evaluated rows with rendering and completed asynchronous edits.
+/// Share the model revision's evaluated rows with rendering and completed asynchronous edits.
 pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> {
-    if d.listed.as_ref().is_none_or(|(rev, _)| *rev != app.session.revision) {
+    let key = (app.session.document_id.clone(), app.session.model_revision());
+    if d.listed.as_ref().is_none_or(|(listed_key, _)| *listed_key != key) {
         let mut rows = rows(app);
         let graph = app.session.execute("parameters.graph", &json!({})).unwrap_or_default();
         let mut readers = readers(&graph);
@@ -88,7 +89,7 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
                 .collect::<BTreeSet<_>>()
                 .len();
         }
-        d.listed = Some((app.session.revision, Arc::new(rows)));
+        d.listed = Some((key, Arc::new(rows)));
         d.lists += 1;
     }
     let all = d.listed.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
@@ -289,7 +290,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
 }
 
 /// Switching tables blurs the previous grid. Commit live fields first; held fields stay held.
-fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) -> bool {
+pub(super) fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) -> bool {
     let Some((_, name, col, _)) = d.typing.clone() else { return true };
     let Some(row) = all.iter().find(|r| r.name == name) else { return true };
     if col == EXPRESSION && row.read_only {
@@ -303,6 +304,13 @@ fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialo
     }
     .cloned();
     let Some(text) = draft else { return true };
+    if col == EXPRESSION && !super::is_text_param(row) && text.trim().is_empty() {
+        // An emptied non-text expression means "not typed": keep the current expression (#28157).
+        d.editing.remove(&name);
+        d.error = None;
+        d.typing = None;
+        return true;
+    }
     let unchanged = text == if col == COMMENT { &row.comment } else { &row.expression }.as_str();
     if unchanged || (col == EXPRESSION && !app.preferences.parameters_apply_live) {
         d.typing = None;
@@ -310,7 +318,7 @@ fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialo
     }
     if col == EXPRESSION
         && app.preferences.parameters_apply_live
-        && let Err(error) = check(app, &text, &row.unit)
+        && let Err(error) = check_cached(app, d, &text, &row.unit)
     {
         d.error = Some(error);
         return false;

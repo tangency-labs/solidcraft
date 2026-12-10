@@ -97,12 +97,13 @@
 mod ray;
 
 pub use ray::solve_mutable_brep_point;
+pub(crate) use ray::solve_mutable_brep_point_kept;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
 pub use ray::{
-    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, LiveBrepObjects, SideObject,
-    SidedFaceServices,
+    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, KeptFaceCaches,
+    LiveBrepObjects, SideObject, SidedFaceServices,
 };
 
 use core::cell::OnceCell;
@@ -122,7 +123,7 @@ use crate::intersect::api_intersectors::{
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::knots::Side;
@@ -135,7 +136,7 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
     arena_identity, make_brep_cache, BrepCache, BrepObjects, CacheObject, CacheSource,
 };
-use crate::topology::{edge, face, vertex, Brep, BrepId, FaceId, NamingScheme, RegionId};
+use crate::topology::{edge, face, vertex, Brep, BrepEdit, BrepId, FaceId, NamingScheme, RegionId};
 
 const OP_TIGHT_BOX: &str = "query::brep::calculate_tight_bounding_box";
 const OP_CLASSIFY: &str = "query::brep::BrepQuery::point_3d_classify";
@@ -232,12 +233,25 @@ pub fn calculate_bounding_box<'a>(
         return Ok(brep_bbox);
     }
 
+    // (not upstream) each edge's loose box, kept for the face pass: a face whose surface is
+    // linear in U or V is boxed from its edges' curve boxes over their intervals, the same
+    // call the edge pass makes, so each is computed once per B-rep instead of once more for
+    // every face of the edge. Only an edge whose curve gave a box is kept; any other is
+    // computed again by the face as before (and fails there as before).
+    let keep_edge_boxes = !opts.tight && !opts.approx;
+    let mut edge_boxes: std::collections::HashMap<crate::topology::EdgeId, Extent3d> =
+        std::collections::HashMap::new();
+
     // for every edge - union together edge BBoxes
     for &e in &edges {
         if b.edge(e)?.curve.is_some() {
-            let mut e_bbox = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?
-                .normal
-                .unwrap_or_default();
+            let normal = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, opts.tight)?.normal;
+            if keep_edge_boxes {
+                if let Some(kept) = normal {
+                    edge_boxes.insert(e, kept);
+                }
+            }
+            let mut e_bbox = normal.unwrap_or_default();
 
             if opts.expand_by_zone_tol_3d {
                 e_bbox.expand_absolute(edge::tolerance(b, e)?); // SM_USE_OLDTOL
@@ -252,7 +266,11 @@ pub fn calculate_bounding_box<'a>(
     if !opts.approx {
         // for every face
         for f in bp1::faces(b, None)? {
-            let mut f_bbox = qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?;
+            let mut f_bbox = if keep_edge_boxes {
+                qf1::calculate_bounding_box_with_edges(k, lb.get(), f, &edge_boxes)?
+            } else {
+                qf1::calculate_bounding_box_in(k, &mut lb, f, opts.tight)?
+            };
 
             if opts.expand_by_zone_tol_3d {
                 f_bbox.expand_absolute(face::p2::tolerance(lb.get(), f)?); // SM_USE_OLDTOL
@@ -264,6 +282,217 @@ pub fn calculate_bounding_box<'a>(
     }
 
     Ok(brep_bbox)
+}
+
+/// The fewest edges or faces [`calculate_tight_bounding_box`] works out ahead, beside each
+/// other: below it a worker's start costs about what their boxes do.
+const AHEAD_FROM: usize = 8;
+
+/// Item `i` of what was worked out ahead (`None` where nothing was, or nothing for it).
+fn take_ahead<T>(ahead: &mut Option<Vec<Option<T>>>, i: usize) -> Option<T> {
+    ahead.as_mut()?.get_mut(i)?.take()
+}
+
+/// `work` for each of `items` that `may_need` picks, worked out beside each other
+/// ([`crate::beside::work_beside`]), laid out by item (`None` for the others): `None`, before
+/// any item is picked, where the helper [`declines`](crate::beside::declines); for fewer
+/// than [`AHEAD_FROM`] such items; or where nothing is worked out beside each other.
+fn ahead_for<I: Copy + Sync, T: Send>(
+    k: &Kernel,
+    items: &[I],
+    may_need: impl Fn(I) -> bool,
+    work: impl Fn(&Kernel, I) -> Option<T> + Sync,
+) -> Option<Vec<Option<T>>> {
+    if crate::beside::declines(k) {
+        return None;
+    }
+    let picked: Vec<usize> = (0..items.len())
+        .filter(|&i| items.get(i).is_some_and(|&item| may_need(item)))
+        .collect();
+    if picked.len() < AHEAD_FROM {
+        return None;
+    }
+    let made = crate::beside::work_beside(k, picked.len(), |wk, j| {
+        work(wk, *items.get(*picked.get(j)?)?)
+    })?;
+    let mut laid: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
+    for (&i, (answer, _)) in picked.iter().zip(made) {
+        if let Some(slot) = laid.get_mut(i) {
+            *slot = answer;
+        }
+    }
+    Some(laid)
+}
+
+/// [`calculate_tight_bounding_box`]'s edge pass worked out ahead, beside each other
+/// ([`ahead_for`]): for each of `edges` with a curve other than a line, whose loose box is
+/// not inside `vertex_box` (the box of the B-rep's vertices) or the boxes worked out ahead
+/// so far ([`GrownBox`]), its tight box with the work it counted. The pass then takes an
+/// edge's tight box from here where it would work it out itself (its loose box not inside
+/// the box so far): the same query on the same B-rep, which it only reads, so the same box. An edge whose box fails, or is
+/// not worked out here, is left to the pass, which works it out (and fails there) as before.
+#[allow(clippy::type_complexity)] // each edge's box, as `qe::calculate_tight_bounding_box`'s
+fn edges_ahead(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[crate::topology::EdgeId],
+    vertex_box: &Extent3d,
+) -> Option<Vec<Option<(Option<Extent3d>, Counted)>>> {
+    let curved = |e: crate::topology::EdgeId| {
+        b.edge(e)
+            .ok()
+            .and_then(|edge| edge.curve.as_ref())
+            .is_some_and(|c| !matches!(c.kind(), crate::curve::curve::p2::CurveKind::Line(_)))
+    };
+    let grown = GrownBox::new(*vertex_box);
+    ahead_for(k, edges, curved, |wk, e| {
+        let loose = qe::calculate_bounding_box(wk, b, e, NORMAL_BOX, false)
+            .ok()?
+            .normal
+            .unwrap_or_default();
+        if grown.holds(&loose) {
+            return None;
+        }
+        // (the loose box is the pass's own work: only the tight box's is counted here)
+        wk.work_counters.reset();
+        let tight = qe::calculate_tight_bounding_box(wk, b, e).ok()?;
+        if let Some(tight) = &tight {
+            grown.add(tight);
+        }
+        Some((tight, taken_counts(wk)))
+    })
+}
+
+/// The box the workers of [`edges_ahead`] and [`faces_ahead`] have seen grow: the pass's box
+/// as it starts, with every box they have worked out since. An item whose loose box lies in
+/// it is passed over: the pass will most likely find it inside its own box by then, and if
+/// not, it works the item out itself. So it decides only how much is worked out ahead, never
+/// an answer, and the order the workers take items in changes no result.
+struct GrownBox(std::sync::Mutex<Extent3d>);
+
+impl GrownBox {
+    fn new(start: Extent3d) -> Self {
+        Self(std::sync::Mutex::new(start))
+    }
+
+    fn holds(&self, b: &Extent3d) -> bool {
+        let grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.is_contained_by(&grown, 0.0)
+    }
+
+    fn add(&self, b: &Extent3d) {
+        let mut grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *grown = grown.union(b);
+    }
+}
+
+/// The counts `k` holds, taken from it (its counters left empty).
+fn taken_counts(k: &Kernel) -> Counted {
+    k.work_counters.take_counted()
+}
+
+/// What [`faces_ahead`] reads besides the B-rep: the face pass's inputs as it starts.
+struct FaceAheadInputs<'a> {
+    /// Each edge's loose box, as the edge pass keeps it.
+    edge_boxes: &'a std::collections::HashMap<crate::topology::EdgeId, Extent3d>,
+    /// The box of the vertices and edges.
+    brep_bbox: &'a Extent3d,
+    /// Whether every vertex and edge box lies within the coordinate bound.
+    coords_checked: bool,
+    /// The face memo's salt, where the pass looks faces up in it.
+    memo_salt: Option<crate::geom::content::ContentId>,
+}
+
+/// One face's work done ahead by [`faces_ahead`], each answer with the work it counted.
+#[derive(Default)]
+struct FaceAhead {
+    /// [`qf3::adds_nothing_to_brep_box`]'s answer.
+    adds_nothing: Option<(bool, Counted)>,
+    /// [`qf3::calculate_tight_bounding_box_into`]'s box, where the face adds something.
+    tight: Option<(Extent3d, Counted)>,
+}
+
+/// [`calculate_tight_bounding_box`]'s face pass, its costly part worked out ahead, beside
+/// each other ([`ahead_for`]): for each face the pass may solve, whether it adds nothing to
+/// the box ([`qf3::adds_nothing_to_brep_box`]) and else its tight box
+/// ([`qf3::calculate_tight_bounding_box_into`]), on `b` as it stands, read only
+/// ([`LazyBrep::Prepared`]: a face whose box would make a UV trim or another edit is not
+/// worked out). The pass decides face by face, in its order, as before (the faces skipped,
+/// the memo, the cone and sphere faces, what is added to the box), and takes a face's
+/// answers from here where it would work them out itself, while nothing has written to the
+/// B-rep since ([`Brep::write_stamps`]): the same queries on the same B-rep, so the same
+/// answers, a prepared B-rep's classifications being its own
+/// ([`crate::query::face::p2::point_classify_prepared`]).
+///
+/// Faces the pass passes over without solving are not worked out: one in the memo, one whose
+/// loose box is inside the box of the vertices and edges, or of the faces worked out ahead
+/// so far ([`GrownBox`]), and cone and sphere faces, which the pass bounds by their own
+/// points; nor analytic planes, which it bounds at little cost. A face whose work fails, or is not worked out here, is left to the
+/// pass, which works it out (and fails there) as before.
+fn faces_ahead(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    inputs: &FaceAheadInputs<'_>,
+) -> Option<Vec<Option<FaceAhead>>> {
+    use crate::query::face::bounds_memo;
+    let curved = |f: FaceId| {
+        b.face(f)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .is_some_and(|s| {
+                !matches!(
+                    s.kind(),
+                    SurfaceKind::Plane(_) | SurfaceKind::Cone(_) | SurfaceKind::Sphere(_)
+                )
+            })
+    };
+    let grown = GrownBox::new(*inputs.brep_bbox);
+    ahead_for(k, faces, curved, |wk, f| {
+        let digest = inputs
+            .memo_salt
+            .and_then(|s| bounds_memo::face_digest(b, f, s));
+        match digest.and_then(|d| bounds_memo::peek(wk, d)) {
+            Some(bounds_memo::FaceBox::Exact(_)) => return None,
+            Some(bounds_memo::FaceBox::Contained(upper))
+                if upper.is_contained_by(inputs.brep_bbox, 0.0) =>
+            {
+                return None
+            }
+            _ => {}
+        }
+        let mut face_bbox =
+            qf1::calculate_bounding_box_with_edges(wk, b, f, inputs.edge_boxes).ok()?;
+        if grown.holds(&face_bbox) {
+            return None;
+        }
+        // (the work above is the pass's own: only the answers' work is counted)
+        wk.work_counters.reset();
+        let adds_nothing = qf3::adds_nothing_to_brep_box(wk, b, f, inputs.coords_checked).ok()?;
+        let mut ahead = FaceAhead {
+            adds_nothing: Some((adds_nothing, taken_counts(wk))),
+            tight: None,
+        };
+        if !adds_nothing
+            && qf3::calculate_tight_bounding_box_into(
+                wk,
+                &mut LazyBrep::Prepared(b),
+                f,
+                &mut face_bbox,
+            )
+            .is_ok()
+        {
+            grown.add(&face_bbox);
+            ahead.tight = Some((face_bbox, taken_counts(wk)));
+        }
+        Some(ahead)
+    })
 }
 
 /// `SmBrep::CalculateTightBoundingBox`: the union of the vertex points, then of the
@@ -306,7 +535,10 @@ pub fn calculate_tight_bounding_box<'a>(
     let mut edge_boxes: std::collections::HashMap<crate::topology::EdgeId, Extent3d> =
         std::collections::HashMap::new();
     let mut all_edges_in_bound = true;
-    for e in bp1::edges(b, None)? {
+    let edges = bp1::edges(b, None)?;
+    // (not upstream: the edges' tight boxes worked out beside each other, `edges_ahead`)
+    let mut ahead = edges_ahead(k, b, &edges, &brep_bbox);
+    for (i, &e) in edges.iter().enumerate() {
         k.check_cancelled(OP_TIGHT_BOX)?;
         // (CalculateBoundingBox initialises the box first)
         let mut edge_bbox = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, false)?
@@ -320,7 +552,14 @@ pub fn calculate_tight_bounding_box<'a>(
             continue;
         }
         // (an edge without curve leaves the loose box)
-        if let Some(tight) = qe::calculate_tight_bounding_box(k, b, e)? {
+        let tight = match take_ahead(&mut ahead, i) {
+            Some((tight, counted)) => {
+                k.work_counters.add_counted(&counted);
+                tight
+            }
+            None => qe::calculate_tight_bounding_box(k, b, e)?,
+        };
+        if let Some(tight) = tight {
             edge_bbox = tight;
         }
         brep_bbox = brep_bbox.union(&edge_bbox);
@@ -335,9 +574,25 @@ pub fn calculate_tight_bounding_box<'a>(
         }
     };
 
+    // Not upstream: the faces' boxes worked out ahead, beside each other (`faces_ahead`),
+    // on the B-rep as it stands now; taken below only while nothing has written to it since.
+    let faces = bp1::faces(b, None)?;
+    let mut ahead = faces_ahead(
+        k,
+        b,
+        &faces,
+        &FaceAheadInputs {
+            edge_boxes: &edge_boxes,
+            brep_bbox: &brep_bbox,
+            coords_checked,
+            memo_salt: memo_salt.filter(|_| !prepared_only),
+        },
+    );
+    let stamps = ahead.as_ref().map(|_| b.write_stamps());
+
     // Union all of the Tight Face bounding boxes (upstream keeps `rFaceBBox` from face
     // to face, which matters only after a failure; the fork passes failures on).
-    for f in bp1::faces(b, None)? {
+    for (i, f) in faces.into_iter().enumerate() {
         k.check_cancelled(OP_TIGHT_BOX)?;
         // Not upstream (#25037): an analytic planar face with a curved/lined edge adds nothing
         // beyond the vertices and edges already in `brep_bbox` (checked in O(1) without
@@ -404,12 +659,29 @@ pub fn calculate_tight_bounding_box<'a>(
             qf3::AnalyticFaceBox::Handled => continue,
             qf3::AnalyticFaceBox::NotHandled => {}
         }
+        // (what was worked out ahead for this face, while the B-rep is as it was then)
+        let face_ahead = take_ahead(&mut ahead, i)
+            .filter(|_| stamps.as_ref() == Some(&lb.get().write_stamps()))
+            .unwrap_or_default();
         // Not upstream: a planar face (e.g. a flat B-spline) adds nothing beyond its vertices
         // and edges, which the box has already.
-        if qf3::adds_nothing_to_brep_box(k, lb.get(), f, coords_checked)? {
+        let adds_nothing = match face_ahead.adds_nothing {
+            Some((adds_nothing, counted)) => {
+                k.work_counters.add_counted(&counted);
+                adds_nothing
+            }
+            None => qf3::adds_nothing_to_brep_box(k, lb.get(), f, coords_checked)?,
+        };
+        if adds_nothing {
             continue;
         }
-        qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
+        match face_ahead.tight {
+            Some((tight, counted)) => {
+                k.work_counters.add_counted(&counted);
+                face_bbox = tight;
+            }
+            None => qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?,
+        }
         record_face_box(&lb, f, bounds_memo::FaceBox::Exact(face_bbox));
         brep_bbox = brep_bbox.union(&face_bbox);
     }
@@ -965,7 +1237,7 @@ pub struct BrepQuery<'a> {
     cache: OnceCell<BrepCache>,
     /// The face surface caches the classification solves made, kept for the next solve
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
-    face_caches: ray::KeptFaceCaches,
+    face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
 }
 
@@ -1014,7 +1286,7 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity,
             cache: OnceCell::new(),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
@@ -1033,14 +1305,14 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity: ProvenBrepIdentity::plain(identity),
             cache: OnceCell::from(cache),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
 
     /// The kept face caches of this query.
     #[must_use]
-    pub const fn face_caches(&self) -> &ray::KeptFaceCaches {
+    pub const fn face_caches(&self) -> &KeptFaceCaches {
         &self.face_caches
     }
 
@@ -1108,7 +1380,7 @@ impl<'a> BrepQuery<'a> {
             tolerance,
             None,
             |b, point, options| {
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
                     b,
                     &identity,
@@ -1144,16 +1416,37 @@ impl<'a> BrepQuery<'a> {
     /// [`SolidError::InvalidInput`] for a hit face without a surface; those of the cache, the
     /// solve and the surface's evaluation.
     pub fn first_face_hit(&self, k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Option<FaceRayHit>> {
+        let cache = self.cache(k, b)?;
+        self.first_face_hit_in(k, &mut BrepEdit::new(b), cache, &self.face_caches, ray)
+    }
+
+    /// (Not upstream) [`Self::first_face_hit`] walking `cache`, a B-rep cache of `b` that its
+    /// caller keeps between rays (made as [`Self::cache`] makes it, for `b` as it is now),
+    /// with the face surface caches `faces` holds from earlier solves of `b` unchanged since
+    /// (kept for the next as this query keeps its own), instead of the ones this query
+    /// makes: the same hit, without the trees of every face, and a face's trimmed cache,
+    /// made again for each ray.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::first_face_hit`].
+    pub fn first_face_hit_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        ray: Ray,
+    ) -> Result<Option<FaceRayHit>> {
         let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
         let identity = self.effective_identity();
-        let cache = self.cache(k, b)?;
         let vectors = [ray.direction];
-        let solutions = ray::solve_mutable_brep_point_kept(
+        let solutions = solve_mutable_brep_point_kept(
             k,
-            b,
+            b.reborrow(),
             &identity,
             cache,
-            &self.face_caches,
+            faces,
             ray.origin,
             TopologySolveOptions {
                 operation: SolverOperation::Rayfire,
@@ -1185,7 +1478,7 @@ impl<'a> BrepQuery<'a> {
                     continue;
                 };
                 let on_ray = ray.origin + ray.direction * distance;
-                let entity = match self.entity_at(k, b, on_ray, tolerance)? {
+                let entity = match self.entity_at_in(k, b, cache, faces, on_ray, tolerance)? {
                     Some(entity) => Some(entity),
                     None => solution
                         .objects
@@ -1250,14 +1543,34 @@ impl<'a> BrepQuery<'a> {
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
-        let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
-        let solutions = ray::solve_mutable_brep_point_kept(
+        self.entity_at_in(
             k,
-            b,
-            &identity,
+            &mut BrepEdit::new(b),
             cache,
             &self.face_caches,
+            point,
+            tolerance,
+        )
+    }
+
+    /// [`Self::entity_at`] walking `cache` and `faces` ([`Self::first_face_hit_in`]'s).
+    fn entity_at_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<Option<EntityRef>> {
+        let identity = self.effective_identity();
+        let solutions = solve_mutable_brep_point_kept(
+            k,
+            b.reborrow(),
+            &identity,
+            cache,
+            faces,
             point,
             TopologySolveOptions {
                 operation: SolverOperation::Intersect,
@@ -1366,9 +1679,9 @@ impl<'a> BrepQuery<'a> {
             } else {
                 let b = target.mutable()?;
                 let cache = self.cache(k, b)?;
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
-                    b,
+                    b.into(),
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1424,7 +1737,7 @@ impl<'a> BrepQuery<'a> {
                     point_zone_tol_3d,
                     None,
                     |b, point, options| {
-                        ray::solve_mutable_brep_point_kept(
+                        solve_mutable_brep_point_kept(
                             k,
                             b,
                             &identity,
@@ -1982,6 +2295,67 @@ mod tests {
         unlock_bounding_box(&mut b);
         assert_eq!(b.locked_bounding_box(), None);
         assert_eq!(calculate_bounding_box(&k, &b, plain).unwrap().min().x, -9.0);
+    }
+
+    /// The B-rep's loose box reuses the edge pass's curve boxes for its faces: it equals the
+    /// box built as before, each face boxed on its own ([`qf1::calculate_bounding_box_in`]),
+    /// on primitives whose faces are linear (box, cylinder) or not (sphere), with tolerances
+    /// that make each entity's expansion count, expanded or not.
+    #[test]
+    fn the_loose_box_reusing_edge_boxes_is_the_box_of_each_face_on_its_own() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let origin = Point3::new(3.0, -2.0, 1.5);
+        let mut breps = vec![
+            create_box(&mut k, origin, 2.0, 3.0, 4.0).unwrap(),
+            create_cylinder(&mut k, origin, 1.25, 5.0).unwrap(),
+            create_sphere(&mut k, origin, 2.5).unwrap(),
+        ];
+        for b in &mut breps {
+            for (i, e) in bp1::edges(b, None).unwrap().into_iter().enumerate() {
+                b.edge_mut(e).unwrap().tolerance = 1e-3 * (1.0 + i as f64);
+            }
+            for (i, f) in bp1::faces(b, None).unwrap().into_iter().enumerate() {
+                b.face_mut(f).unwrap().tolerance = 2e-3 * (1.0 + i as f64);
+            }
+        }
+        for b in &breps {
+            for expand in [true, false] {
+                let opts = BoundingBoxOptions {
+                    expand_by_zone_tol_3d: expand,
+                    ..BoundingBoxOptions::default()
+                };
+                let grow = |bx: &mut Extent3d, tol: f64| {
+                    if expand {
+                        bx.expand_absolute(tol);
+                    }
+                };
+                let mut before = Extent3d::new();
+                for v in bp1::vertices(b, None).unwrap() {
+                    let mut bx = Extent3d::from_point(vertex::point(b, v).unwrap());
+                    grow(&mut bx, vertex::tolerance(b, v).unwrap());
+                    before = before.union(&bx);
+                }
+                for e in bp1::edges(b, None).unwrap() {
+                    if b.edge(e).unwrap().curve.is_some() {
+                        let mut bx = qe::calculate_bounding_box(&k, b, e, NORMAL_BOX, false)
+                            .unwrap()
+                            .normal
+                            .unwrap_or_default();
+                        grow(&mut bx, edge::tolerance(b, e).unwrap());
+                        before = before.union(&bx);
+                    }
+                }
+                for f in bp1::faces(b, None).unwrap() {
+                    let mut bx =
+                        qf1::calculate_bounding_box_in(&k, &mut LazyBrep::from(b), f, false)
+                            .unwrap();
+                    grow(&mut bx, face::p2::tolerance(b, f).unwrap());
+                    before = before.union(&bx);
+                }
+                assert_eq!(calculate_bounding_box(&k, b, opts).unwrap(), before);
+            }
+        }
     }
 
     #[test]
