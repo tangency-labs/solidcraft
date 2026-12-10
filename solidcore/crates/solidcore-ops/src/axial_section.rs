@@ -197,6 +197,37 @@ pub fn spans_where_planes_meet(
     )
 }
 
+/// Gives the ends of section `pieces` within `gap` of each other one shared point, in place
+/// (the kernel's [`k::weld_piece_ends`]): an arc's end when one is there, else where the first
+/// two lines there that are not parallel meet, else the first end. Nothing moves for a `gap`
+/// that is not finite and positive.
+pub fn weld_piece_ends(pieces: &mut [AxialPiece], gap: f64) {
+    let mut made: Vec<KPiece> = pieces.iter().map(|p| kpiece(*p)).collect();
+    k::weld_piece_ends(&mut made, gap);
+    for (out, p) in pieces.iter_mut().zip(made) {
+        *out = piece(p);
+    }
+}
+
+/// A section piece in the kernel's numbers.
+fn kpiece(p: AxialPiece) -> KPiece {
+    match p {
+        AxialPiece::Line { start, end } => KPiece::Line {
+            start: vec(start),
+            end: vec(end),
+        },
+        AxialPiece::Arc { centre, start, end } => KPiece::Arc {
+            centre: vec(centre),
+            start: vec(start),
+            end: vec(end),
+        },
+        AxialPiece::Circle { centre, radius } => KPiece::Circle {
+            centre: vec(centre),
+            radius,
+        },
+    }
+}
+
 /// The range `(lowest, highest)` of the speed across the plane spanned by `plane_x` and
 /// `plane_y` of `points` on it, under the screw motion about the line through `axis_point` along
 /// `axis_dir` rising `pitch` per turn (the kernel's [`k::screw_speed_range`]): a section on the

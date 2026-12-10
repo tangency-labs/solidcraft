@@ -5205,13 +5205,10 @@ fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Op
 
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
 /// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
-/// ([`solidcraft_kernel::revolved_face_section`]). `None` for any other face or plane.
-fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
-    let Some(pieces) = solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+/// ([`solidcraft_kernel::revolved_face_section`]), in the model's space. `None` for any other
+/// face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
+    solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
 }
 
 /// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
@@ -5237,8 +5234,10 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         let mesh = mesh();
         return Ok(section(plane, &mesh, None, shaded_flat(body)));
     }
+    // The ends two faces' pieces share, found from each face's own edge, as one point.
+    solidcraft_kernel::weld_section_ends(&body.body, &mut exact);
     let size = body.body.size().max(1e-9);
-    let exact: Vec<_> = exact.into_iter().map(outline_piece).collect();
+    let exact: Vec<_> = axial_pieces_to_link_geom(exact, plane).into_iter().map(outline_piece).collect();
     let mut out: Vec<LinkGeom> =
         solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
     if exact_faces.len() < face_count {

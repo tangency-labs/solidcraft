@@ -3439,6 +3439,67 @@ fn intersect_keeps_a_turned_bodys_corners_after_a_cut_far_from_the_plane() {
     }
 }
 
+/// Where two faces of a body meet on the sketch plane, a whole-body Intersect leaves their two
+/// pieces one shared end, and keeps the section's ids through a parameter flex. A tube about Z
+/// (bore 4, outer radius `r` = 14, 20 long) has a sloped groove cut by turning the quadrilateral
+/// (-22, 10), (-12, 10), (-12, 15), (-22, 20) on XZ by 36 degrees one way and 72 the other; the
+/// plane 18 degrees off XZ about Z crosses the groove, so the groove's cone line r = 12 + 2 (z - 15)
+/// meets the outer wall's line r at height 15 + (r - 12) / 2. The edge the two faces share there
+/// is held as a spline near their circle, so each face's foot of its crossing landed elsewhere:
+/// 2e-8 apart at r = 14, which the sketch welds, and 1.8e-6 apart after the flex to r = 15, which
+/// it does not, so the wall's line lost its shared corner and was built again under a new id.
+#[test]
+fn intersect_leaves_two_faces_one_shared_end_through_a_flex() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "14 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [4, 20], ["r", 20], ["r", 0]], "closed": true, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Groove"}));
+    run(&mut s, "sketch.line", json!({"points": [[-22, 10], [-12, 10], [-12, 15], [-22, 20]], "closed": true, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    for angle in ["36 deg", "-72 deg"] {
+        run(&mut s, "solid.revolve", json!({"sketch": "Groove", "axis": "Z", "angle": angle, "operation": "cut"}));
+    }
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "-18 deg", "name": "Across"}));
+    let section = run(&mut s, "sketch.create", json!({"plane": "Across", "name": "Section"}))["sketch"].as_u64().unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": body}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The outer wall's upper line (on x = -r, the higher of the two) and its lower end: one point
+    // the groove's cone line shares, at the corner.
+    let wall = |s: &Session, r: f64| {
+        let sk = evaluated(s, section);
+        let lines: Vec<(String, usize, usize)> = sk
+            .curves
+            .iter()
+            .filter_map(|c| match c.kind {
+                solidcraft_sketch::CurveKind::Line { a, b } => Some((c.id.clone(), a, b)),
+                _ => None,
+            })
+            .collect();
+        let at = |i: usize| sk.point(i).unwrap();
+        let on_wall = |i: usize| (at(i).x + r).abs() < 1e-6;
+        let (id, a, b) = lines
+            .iter()
+            .filter(|(_, a, b)| on_wall(*a) && on_wall(*b) && (at(*a).y - at(*b).y).abs() > 1.0)
+            .max_by(|p, q| at(p.1).y.max(at(p.2).y).total_cmp(&at(q.1).y.max(at(q.2).y)))
+            .cloned()
+            .unwrap_or_else(|| panic!("no outer-wall line at r {r}: {:?}", sk.curves));
+        let low = if at(a).y < at(b).y { a } else { b };
+        let corner = cad_values::Vec2::new(-r, 15.0 + (r - 12.0) / 2.0);
+        assert!(at(low).dist(corner) < 1e-9, "r {r}: the wall's corner {:?} is off {corner:?}", at(low));
+        let cone = lines.iter().filter(|(c, a, b)| *c != id && (*a == low || *b == low)).count();
+        assert_eq!(cone, 1, "r {r}: the cone line does not share the wall's corner {:?}: {:?}", at(low), sk.curves);
+        id
+    };
+    let before = wall(&s, 14.0);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "15 mm"}));
+    let after = wall(&s, 15.0);
+    assert_eq!(before, after, "the outer wall's line changed id through the flex");
+}
+
 /// The linked curves sketch Intersect makes of the first body of `s` on a new sketch on `plane`.
 fn intersect_curves_on(s: &mut Session, plane: Value) -> Vec<Value> {
     run(s, "sketch.create", plane);
