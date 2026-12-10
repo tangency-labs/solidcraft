@@ -1,0 +1,1 @@
+boolean: a cut whose tool face lies on the analytic surface of a face it meets, such as a bore recut coaxially at its own radius, no longer makes a second edge along that face's neighbour (tangency-labs/solidcore#3655)

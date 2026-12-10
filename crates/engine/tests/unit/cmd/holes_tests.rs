@@ -2,6 +2,7 @@
 //! hand from each fixture's geometry: a 60 x 40 x 10 plate from the origin, holes entered on its
 //! top face (z = 10) and drilled down (axis [0, 0, -1]).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -264,7 +265,7 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
     let mut s = crate::session();
     plate(&mut s);
     let plate_vol = 60.0 * 40.0 * 10.0;
-    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.powi(2) * 5.0;
+    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.det_powi(2) * 5.0;
 
     // 180° is accepted on `solid.hole` and cuts a flat-bottomed cylinder (no extra drill cone).
     run(

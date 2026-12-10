@@ -6,6 +6,7 @@
 //! are merged, edges between merged faces disappear, and chains of edges through vertices that
 //! only join two pieces of one edge are counted once.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -514,7 +515,7 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // between two pieces of one face pair needs the surfaces to touch there (or a record whose
     // curves leave their surfaces); no body the kernel builds reaches it.
     let (da, db) = (faces.leaving(a, v)?, faces.leaving(b, v)?);
-    if da.dot(db) > -crate::smooth_edges::ANGLE.cos() {
+    if da.dot(db) > -crate::smooth_edges::ANGLE.det_cos() {
         return None;
     }
     // Two faces that touch at `v` but cross along the pieces, as two tubes meeting at a mitre are
@@ -572,7 +573,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let tol = (b.size() * 1e-4).max(1e-6);
     let faces = Faces::of(b, tol * 10.0);
     let nf = faces.face_count();
-    let tiny = (b.size() * 1e-6).powi(2);
+    let tiny = (b.size() * 1e-6).det_powi(2);
     let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
@@ -849,7 +850,7 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         return None;
     }
     let axis = a.unit()?;
-    let cos_h = half_angle.cos();
+    let cos_h = half_angle.det_cos();
     let tol = (b.size() * 1e-4).max(1e-3);
     let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut note = |s: f64| {
@@ -902,7 +903,7 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
     if !(start.is_finite() && end.is_finite() && end > 1e-9) {
         return None;
     }
-    let radius = end * half_angle.tan();
+    let radius = end * half_angle.det_tan();
     (radius.is_finite() && radius > 1e-9).then_some((CylinderFace { axis_point: apex, axis, radius, start, end, internal: !convex }, half_angle))
 }
 

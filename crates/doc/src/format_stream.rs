@@ -1620,7 +1620,7 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                         }
                     }
                 }
-                "spline_handle_of" | "spline_control_polygon_of" => {
+                "spline_handle_of" | "spline_control_polygon_of" | "cut_from" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
@@ -3196,7 +3196,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
@@ -3932,6 +3932,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -4021,6 +4022,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -4109,6 +4111,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }

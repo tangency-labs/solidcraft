@@ -1011,7 +1011,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "document.metadata" => FileAction::Command("document.metadata").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
-        "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
+        "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
         "package" => crate::dialogs_package::open(app),
@@ -3735,6 +3735,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
+                // New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma: a Shift chord on
+                // those keys that the user bound runs its command, as a bound Ctrl+Shift+W does.
+                Key::N | Key::O | Key::Comma
+                    if shown && mods.shift && !crate::keymap::commands_for(app, &crate::keymap::key_name(k, mods)).is_empty() =>
+                {
+                    ran.push(index);
+                    crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat);
+                }
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
@@ -3746,7 +3754,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                 }
                 // Select All's key (Ctrl+A by default) works on the drawing's sheet.
-                _ if !shown && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
+                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
                     let key = crate::keymap::key_name(k, mods);
                     if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
@@ -4867,6 +4876,30 @@ mod header_report_tests {
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
         assert!(h.widget("Save As…").is_some(), "the File menu has a Save As row");
+    }
+
+    /// Ctrl+S saves the design while a drawing is open, as it does in the model (#29427): the
+    /// drawing's sheet tools did not leave it a key that is a command of its own.
+    #[test]
+    fn ctrl_s_saves_while_a_drawing_is_open() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("drawn.solidcraft");
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("drawing.create", json!({"name":"Plan"})).unwrap();
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let (id, sheet) = (drawing.id, drawing.sheets[0].id);
+        crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Sheet, Some(crate::sheet_views::subject(id, sheet)), false);
+        h.app
+            .run("drawing.note.add", json!({"anchor":{"sheet":solidcraft_engine::doc::ids::encode(sheet)},"at":[80,80],"content":"Edited"}))
+            .unwrap();
+        h.frames(3);
+        assert!(crate::drawing_workspace::active(&h.app), "a drawing is open");
+        assert!(h.app.session.is_dirty());
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(3);
+        h.settle();
+        assert!(!h.app.session.is_dirty(), "Ctrl+S saved the design with the drawing open");
     }
 
     /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening
