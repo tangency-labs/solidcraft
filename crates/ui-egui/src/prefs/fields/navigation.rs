@@ -82,8 +82,8 @@ macro_rules! navigation_preferences {
             navigator_texture: NavigatorTexture = NavigatorTexture::default(), PAGE_NAVIGATION;
             /// Show the axes navigator's half-turn button; disabling it restores the previous layout.
             navigator_turn_around: bool = true, PAGE_NAVIGATION;
-            /// What an orbit turns around: a drag's, and the 3D mouse's when its Orbit is Classic (the
-            /// 3D mouse's Traced orbit picks the model in the middle of the view instead, #10452).
+            /// What an orbit turns around: a drag's, a trackpad twist's, and the 3D mouse's unless it
+            /// has its own (`space_mouse_orbit_differs`).
             orbit_around: OrbitAround = OrbitAround::default(), PAGE_NAVIGATION;
             /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn
             /// about the middle of the selection's box instead of the Orbit around point. Off by
@@ -126,6 +126,11 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
+            /// What the 3D mouse turns around while `space_mouse_orbit_differs` is on.
+            space_mouse_orbit_around: OrbitAround = OrbitAround::Traced, PAGE_NAVIGATION;
+            /// The 3D mouse turns about `space_mouse_orbit_around` instead of Orbit around. Off by
+            /// default: the 3D mouse follows Orbit around, as the mouse does.
+            space_mouse_orbit_differs: bool = false, PAGE_NAVIGATION => check_tr("nav.space_mouse_orbit_differs.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

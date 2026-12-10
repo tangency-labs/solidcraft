@@ -175,37 +175,33 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
+/// The Orbit around pictures, `key` naming their targets (`prefs:<key>:<option>`); the choice
+/// clicked, if any.
+fn orbit_around_choices(app: &SolveApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label: &str, around: OrbitAround) -> Option<OrbitAround> {
+    const ORDER: [OrbitAround; 4] = [OrbitAround::Origin, OrbitAround::ViewCentre, OrbitAround::Cursor, OrbitAround::Traced];
+    let options = [
+        ui_kit::PictureChoice { key: "Origin", label: tr!(app, "ui.origin"), figure: ui_kit::paint_orbit_origin },
+        ui_kit::PictureChoice { key: "View center", label: tr!(app, "ui.view_centre"), figure: ui_kit::paint_orbit_centre },
+        ui_kit::PictureChoice { key: "Under the cursor", label: tr!(app, "prefs.under_cursor"), figure: ui_kit::paint_orbit_cursor },
+        ui_kit::PictureChoice { key: "Traced", label: tr!(app, "ui.3d_mouse_orbit_traced"), figure: ui_kit::paint_orbit_traced },
+    ];
+    let selected = ORDER.iter().position(|a| *a == around).unwrap_or(1);
+    let size = ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false };
+    let chosen = ui_kit::settings_picture_choices_sized(ui, key, label, &options, selected, true, size);
+    // `prefs:option:<label>` names Navigation's own picker, not the 3D mouse's copy below it.
+    for option in options.iter().filter(|_| key == "orbit_around") {
+        if let Some(rect) = crate::scenario::rect_of(&format!("prefs:{key}:{}", option.key)) {
+            crate::scenario::publish_target(&format!("prefs:option:{}", option.label), rect);
+        }
+    }
+    chosen.and_then(|i| ORDER.get(i).copied())
+}
+
 fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui_kit::settings_section(ui, "orbit_pivot", tr!(app, "ui.orbit_around"), |ui| {
-        let options = [
-            ui_kit::PictureChoice { key: "Origin", label: tr!(app, "ui.origin"), figure: ui_kit::paint_orbit_origin },
-            ui_kit::PictureChoice { key: "View center", label: tr!(app, "ui.view_centre"), figure: ui_kit::paint_orbit_centre },
-            ui_kit::PictureChoice { key: "Under the cursor", label: tr!(app, "prefs.under_cursor"), figure: ui_kit::paint_orbit_cursor },
-        ];
-        let selected = match app.preferences.orbit_around {
-            OrbitAround::Origin => 0,
-            OrbitAround::ViewCentre => 1,
-            OrbitAround::Cursor => 2,
-        };
-        if let Some(index) = ui_kit::settings_picture_choices_sized(
-            ui,
-            "orbit_around",
-            tr!(app, "ui.orbit_around"),
-            &options,
-            selected,
-            true,
-            ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false },
-        ) {
-            app.preferences.orbit_around = match index {
-                0 => OrbitAround::Origin,
-                2 => OrbitAround::Cursor,
-                _ => OrbitAround::ViewCentre,
-            };
-        }
-        for option in &options {
-            if let Some(rect) = crate::scenario::rect_of(&format!("prefs:orbit_around:{}", option.key)) {
-                crate::scenario::publish_target(&format!("prefs:option:{}", option.label), rect);
-            }
+        let around = app.preferences.orbit_around;
+        if let Some(chosen) = orbit_around_choices(app, ui, t, "orbit_around", tr!(app, "ui.orbit_around"), around) {
+            app.preferences.orbit_around = chosen;
         }
         let selection = setting::orbit_around_selection(app, ui).backing_on_hover_text(tr!("nav.orbit_around_selection.help"));
         crate::scenario::publish_target("prefs:orbit_around_selection", selection.rect);
@@ -213,6 +209,14 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             let keep = setting::orbit_keep_selection_centre(app, ui).backing_on_hover_text(tr!("nav.orbit_keep_selection_centre.help"));
             crate::scenario::publish_target("prefs:orbit_keep_selection_centre", keep.rect);
         });
+        let own = setting::space_mouse_orbit_differs(app, ui).backing_on_hover_text(tr!("nav.space_mouse_orbit_differs.help"));
+        crate::scenario::publish_target("prefs:space_mouse_orbit_differs", own.rect);
+        if app.preferences.space_mouse_orbit_differs {
+            let around = app.preferences.space_mouse_orbit_around;
+            if let Some(chosen) = orbit_around_choices(app, ui, t, "space_mouse_orbit_around", tr!(app, "nav.space_mouse_orbit_around"), around) {
+                app.preferences.space_mouse_orbit_around = chosen;
+            }
+        }
     });
     ui_kit::settings_section(ui, "orbit_style", tr!(app, "prefs.navigation.orbit_style"), |ui| {
         let label = tr!(app, "ui.orbit");

@@ -594,6 +594,11 @@ impl TrackpadScroll {
 pub use solidcraft_engine::schema::ui_prefs::BrowserScrollWheel;
 
 impl Prefs {
+    /// What the 3D mouse turns around: Orbit around, or its own choice while that is on.
+    pub fn space_mouse_orbit(&self) -> OrbitAround {
+        if self.space_mouse_orbit_differs { self.space_mouse_orbit_around } else { self.orbit_around }
+    }
+
     /// Whether browser scrolling should bypass automatic wheel and trackpad detection.
     pub fn browser_wheel_always_zooms(&self) -> bool {
         self.browser_scroll_wheel == BrowserScrollWheel::AlwaysZoom
@@ -1078,6 +1083,10 @@ pub enum OrbitAround {
     ViewCentre,
     /// The model point under the cursor when the drag began.
     Cursor,
+    /// The model point in the middle of the view when the turn began (over empty space, the
+    /// middle of the bodies in view). The same point for the mouse, the trackpad and the 3D mouse,
+    /// which has no pointer to aim with.
+    Traced,
 }
 
 /// The sole modifier that turns vertical scroll into wheel-style zoom.
@@ -4626,7 +4635,8 @@ fn theme_file(app: &SolveApp, id: &str, system_dark: bool) -> serde_json::Value 
 }
 
 /// Fold a setting an older release kept in its own field into the one this version reads.
-/// `orbit_cursor` (`true` = the point under the cursor) became `orbit_around`. A 3D mouse
+/// `orbit_cursor` (`true` = the point under the cursor) became `orbit_around`, and the 3D mouse's
+/// Traced orbit (`space_mouse_model_pivot`) became its own Orbit around. A 3D mouse
 /// calibration that can't be used as it is (a hand edit) is dropped, so the device is read as it
 /// reports rather than spinning the view.
 pub fn migrate(mut p: Prefs) -> Prefs {
@@ -4707,6 +4717,16 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
         p.orbit_cursor = false;
+    }
+    // The 3D mouse page's own Traced/Classic orbit became Orbit around's Traced choice. Classic
+    // followed Orbit around already; Traced keeps turning the 3D mouse that way through its own
+    // Orbit around, so the mouse and the 3D mouse each turn as they did.
+    if p.space_mouse_model_pivot {
+        if p.orbit_around != OrbitAround::Traced {
+            p.space_mouse_orbit_differs = true;
+            p.space_mouse_orbit_around = OrbitAround::Traced;
+        }
+        p.space_mouse_model_pivot = false;
     }
     if !crate::space_mouse::drives_each_once(p.space_mouse_axis_source) {
         log::warn!("preferences: the 3D mouse axis assignment {:?} doesn't drive each axis once; using the default", p.space_mouse_axis_source);
@@ -6887,18 +6907,23 @@ mod tests {
         assert_eq!(saved["space_mouse_motion"], "target_camera", "saved by a stable name");
     }
 
-    /// The 3D mouse's orbit is a choice of two: Classic turns around the view's centre, Traced
-    /// around the model in the middle of the view.
+    /// Orbit around, Traced included, is on the Navigation page for every device: the 3D mouse
+    /// follows it unless Use a different Orbit around for the 3D mouse is on, which shows its own.
     #[test]
-    fn the_3d_mouse_orbit_is_traced_or_classic() {
+    fn the_3d_mouse_follows_orbit_around_unless_it_has_its_own() {
         let mut h = changed_3d_mouse_settings(None);
-        assert!(!h.app.preferences.space_mouse_model_pivot, "classic is the default");
-        scroll_to_and_click(&mut h, "prefs:3d_mouse_orbit_traced");
-        assert!(h.app.preferences.space_mouse_model_pivot, "traced is opt-in");
-        scroll_to_and_click(&mut h, "prefs:3d_mouse_orbit_classic");
-        assert!(!h.app.preferences.space_mouse_model_pivot, "classic again");
         open_at(&mut h.app, PAGE_NAVIGATION);
         h.frames(4);
+        assert!(!h.app.preferences.space_mouse_orbit_differs, "the 3D mouse follows Navigation by default");
+        assert_eq!(h.app.preferences.space_mouse_orbit(), h.app.preferences.orbit_around);
+        scroll_to_and_click(&mut h, "prefs:orbit_around:Traced");
+        assert_eq!(h.app.preferences.orbit_around, OrbitAround::Traced);
+        assert_eq!(h.app.preferences.space_mouse_orbit(), OrbitAround::Traced, "and the 3D mouse with it");
+        scroll_to_and_click(&mut h, "prefs:space_mouse_orbit_differs");
+        h.frames(2);
+        scroll_to_and_click(&mut h, "prefs:space_mouse_orbit_around:View center");
+        assert_eq!(h.app.preferences.space_mouse_orbit(), OrbitAround::ViewCentre, "the 3D mouse's own choice");
+        assert_eq!(h.app.preferences.orbit_around, OrbitAround::Traced, "the mouse keeps Navigation's");
         assert!(!h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is off by default");
         scroll_to_and_click(&mut h, "prefs:zoom_stop_at_model");
         assert!(h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is opt-in");
@@ -6909,31 +6934,31 @@ mod tests {
     fn model_navigation_is_opt_in_and_persists() {
         for to_cursor in [false, true] {
             let old = serde_json::from_value::<Prefs>(json!({"zoom_to_cursor": to_cursor})).unwrap();
-            assert!(!old.zoom_stop_at_model && !old.space_mouse_model_pivot, "older saved preferences keep legacy navigation");
+            assert!(!old.zoom_stop_at_model && !old.space_mouse_orbit_differs, "older saved preferences keep legacy navigation");
             assert_eq!(old.zoom_to_cursor, to_cursor);
         }
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
-        let enabled = json!({"open": "Navigation", "zoom_stop_at_model": true, "space_mouse_model_pivot": true});
+        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_orbit_differs);
+        let enabled = json!({"open": "Navigation", "zoom_stop_at_model": true, "space_mouse_orbit_differs": true});
         control(&mut app, &enabled).unwrap();
         control(&mut app, &json!({"button": "cancel"})).unwrap();
-        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
+        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_orbit_differs);
         let reply = control(&mut app, &enabled).unwrap();
         assert_eq!(reply["zoom_stop_at_model"], true);
-        assert_eq!(reply["space_mouse_model_pivot"], true);
+        assert_eq!(reply["space_mouse_orbit_differs"], true);
         control(&mut app, &json!({"button": "apply"})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(other.preferences.zoom_stop_at_model && other.preferences.space_mouse_model_pivot);
+        assert!(other.preferences.zoom_stop_at_model && other.preferences.space_mouse_orbit_differs);
         assert!(other.preferences.zoom_to_cursor, "enabling model navigation leaves wheel zoom alone");
         control(&mut app, &json!({"button": "defaults"})).unwrap();
         assert!(!app.preferences.zoom_stop_at_model);
-        assert!(app.preferences.space_mouse_model_pivot, "Navigation defaults leave 3D mouse settings alone");
+        assert!(!app.preferences.space_mouse_orbit_differs, "Navigation defaults include the 3D mouse's Orbit around");
         control(&mut app, &json!({"open":"3D mouse", "button":"defaults"})).unwrap();
-        assert!(!app.preferences.space_mouse_model_pivot);
+        assert!(!app.preferences.space_mouse_orbit_differs);
         assert!(app.preferences.zoom_to_cursor, "Navigation defaults still anchor the wheel");
         control(&mut app, &json!({"button": "cancel"})).unwrap();
-        assert!(app.preferences.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
+        assert!(app.preferences.zoom_stop_at_model && app.preferences.space_mouse_orbit_differs, "Cancel restores the last Apply");
     }
 
     /// Opens Preferences on the 3D mouse page with its section open and these settings
@@ -14892,6 +14917,26 @@ mod tests {
         assert_ne!((app.cam.yaw, app.cam.pitch), was, "the view must turn");
     }
 
+    /// Preferences saved with the 3D mouse page's Traced orbit open with the 3D mouse's own Orbit
+    /// around on and set to Traced, so neither the mouse nor the 3D mouse changes how it turns.
+    /// Without it (Classic, which followed Orbit around), the 3D mouse follows Navigation.
+    #[test]
+    fn the_3d_mouse_traced_orbit_survives_the_move_to_navigation() {
+        for around in ["view_centre", "origin", "cursor"] {
+            let traced = migrate(serde_json::from_value::<Prefs>(json!({"space_mouse_model_pivot": true, "orbit_around": around})).unwrap());
+            assert!(traced.space_mouse_orbit_differs, "{around}");
+            assert_eq!(traced.space_mouse_orbit(), OrbitAround::Traced, "{around}: the 3D mouse still turns Traced");
+            assert_eq!(serde_json::to_value(traced.orbit_around).unwrap(), json!(around), "the mouse keeps its choice");
+            assert!(!traced.space_mouse_model_pivot, "and the old field is folded away");
+            let classic = migrate(serde_json::from_value::<Prefs>(json!({"space_mouse_model_pivot": false, "orbit_around": around})).unwrap());
+            assert!(!classic.space_mouse_orbit_differs, "{around}: Classic followed Orbit around and still does");
+            assert_eq!(classic.space_mouse_orbit(), classic.orbit_around);
+        }
+        let new = migrate(serde_json::from_value::<Prefs>(json!({"orbit_around": "traced"})).unwrap());
+        assert_eq!((new.orbit_around, new.space_mouse_orbit_differs), (OrbitAround::Traced, false));
+        assert_eq!(Prefs::default().space_mouse_orbit(), OrbitAround::ViewCentre, "the default is unchanged");
+    }
+
     /// Preferences saved before the origin option had `orbit_cursor`: that choice survives, and
     /// the control channel still accepts the old key.
     #[test]
@@ -16444,7 +16489,7 @@ mod settings_search_tests {
                 ("Wheel zoom speed", crate::prefs::PAGE_NAVIGATION, "prefs:wheel_zoom_speed"),
                 ("Zoom with two-finger scroll while holding", crate::prefs::PAGE_NAVIGATION, "prefs:trackpad_zoom_modifier"),
                 ("Overall speed", crate::prefs::PAGE_MOUSE3D, "prefs:space_mouse_speed"),
-                ("Traced", crate::prefs::PAGE_MOUSE3D, "prefs:3d_mouse_orbit_traced"),
+                ("Traced", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Traced"),
                 ("Position", crate::prefs::PAGE_MOUSE3D, "prefs:space_mouse_ghost_position"),
                 ("Side button (back) drag", crate::prefs::PAGE_NAVIGATION, "prefs:nav_button:extra1"),
                 ("Axis 1", crate::prefs::PAGE_MOUSE3D, "prefs:axis:Axis 1"),
@@ -16456,8 +16501,13 @@ mod settings_search_tests {
                 let (_, _, hits) = nav(&h.ctx);
                 let matching: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page).collect();
                 // Axes matches both the navigator's choice and the Turn Around checkbox's label;
-                // Orbit around matches both its choice and the Orbit around the selection checkbox.
-                let expected = if matches!(query, "Axes" | "Orbit around") { 2 } else { 1 };
+                // Orbit around matches its choice, the Orbit around the selection checkbox and the
+                // 3D mouse's Use a different Orbit around checkbox.
+                let expected = match query {
+                    "Axes" => 2,
+                    "Orbit around" => 3,
+                    _ => 1,
+                };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
                     assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));

@@ -10,14 +10,16 @@ versions. Two preferences opt into holding the model:
   makes the cap and navigation bridge zoom toward the surface in the middle of the view and stop
   there. Drag-zoom holds the model point where the drag began. The wheel and pinch keep their
   separate **Zoom to the cursor** preference; neither setting changes the other.
-- Preferences › Input › 3D mouse › **Orbit** defaults to **Classic**. Choose **Traced**
-  (`space_mouse_model_pivot: true`) to turn around the model point in the middle of the view when
-  the turn begins. A faint ball marks that point until the cap is back at rest. Over empty space,
-  the pivot is the middle of the bodies in view. Device apps use the same preference, and keep
-  the point until rest as the cap does.
-- With **Classic** (the default), the cap turns around what **Orbit around** names, as a drag does:
-  the view's centre, the world origin, or the model point under the pointer when the turn begins
-  (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
+- The cap turns around what Preferences › Navigation › **Orbit around** names, as a drag does:
+  the view's centre (the default, unmarked as before), the world origin, the model point under the
+  pointer when the turn begins (#10452), or **Traced**: the model point in the middle of the view
+  when the turn begins, and over empty space the middle of the bodies in view. A faint ball marks
+  a point until the cap is back at rest. Device apps use the same choice, and keep the point until
+  rest as the cap does.
+- Turn on **Use a different Orbit around for the 3D mouse** (`space_mouse_orbit_differs`) to give
+  the 3D mouse its own choice (`space_mouse_orbit_around`, Traced until you pick another) while the
+  mouse keeps Navigation's. Preferences saved with the 3D mouse page's old **Traced** orbit open
+  with this on and set to Traced, so neither device changes how it turns.
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target

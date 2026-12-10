@@ -366,10 +366,11 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
         _ if selected.is_some() => selected,
         OrbitAround::ViewCentre => None,
         OrbitAround::Origin => Some(Vec3::ZERO),
-        OrbitAround::Cursor => Some(match app.viewport.twist_pivot {
+        around @ (OrbitAround::Cursor | OrbitAround::Traced) => Some(match app.viewport.twist_pivot {
             Some(p) => p,
             None => {
-                let p = pivot_under(app, &projection(app, rect), hover.unwrap_or(rect.center()));
+                let at = if around == OrbitAround::Traced { rect.center() } else { hover.unwrap_or(rect.center()) };
+                let p = pivot_under(app, &projection(app, rect), at);
                 app.viewport.twist_pivot = Some(p);
                 p
             }
@@ -1765,29 +1766,25 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
     let anchor = model_zoom_anchor(app, rect, Some(rect.center()), caps.orbit);
     // The point the view turns around, held still on screen and marked with the faint ball
     // (`viewport::paint_device_pivot`). With Orbit around the selection on and something selected,
-    // the middle of the selection. Else Traced (`space_mouse_model_pivot`) turns around the model
-    // in the middle of the view, else the middle of the bodies in view, so what the user is
-    // looking at stays put (#7435). Else (Classic) Preferences' Orbit around decides, as it does
-    // for a drag: the world origin, the model point under the pointer, or the view's centre, which
-    // is no point and unmarked, as before (#10452). The cap keeps the point it started turning
-    // around until it is back at rest (and the view shows it there).
+    // the middle of the selection. Else the 3D mouse's Orbit around (Navigation's, unless it has
+    // its own) decides: Traced turns around the model in the middle of the view, else the middle
+    // of the bodies in view, so what the user is looking at stays put (#7435); else the world
+    // origin, the model point under the pointer, or the view's centre, which is no point and
+    // unmarked, as before (#10452). The cap keeps the point it started turning around until it is
+    // back at rest (and the view shows it there).
     let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
     let pivot = if !turn {
         None
     } else if let Some(p) = app.viewport.device_pivot.filter(|_| cap) {
         Some(p)
     } else {
-        let p = selection_pivot(app).or_else(|| {
-            if app.preferences.space_mouse_model_pivot {
-                return Some(pivot_under(app, &projection(app, rect), rect.center()));
-            }
-            match app.preferences.orbit_around {
-                OrbitAround::ViewCentre => None,
-                OrbitAround::Origin => Some(Vec3::ZERO),
-                OrbitAround::Cursor => {
-                    let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
-                    Some(pivot_under(app, &projection(app, rect), at))
-                }
+        let p = selection_pivot(app).or_else(|| match app.preferences.space_mouse_orbit() {
+            OrbitAround::ViewCentre => None,
+            OrbitAround::Origin => Some(Vec3::ZERO),
+            OrbitAround::Traced => Some(pivot_under(app, &projection(app, rect), rect.center())),
+            OrbitAround::Cursor => {
+                let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
+                Some(pivot_under(app, &projection(app, rect), at))
             }
         });
         if cap {
@@ -1986,7 +1983,7 @@ pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f6
     }
     let (pivot, kept) = match app.preferences.orbit_around {
         crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
-        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
+        crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor | crate::prefs::OrbitAround::Traced => {
             let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
             (p, (p, chosen_at))
         }
@@ -2271,8 +2268,8 @@ pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
     if app.session.selection.is_empty() { kept_selection_pivot(app) } else { live_selection_pivot(app) }
 }
 
-/// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
-/// model point under `at` when the turn began. `kept` is what the turn began with: its point and, for the view's
+/// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, the
+/// model point under `at` when the turn began, or (Traced) the model point in the middle of the view then. `kept` is what the turn began with: its point and, for the view's
 /// centre, the screen point that was chosen under; the second value returned is to be kept for its next step. One
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
@@ -2294,6 +2291,10 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
         OrbitAround::Origin => (Some(Vec3::ZERO), kept),
         OrbitAround::Cursor => {
             let p = kept.0.unwrap_or_else(|| pivot_under(app, &projection(app, rect), at));
+            (Some(p), (Some(p), None))
+        }
+        OrbitAround::Traced => {
+            let p = kept.0.unwrap_or_else(|| pivot_under(app, &projection(app, rect), rect.center()));
             (Some(p), (Some(p), None))
         }
     }
@@ -3539,7 +3540,7 @@ mod tests {
         // alike, in orthographic and perspective.
         let cursor = Vec3::new(5.0, -1.0, 2.0);
         for fov in [0.0, 0.6] {
-            for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor] {
+            for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor, OrbitAround::Traced] {
                 let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                 assert!(app.preferences.upright_orbit_unrolls, "standing a rolled view up is the default");
                 app.preferences.upright_orbit_unrolls = false;
@@ -3550,7 +3551,7 @@ mod tests {
                 match around {
                     OrbitAround::ViewCentre => expected.orbit(30.0, -20.0),
                     OrbitAround::Origin => expected.orbit_about(30.0, -20.0, Vec3::ZERO),
-                    OrbitAround::Cursor => expected.orbit_about(30.0, -20.0, cursor),
+                    OrbitAround::Cursor | OrbitAround::Traced => expected.orbit_about(30.0, -20.0, cursor),
                 }
                 orbit(&mut app, rect, 10.0, -5.0, None);
                 orbit(&mut app, rect, 20.0, -15.0, None);
@@ -5953,18 +5954,28 @@ mod tests {
     }
 
     /// The 3D mouse turns the view around the model in the middle of the view, so that point stays
-    /// put on screen, when Traced orbit is enabled. With Classic (the default), it
-    /// turns around the view's centre and the point swings away.
+    /// put on screen, when its Orbit around is Traced: Navigation's, which it follows by default, or
+    /// its own while Use a different Orbit around for the 3D mouse is on. Around the view's centre
+    /// the point swings away.
     #[test]
     fn the_3d_mouse_turns_around_the_model_in_the_middle_of_the_view() {
         use super::*;
         use crate::space_mouse::{DeviceMotion, Motion};
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        // (Navigation's Orbit around, the 3D mouse's own, whether it has its own, held still)
+        let cases = [
+            (OrbitAround::ViewCentre, OrbitAround::Traced, false, false),
+            (OrbitAround::Traced, OrbitAround::ViewCentre, false, true),
+            (OrbitAround::ViewCentre, OrbitAround::Traced, true, true),
+            (OrbitAround::Traced, OrbitAround::ViewCentre, true, false),
+        ];
         for free in [false, true] {
-            for model_pivot in [false, true] {
+            for (navigation, own, differs, traced) in cases {
                 let mut h = crate::scenario::Harness::new();
                 h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
-                h.app.preferences.space_mouse_model_pivot = model_pivot;
+                h.app.preferences.orbit_around = navigation;
+                h.app.preferences.space_mouse_orbit_around = own;
+                h.app.preferences.space_mouse_orbit_differs = differs;
                 h.app.preferences.free_orbit = free;
                 h.settle();
                 // Looking at the box from far away, so the view's centre is well behind the face.
@@ -5975,9 +5986,10 @@ mod tests {
                         Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
                     device(&mut h.app, rect, NavCaps::MODEL);
                 }
+                let case = format!("free={free} navigation={navigation:?} own={own:?} differs={differs}");
                 let now = projection(&h.app, rect).to_screen(held).expect("the held point on screen");
                 let still = (now - rect.center()).length() < 1.0;
-                assert_eq!(still, model_pivot, "free={free} model_pivot={model_pivot}: the middle point moved to {now:?}");
+                assert_eq!(still, traced, "{case}: the middle point moved to {now:?}");
                 // Panning while it turns brings other parts of the model to the middle; the turn
                 // keeps the point it started with until the cap is back at rest.
                 for _ in 0..10 {
@@ -5985,9 +5997,26 @@ mod tests {
                         Some(DeviceMotion { motion: Motion { translation: [0.5, 0.0, 0.0], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
                     device(&mut h.app, rect, NavCaps::MODEL);
                 }
-                assert_eq!(h.app.viewport.device_pivot, model_pivot.then_some(held), "free={free}: the turn kept its point");
+                assert_eq!(h.app.viewport.device_pivot, traced.then_some(held), "{case}: the turn kept its point");
             }
         }
+    }
+
+    /// A mouse drag with Orbit around set to Traced turns about the model point in the middle of
+    /// the view, wherever the drag began, and keeps that point still on screen.
+    #[test]
+    fn a_traced_drag_turns_about_the_model_in_the_middle_of_the_view() {
+        use super::*;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+        h.app.preferences.orbit_around = OrbitAround::Traced;
+        h.settle();
+        h.app.cam = Camera { distance: 400.0, ..Camera::default() };
+        let held = crate::prefs::pivot_under(&h.app, &projection(&h.app, rect), rect.center());
+        let (pivot, _) = orbit_pivot(&h.app, rect, (None, None), rect.left_top() + vec2(10.0, 10.0));
+        assert_eq!(pivot, Some(held), "the press point does not matter");
+        assert!((held - h.app.cam.target).length() > 1.0, "the model point is not the view's centre");
     }
 
     /// Orbit around the selection: with a body selected, a mouse orbit drag, a trackpad twist and
