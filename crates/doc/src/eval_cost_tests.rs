@@ -4,6 +4,7 @@
 //! component into its frame, and every evaluation wrote every imported STEP file out again to
 //! fingerprint it, so each sketch command took longer the more parts were inserted.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -450,7 +451,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
                 let solution = joints::solve(&doc, &snapshot.state());
                 assert!(solution.errors.is_empty() && solution.conflicts.is_empty(), "{solution:?}");
                 let point = apply_point(&solution.world[&occurrence], Vec3::new(5.0, 0.0, 10.0));
-                assert!(point.dist(Vec3::new(5.0 * angle.cos(), 5.0 * angle.sin(), 10.0)) < 1e-9);
+                assert!(point.dist(Vec3::new(5.0 * angle.det_cos(), 5.0 * angle.det_sin(), 10.0)) < 1e-9);
                 doc.apply_joint_solution(&solution);
             }
         }
@@ -4717,7 +4718,7 @@ fn a_hole_into_a_rim_still_bores_its_sheet_beside_far_ones() {
     // It takes the bore's cylinder through the plate's 60: π (d/2)² 60 = 106.03 mm³ (to 2 %, as on
     // main).
     let removed = whole - volume(&work.model, &near);
-    let bore = std::f64::consts::PI * (d / 2.0).powi(2) * 60.0;
+    let bore = std::f64::consts::PI * (d / 2.0).det_powi(2) * 60.0;
     assert!((removed - bore).abs() < 0.02 * bore, "removed {removed} of {bore}");
 }
 
@@ -5751,7 +5752,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     let work = counted(|| {
         let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
         let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
-        let expected = std::f64::consts::PI * 1.5_f64.powi(2) * (2.0 + reach.top);
+        let expected = std::f64::consts::PI * 1.5_f64.det_powi(2) * (2.0 + reach.top);
         assert!((volume - expected).abs() < 1e-6, "{volume}");
     });
     assert_eq!(work.run_on_probes, 1);
@@ -14645,6 +14646,7 @@ END-ISO-10303-21;\n";
 mod chain_order_tests {
     use super::*;
     use crate::eval::chain_order as eval_chain_order;
+    use cad_geom::det::DetMath;
     use solidcraft_sketch::CurveKind;
 
     /// Verbatim pre-optimization [`SolvedSketch::chain_order`] for bit-identical parity and A+B benchmarking.
@@ -14752,8 +14754,8 @@ mod chain_order_tests {
             let mut batch = sketch.batch();
             for i in 0..n {
                 let id = format!("c{i}");
-                let p_lo = Vec2::new(offset.x + i as f64 * 10.0, offset.y + (i as f64 * 0.3).sin());
-                let p_hi = Vec2::new(offset.x + (i + 1) as f64 * 10.0, offset.y + ((i + 1) as f64 * 0.3).sin());
+                let p_lo = Vec2::new(offset.x + i as f64 * 10.0, offset.y + (i as f64 * 0.3).det_sin());
+                let p_hi = Vec2::new(offset.x + (i + 1) as f64 * 10.0, offset.y + ((i + 1) as f64 * 0.3).det_sin());
                 // Straddle 2 * tol cell boundaries with controlled sub-tolerance jitter.
                 let dx = if i.is_multiple_of(3) { jitter } else { -jitter };
                 let dy = if i.is_multiple_of(2) { -jitter * 0.5 } else { jitter * 0.5 };
@@ -14912,8 +14914,8 @@ mod chain_order_tests {
         // 2. Shuffled 3D open chain with boundary-straddling jitter and exact == joint distance.
         let mut open_3d: Vec<Item> = (0..50usize)
             .map(|i| {
-                let p0 = Vec3::new(i as f64 * 5.0 - 1e-4, (i as f64 * 0.2).sin() * 3.0, (i as f64 * 0.15).cos() * 2.0);
-                let p1 = Vec3::new((i + 1) as f64 * 5.0 - 1e-4, ((i + 1) as f64 * 0.2).sin() * 3.0, ((i + 1) as f64 * 0.15).cos() * 2.0);
+                let p0 = Vec3::new(i as f64 * 5.0 - 1e-4, (i as f64 * 0.2).det_sin() * 3.0, (i as f64 * 0.15).det_cos() * 2.0);
+                let p1 = Vec3::new((i + 1) as f64 * 5.0 - 1e-4, ((i + 1) as f64 * 0.2).det_sin() * 3.0, ((i + 1) as f64 * 0.15).det_cos() * 2.0);
                 // Exact `== joint` gap on every 5th joint, sub-joint jitter elsewhere.
                 let gap = if i.is_multiple_of(5) { Vec3::new(joint, 0.0, 0.0) } else { Vec3::new(0.3 * joint, -0.2 * joint, 0.2 * joint) };
                 let seg = if !i.is_multiple_of(2) { (p1, p0 + gap) } else { (p0 + gap, p1) };
@@ -14931,8 +14933,8 @@ mod chain_order_tests {
             .map(|i| {
                 let a0 = (i as f64) * std::f64::consts::TAU / (ring_n as f64);
                 let a1 = ((i + 1) % ring_n) as f64 * std::f64::consts::TAU / (ring_n as f64);
-                let p0 = Vec3::new(a0.cos() * 10.0, a0.sin() * 10.0, a0.cos() * 2.0);
-                let p1 = Vec3::new(a1.cos() * 10.0, a1.sin() * 10.0, a1.cos() * 2.0);
+                let p0 = Vec3::new(a0.det_cos() * 10.0, a0.det_sin() * 10.0, a0.det_cos() * 2.0);
+                let p1 = Vec3::new(a1.det_cos() * 10.0, a1.det_sin() * 10.0, a1.det_cos() * 2.0);
                 (i, Some(if i.is_multiple_of(3) { (p1, p0) } else { (p0, p1) }))
             })
             .collect();
@@ -15047,8 +15049,8 @@ mod chain_order_tests {
         for n in [1024usize, 4096] {
             let chain: Vec<(usize, (Vec3, Vec3))> = (0..n)
                 .map(|i| {
-                    let p0 = Vec3::new(i as f64 * 5.0, (i as f64 * 0.1).sin() * 10.0, (i as f64 * 0.07).cos() * 10.0);
-                    let p1 = Vec3::new((i + 1) as f64 * 5.0, ((i + 1) as f64 * 0.1).sin() * 10.0, ((i + 1) as f64 * 0.07).cos() * 10.0);
+                    let p0 = Vec3::new(i as f64 * 5.0, (i as f64 * 0.1).det_sin() * 10.0, (i as f64 * 0.07).det_cos() * 10.0);
+                    let p1 = Vec3::new((i + 1) as f64 * 5.0, ((i + 1) as f64 * 0.1).det_sin() * 10.0, ((i + 1) as f64 * 0.07).det_cos() * 10.0);
                     (i, if !i.is_multiple_of(2) { (p1, p0) } else { (p0, p1) })
                 })
                 .collect();
@@ -15560,7 +15562,7 @@ mod plan_mesh_once_tests {
         let mut rng = Rng(seed);
         for i in 0..random {
             let at = Vec3::new(rng.between(-100.0, 100.0), rng.between(-100.0, 100.0), rng.between(-100.0, 100.0));
-            let scale = 10f64.powf(rng.between(-1.0, 3.0));
+            let scale = 10f64.det_powf(rng.between(-1.0, 3.0));
             let body = match i % 4 {
                 0 => {
                     kernel::box_solid(at, at + Vec3::new(scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0)))
@@ -16455,4 +16457,31 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
     assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
     assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
+}
+
+/// #29636: an Import feature's warning names every refused solid first and never cuts one off;
+/// the other warnings follow, three of them and how many more.
+#[test]
+fn an_import_warning_names_every_refused_solid_first() {
+    let warnings = [
+        "property `material property` has no text value; skipped",
+        "solid 'Witness': 8 control points moved",
+        "solid 'Witness': imported as surfaces: the outer shell is not closed",
+        "a note",
+        "another note",
+        "solid 'Body143': not imported: the outer shell is not closed",
+        "solid 'Body7': not imported: pcurves failed on 1 of 241 faces",
+    ];
+    assert_eq!(
+        crate::eval::import_warning(&warnings).as_deref(),
+        Some(concat!(
+            "solid 'Body143': not imported: the outer shell is not closed; ",
+            "solid 'Body7': not imported: pcurves failed on 1 of 241 faces; ",
+            "property `material property` has no text value; skipped; solid 'Witness': 8 control points moved; ",
+            "solid 'Witness': imported as surfaces: the outer shell is not closed (+2 more)"
+        ))
+    );
+    // nothing refused: the first three as before
+    assert_eq!(crate::eval::import_warning(&["a", "b", "c", "d"]).as_deref(), Some("a; b; c (+1 more)"));
+    assert_eq!(crate::eval::import_warning::<&str>(&[]), None);
 }

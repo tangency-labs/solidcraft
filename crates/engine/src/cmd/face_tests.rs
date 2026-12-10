@@ -1,4 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use cad_geom::det::DetMath;
+
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
@@ -601,7 +605,7 @@ fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_its_inner_wall() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 15], [0, 0], [5, 0], [5, 10]]}));
-    let through = [5.0 * (PI / 4.0).cos(), 10.0 + 5.0 * (PI / 4.0).sin()];
+    let through = [5.0 * (PI / 4.0).det_cos(), 10.0 + 5.0 * (PI / 4.0).det_sin()];
     run(&mut s, "sketch.arc.three_point", json!({"start": [5, 10], "through": through, "end": [0, 15]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "body_name": "Cap"}));
@@ -1135,7 +1139,7 @@ fn offset_face_moves_a_boss_wall_off_a_notch_corner_it_shares() {
 #[test]
 fn offset_face_moves_a_wall_in_past_a_tiny_notch_beside_a_plug() {
     let lens = |big: f64, r: f64, d: f64| {
-        big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).acos() + r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).acos()
+        big * big * ((d * d + big * big - r * r) / (2.0 * d * big)).det_acos() + r * r * ((d * d + r * r - big * big) / (2.0 * d * r)).det_acos()
             - 0.5 * ((-d + r + big) * (d + r - big) * (d - r + big) * (d + r + big)).sqrt()
     };
     for distance in [-0.5, -0.08] {
@@ -1353,7 +1357,7 @@ fn a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off() {
     // O = 900 acos(2/3) − 20 sqrt(500). Slab 100000, cylinder 30 A less the 10 O inside the
     // slab, two pads 5 A each: 100000 + 40 A − 10 O.
     let a = 900.0 * PI;
-    let o = 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 500.0f64.sqrt();
+    let o = 900.0 * (2.0f64 / 3.0).det_acos() - 20.0 * 500.0f64.sqrt();
     s.refresh();
     let want = 100_000.0 + 40.0 * a - 10.0 * o;
     assert!((total(&s) - want).abs() < want * 1e-6, "{} vs {want}", total(&s));

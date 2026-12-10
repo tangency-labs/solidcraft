@@ -1,5 +1,7 @@
 //! Timeline evaluation.
 
+use cad_geom::det::DetMath;
+
 #[path = "eval_overlap.rs"]
 mod overlap;
 #[path = "eval_parallel.rs"]
@@ -14284,7 +14286,7 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
         Some(kernel::FaceSurface::Cone { apex, axis, half_angle }) => {
             let v = p - apex;
             let out = (v - axis * v.dot(axis)).normalized();
-            (out.and_then(|u| (u * half_angle.cos() - axis * half_angle.sin()).normalized()), None)
+            (out.and_then(|u| (u * half_angle.det_cos() - axis * half_angle.det_sin()).normalized()), None)
         }
         // Away from the nearest point of the ring the tube goes round.
         Some(kernel::FaceSurface::Torus { center, axis, major, .. }) => {
@@ -17725,7 +17727,7 @@ fn hole_tools_reaching(
             // face, which would lie on the drill point's shoulder (a through hole, as drilled).
             if depth.is_some() && half > 1e-3 && half < std::f64::consts::FRAC_PI_2 && !exits {
                 // One revolved tool (cylinder with a drill point).
-                let tip = r / half.tan();
+                let tip = r / half.det_tan();
                 let up = -dir;
                 let side = up.any_perp();
                 let rp = Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
@@ -17798,9 +17800,9 @@ fn hole_tools_reaching(
             // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
-            let reach = (rc - r * 0.9) / half.tan();
+            let reach = (rc - r * 0.9) / half.det_tan();
             let len = reach.min((-bottom - hc).max(0.0));
-            let r_end = rc - len * half.tan();
+            let r_end = rc - len * half.det_tan();
             let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
@@ -17947,8 +17949,8 @@ fn far_seat_tools(
             }
             // As the entry's countersink: the cone from its rim on the face to just inside the
             // hole radius, no longer than the hole, and past the face the rim's cylinder.
-            let len = ((rc - r * 0.9) / half.tan()).min(fr.exit);
-            let r_end = rc - len * half.tan();
+            let len = ((rc - r * 0.9) / half.det_tan()).min(fr.exit);
+            let r_end = rc - len * half.det_tan();
             let rp = Plane::new(*exit_at, dir.any_perp(), dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
             let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, fr.top), Vec2::new(rc, fr.top)];
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
@@ -17994,7 +17996,7 @@ fn bridge_tools(plane: &Plane, r: f64, rc: f64, dc: f64, bottom: f64, layer: f64
     let bp = Plane::new(plane.origin, x, n.cross(x)).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     // The slot ends on the counterbore's wall: two lines and two arcs of its circle.
     let a = (rc * rc - q * q).sqrt();
-    let phi = q.atan2(a);
+    let phi = q.det_atan2(a);
     let slot = Loop2 {
         segs: vec![
             cad_values::Seg2::Line { a: Vec2::new(-a, -q), b: Vec2::new(a, -q) },
@@ -18165,7 +18167,7 @@ pub fn revolve_extent_for_handle(
             } else {
                 -axis
             };
-            let sweep = angle_axis.dot(u.cross(v)).atan2(u.dot(v));
+            let sweep = angle_axis.dot(u.cross(v)).det_atan2(u.dot(v));
             (0.0, if sweep <= 1e-9 { sweep + std::f64::consts::TAU } else { sweep })
         }
         (None, Some(other), _) => (-other, angle + other),
@@ -19207,7 +19209,7 @@ fn feature_tools_with_constructor(
                 };
                 let mut notes = Vec::new();
                 let start_plane = ss.plane.offset(base);
-                let growth = (b.abs() * taper.tan().abs()).max(a.abs() * taper2.tan().abs());
+                let growth = (b.abs() * taper.det_tan().abs()).max(a.abs() * taper2.det_tan().abs());
                 let mut tools = Vec::new();
                 // `taper2 == -taper` (to 1e-12 rad, so an expression that rounds differently still counts) drafts one plane through
                 // the profile: the second side's walls continue the first side's, so the tool is
@@ -19348,7 +19350,7 @@ fn feature_tools_with_constructor(
                 let ends = if sign < 0.0 { ["cap:high", "cap:low"] } else { ["cap:low", "cap:high"] };
                 let cap_synonyms = ends.map(|end| vec![end.to_string()]);
                 // How far a tool grows past its profile, at most: its sides' run over its length.
-                let growth = len * taper.tan().abs();
+                let growth = len * taper.det_tan().abs();
                 let mut notes = Vec::new();
                 let mut tools: Vec<Traced> = regions
                     .iter()
@@ -19803,7 +19805,7 @@ fn feature_tools_with_constructor(
                 let u0 = flat(c);
                 let angle_of = |q: Vec3| {
                     let v = flat(q);
-                    let a = angle_axis.dot(u0.cross(v)).atan2(u0.dot(v));
+                    let a = angle_axis.dot(u0.cross(v)).det_atan2(u0.dot(v));
                     if a < 0.0 { a + std::f64::consts::TAU } else { a }
                 };
                 let far = tb.mesh().positions.iter().map(|q| angle_of(*q)).fold(0.0, f64::max);
@@ -20096,7 +20098,7 @@ fn feature_tools_with_constructor(
             // Radial direction at the start; the section lies in the plane of the axis.
             let x0 = if k.cross(Vec3::X).len() > 1e-6 { (Vec3::X - k * k.dot(Vec3::X)).normalized() } else { Some(k.any_perp()) };
             let x0 = x0.ok_or_else(|| DocError::Invalid("coil axis".into()))?;
-            let x = x0 * a0.cos() + k.cross(x0) * a0.sin();
+            let x = x0 * a0.det_cos() + k.cross(x0) * a0.det_sin();
             let axis = if *clockwise { k * -1.0 } else { k };
             // A left-handed coil turns about −axis and climbs along +axis: mirror the pitch.
             let pitch = if *clockwise { -p } else { p };
@@ -21347,7 +21349,7 @@ fn translation(t: Vec3) -> Mat {
 /// Rotation by `ang` about the line through `o` with direction `a` (column-major).
 fn rotation(o: Vec3, a: Vec3, ang: f64) -> Mat {
     let a = a.normalized().unwrap_or(Vec3::Z);
-    let (c, s) = (ang.cos(), ang.sin());
+    let (c, s) = (ang.det_cos(), ang.det_sin());
     let t = 1.0 - c;
     let r = [
         [t * a.x * a.x + c, t * a.x * a.y + s * a.z, t * a.x * a.z - s * a.y],
@@ -21419,7 +21421,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
         }
         let c = count.min(i32::MAX as usize) as i32;
         let [kx, ky, kz] = k;
-        [kx.powi(c), ky.powi(c), kz.powi(c)]
+        [kx.det_powi(c), ky.det_powi(c), kz.det_powi(c)]
     };
     let mut dropped_by_body: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
     st.threads.retain(|t| {
@@ -23220,7 +23222,7 @@ fn source_pattern_transforms(
                     // sketch's normal only.
                     (true, false) => {
                         let (t0, tk) = (path_tangent(&segs, from), path_tangent(&segs, at));
-                        let mut m = rotation(p0, normal, t0.cross(tk).dot(normal).atan2(t0.dot(tk)));
+                        let mut m = rotation(p0, normal, t0.cross(tk).dot(normal).det_atan2(t0.dot(tk)));
                         let dv = pk - p0;
                         m[3][0] += dv.x;
                         m[3][1] += dv.y;
@@ -23276,7 +23278,7 @@ fn seg_len(s: &kernel::PathSeg) -> f64 {
 
 /// Rotate `v` about the unit axis `k` by `ang` (Rodrigues).
 fn rotate_vec(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
-    v * ang.cos() + k.cross(v) * ang.sin() + k * (k.dot(v) * (1.0 - ang.cos()))
+    v * ang.det_cos() + k.cross(v) * ang.det_sin() + k * (k.dot(v) * (1.0 - ang.det_cos()))
 }
 
 /// Point and unit tangent `t` mm along a segment.
@@ -23411,7 +23413,7 @@ fn least_turn(a: Vec3, b: Vec3, normal: Vec3) -> crate::Mat {
     let axis = a.cross(b);
     let (sin, cos) = (axis.len(), a.dot(b));
     if sin > 1e-12 {
-        return rotation(Vec3::ZERO, axis, sin.atan2(cos));
+        return rotation(Vec3::ZERO, axis, sin.det_atan2(cos));
     }
     if cos >= 0.0 {
         return crate::IDENTITY;
@@ -26377,7 +26379,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::swept_cable_body;
+pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
@@ -27757,7 +27759,7 @@ pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
             }
             let Some(mid) = e.get(e.len() / 2).copied() else { continue };
             if let (Some(n1), Some(n2)) = (normal_near(f, mid), normal_near(other, mid))
-                && n1.dot(n2) > solidcraft_geom::TANGENT_CHAIN.cos()
+                && n1.dot(n2) > solidcraft_geom::TANGENT_CHAIN.det_cos()
             {
                 chosen.push(other);
             }
@@ -30696,14 +30698,20 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
     ((!left.is_empty()).then(|| left.join("; ")), issue)
 }
 
-/// An import's warning on its feature: its first three warnings, and how many more.
+/// An import's warning on its feature: every solid it refused first (`solid '…': not imported:
+/// …`), never cut, so the reason a body is missing is always there (#29636); then the first three
+/// of its other warnings, and how many more.
 pub(crate) fn import_warning<S: AsRef<str>>(warnings: &[S]) -> Option<String> {
-    let n = warnings.len();
-    if n == 0 {
+    /// Other warnings named; the rest are counted.
+    const SHOWN: usize = 3;
+    if warnings.is_empty() {
         return None;
     }
-    let shown: Vec<&str> = warnings.iter().take(3).map(AsRef::as_ref).collect();
-    let more = if n > 3 { format!(" (+{} more)", n - 3) } else { String::new() };
+    let refused = |w: &&str| w.contains(": not imported:");
+    let all: Vec<&str> = warnings.iter().map(AsRef::as_ref).collect();
+    let others: Vec<&str> = all.iter().copied().filter(|w| !refused(w)).collect();
+    let shown: Vec<&str> = all.iter().copied().filter(refused).chain(others.iter().copied().take(SHOWN)).collect();
+    let more = if others.len() > SHOWN { format!(" (+{} more)", others.len() - SHOWN) } else { String::new() };
     Some(format!("{}{more}", shown.join("; ")))
 }
 
@@ -34076,7 +34084,7 @@ mod blend_reference_hardening_tests {
             let on = line[(rnd() * line.len() as f64) as usize];
             let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
             // From a ten-thousandth of the body's size to thirty times it.
-            picks.push(on + dir * (b.body.size() * 10f64.powf(rnd() * 5.5 - 4.0)));
+            picks.push(on + dir * (b.body.size() * 10f64.det_powf(rnd() * 5.5 - 4.0)));
         }
         let bits = |d: Option<f64>| d.map(f64::to_bits);
         for p in &picks {

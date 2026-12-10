@@ -1,6 +1,7 @@
 //! Round faces read from STEP: a whole turn bounded by one wire that runs along its seam twice.
 //! A boolean whose intersection loop lies wholly inside such a face is exact.
 use crate::*;
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use std::f64::consts::PI;
 
@@ -33,7 +34,7 @@ fn block() -> Body {
 /// The part of the pin inside [`block`]: the circle's segment above 2 and within 3 of the
 /// middle, 10 long.
 fn pressed_volume() -> f64 {
-    let segment = 3.0 * (R * R - 9.0).sqrt() + R * R * (3.0 / R).asin() - 6.0 * 2.0;
+    let segment = 3.0 * (R * R - 9.0).sqrt() + R * R * (3.0 / R).det_asin() - 6.0 * 2.0;
     10.0 * segment
 }
 
