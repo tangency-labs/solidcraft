@@ -753,11 +753,11 @@ mod tests {
 
     #[test]
     fn a_line_that_moves_to_another_crate_fails() {
-        // the function moved from doc to ui-egui, and its line with it
-        let moved = "crates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/b.rs:tilt dot=1\n";
-        let now = found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]);
+        // the function moved from doc to kernel, and its line with it
+        let moved = "crates/kernel/src/b.rs:near dot=1\ncrates/kernel/src/b.rs:tilt dot=1\n";
+        let now = found(&["crates/kernel/src/b.rs:near", "crates/kernel/src/b.rs:tilt"]);
         let e = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
-        assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("from 1 lines"), "{e}");
+        assert!(e.contains("GREW: crates/kernel's lines") && e.contains("from 0 lines"), "{e}");
         // a rename inside its crate keeps the crate's count
         let renamed = "crates/doc/src/a.rs:tilt_to dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/doc/src/a.rs:tilt_to", "crates/ui-egui/src/b.rs:near"]);
@@ -768,9 +768,24 @@ mod tests {
         assert!(e.contains("GREW: crates/doc's"), "{e}");
         // a base ledger in the old format holds no totals
         assert!(
-            grade(moved, &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
+            grade(moved, &found(&["crates/kernel/src/b.rs:near", "crates/kernel/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
                 .is_ok()
         );
+    }
+
+    /// The crates [`GROWTH_ALLOWED`] names may take new lines; every other crate keeps the rule.
+    #[test]
+    fn an_allowed_crate_may_grow_where_another_may_not() {
+        let grown = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/b.rs:tilt dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]);
+        assert!(GROWTH_ALLOWED.iter().any(|(c, _)| *c == "crates/ui-egui"));
+        let ok = grade(grown, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        assert!(ok.contains("no new ones"), "{ok}");
+        // the same two lines in doc, which is not named, still fail
+        let doc_grown = "crates/doc/src/a.rs:near dot=2\ncrates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/doc/src/a.rs:near", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(doc_grown, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/doc's"), "{e}");
     }
 
     #[test]

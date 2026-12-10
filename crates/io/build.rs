@@ -54,6 +54,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "doc",
     "format",
     "image-orientation",
+    "cam",
     "feature-cam",
     "feature-cell-grid",
     "feature-drawing",
