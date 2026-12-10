@@ -2533,6 +2533,7 @@ fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
     assert!(h.app.session.doc.find_feature("Depth").unwrap().keep_removed);
     open(&mut h);
     assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Slug")));
 }
 
 /// An extrude to a construction plane or point reopens with that reference as its To Object, and
