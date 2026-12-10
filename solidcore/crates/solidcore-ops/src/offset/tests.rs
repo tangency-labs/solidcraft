@@ -12624,3 +12624,117 @@ fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
         );
     }
 }
+
+/// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
+/// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
+/// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep
+/// their ruling axis and pass `Surface::assert_valid` (`Test #10 Dist U`).
+#[test]
+fn large_tray_with_small_inner_corner_round_shells() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let curves = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [60000.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [60000.0, 0.0, 0.0],
+            end: [60000.0, 40000.0, 0.0],
+        },
+        Curve::Line {
+            start: [60000.0, 40000.0, 0.0],
+            end: [0.0, 40000.0, 0.0],
+        },
+        Curve::Line {
+            start: [0.0, 40000.0, 0.0],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+    let b0 = extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        25000.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (rec0, _) = b0.to_record().unwrap();
+    let (b, _) = Body::from_record(&rec0, true).unwrap();
+    let edges: Vec<usize> = [
+        [0.0, 0.0, 12500.0],
+        [60000.0, 0.0, 12500.0],
+        [0.0, 40000.0, 12500.0],
+        [60000.0, 40000.0, 12500.0],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+    blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[3000.01; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let (rec_mid, _) = b.to_record().unwrap();
+    let (b_mid, _) = Body::from_record(&rec_mid, true).unwrap();
+    let o_mid = order(&b_mid);
+    let top_mid = b_mid
+        .face_at(&o_mid, [30000.0, 20000.0, 25000.0], 1.0)
+        .unwrap()
+        .unwrap();
+    shell_with(&b_mid, &o_mid, &[top_mid], -3000.0, Contract::Closed).unwrap();
+    assert!(b_mid.is_manifold_solid().unwrap());
+    let report = b_mid.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+
+    // Every cylindrical wall (outer r=3000.01 and inner r=0.01) re-recognised by
+    // `Cone::is_nurb_surface_cylinder` must pass `assert_valid` without generator drift.
+    let mut inner_cyls = 0usize;
+    session::with_body("recheck_cylinders", &b_mid, |k, brep| {
+        use solidcore::geom::assert_array::{AssertArray, ObjectKey};
+        use solidcore::surface::cone::Cone;
+        use solidcore::surface::surface::{Surface, SurfaceKind};
+        for (_, face) in brep.faces().iter() {
+            if let Some(SurfaceKind::Cone(c)) = face.surface.as_ref().map(Surface::kind) {
+                if c.is_cylinder() {
+                    if c.base_radius() < 1.0 {
+                        inner_cyls += 1;
+                    }
+                    let found = Cone::is_nurb_surface_cylinder(k, c.rev().base(), 1.0)?
+                        .expect("cylinder wall recognised");
+                    let mut rep = AssertArray::new();
+                    let ok =
+                        Surface::from(found).assert_valid(k, Some(&mut rep), 3, ObjectKey(1))?;
+                    let failed: Vec<_> = rep.reports().iter().filter(|r| !r.ok).collect();
+                    assert!(
+                        ok && failed.is_empty(),
+                        "r={} failed assert_valid: {failed:?}",
+                        c.base_radius()
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(inner_cyls, 4);
+
+    // Cut the floor hole (r = 5000, z in [0, 25000]) and check exact closed-form volume.
+    let hole = make_cylinder([30000.0, 20000.0, 0.0], 5000.0, 25000.0).unwrap();
+    let final_body = crate::boolean::boolean(b_mid, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let expected = 93_539_969_999_994.0 / 5.0 + 1_500_015_000_003.0 / 10.0 * PI;
+    let measured = volume(&final_body);
+    assert!(
+        rel(measured, expected) < 1e-10,
+        "measured={measured} expected={expected}"
+    );
+    let report = final_body.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+}
