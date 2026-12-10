@@ -238,9 +238,9 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
   classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
   closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
-  ray that grazes the curved edge it hits (`ray_grazes_edge`, #22582), and one that reaches the edge
-  it hits along one of the edge's faces (`QueryFailure::RayAlongFace`, solidcore#3662): stepping
-  back from the hit then runs between two of the edge's sectors, and the edge's sectoring without
+  ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
+  in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
+  hit then runs on the boundary between two of the edge's sectors, and the edge's sectoring without
   the force finds that face coincident instead of taking a side by rounding.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as

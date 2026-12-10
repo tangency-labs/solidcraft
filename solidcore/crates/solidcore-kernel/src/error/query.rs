@@ -149,9 +149,9 @@ pub enum QueryFailure {
     /// into another ring ([`crate::query::poly::PolyBrep::link_radials`] given an edge
     /// that already had radials). [`ErrorKind::InvalidInput`].
     PolyRadialRingNotClosed,
-    /// The ray fired to classify a point reaches the edge it hits along one of the edge's
-    /// faces: stepping back from the hit runs on that face, between two of the edge's sectors,
-    /// so neither holds the ray. Class `failed`.
+    /// The ray fired to classify a point reaches the edge it hits in the surface of one of the
+    /// edge's faces: stepping back from the hit runs on the boundary between two of the edge's
+    /// sectors, so neither holds the ray. Class `failed`.
     RayAlongFace,
     /// No ray fired from the point found the region it lies in (every ray, both ways, failed
     /// or found none). Class `failed`.
@@ -364,9 +364,9 @@ impl core::fmt::Display for QueryFailure {
             Self::PolyRadialRingNotClosed => {
                 f.write_str("the poly edge's radial ring does not lead back to it")
             }
-            Self::RayAlongFace => {
-                f.write_str("the ray reaches the edge it hits along one of the edge's faces")
-            }
+            Self::RayAlongFace => f.write_str(
+                "the ray reaches the edge it hits in the surface of one of the edge's faces",
+            ),
             Self::RegionNotFound => f.write_str("no ray fired from the point found its region"),
             Self::RegionWithoutShells => f.write_str("the region has no shells"),
             Self::SegmentOutsideTree => f.write_str("the segment meets no subdivision tree node"),
