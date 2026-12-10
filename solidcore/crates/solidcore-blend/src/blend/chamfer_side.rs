@@ -292,7 +292,7 @@ pub fn tangent_chains_in(
 
 /// Start and end vertices of each edge in `edges`.
 fn edge_ends(b: &Brep, edges: &[EdgeId]) -> Result<Vec<[Option<VertexId>; 2]>> {
-    let mut ends = Vec::with_capacity(edges.len());
+    let mut ends = Vec::new();
     for &e in edges {
         ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
     }
