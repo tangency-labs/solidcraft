@@ -551,7 +551,7 @@ fn a_chamfer_on_an_arc_runs_into_a_chamfer_ending_at_its_tangent_point() {
     fillet_edges(&mut k, &mut b, &arc, 0.75, 0, 1, 0.0).unwrap();
     let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
     assert!(check.lines().is_empty(), "check_brep: {:?}", check.lines());
-    let run_on = 0.75_f64.powi(3) / 6.0;
+    let run_on = 0.75 * 0.75 * 0.75 / 6.0;
     let want = 360.0 + 150.0 * PI - 45.0 - 0.75 * 0.75 / 2.0 * 4.75 * PI - 2.0 * run_on;
     let got = volume(&k, &mut b);
     assert!((got - want).abs() < 1e-4, "volume {got}, want {want}");
