@@ -1,5 +1,6 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
@@ -258,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_CENTER_TO_CENTER_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: arc centres, width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: arc centres (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.slot.overall", "Overall Slot", crate::checked!("sketch.slot.overall", slot_overall))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -266,7 +267,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_OVERALL_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: overall ends, width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: overall ends (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.point", "Point", crate::checked!("sketch.point", draw_point)).in_sketch_part().at("SKETCH", "CREATE").icon("point").enabled(in_sketch).contract(&POINT_CONTRACT).output(output_schema_for::<PointResult>).params(concat!("point: [x,y] (each a number or an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is then fixed where it comes to and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point) or a snap: \"mid:<line>\" (held at the line's midpoint), \"on:<curve>:x,y\" (on the curve near x,y), \"x:<a>+<b>:x,y\" (at the crossing of two curves near x,y), {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; id?", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.dimension", "Sketch Dimension", crate::checked!("sketch.dimension", dimension))
         .in_sketch_part()
@@ -898,8 +899,34 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
 fn shrink_message(sk: &Sketch, curve: &str) -> String {
     match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
         Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
-        None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        None => match full_round_radius(sk, curve) {
+            Some(r) => format!(
+                "that would shrink {curve} to a point: the arcs at its ends would make a full round (radius {} mm), which needs {curve} removed, and only the Fillet tool removes it; keep the radius below that, or make the full round with Fillet",
+                super::sketch_modify::plain_millimetres(r)
+            ),
+            None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        },
     }
+}
+
+/// The radius of the full round made by the arcs on both ends of line `curve`, which a solve
+/// squeezed to a point in `sk` (#29573): two fillets side by side whose radius reached half the
+/// width. The Fillet tool makes it by removing the line; a solve cannot remove a curve. The arcs
+/// are found by the end points they share with the line, not by where they lie.
+fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
+    let line = sk.curves.iter().find(|c| c.id == curve)?;
+    let CurveKind::Line { a: start, b: end } = line.kind else { return None };
+    let arc_at = |q: usize| {
+        sk.curves.iter().enumerate().find_map(|(i, c)| match c.kind {
+            CurveKind::Arc { a, b, .. } if a == q || b == q => Some(i),
+            _ => None,
+        })
+    };
+    let (first, second) = (arc_at(start)?, arc_at(end)?);
+    if first == second {
+        return None;
+    }
+    Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -1613,7 +1640,13 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
-    Ok(match expr(p, "offset") {
+    // An offset given that is no number or expression is refused, never a plane with no offset.
+    let offset = match p.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
+    };
+    Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
     })
@@ -1835,7 +1868,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad("sketch.edit", "`sketch` must be an id or a name")),
     };
-    let f = s.doc.find_feature(&key).ok_or_else(|| bad("sketch.edit", format!("no sketch `{key}`")))?;
+    let f = super::features::sketch_or_feature(s, &key, "sketch.edit")?.ok_or_else(|| bad("sketch.edit", format!("no sketch `{key}`")))?;
     if !matches!(f.kind, FeatureKind::Sketch { .. }) {
         return Err(bad("sketch.edit", format!("`{key}` is not a sketch")));
     }
@@ -1870,7 +1903,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1895,6 +1928,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
+        edit_redo_len: None,
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
         pending_move_records: s.pending_move_records.clone(),
@@ -2126,13 +2160,14 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
 /// The id a drawing command gives its geometry, checked against the names that geometry
 /// will carry: a curve's id goes into the name of the faces the curve makes
 /// (`F2:side:<id>`), and a name reads some characters as its own. An id holding one of
-/// them would split every name it lands in, so it is refused here (#5858).
+/// them would split every name it lands in, so it is refused here (#5858). So is an id a design
+/// file cannot keep ([`crate::schema::sketch_shapes::id_problem`], which says both).
 fn named_id(cmd: &str, id: Option<&str>) -> Result<Option<String>> {
     match id {
-        Some(i) if !solidcraft_doc::persistent_name::text_fits_name(i) => {
-            Err(bad(cmd, format!("the id `{i}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`")))
-        }
-        Some(i) => Ok(Some(i.to_string())),
+        Some(i) => match crate::schema::sketch_shapes::id_problem(i) {
+            Some(why) => Err(bad(cmd, why)),
+            None => Ok(Some(i.to_string())),
+        },
         None => Ok(None),
     }
 }
@@ -2159,6 +2194,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         let mut pts: Vec<Option<usize>> = args.iter().map(PArg::idx).collect();
         let mut curves = Vec::new();
         let mut cons = Vec::new();
+        let mut lines = if infer || segs < 2 { LineSink::OneByOne(&mut *sk) } else { LineSink::Batch(sk.batch()) };
         for i in 0..segs {
             let j = (i + 1) % n;
             let (Some(a), Some(b)) = (args.get(i), args.get(j)) else { continue };
@@ -2167,8 +2203,8 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "zero-length line"));
             }
             let id = ids.get(i).map(String::as_str);
-            let c = sk.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
-            if let Some(CurveKind::Line { a: pa, b: pb }) = sk.curves.get(c).map(|c| c.kind.clone()) {
+            let c = lines.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
+            if let Some(CurveKind::Line { a: pa, b: pb }) = lines.sketch().curves.get(c).map(|c| c.kind.clone()) {
                 if let Some(slot) = pts.get_mut(i) {
                     *slot = Some(pa);
                 }
@@ -2176,7 +2212,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                     *slot = Some(pb);
                 }
             }
-            if infer {
+            if infer && let LineSink::OneByOne(sk) = &mut lines {
                 let d = b.pos() - a.pos();
                 let axis = if d.y.abs() <= d.len() * 1e-9 {
                     cons.push(add_c(sk, ConstraintKind::Horizontal { l: c })?);
@@ -2197,6 +2233,32 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((ids_of(sk, &curves), cons))
     })?;
     draw_reply((curves, cons), info)
+}
+
+/// Where `sketch.line` adds its segments. Without `infer` a batch indexes the sketch's ids once,
+/// so each segment's ids cost a lookup instead of several searches of the whole sketch (#28864),
+/// with the same ids, reused points and errors as [`Sketch::add_line`]. `infer` adds constraints
+/// between segments, which the batch's index would miss, so it adds them one by one as before,
+/// as does a single segment, which an index would not save a search.
+enum LineSink<'a> {
+    OneByOne(&'a mut Sketch),
+    Batch(solidcraft_sketch::SketchBatch<'a>),
+}
+
+impl LineSink<'_> {
+    fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        Ok(match self {
+            Self::OneByOne(sk) => sk.add_line(p0, p1, a, b, id)?,
+            Self::Batch(batch) => batch.add_line(p0, p1, a, b, id)?,
+        })
+    }
+
+    fn sketch(&self) -> &Sketch {
+        match self {
+            Self::OneByOne(sk) => sk,
+            Self::Batch(batch) => batch.sketch(),
+        }
+    }
 }
 
 /// A relation the new line `c` has with the curve it starts from (drawn exactly so): tangent
@@ -3076,7 +3138,7 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let paper = s.sheet_sketching();
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
-    let sweep = num(p, "sweep");
+    let sweep = p.get("sweep").filter(|v| !v.is_null()).map(|_| number_or(p, "sweep", 0.0, cmd)).transpose()?;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -3166,7 +3228,7 @@ fn polygon(
             }
         }
         // Construction circle tying the polygon to its centre.
-        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).cos() };
+        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).det_cos() };
         let circ = sk.add_circle(center, rc, None, None)?;
         support_circle = sk.curves.get(circ).map(|c| c.id.clone()).unwrap_or_default();
         if let Some(cu) = sk.curves.get_mut(circ) {
@@ -3203,7 +3265,22 @@ fn polygon(
 }
 
 fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
+    match p.get("sides") {
+        None | Some(Value::Null) => sides_count(6.0, cmd),
+        // A value that is there but is no number is not a missing one: never six sides instead.
+        Some(_) => sides_count(num(p, "sides").unwrap_or(f64::NAN), cmd),
+    }
+}
+
+/// A number under `key` that may be left out (absent or null): `default` then. A value given
+/// that is no number, or one past 1e9, is refused naming it, never read as left out.
+pub(super) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            num(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a number{}", if v.is_number() { " between -1e9 and 1e9" } else { "" })))
+        }
+    }
 }
 
 /// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
@@ -3230,7 +3307,7 @@ fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let r = radius_arg(p, cmd)?;
     let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
     polygon(s, p, cmd, c, r, a, n, true, None)
 }
 
@@ -3239,8 +3316,8 @@ fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = req_vec2(cmd, p, "center")?;
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
-    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
+    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).det_cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
 fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3251,8 +3328,8 @@ fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
     if e < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
-    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).sin());
-    let apothem = rv * (std::f64::consts::PI / n as f64).cos();
+    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).det_sin());
+    let apothem = rv * (std::f64::consts::PI / n as f64).det_cos();
     let mid = (a + b) * 0.5;
     let dir = (b - a).normalized().unwrap_or(Vec2::X);
     let center = mid + dir.perp() * apothem;
@@ -3667,7 +3744,27 @@ fn apply_in_order_with_size(
             conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
         return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
     }
+    if cmd == "sketch.constraint.tangent"
+        && let ([Ent::Curve(a)], Ent::Curve(b)) = (first, second)
+        && let Some(spline) = spline_needing_tangent_handles(sk, rep, *a, b).or_else(|| spline_needing_tangent_handles(sk, rep, b, *a))
+    {
+        return Err(bad(cmd, solidcraft_ui_text::format_with_shared_english("sketch.tangent_handles_needed", &[("spline", spline)])));
+    }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// A two-point fit spline with both ends held cannot turn to meet a projected line.
+fn spline_needing_tangent_handles<'a>(sk: &'a Sketch, rep: &SolveReport, spline: usize, line: usize) -> Option<&'a str> {
+    let curve = sk.curves.get(spline)?;
+    let CurveKind::Spline { pts, .. } = &curve.kind else { return None };
+    if pts.len() != 2 || !pts.iter().all(|p| ent_locked(sk, rep, Ent::Point(*p))) || curve.fixed {
+        return None;
+    }
+    (sk.is_linked_curve(line)
+        && matches!(sk.curves.get(line)?.kind, CurveKind::Line { .. })
+        && sk.group_refusal(&curve.id).is_none()
+        && sk.spline_handle_preview(spline).is_some())
+    .then_some(curve.id.as_str())
 }
 
 /// One constraint named for a refusal: its id and, in brackets, the name of its type and the
@@ -5391,7 +5488,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                             between
                         }
                         (None, None) => {
-                            let mut ang = da.cross(db).atan2(da.dot(db));
+                            let mut ang = da.cross(db).det_atan2(da.dot(db));
                             let (mut ka, mut kb) = (a, b);
                             if ang < 0.0 {
                                 ang = -ang;
@@ -5575,7 +5672,11 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             && w < 0.0
             && sk.flip_for_negative_dimension(&k, -w)
         {
-            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() { doc.design_length(-w).1 } else { format!("-({e})") };
+            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() {
+                doc.design_length(-w).1
+            } else {
+                format!("-({})", solidcraft_doc::expr::without_formula_marker(&e))
+            };
             doc.change_param(&pname, &flipped_expr, None, None)?;
             want = Some(-w);
         }
@@ -6051,7 +6152,7 @@ fn angle_from_shared_end(
         .find(|(p, q, ..)| p.dist(*q) <= tol)
         .map(|(_, _, sa, sb)| (sa, sb))?;
     let (ra, rb) = ((a1 - a0) * sa, (b1 - b0) * sb);
-    let mut ang = ra.cross(rb).atan2(ra.dot(rb));
+    let mut ang = ra.cross(rb).det_atan2(ra.dot(rb));
     let (mut first, mut second) = ((a, sa), (b, sb));
     if ang < 0.0 {
         ang = -ang;

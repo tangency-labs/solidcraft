@@ -180,11 +180,7 @@ impl Grid {
 
     /// Prove that the first scalar spline in the grid is nonnegative everywhere.
     /// Inserting knots tightens the control hull without changing the spline.
-    pub(crate) fn certify_nonnegative(
-        &mut self,
-        knots: &[Vec<f64>; 2],
-        work: &mut usize,
-    ) -> Result<bool> {
+    pub fn certify_nonnegative(&mut self, knots: &[Vec<f64>; 2], work: &mut usize) -> Result<bool> {
         // Interior knot insertion also works for unclamped splines on their active
         // domain, from knot degree to knot count. Ray tiles require clamped ends.
         let mut axis = |knots: &[f64], count| -> Result<Axis> {

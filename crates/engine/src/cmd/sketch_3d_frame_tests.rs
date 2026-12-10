@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1892,7 +1893,7 @@ fn an_upright_set_to_80_degrees_to_xy_and_on_plane_take_plane_names_either_case(
     let d = run(&mut s, "sketch.dimension", json!({"entities": [l, "xy"], "value": "80 deg"}));
     assert!((d["measured"].as_f64().unwrap() - 80.0).abs() < 1e-6, "{d}");
     let top = fit(&s, &l, 1);
-    assert!((top.z / top.len() - 80f64.to_radians().sin()).abs() < 1e-9, "{top:?}");
+    assert!((top.z / top.len() - 80f64.to_radians().det_sin()).abs() < 1e-9, "{top:?}");
     let q = run(&mut s, "sketch.point3d", json!({"point":[3,4,5]}))["point"].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": "XY"}));
     assert!(fit(&s, &q, 0).z.abs() < 1e-9);
@@ -2209,6 +2210,29 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     let direction = fit(&s, &line, 1) - start;
     assert!(direction.len() > 1.0);
     assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
+}
+
+/// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end
+/// made coincident with it meets the corner itself, off the sketch plane, not its projection.
+#[test]
+fn a_3d_lines_end_meets_an_included_corner_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[1, 1, 12], [30, 2, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let link = run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let corner = {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let result = run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": format!("{line}.start")}));
+    assert!(result["constraint"].is_string(), "{result}");
+    near(fit(&s, &line, 0), Vec3::new(40.0, 20.0, 10.0));
 }
 
 /// Parallel, Perpendicular and Collinear take a model edge picked with a drawn 3D line (#27810):
@@ -2542,7 +2566,7 @@ fn cubic_length(p: [Vec3; 4]) -> f64 {
 const PARABOLA: [[f64; 3]; 3] = [[-20.0, 0.0, 20.0], [0.0, 0.0, -20.0], [20.0, 0.0, 20.0]];
 
 fn parabola_length() -> f64 {
-    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.asinh())
+    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.det_asinh())
 }
 
 #[test]

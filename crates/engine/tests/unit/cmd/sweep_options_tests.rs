@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use serde_json::Value;
@@ -369,7 +370,7 @@ fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60.0 * scale}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 30.0 * scale, "operation": "new", "body_name": "Can"}));
-        let want = 2.0 * PI * 54.0 * 288.0 * scale.powi(3);
+        let want = 2.0 * PI * 54.0 * 288.0 * scale.det_powi(3);
         let near = 2.0 * PI * 60.0 * scale * 1e-6;
         // The issue's profile on YZ (at 90°, its side as the issue draws it), then the same
         // rectangle at 180° and 270°: the plane's direction from the axis, and whether its side
@@ -530,7 +531,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
     let fit: Vec<[f64; 3]> = (0..=8)
         .map(|i| {
             let t = PI + std::f64::consts::TAU * f64::from(i % 8) / 8.0;
-            [25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
+            [25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
         })
         .collect();
     let on_plane = json!({"feature": 1, "type": "construction"});
@@ -589,7 +590,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
 #[test]
 fn a_sweep_along_each_edge_of_a_coil_is_its_closed_form_or_refused() {
     let (r, big_r, p, n) = (0.5, 22.0, 8.0, 3.0);
-    let length = n * ((2.0 * PI * big_r).powi(2) + p * p).sqrt();
+    let length = n * ((2.0 * PI * big_r).det_powi(2) + p * p).sqrt();
     let mut s = crate::session();
     run(&mut s, "solid.coil", json!({"diameter": 40, "section_size": 4, "revolutions": 3, "pitch": 8, "body_name": "Spring"}));
     // A profile drawn on XZ.
@@ -597,7 +598,7 @@ fn a_sweep_along_each_edge_of_a_coil_is_its_closed_form_or_refused() {
     run(&mut s, "sketch.circle.center", json!({"center": [22, 0], "radius": r}));
     run(&mut s, "sketch.finish", json!({}));
     // Square to the helix where it starts: its direction there is (0, 2 pi R, p).
-    let t = (2.0 * PI * big_r).hypot(p);
+    let t = (2.0 * PI * big_r).det_hypot(p);
     run(
         &mut s,
         "sketch.create",
@@ -758,10 +759,10 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 #[test]
 fn hole_touches_the_floor_of_a_swept_groove() {
     let (big_r, radius, straight, height) = (4.0_f64, 3.1_f64, 6.0_f64, 20.0_f64);
-    let b = (radius / big_r).sqrt().asin();
-    let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
-    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
-        + (32.0 / 3.0) * big_r.powi(3) * k;
+    let b = (radius / big_r).sqrt().det_asin();
+    let k = b / 8.0 - (4.0 * b).det_sin() / 32.0 - (2.0 * b).det_sin().det_powi(3) / 24.0;
+    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.det_powi(3) - PI * radius * radius * (height - straight)
+        + (32.0 / 3.0) * big_r.det_powi(3) * k;
     // The expression above, not a measured volume.
     assert!((want - 31_236.592_990_994).abs() < 1e-9, "closed form {want}");
 

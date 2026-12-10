@@ -1,1 +1,0 @@
-boolean: finds shallow curve/surface crossings straddling a penetration saddle (#27976)
