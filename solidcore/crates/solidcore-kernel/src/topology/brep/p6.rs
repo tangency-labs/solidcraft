@@ -82,7 +82,6 @@ use crate::intersect::point_class::PointClassification;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::query::api_queries::{closest_to_members, face_internal_point, Probe};
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1::SetRegionVoidType;
@@ -2347,19 +2346,12 @@ fn nest_shells(
     let ray = Vec3::new(1.0, 1.0, 1.0);
     // (a unit diagonal: Unitize cannot fail; its status is not checked)
     let ray = ray.unitize().unwrap_or(ray);
-    let inner_faces = shell_faces(brep, rays.inner)?;
-    let brep_id = query.identity().brep_id;
     for &shell_id in shells {
         // skip oldShell (and newShell should not be on the list)
         if shell_id == split.old_shell || shell_id == split.new_shell {
             continue;
         }
-        // Not upstream (tangency-labs/solidcraft#29713): a shell may touch the inner shell
-        // along a line (a void tangent to the wall of a notch), and a ray fired from a point
-        // there says nothing about which side the shell is on.
-        let mut point = shell_point(k, brep, shell_id, &mut |k, brep, p| {
-            is_clear_of(k, brep, brep_id, p, &inner_faces, target.as_ref())
-        })?;
+        let mut point = shell_point(k, brep, shell_id)?;
 
         // Classify the point against InnerShell.
         let tol = EFF_ZERO_SQRT * (1.0 + point.max_dimension());
@@ -2556,7 +2548,7 @@ pub(crate) fn nest_closed_shells_as_cavities(
             )?);
         }
         for (i, &(_, _, outer)) in solids.iter().enumerate() {
-            let mut point = shell_point(k, brep, outer, &mut |_, _, _| Ok(true))?;
+            let mut point = shell_point(k, brep, outer)?;
             let tol = EFF_ZERO_SQRT * (1.0 + point.max_dimension());
             point += ray * tol;
             let cull_margin =
@@ -2632,61 +2624,10 @@ pub(crate) fn nest_closed_shells_as_cavities(
     Ok(())
 }
 
-// The faces of `shell_id`'s face uses, each once.
-fn shell_faces(brep: &Brep, shell_id: ShellId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for fu in brep.shell(shell_id)?.get_faceuses()? {
-        let face = split_link(brep.faceuse(fu)?.face)?;
-        if seen.insert(face) {
-            faces.push(face);
-        }
-    }
-    Ok(faces)
-}
-
-// Whether `point` is farther from the trimmed `faces` (those of `target`) than the step a ray
-// fire takes off its start, by the exact closest point. A distance that cannot be solved
-// counts as clear.
-fn is_clear_of(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    brep_id: BrepId,
-    point: Point3,
-    faces: &[FaceId],
-    target: Option<&shell::ShellRayTarget>,
-) -> Result<bool> {
-    let margin = 4.0
-        * brep
-            .tolerance()
-            .max(EFF_ZERO_SQRT * (1.0 + point.max_dimension()));
-    if faces.is_empty() || target.is_some_and(|t| !t.may_contain(point, margin)) {
-        return Ok(true);
-    }
-    let editing = brep.editing_enabled();
-    brep.set_editing_enabled(false);
-    let closest = closest_to_members(k, brep, brep_id, faces, &[], Probe::Point(point));
-    brep.set_editing_enabled(editing);
-    match closest {
-        Ok(closest) => Ok(closest.distance > margin),
-        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(true),
-    }
-}
-
-// The most points of one shell found on the other shell before the first of them is taken.
-const MAX_POINTS_ON_OTHER: usize = 32;
-
 // A point on a shell to classify: a point stepped off the first edge use, in stored
-// order, whose step stays in its face's UV domain and which `is_clear` takes (else an
-// inner point of a face it takes, else the first point stepped), or the vertex of the
-// first face use's vertex loop, a point on its wire, or its vertex.
-fn shell_point(
-    k: &mut Kernel,
-    brep: &mut Brep,
-    shell_id: ShellId,
-    is_clear: &mut dyn FnMut(&mut Kernel, &mut Brep, Point3) -> Result<bool>,
-) -> Result<Point3> {
+// order, whose step stays in its face's UV domain (or the vertex of the first face
+// use's vertex loop), a point on its wire, or its vertex.
+fn shell_point(k: &Kernel, brep: &mut Brep, shell_id: ShellId) -> Result<Point3> {
     let shell = brep.shell(shell_id)?;
     if shell.is_faceuse_shell() {
         let fu = shell.first_faceuse()?.ok_or_else(|| {
@@ -2702,9 +2643,7 @@ fn shell_point(
             // the point is taken at the first edge use, in stored order, whose step of 20
             // edge tolerances stays in its face's UV domain.
             let mut first_left_face = None;
-            let mut first_stepped = None;
-            let mut rejected = 0;
-            'edges: for &fu in &faceuses {
+            for fu in faceuses {
                 for edgeuse in eu::faceuse_edgeuses(brep, fu, false, None)? {
                     let edge = split_link(brep.edgeuse(edgeuse)?.edge)?;
                     let step_dist = 20.0 * crate::topology::edge::tolerance(brep, edge)?;
@@ -2717,33 +2656,10 @@ fn shell_point(
                         step_dist,
                         &StepOffOptions::default(),
                     )? {
-                        Ok(stepped) => {
-                            if is_clear(k, brep, stepped.point)? {
-                                return Ok(stepped.point);
-                            }
-                            first_stepped = first_stepped.or(Some(stepped.point));
-                            rejected += 1;
-                            if rejected >= MAX_POINTS_ON_OTHER {
-                                break 'edges;
-                            }
-                        }
+                        Ok(stepped) => return Ok(stepped.point),
                         Err(left_face) => first_left_face = first_left_face.or(Some(left_face)),
                     }
                 }
-            }
-            if let Some(stepped) = first_stepped {
-                // every stepped point is on the other shell: a point inside a face
-                for &fu in faceuses.iter().take(MAX_POINTS_ON_OTHER) {
-                    let face = split_link(brep.faceuse(fu)?.face)?;
-                    match face_internal_point(k, brep, face) {
-                        Ok(point) if is_clear(k, brep, point)? => return Ok(point),
-                        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                            return Err(e)
-                        }
-                        Ok(_) | Err(_) => {}
-                    }
-                }
-                return Ok(stepped);
             }
             // no face of the shell is wide enough: the first edge use's error, as before
             return Err(first_left_face.unwrap_or_else(|| {
