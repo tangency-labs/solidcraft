@@ -3279,8 +3279,8 @@ fn intersect_through_a_turned_bodys_axis_lands_on_its_faces() {
         ("solid.extrude", json!({"sketch": "cutter", "distance": "30 mm", "operation": "cut"})),
     ]);
     let a = 7f64.to_radians();
-    for (steps, outs) in [(ring, vec![4.0, 9.0]), (flat, vec![4.0, 9.0, 0.8 / a.sin()])] {
-        let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.cos(), a.sin(), 0]}});
+    for (steps, outs) in [(ring, vec![4.0, 9.0]), (flat, vec![4.0, 9.0, 0.8 / a.det_sin()])] {
+        let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.det_cos(), a.det_sin(), 0]}});
         let curves = intersect_curves(&steps, plane).unwrap();
         let ends = line_ends(&curves);
         assert!(ends.len() == 8 && curves.len() == 8, "{curves:?}");
@@ -3312,7 +3312,7 @@ fn intersect_through_a_face_with_no_closed_form_keeps_the_mesh_section() {
         ("solid.extrude", json!({"sketch": "hole", "distance": 30, "direction": "symmetric", "operation": "cut"})),
     ];
     let a = 7f64.to_radians();
-    let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.cos(), a.sin(), 0]}});
+    let plane = json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [a.det_cos(), a.det_sin(), 0]}});
     let curves = intersect_curves(&steps, plane).unwrap();
     assert!(curves.len() > 8, "{curves:?}");
     let sagged = |v: f64| [4.0, 9.0].iter().any(|r| (1e-9..1e-3).contains(&(v.abs() - r).abs()));
@@ -3397,7 +3397,7 @@ fn intersect_on_a_top_face_gives_its_outline() {
 #[test]
 fn intersect_keeps_a_turned_bodys_corners_after_a_cut_far_from_the_plane() {
     let corners = [[18.5, 14.0], [29.0, 14.0], [25.0, 10.0], [35.0, 0.0], [35.0, -1.0], [33.5, -1.0]];
-    let polar = |r: f64, deg: f64| [r * deg.to_radians().cos(), r * deg.to_radians().sin()];
+    let polar = |r: f64, deg: f64| [r * deg.to_radians().det_cos(), r * deg.to_radians().det_sin()];
     for cut in [false, true] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
@@ -3428,12 +3428,12 @@ fn intersect_keeps_a_turned_bodys_corners_after_a_cut_far_from_the_plane() {
         let ends: Vec<[f64; 2]> = line_ends(&curves).iter().flat_map(|e| [[e[0], e[1]], [e[2], e[3]]]).collect();
         assert!(!ends.is_empty() && ends.len() == 2 * curves.len(), "cut {cut}: {curves:?}");
         for p in &ends {
-            let off = corners.iter().map(|c| (p[0].abs() - c[0]).hypot(p[1] - c[1])).fold(f64::INFINITY, f64::min);
+            let off = corners.iter().map(|c| (p[0].abs() - c[0]).det_hypot(p[1] - c[1])).fold(f64::INFINITY, f64::min);
             assert!(off < 1e-9, "cut {cut}: section end {p:?} is {off} mm from the profile's corners");
         }
         for c in corners {
             for u in [-c[0], c[0]] {
-                assert!(ends.iter().any(|p| (p[0] - u).hypot(p[1] - c[1]) < 1e-9), "cut {cut}: no section end at ({u}, {})", c[1]);
+                assert!(ends.iter().any(|p| (p[0] - u).det_hypot(p[1] - c[1]) < 1e-9), "cut {cut}: no section end at ({u}, {})", c[1]);
             }
         }
     }
