@@ -289,6 +289,11 @@ pub(super) fn prefetch_imports(
 /// Whether `kind` is one of the feature kinds that [`Feature::reads`] can isolate for relative
 /// replay (or [`FeatureKind::Import`], which can seed a component's isolated chain).
 fn relative_chain_candidate(kind: &FeatureKind) -> bool {
+    // A through-all extrude with no targets reads every body of the design, which a chain of one
+    // component's does not hold: the timeline would not take its change.
+    if matches!(kind, FeatureKind::Extrude { extent, targets, .. } if targets.is_empty() && (extent.through_all || extent.through_all2)) {
+        return false;
+    }
     matches!(
         kind,
         FeatureKind::Import { .. }
