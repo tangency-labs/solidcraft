@@ -1537,6 +1537,39 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
     assert!((volume(&model, &board) - 100_000.0).abs() < 1e-6, "{}", volume(&model, &board));
 }
 
+/// A placement takes the next item id, but builds nothing: the shared evaluation's proof must
+/// keep the model rather than evaluate the whole timeline again for every copy (#1147).
+#[test]
+fn adding_a_placement_keeps_the_placement_reuse_proof() {
+    let mut doc = Document::new("adding a placement");
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let cube = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Cube"),
+        )
+        .unwrap();
+    doc.feature_mut(cube).unwrap().component = comp;
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    let state = model.state();
+    let next_id = doc.next_id;
+    let occurrence = Arc::make_mut(&mut doc).add_occurrence(comp, 0, rigid(Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+    assert!(occurrence >= next_id && doc.next_id > next_id, "the placement took a new id");
+    assert!(!model.evaluate_shared(&doc), "adding a placement must keep the placement proof");
+    assert_eq!(model.last_recomputed, 0);
+    assert!(Arc::ptr_eq(&state, &model.state()), "the evaluated model is kept");
+}
+
 /// A root design with two 10 x 10 x 4 mm plates, "Plate" at the origin and "Other" 30 mm along Y,
 /// and a sketch on origin plane `plane` of the rectangle `profile` spans (opposite corners, in mm):
 /// (the plate part, the other part, the sketch).

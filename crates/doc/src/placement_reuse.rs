@@ -973,7 +973,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         params,
         features,
         marker,
-        next_id,
+        // `next_id` only hands out ids: every field whose values it numbers is compared here,
+        // so a placement that takes an id leaves every evaluation input as it was (#1147).
+        next_id: _,
         reserved_body_names,
         components,
         occurrences: _,
@@ -1038,7 +1040,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
-        && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))

@@ -1,4 +1,6 @@
 // Exact occurrence workflows through the same commands used by the Browser.
+use std::sync::Arc;
+
 use crate::Session;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -490,6 +492,35 @@ fn placed_body_names_match_naming_each_body_alone() {
     check(&s, "a slash");
     run(&mut s, "body.rename", json!({"body": "Knob", "name": "Grip (@occ[custom])"}));
     check(&s, "the fallback marker");
+}
+
+/// A copy adds a placement, not geometry: it must keep the evaluated model instead of paying
+/// for every unrelated body in the design (#1147).
+#[test]
+fn copying_a_placement_keeps_the_evaluated_model() {
+    let mut s = Session::default();
+    for i in 0..8 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "length": 1,
+                "width": 1,
+                "height": 1,
+                "operation": "new",
+                "body_name": format!("L{i}"),
+                "corner": [100 + 2 * (i % 4), 100 + 2 * (i / 4), 0],
+            }),
+        );
+    }
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "operation": "new", "body_name": "M"}));
+    let (component, _) = created(&mut s, "C");
+    run(&mut s, "component.move_bodies", json!({"bodies": ["M"], "component": component}));
+    let state = s.model.state();
+    let evaluations = s.evaluation_count();
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
+    assert!(Arc::ptr_eq(&state, &s.model.state()), "a copy must keep the evaluated model");
+    assert_eq!(s.evaluation_count(), evaluations, "a copy must not evaluate the timeline");
 }
 
 #[test]
