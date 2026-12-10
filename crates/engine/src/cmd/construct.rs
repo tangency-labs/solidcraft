@@ -12,7 +12,7 @@ use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, plane_param, sketch_id};
+use super::features::{add_feature, add_feature_local, check_expr, plane_param, sketch_id};
 use crate::params::{bad, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
@@ -398,43 +398,77 @@ fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 fn axis(s: &mut Session, p: &Value, def: AxisDef) -> Result<Value> {
-    add_feature(s, p, FeatureKind::ConstructionAxis { def })
+    construction(s, p, FeatureKind::ConstructionAxis { def })
 }
 
 fn point(s: &mut Session, p: &Value, def: PointDef) -> Result<Value> {
-    add_feature(s, p, FeatureKind::ConstructionPoint { def })
+    construction(s, p, FeatureKind::ConstructionPoint { def })
 }
 
 fn plane(s: &mut Session, p: &Value, plane: PlaneRef) -> Result<Value> {
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane })
+    construction(s, p, FeatureKind::ConstructionPlane { plane })
+}
+
+/// A construction feature from world picks. Where it goes into a moved component's frame, its
+/// picks are named there, after the move (#30211): [`pick_ref`] left them unnamed.
+fn construction(s: &mut Session, p: &Value, mut kind: FeatureKind) -> Result<Value> {
+    if !super::component::moves_into_active_frame(s) {
+        return add_feature(s, p, kind);
+    }
+    super::component::to_active_frame(s, &mut kind);
+    let st = s.model.state();
+    let refs = match &mut kind {
+        FeatureKind::ConstructionAxis { def } => def.refs_mut(),
+        FeatureKind::ConstructionPoint { def } => def.refs_mut(),
+        FeatureKind::ConstructionPlane { plane } => plane.refs_mut(),
+        _ => Vec::new(),
+    };
+    for r in refs {
+        r.name_picks(&st);
+    }
+    add_feature_local(s, p, kind)
+}
+
+/// A construction command's reference, as [`geo`] reads it. Its picks are in the world: where
+/// the feature then goes into a moved component's frame (`component::to_active_frame`), they are
+/// left unnamed here, as the component's unmoved model would give them the names of whatever lies
+/// at their world position (#30211). [`construction`] names them once they are in the frame.
+fn pick_ref(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
+    geo_in(s, v, cmd, what, &pick_names(s))
+}
+
+/// The model a construction command names its picks in: none where its feature goes into a
+/// moved component's frame ([`pick_ref`]).
+fn pick_names(s: &Session) -> std::sync::Arc<solidcraft_doc::ModelState> {
+    if super::component::moves_into_active_frame(s) { std::sync::Arc::default() } else { s.model.state() }
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
-    let face = geo(s, p.get("face"), "construct.axis.through_cylinder", "face")?;
+    let face = pick_ref(s, p.get("face"), "construct.axis.through_cylinder", "face")?;
     axis(s, p, AxisDef::ThroughFace { face })
 }
 
 fn axis_normal(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.axis.normal_to_face";
-    let face = geo(s, p.get("face"), cmd, "face")?;
-    let point = geo(s, p.get("point"), cmd, "point")?;
+    let face = pick_ref(s, p.get("face"), cmd, "face")?;
+    let point = pick_ref(s, p.get("point"), cmd, "point")?;
     axis(s, p, AxisDef::NormalToFace { face, point })
 }
 
 fn axis_planes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.axis.two_planes";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
+    let (a, b) = (pick_ref(s, p.get("a"), cmd, "a")?, pick_ref(s, p.get("b"), cmd, "b")?);
     axis(s, p, AxisDef::TwoPlanes { a, b })
 }
 
 fn axis_points(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.axis.two_points";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
+    let (a, b) = (pick_ref(s, p.get("a"), cmd, "a")?, pick_ref(s, p.get("b"), cmd, "b")?);
     axis(s, p, AxisDef::TwoPoints { a, b })
 }
 
 fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
-    let edge = geo(s, p.get("edge"), "construct.axis.edge", "edge")?;
+    let edge = pick_ref(s, p.get("edge"), "construct.axis.edge", "edge")?;
     axis(s, p, AxisDef::Edge { edge })
 }
 
@@ -465,7 +499,7 @@ fn point_edge_plane(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn point_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.point.along_path";
-    let path = geo(s, p.get("path"), cmd, "path")?;
+    let path = pick_ref(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
     point(s, p, PointDef::AlongPath { path, t, chain })
@@ -479,8 +513,9 @@ fn point_average(s: &mut Session, p: &Value) -> Result<Value> {
     point_of_picks(s, p, "construct.point.average")
 }
 
-/// The points of a point at their average, read and checked as `construct.point.average` reads them.
-fn average_points(s: &Session, cmd: &str, p: &Value) -> Result<Vec<GeoRef>> {
+/// The points of a point at their average, read and checked as `construct.point.average` reads
+/// them, with their picks named in `st`.
+fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Vec<GeoRef>> {
     let Some(list) = p.get("points").and_then(Value::as_array) else {
         return Err(bad(cmd, format!("`points` is required: a list of two or more of {REF}")));
     };
@@ -490,7 +525,7 @@ fn average_points(s: &Session, cmd: &str, p: &Value) -> Result<Vec<GeoRef>> {
     if list.len() > MAX_AVERAGE_POINTS {
         return Err(bad(cmd, format!("`points` takes at most {MAX_AVERAGE_POINTS} points")));
     }
-    list.iter().map(|v| geo(s, Some(v), cmd, "points")).collect()
+    list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
 }
 
 /// The construction points made of picks alone, read from `cmd`'s parameters as that command
@@ -498,14 +533,20 @@ fn average_points(s: &Session, cmd: &str, p: &Value) -> Result<Vec<GeoRef>> {
 /// Shared by the constructors and the world-to-authoring-frame boundary, which maps an edit's
 /// saved references once (`frames`).
 pub(crate) fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+    picked_point_in(s, cmd, p, &pick_names(s))
+}
+
+/// [`picked_point`], with its picks named in `st`. The frame boundary reads an edit's world picks
+/// with nothing to name them in: the command names them once they are in the component's frame.
+pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PointDef>> {
+    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
         "construct.point.vertex" => PointDef::At { point: pick("point")? },
         "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.point.three_planes" => PointDef::ThreePlanes { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.point.center" => PointDef::Center { of: pick("of")? },
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
-        "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p)? },
+        "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
         _ => return Ok(None),
     }))
 }
@@ -528,7 +569,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
 
 fn plane_mid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.midplane";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
+    let (a, b) = (pick_ref(s, p.get("a"), cmd, "a")?, pick_ref(s, p.get("b"), cmd, "b")?);
     plane(s, p, PlaneRef::Midplane { a: Box::new(a), b: Box::new(b), old_frame: false })
 }
 
@@ -553,7 +594,12 @@ fn plane_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 /// reads them (`None`: `cmd` makes no such plane). Shared by the constructors and the
 /// world-to-authoring-frame boundary, which maps an edit's saved references once (`frames`).
 pub(crate) fn picked_plane(s: &Session, cmd: &str, p: &Value) -> Result<Option<PlaneRef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key).map(Box::new);
+    picked_plane_in(s, cmd, p, &pick_names(s))
+}
+
+/// [`picked_plane`], with its picks named in `st`, as [`picked_point_in`].
+pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PlaneRef>> {
+    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st).map(Box::new);
     Ok(Some(match cmd {
         "construct.plane.two_edges" => PlaneRef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.plane.axis_point" => PlaneRef::AxisPoint { axis: pick("axis")?, point: pick("point")? },
@@ -578,11 +624,11 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
     })
 }
 
-/// The construction axes, read from `cmd`'s parameters as that command reads them (`None`:
-/// `cmd` makes no axis). Shared by the constructors and the world-to-authoring-frame boundary,
-/// which maps an edit's saved references once (`frames`).
-pub(crate) fn picked_axis(s: &Session, cmd: &str, p: &Value) -> Result<Option<AxisDef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+/// The construction axes, read from `cmd`'s parameters as that command reads them, with their
+/// picks named in `st` (`None`: `cmd` makes no axis). The world-to-authoring-frame boundary maps
+/// an edit's saved references once with it (`frames`), as [`picked_point_in`] does.
+pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<AxisDef>> {
+    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
         "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
         "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
@@ -607,14 +653,14 @@ pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &Geo
 
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
-    let face = geo(s, p.get("face"), cmd, "face")?;
+    let face = pick_ref(s, p.get("face"), cmd, "face")?;
     let at = match (p.get("at").and_then(vec3), &face) {
         (Some(a), _) => a,
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),
     };
     let reference = match p.get("reference").filter(|v| !v.is_null()) {
-        Some(_) => Some(Box::new(geo(s, p.get("reference"), cmd, "reference")?)),
+        Some(_) => Some(Box::new(pick_ref(s, p.get("reference"), cmd, "reference")?)),
         None => None,
     };
     let angle = match p.get("angle").filter(|v| !v.is_null()) {
@@ -631,7 +677,7 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
-    let path = geo(s, p.get("path"), cmd, "path")?;
+    let path = pick_ref(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
     let lie_along = match p.get("orientation") {

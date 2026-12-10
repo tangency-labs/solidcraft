@@ -553,6 +553,53 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
     assert!(crate::cmd::picked_point_refs(def).is_none());
 }
 
+/// A component moved by (100, 0, 0) with two cylinders 100 mm apart: seen from the component,
+/// the second one stands where the first one is shown (#30211).
+fn two_cylinders_in_a_moved_component() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10}));
+    s
+}
+
+/// #30211: a point, an axis and a plane made in a moved component from picks on the first
+/// cylinder are on the first cylinder, not on the second one that would be there unmoved.
+#[test]
+fn construction_in_a_moved_component_names_its_picks_where_they_are_shown() {
+    let mut s = two_cylinders_in_a_moved_component();
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [115, 0, 10]}, "name": "Hub"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [115, 0, 5]}, "name": "Spine"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [115, 0, 5]}, "name": "Touch"}));
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "{:?}", point(&s, "Hub"));
+    let (o, d) = axis(&s, "Spine");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 0.0)), "{o:?} {d:?}");
+    let pl = plane(&s, "Touch");
+    assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(115.0, 0.0, 5.0)), "{pl:?}");
+    // Each pick keeps the first cylinder's name: the feature follows that cylinder.
+    for name in ["Hub", "Spine", "Touch"] {
+        let definition = run(&mut s, "timeline.inspect", json!({"feature": name}))["definition"].to_string();
+        assert!(definition.contains("\"name\":\"F3:"), "{name}: {definition}");
+    }
+}
+
+/// #30211: an edit of an axis in a moved component names its new pick where it is shown.
+#[test]
+fn axis_edit_in_a_moved_component_names_its_pick_where_it_is_shown() {
+    let mut s = two_cylinders_in_a_moved_component();
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 0], "radius": 3, "height": 10}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [53, 50, 5]}, "name": "Spine"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Spine", "command": "construct.axis.through_cylinder", "params": {"face": {"face": [115, 0, 5]}}}),
+    );
+    let (o, d) = axis(&s, "Spine");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 0.0)), "{o:?} {d:?}");
+}
+
 #[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis

@@ -5917,12 +5917,10 @@ fn axis_through_cylinder_edit_in_a_moved_component_shows_its_face_again() {
     assert_eq!(face["at"], json!([15., 0., 5.]), "the picked point stays in the component's frame: {face}");
     let axes = solidcraft_engine::view::construction_axes(&h.app.session);
     assert!(axes.iter().any(|(_, name, _, dir)| name == "Spine" && dir.z.abs() > 1. - 1e-6), "the axis still runs along the cylinder: {axes:?}");
-    // Nothing else changes. The command names the face it is given, so this edit writes the
-    // persistent name that making the axis in a moved component left out.
-    let mut after: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
-    let spine = after["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Spine").unwrap();
-    spine["def"]["face"].as_object_mut().unwrap().remove("name");
-    assert_eq!(after, serde_json::from_str::<serde_json::Value>(&before).unwrap(), "nothing else changes");
+    // Making the axis named the cylinder's face where the component shows it (#30211), so the
+    // edit changes nothing at all.
+    assert_eq!(face["name"], "F3:side", "{face}");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing else changes");
 }
 
 /// #28024: an edit starts from the saved axis. A plane selected before Edit Feature does not stand
