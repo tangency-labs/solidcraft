@@ -183,6 +183,12 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     _ => omitted("CIRCLE")?,
                 },
                 "ARC" => match (entity.get(10), entity.get(20), entity.get(40), entity.get(50), entity.get(51)) {
+                    // A whole turn (0 to 360 degrees, as some writers store a circle) has ends that
+                    // meet, so as an arc it would have none of its length: it is recorded as the
+                    // circle it draws, judged on the file's own angles.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if whole_turns(a0, a1) => {
+                        DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k }
+                    }
                     // Mirrored in X, the arc runs clockwise from 180 - a0 to 180 - a1 degrees:
                     // counter-clockwise, as an arc is stored, from 180 - a1 to 180 - a0.
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if reversed_x(&entity) => {
@@ -312,6 +318,15 @@ pub(super) fn push(out: &mut Vec<Geom2>, geometry: Geom2) -> Result<()> {
     out.try_reserve(1).map_err(|_| IoError::Invalid("DXF sketch geometry allocation failed".into()))?;
     out.push(geometry);
     Ok(())
+}
+
+/// Whether an ARC from `a0` to `a1` degrees sweeps a whole number of turns, one or more either
+/// way: 0 to 360, 90 to 450, 360 to 0. Only rounding is allowed for (a writer that converts a
+/// full turn from radians writes 359.99999999999994), so a very short arc across a whole angle
+/// stays an arc. Equal angles are not a turn.
+fn whole_turns(a0: f64, a1: f64) -> bool {
+    let sweep = (a1 - a0).abs();
+    sweep >= 180.0 && (sweep - 360.0 * (sweep / 360.0).round()).abs() <= 1e-13 * sweep
 }
 
 impl DxfFile<DxfShape> {

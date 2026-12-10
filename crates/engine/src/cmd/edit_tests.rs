@@ -5139,3 +5139,55 @@ mod select_set_index {
         assert!(old.bodies_visited >= 50 * new.bodies_visited && old.items_compared >= 50 * new.items_compared);
     }
 }
+
+/// A plane at `offset` above XY, named `name`: the id of the feature it made.
+fn offset_plane(s: &mut Session, offset: u32, name: &str) -> u64 {
+    let made = run(s, "construct.plane.offset", json!({"base": "XY", "offset": offset, "name": name}));
+    made["feature"].as_u64().unwrap_or_else(|| panic!("no feature id in {made}"))
+}
+
+/// After an undo, the next feature takes an id the design never gave, not the undone one's
+/// (#28014): a program that follows the design by feature id would take one for the other.
+#[test]
+fn a_feature_made_after_an_undo_never_takes_the_undone_features_id() {
+    let mut s = Session::default();
+    let a = offset_plane(&mut s, 10, "A");
+    let b = offset_plane(&mut s, 20, "B");
+    run(&mut s, "edit.undo", json!({}));
+    let c = offset_plane(&mut s, 30, "C");
+    assert_ne!(c, b, "C took the id of B, which was undone");
+    assert!(a < b && b < c, "ids {a}, {b}, {c}");
+}
+
+/// Redo brings an undone feature back with the id it had, and a feature made after the redo
+/// still takes a new one (#28014).
+#[test]
+fn redo_brings_an_undone_feature_back_with_its_id() {
+    let mut s = Session::default();
+    let a = offset_plane(&mut s, 10, "A");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.feature(a).is_none());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.find_feature("A").map(|f| f.id), Some(a));
+    let b = offset_plane(&mut s, 20, "B");
+    assert!(b > a, "ids {a}, {b}");
+}
+
+/// Going back to a checkpoint puts back the design as it was, but not its id counter: a feature
+/// or component made after it takes an id nothing in the session had before (#28014).
+#[test]
+fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
+    let mut s = Session::default();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    let plane = offset_plane(&mut s, 10, "A");
+    run(&mut s, "component.create", json!({"name": "K", "parent": 0}));
+    let component = s.doc.find_component("K").unwrap();
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.doc.feature(plane).is_none() && s.doc.find_component("K").is_none());
+    let later = offset_plane(&mut s, 20, "B");
+    run(&mut s, "component.create", json!({"name": "L", "parent": 0}));
+    let later_component = s.doc.find_component("L").unwrap();
+    for id in [later, later_component] {
+        assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
+    }
+}

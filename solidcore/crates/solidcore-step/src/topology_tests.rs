@@ -7899,6 +7899,87 @@ fn a_vertex_on_a_circle_off_its_cap_covers_its_gap_from_the_cap() {
     assert!(report.is_valid(), "{report}");
 }
 
+/// A 10 mm cube as a file stating `uncertainty`, whose top edge from the corner (10, 10, 10) to
+/// (0, 10, 10) is written as the LINE from (10, 10, 10 - `dip`) to (0, 10, 10): that edge lies in
+/// its side face's plane, and off the top face's surface by up to `dip`, at the corner's end. The
+/// corner's vertex is written `lift` above the top face. Every other edge runs between the
+/// corners as written.
+fn cube_with_a_top_edge_dipping_at_a_corner(dip: f64, lift: f64, uncertainty: f64) -> p21::Exchange {
+    let corners: [V; 8] = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    let mut w = W::default();
+    let vertices: Vec<u64> = corners.iter().enumerate().map(|(i, &p)| w.vertex(if i == 6 { [p[0], p[1], p[2] + lift] } else { p })).collect();
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut faces = Vec::new();
+    for cycle in &cycles {
+        let mut oes = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let start = if (lo, hi) == (6, 7) { [10.0, 10.0, 10.0 - dip] } else { corners[lo] };
+            let e = *edges.entry((lo, hi)).or_insert_with(|| w.line_edge((vertices[lo], start), (vertices[hi], corners[hi]), true, 1.0));
+            oes.push(w.oe(e, a == lo));
+        }
+        let [p, q, r] = [corners[cycle[0]], corners[cycle[1]], corners[cycle[2]]];
+        let x = sub3(q, p);
+        let normal = crate::geom::cross(x, sub3(r, q));
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane(p, normal, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('dipping edge',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// The mirror of `a_vertex_on_an_edge_off_its_face_covers_its_gap_from_the_face`: a vertex on its
+/// faces, at the end of an edge whose curve ends off one of them, lies off that curve's end by
+/// the edge's gap. The edge's tolerance covers that gap, but the vertex's cover from its curve
+/// reached only what the file states, so the record check refused the vertex (SmBrep tests #0
+/// and #2, Edge/Vertex gap), and so did the first feature on the imported part (#29152: the
+/// 14 x 9 x 5 box, an edge dipping 1.8568221e-6 mm at a vertex written 7e-13 mm above its face,
+/// the file stating 5e-7 mm). The corner (10, 10, 10) lies off the dipping edge's end by its
+/// distance from that edge's LINE, `(dip + lift) 10 / sqrt(100 + dip^2)`, which needs a record
+/// tolerance past four times that. It takes the least the check takes (twice
+/// `geom::tol::vertex_tol_covering_gap`), no more, so it stays well inside
+/// `CHECKED_GAP_FACTOR` x `VERTEX_GAP_MARGIN` (6) times the edge's gap at that end, `dip`. The
+/// dipping edge's other end, (0, 10, 10), takes the raised edge's tolerance; the six corners off
+/// that edge lie on their curves' ends (`lift` off for the edges written to the corner, which
+/// the file's tolerance covers) and keep the file's tolerance.
+#[test]
+fn a_vertex_on_its_faces_off_its_edges_end_covers_its_gap_from_that_end() {
+    use crate::assembly::{CHECKED_GAP_FACTOR, VERTEX_GAP_MARGIN};
+    for (dip, lift, uncertainty) in [(1.8568221e-6, 7e-13, 5e-7), (1e-5, 1e-8, 1e-7), (1e-3, 0.0, 1e-5)] {
+        let s = one_solid(&cube_with_a_top_edge_dipping_at_a_corner(dip, lift, uncertainty));
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+        let (corner, others): (Vec<_>, Vec<_>) = s.brep.vertices.iter().partition(|v| v.point[0] > 5.0 && v.point[1] > 5.0 && v.point[2] > 5.0);
+        assert_eq!((corner.len(), others.len()), (1, 7));
+        let gap = (dip + lift) * 10.0 / (100.0 + dip * dip).sqrt();
+        let [x, y, z] = corner[0].point;
+        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(dip + lift, solidcore::geom::vector3d::Vec3::new(x, y, z));
+        assert!(corner[0].tolerance > CHECKED_GAP_FACTOR * gap, "{dip}: {:?}", corner[0]);
+        assert!(corner[0].tolerance <= least * (1.0 + 1e-9), "{dip}: {:?} past {least}", corner[0]);
+        assert!(least < CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * dip, "{dip}: {least}");
+        let off_the_edge: Vec<_> = others.iter().filter(|v| !(v.point[0] < 5.0 && v.point[1] > 5.0 && v.point[2] > 5.0)).collect();
+        assert_eq!(off_the_edge.len(), 6);
+        for v in off_the_edge {
+            assert_eq!(v.tolerance, uncertainty, "{dip}: {v:?}");
+        }
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{dip}: {report}");
+    }
+}
+
 /// #21738: a closed shell written consistently but facing inward (the outer shell of a solid
 /// given through an ORIENTED_CLOSED_SHELL with orientation `.F.`) is an inside-out solid. It was
 /// read as it came; now its side is certified and it is turned outward.

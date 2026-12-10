@@ -2042,7 +2042,7 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     let inserted = run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
     let (made, import) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    saved["format"] = json!("solidcraft/84");
+    saved["format"] = json!("solidcraft/85");
     saved.as_object_mut().unwrap().remove("format_pending");
     let feature = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(import)).unwrap().as_object_mut().unwrap();
     assert_eq!(feature.remove("made_component"), Some(json!(made)));
