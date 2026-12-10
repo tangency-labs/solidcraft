@@ -592,23 +592,33 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 /// `doc` with its drawing `id` as `step` has it.
 fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
     let mut doc = doc.clone();
-    if let Some(then) = step.drawing(id)
-        && !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(then, now))
-    {
-        let doc = Arc::make_mut(&mut doc);
-        doc.put_drawing(then.clone());
+    if let Some(then) = step.drawing(id) {
+        // Bodies renamed since the step keep their references.
+        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
+            Arc::make_mut(&mut doc).put_drawing(then);
+        }
     }
     doc
 }
 
-/// The model's step `step` with each of its drawings as `now` has it.
+/// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
+/// step does.
 fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
-    let current = |d: &Arc<Drawing>| now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n));
-    if step.drawings.iter().any(|d| current(d).is_some()) {
+    let current = |d: &Arc<Drawing>| {
+        let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
+        match now.drawing_as_named_in(n, &step) {
+            // The step's own `Arc` when only the rename differs, so the step's design is reused.
+            Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
+            None => Some(n.clone()),
+        }
+    };
+    let changed: Vec<_> = step.drawings.iter().map(current).collect();
+    if changed.iter().any(Option::is_some) {
         let mut drawings = step.drawings.clone();
-        for d in &mut drawings {
-            if let Some(n) = current(d) {
-                *d = n.clone();
+        for (d, n) in drawings.iter_mut().zip(changed) {
+            if let Some(n) = n {
+                *d = n;
             }
         }
         drawing::sort(&mut drawings);
@@ -1364,7 +1374,11 @@ type BodyNamePins = (u64, Vec<String>, Vec<usize>, Option<solidcraft_doc::Patter
 /// the feature is back.
 fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
     let made = |f: &Feature| -> Vec<String> {
-        s.model.result(f.id).map(|r| r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect()).unwrap_or_default()
+        // The material a cut kept (#29393) has its names in a list of its own, pinned with the rest.
+        s.model
+            .result(f.id)
+            .map(|r| r.state.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).map(|b| b.name.clone()).collect())
+            .unwrap_or_default()
     };
     let makes_counted = |f: &Feature| (0..made(f).len()).any(|i| super::browser::counted(f, i));
     let first = s.doc.features.iter().position(|f| ids.contains(&f.id) && !f.suppressed && makes_counted(f));
@@ -4690,9 +4704,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
-    // A box moved or pasted into a turned component keeps its turn through an edit of its size:
-    // the edit rebuilds it square to the component, which would swing it (and its holes) back.
-    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. }) = (&old.kind, &mut new.kind) {
+    // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
+    // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
+    if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
+    | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
+    {
         *after = *before;
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
@@ -4876,11 +4892,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let left_frame = new.profile_frame;
     let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
+    // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
+    let keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
         if params.get("body_name").is_some() || params.get("body_names").is_some() {
-            slot.body_names = new.body_names.clone();
-            slot.requested_body_names = new.requested_body_names.clone();
+            if keep_removed {
+                // A cut that keeps what it removes names the kept bodies (#29393), in their own
+                // list: the pieces it splits a body into keep their names. An edit that leaves
+                // `keep_removed` out made its trial without it, whose `body_names` also hold the
+                // names it gave the pieces: only the names the edit asked for are the kept ones.
+                slot.kept_names = if new.keep_removed { new.kept_names.clone() } else { new.requested_body_names.clone() };
+            } else {
+                slot.body_names = new.body_names.clone();
+                slot.requested_body_names = new.requested_body_names.clone();
+            }
         }
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
@@ -4901,8 +4927,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;
         }
-        // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
-        slot.keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
+        slot.keep_removed = keep_removed;
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))

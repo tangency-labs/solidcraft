@@ -1389,7 +1389,7 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     // appearance selector separate so an owned look may have any recipe's ID as its name.
     let copied_name = match p.get("name") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) if !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control) => Some(name),
+        Some(Value::String(name)) if is_label(name) => Some(name),
         _ => return Err(bad(cmd, "`name` must be a nonempty label of at most 128 characters without controls")),
     };
     if copied_name.is_some() && (p.get("color").is_none_or(Value::is_null) || p.get("appearance").is_some_and(|value| !value.is_null())) {
@@ -1498,6 +1498,25 @@ fn dist_to(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> f64 {
     let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let c = cad_values::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
     c.dist(p)
+}
+
+/// Whether `name` is a label `name` takes: nonempty, at most 128 characters, without controls.
+fn is_label(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control)
+}
+
+/// The parameters that give a look a design holds (its [`look_json`]) again. Its name goes back as
+/// `name`, unless the label rule refuses it: an `appearance` given with a `color` keeps any name
+/// (an empty one, or one with a control character), so such a name goes back as that `appearance`,
+/// as it was given.
+pub(super) fn held_look_params(mut look: Value) -> Value {
+    if let Some(fields) = look.as_object_mut()
+        && fields.get("name").and_then(Value::as_str).is_some_and(|name| !is_label(name))
+        && let Some(name) = fields.remove("name")
+    {
+        fields.insert("appearance".into(), name);
+    }
+    look
 }
 
 pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
