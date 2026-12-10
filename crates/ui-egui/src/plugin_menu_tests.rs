@@ -2322,7 +2322,7 @@ fn vertex_plane_axis_and_component_fields_pick_and_send_their_kinds() {
     let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(1.0, 2.0, 3.0) };
     fields[part].1 = Input::Selection(vec![Sel::Occurrence { path: vec![7] }]);
     fields[corner].1 = Input::Selection(vec![vertex.clone()]);
-    fields[datum].1 = Input::Selection(vec![Sel::Plane { name: "XY".into() }, Sel::Axis { name: "Z".into() }]);
+    fields[datum].1 = Input::Selection(vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Axis { name: "Z".into(), feature: None }]);
     let sent = params(&fields).unwrap();
     assert_eq!(sent["part"], json!([{"type":"occurrence","path":[7]}]));
     assert_eq!(sent["corner"], json!([serde_json::to_value(&vertex).unwrap()]));
