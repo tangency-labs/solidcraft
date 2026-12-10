@@ -26,6 +26,8 @@
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
+use cad_geom::det::DetMath;
+
 mod detail_region;
 mod view_tools;
 
@@ -295,7 +297,7 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
         app.ui.tab.clone(),
         app.session.model_focus,
         app.ui.ribbon_context.clone(),
-        app.ui.sketch_return_tab.clone(),
+        app.ui.mode_return_tab.clone(),
     );
     // Navigation is still a command, and its receiver prunes foreign drawing picks.
     // Only the actual focused view may change the authoritative selection.
@@ -316,7 +318,7 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
     app.session.model_focus = previous.3;
     app.ui.tab = previous.2;
     app.ui.ribbon_context = previous.4;
-    app.ui.sketch_return_tab = previous.5;
+    app.ui.mode_return_tab = previous.5;
     if let Some(selection) = focused_selection {
         app.session.selection = selection;
     }
@@ -643,7 +645,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -672,7 +674,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let ppp = f64::from(ui.ctx().pixels_per_point().max(0.1));
     // One flattening per zoom octave: finer than a fifth of a pixel at its most zoomed out.
     let wanted = (TOLERANCE_PX / (at.scale * ppp)).max(1e-5);
-    let tolerance = 2f64.powi(wanted.log2().floor() as i32);
+    let tolerance = 2f64.det_powi(wanted.det_log2().floor() as i32);
     let detail = canvas.width() >= 160.0;
     if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance || m.detail != detail) {
         page.marks = Some(Marks::for_sheet(&view.scene, view.generation, tolerance, detail, page.marks.take()));
@@ -696,7 +698,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if app.drawing_workspace.page_view != 0 {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
-    let hover = response.hover_pos().filter(|p| !crate::shell::covered(app, *p)).map(|p| at.paper(p));
+    let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
+    let hover = hover_screen.map(|p| at.paper(p));
     let on_paper = hover.filter(|p| (0.0..=size.x).contains(&p.x) && (0.0..=size.y).contains(&p.y));
     let placement_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
     let placing =
@@ -771,15 +774,19 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         sheet,
         objects: &view.objects,
         stale: &view.stale,
+        balloons: &view.balloons,
         free: free_area(app, canvas),
     }
     .show(app, ui, placing);
     if owns_tools {
-        view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, canvas, box_free && !placing);
+        view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, &view.balloons, canvas, box_free && !placing);
     }
+    let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
+    let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
     let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
-        hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object: hit.object });
+        hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
     // A right-click, as in the model and a sketch: it finishes the tool in hand, or else opens the
     // menu on what is under the pointer.
@@ -836,6 +843,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // its words stay readable over a lit label.
     // Anything that drags lights up under the pointer, a table or revision tag too.
     let mut lit = view_tools::selected(app, drawing.id);
+    if let Some((balloon_id, _)) = hovered_balloon_tip {
+        lit.push(balloon_id);
+    }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
@@ -844,6 +854,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
+    }
+    if owns_tools {
+        view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
@@ -1653,7 +1666,7 @@ fn tile_mesh(at: &OnScreen, grid: &PixelGrid, tile: &Tile, shown: Aabb2, clip: O
 
 /// A circle as a polygon whose edges stray at most `tol` from it, counter-clockwise.
 fn circle(center: Vec2, radius: f64, tol: f64) -> Vec<Vec2> {
-    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).acos();
+    let step = 2.0 * (1.0 - (tol / radius.max(tol)).min(1.0)).det_acos();
     let n = (std::f64::consts::TAU / step.max(1e-3)).ceil().clamp(16.0, 1024.0) as usize;
     (0..n).map(|i| center + Vec2::from_angle(std::f64::consts::TAU * i as f64 / n as f64) * radius).collect()
 }

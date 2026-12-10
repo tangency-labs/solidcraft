@@ -241,9 +241,12 @@ fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
 
 /// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
 /// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
-/// which do not cut it (an open end is cut only by a plane). The largest radius that fits keeps
-/// its rail on the wall: the thickness less the fit margin (a thousand of the edge's
-/// tolerances, 0.01 here), 1.09, which builds.
+/// which do not cut it (an open end is cut only by a plane). A radius that fits keeps its rail
+/// on the wall, so is under the thickness: the kernel's estimate is the thickness less the fit
+/// margin (a thousand of the edge's tolerances, 0.01 here), 1.09, and the size named is the
+/// one next under the thickness that a search for the largest takes (its steps are 0.001 for
+/// a round asked at 1.3), 1.099, which builds (#27832: the refusal named 1.09 and the search
+/// then built 1.099).
 #[test]
 fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
     use solidcore_ops::{Error, FitKind};
@@ -260,10 +263,12 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
         other => panic!("{other:?}"),
     };
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
+    let step = solidcore_ops::fit_step(1.3);
+    assert!(step < margin, "{step} {margin}");
     assert!(
-        (size - (h - margin)).abs() <= 1e-10,
+        (size - (h - step)).abs() <= 1e-10,
         "{size} against {}",
-        h - margin
+        h - step
     );
     blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
@@ -288,9 +293,11 @@ fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
         }) => size,
         other => panic!("{other:?}"),
     };
+    // under the thickness by a step of a search for the largest (0.001 for a round asked at
+    // 1.3), not by the kernel's margin (0.01), which that search then passed (#27832)
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
-    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
-    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    assert!(size > h - margin && size < h, "size {size}");
+    assert!((size - 1.099).abs() <= 1e-12, "size {size}");
     let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());

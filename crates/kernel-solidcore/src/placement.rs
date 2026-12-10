@@ -8,6 +8,7 @@
 //! ([`reflected`]) keeps a record of planes, splines, lines and conics with its parameters too,
 //! each face used from its other side and the edges numbered again; of other geometry it is
 //! the kernel's as well.
+use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
     SupportRecord,
@@ -660,8 +661,8 @@ impl Affine {
         };
         let p = self.direction(frame.x_axis).map(|x| x * radii[0]);
         let q = self.direction(frame.y_axis).map(|x| x * radii[1]);
-        let t0 = 0.5 * (2.0 * dot(p, q)).atan2(dot(p, p) - dot(q, q));
-        let (sin, cos) = t0.sin_cos();
+        let t0 = 0.5 * (2.0 * dot(p, q)).det_atan2(dot(p, p) - dot(q, q));
+        let (sin, cos) = t0.det_sin_cos();
         let e1: [f64; 3] = std::array::from_fn(|i| cos * p[i] + sin * q[i]);
         let e2: [f64; 3] = std::array::from_fn(|i| cos * q[i] - sin * p[i]);
         let (r1, x_axis) = unit(e1)?;

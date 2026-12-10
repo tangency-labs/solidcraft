@@ -2856,5 +2856,12 @@ mod tests {
             bound.is_finite() && bound <= 0.75 * chord,
             "bound {bound:e} vs chord {chord:e}"
         );
+        // the arc reaches both ends of the interval, so an enclosure covers the farther one; the
+        // allowance is a few rounding steps of coordinates near 125 mm
+        let reach = p0.distance(mid).max(p1.distance(mid));
+        assert!(
+            bound >= reach - 1e-12,
+            "bound {bound:e} does not reach the arc's ends, {reach:e} from the chord's midpoint"
+        );
     }
 }
