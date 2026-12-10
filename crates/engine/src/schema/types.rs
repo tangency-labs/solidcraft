@@ -257,15 +257,26 @@ macro_rules! target_point {
 }
 
 target_point!(
-    /// Extrude's `to2` and Surface Extrude's `to`: a [`Point3`], with the handler's message.
+    /// Surface Extrude's `to`: a [`Point3`], with the handler's message.
     ToPoint,
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point (#8527) or a sketch
-/// point (#29553) the extent follows, as `extent_param` reads them. Kept as given, for the handler.
+/// Extrude's `to`, `from` and `to2`: a [`Point3`], or a construction plane or point (#8527) or a
+/// sketch point (#29553) the extent follows, as `object_param` reads them. Kept as given, for the
+/// handler. The schema says what a plane, a construction point and a sketch point do: by default,
+/// for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
+        object_target!(
+            $(#[$doc])* $name,
+            $message,
+            "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused.",
+            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+            "A point of another sketch, by the sketch's id or name and the point's id: the extrude ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
+        );
+    };
+    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal, $sketch:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Value);
@@ -302,9 +313,9 @@ macro_rules! object_target {
                 json_schema!({
                     "anyOf": [
                         point,
-                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused."},
-                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."},
-                        {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": "A point of another sketch, by the sketch's id or name and the point's id: the extrude ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."},
+                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
+                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
+                        {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": $sketch},
                         {"type": "string", "description": "A plane's name, as {plane: name}."}
                     ]
                 })
@@ -322,6 +333,14 @@ object_target!(
     /// Extrude's `from`: a point, a plane, a construction point or a sketch point, with the handler's message.
     FromObject,
     "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
+);
+object_target!(
+    /// Extrude's `to2`: a point, a plane, a construction point or a sketch point, with the handler's message.
+    ToObject2,
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
 );
 
 target_point!(

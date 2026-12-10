@@ -1563,6 +1563,15 @@ fn extrude_between_points_of_another_sketch_follows_them() {
         run(current, "parameters.change", json!({"name": "F", "expression": "8 mm"}));
         assert_block(current, "Post", (20.0 * 10.0 * 32.0, 8.0, 40.0));
     }
+    // The second side takes a sketch point too: from the profile up to H = 40 and down to a
+    // point 10 mm below it.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Low"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let low = s.doc.find_feature("Low").unwrap().id;
+    let two = json!({"sketch": "Base", "to": {"sketch": side, "point": "p2"}, "to2": {"sketch": low, "point": "p1"}, "body_name": "Two"});
+    run(&mut s, "solid.extrude", two);
+    assert_block(&mut s, "Two", (20.0 * 10.0 * 50.0, -10.0, 40.0));
     // A sketch drawn after the extrude is not there yet where the extrude stands.
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Later"}));
     run(&mut s, "sketch.point", json!({"point": [50, 30]}));
@@ -1745,6 +1754,41 @@ fn an_edit_that_sets_another_to_point_or_clears_the_plane_ends_at_the_point() {
     }
 }
 
+/// An extrude kept on its old start at a slanted From face's level (`from_level`, as a design
+/// saved before From followed a slanted face) leaves that start once an edit moves From to a
+/// construction point, even one that lies on the same face: a reference is no face. Picking the
+/// face again is then a new pick, so it starts on the face, as a new extrude does (#8527). The
+/// wedge's top is z = 20 + x / 2; the post over x 5 to 15 starts on it at z 22.5, at its level
+/// through the middle of the profile at z 25, and at the point (4, 5, 22) at z 22.
+#[test]
+fn a_from_face_picked_again_after_a_construction_point_starts_on_the_face() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "body_name": "Wedge"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "Lid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 4, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 5, "name": "PY"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "Slope", "name": "OnSlope"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 2], "p1": [15, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_face = json!({"sketch": "Top", "from": [10, 5, 25], "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", on_face.clone())["feature"].clone();
+    let bottom = |s: &mut Session| volume_and_z(s, "Post").1;
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"from_level": true}}}));
+    assert!((bottom(&mut s) - 25.0).abs() < 1e-6, "{}", bottom(&mut s));
+    let on_point = json!({"sketch": "Top", "from": {"construct_point": "OnSlope"}, "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_point}));
+    assert!((bottom(&mut s) - 22.0).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_face}));
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+}
+
 /// The run between a slanted To plane and the start has no second side: two sides are refused,
 /// not dropped (#8527).
 #[test]
@@ -1758,6 +1802,108 @@ fn two_sides_to_a_slanted_construction_plane_are_refused() {
     let p = json!({"sketch": "Base", "to": {"plane": "Slope"}, "distance2": 5});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("two sides with a plane at a slant"), "{e}");
+}
+
+/// `base_rectangle` with a parameter `B` (-15 mm) for a level below the sketch.
+fn base_rectangle_with_b() -> Session {
+    let mut s = base_rectangle();
+    run(&mut s, "parameters.add", json!({"name": "B", "expression": "-15 mm"}));
+    s
+}
+
+/// The second side's To Object on a construction plane keeps the plane, so the second side
+/// follows it when a parameter moves it, also after a save and reload (#8527).
+#[test]
+fn the_second_side_to_a_construction_plane_follows_it() {
+    for to2 in [json!({"plane": "Below"}), json!("Below")] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * 25.0, -15.0, 10.0));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let mut cold = Session::new(doc);
+        for current in [&mut s, &mut cold] {
+            run(current, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+            assert_block(current, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+        }
+    }
+}
+
+/// The second side's To Object on a construction point ends at the plane through the point,
+/// parallel to the sketch, wherever the point lies beside the profile, and follows it. With To
+/// on a plane as well, both sides follow their references (#8527).
+#[test]
+fn the_second_side_to_a_construction_point_follows_it() {
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Target"}));
+    let p = json!({"sketch": "Base", "to": {"plane": "Target"}, "to2": {"construct_point": "End"}, "body_name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -15.0, 25.0));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 70.0, -30.0, 40.0));
+}
+
+/// The second side follows a rename of its plane, and the stored point on it names no face. A
+/// plane moved after the extrude in the timeline is refused, by name (#8527).
+#[test]
+fn the_second_side_follows_a_rename_of_its_plane_and_the_plane_must_come_first() {
+    let mut s = base_rectangle_with_b();
+    // A plate whose top face holds the plane's origin (0, 0, -15).
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -20], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    assert!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.is_empty());
+    run(&mut s, "timeline.rename", json!({"feature": "Below", "name": "Floor"}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Floor", "position": last, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Floor` must come before the feature that uses it"), "{error}");
+}
+
+/// The Extrude dialog sends the second side's stored point back: the same point keeps the plane,
+/// another point ends there. `timeline.edit` that leaves `to2` alone keeps it too (#8527).
+#[test]
+fn an_edit_that_sends_the_stored_to2_point_keeps_the_plane() {
+    for (to2, low) in [([0.0, 0.0, -15.0], -30.0), ([0.0, 0.0, -20.0], -20.0)] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"});
+        let id = run(&mut s, "solid.extrude", p)["feature"].clone();
+        let params = json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * (10.0 - low), low, 10.0));
+    }
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent.distance": "12 mm"}}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 42.0, -30.0, 12.0));
+}
+
+/// The second side ends on a level, so a plane at a slant to the sketch is refused for it, as a
+/// slanted face is (#8527).
+#[test]
+fn the_second_side_to_a_slanted_construction_plane_is_refused() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, -20]}, "b": {"point": [20, 0, -10]}, "c": {"point": [0, 10, -20]}, "name": "Slope"}),
+    );
+    let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Slope"}});
+    let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("not supported yet") && e.contains("not parallel to the sketch"), "{e}");
 }
 
 /// The Extend the To face option. A bar along X (radius 10, its axis at z 30, x -20 to 20),

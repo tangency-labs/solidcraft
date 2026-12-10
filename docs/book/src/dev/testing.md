@@ -152,7 +152,7 @@ Pull requests skip a few heavy tests (each takes one to twelve minutes); they ru
 `main`, nightly, and in `cargo xtask test` (and in `cargo xtask ci` with `SOLIDCRAFT_TEST_HEAVY=1`,
 or without nextest):
 
-- `solidcraft-engine`: `tests::hostile_params_never_panic`, everything in `tests::robustness`,
+- `solidcraft-engine`: everything in `tests::robustness`,
   `pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen`,
   `pattern_suppress_tests::enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs`,
   `cmd::plastic::tests::enclosure_snap_fit_follows_resized_front_wall`, the `atomic_commands` contract tests
@@ -161,21 +161,41 @@ or without nextest):
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
-  - `solidcraft-engine`: `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
-    `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
-    `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
-    `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+  - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
     `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
     `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
-  - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,
-    `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
+  - `solidcraft-ui-egui`: `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
     `prefs::tests::smed_is_a_driver_choice_where_it_runs`
-  - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
-  - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
-    `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`
-  - `solidcraft-smlib`: `core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call`,
-    `ssi_corpus::solidcore_global_intersect_at_1e_6`
+  - `solidcraft-kernel`: `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`
+  - `solidcraft-smlib`: `core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call`
   - `solidcraft-feature-shaft-spline`: `tests::hostile::hostile_numbers_through_every_public_function_never_panic_or_hang`
+
+A few more run only nightly and in Run workflow (the release gate runs them too); the merge queue
+and pushes to `main` skip them as well (the `ci-merge` profile in `.config/nextest.toml`). They
+are the geometry tests that took over about 45 s on a CI runner, the certified-geometry tests
+(Certify geometry is off by default) and the whole naming corpus, of which every run checks a
+fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is_gone`):
+
+- `solidcraft-cli`: `naming_corpus::corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone`
+- `solidcraft-engine`: `tests::blend_fit::a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified`,
+  `tests::hostile_params_never_panic`,
+  `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
+  `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
+  `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+  the two `cmd::surface::tests::a_face_picked_on_a_*spline_wall_survives_a_change_of_the_spline`,
+  the four `cmd::features::patterns_tests::*_patterns_repeat_modelled_tapered_holes*`,
+  `unit::cmd::thread_engagement::tests::modelled_threads_engage_as_cosmetic_ones_do`,
+  `unit::cmd::thread_engagement::tests::a_moved_modelled_screw_takes_its_thread_record_along`,
+  `unit::schema::surface_midsurface::tests::the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts`,
+  `unit::cmd::gears_tests::turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true_is_refused`
+- `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
+- `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
+  the two `step_in::tests::a_coil_spring_wire_*`, `heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges`,
+  `step_export_bytes::step_export_keeps_its_bytes_and_reads_back`
+- `solidcraft-smlib`: `ssi_corpus::solidcore_global_intersect_at_1e_6`
+- `solidcraft-feature-forms`: `fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes`
+- `solidcraft-sketch`: `construct_tests::fan_polygons_mirror_without_the_seed`,
+  `construct_tests::fan_polygons_keep_every_triangle_on_dimension_edits`
 
 The **action matrix** (`apps/solidcraft-cli/tests/action_matrix.rs`) tries every ordinary action
 (sketch, offset plane, press pull, hole, draft, shell, fillet, chamfer, construction geometry, move,
@@ -186,6 +206,7 @@ fixed sample; the nightly "Action matrix" job runs it all. After a fix, record w
 [the action matrix page](https://github.com/bherbruck/solidcraft/blob/main/docs/action-matrix.md).
 
 To run exactly what a pull request runs: `cargo nextest run --cargo-profile ci --profile ci`;
-add `--ignore-default-filter` for the full set. A new test that takes over a minute on CI can
+`--profile ci-merge` for what the merge queue runs, and `--ignore-default-filter` for the full set. A new test that takes over a minute on CI can
 join the list (the `default-filter` in `.config/nextest.toml`) if it guards robustness rather
-than everyday behaviour.
+than everyday behaviour; a geometry test that takes over about 45 s can join the nightly list
+(both profiles' filters).
