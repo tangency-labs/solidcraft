@@ -332,20 +332,20 @@ The keys name the manifest text they replace:
 | `entries.<entry>.fields.<field>.options.<value>.title` | the `title` of the field's `oneOf` option whose `const` is `<value>` |
 | `entries.<entry>.sections.<section>` | a heading named by `x-solidcraft-section` |
 | `defs.<def>.title`, `.description`, `.options.<value>.title` | the same for a shared field definition in `$defs`; a field that uses it takes this text unless the field has its own key |
-| `ribbon_groups.<n>.label` | the label of the ribbon group at position `<n>` (from 0) in `runtime.ribbon_groups`, which has no names |
+| `ribbon_groups.<label>` | the label of the ribbon group whose manifest `label` is `<label>`; groups have no other name, so the key follows the group when groups are reordered, and a renamed group's old key shows up as naming nothing |
 
-A field or option whose name contains a dot cannot be named by a key; `plugin check` says so, and that text stays as in the manifest.
+A field, option or shared definition whose name contains a dot, and a ribbon group whose label contains a dot or is shared by another group, cannot be named by a key; `plugin check` says so, and that text stays as in the manifest.
 
 **Which text is shown.** The app looks for the text in the file for its language, then in the file for the base language (`pt` for `pt-BR`), then uses the manifest's text. This is the order SolidCraft uses for its own messages and for the system language. The manifest's text is the fallback in every case, whatever language its author wrote it in, so a package needs no file for the manifest's own language. A missing file, a missing key or a text that breaks a rule below all fall back the same way; a translation never stops a plugin loading or running.
 
 **Rules.**
 - A text follows the limit of the text it replaces: a name at most 80 characters, a description at most 240, a label at most 80 and on one line; titles and descriptions the same as in an input schema. Control characters are not allowed.
-- A file is at most 128 KiB, and a package has at most 64 files. Translation files do not count towards the manifest's own size cap.
+- A translation file is at most 128 KiB, and a package has at most 64 translation files. They do not count towards the manifest's own size cap; the package's other limits are unchanged.
 - Texts are plain: no placeholders and no markup.
 - A file that is not a JSON object of strings is ignored whole, with one warning in the plugin's log.
-- Changing the app's language redraws plugin text at once. No plugin code runs for it.
+- Changing the app's language redraws the manifest's text (names, labels, titles, options, headings) at once, and no plugin code runs for it. Text the plugin made itself, such as a hint from the dialog hook, stays as it is until the plugin next makes it: for a hint, the hook's next answer.
 
-**`plugin check`** reads every file and warns, without failing the check, about: a key that names no text in the manifest (so a renamed field or option shows up), a text over its limit, a file whose name is not a registered language, a field or option whose name cannot be keyed, and a file that is not valid. It lists the languages it found.
+**`plugin check`** reads every file and warns, without failing the check, about: a key that names no text in the manifest (so a renamed field or option shows up), a text over its limit, a file whose name is neither a registered language nor the base of one (`pt.json` is fine because `pt-BR` is registered), a field or option whose name cannot be keyed, and a file that is not valid. It lists the languages it found.
 
 **What stays in the manifest's language.** `plugin.list`, `engine.describe` and the schemas an agent or script reads keep the manifest's text, so their output is the same on every machine. Search in the command palette finds an entry by its translated label and by its manifest label. The host-drawn parts of a plugin dialog (the plugin badge, the read or edit effect, the grant requests and the approval screen's own words) are SolidCraft's text in the app's language, never the plugin's.
 
@@ -374,10 +374,10 @@ We add an import rather than a new argument to `execute` and `update-fields`, be
 2. With the app in `pt-BR`, a package with only `locales/pt.json` shows the `pt` text; with neither file, the manifest's text.
 3. A key missing from a file falls back to the manifest for that text only.
 4. A text over its limit, with a control character or with a line break where one line is allowed falls back to the manifest; a file that is not a JSON object of strings is ignored whole with one log warning, and the plugin still loads and runs.
-5. Changing the language preference redraws a plugin's ribbon button, menu row and open dialog in the new language without running plugin code.
+5. Changing the language preference redraws a plugin's ribbon button, menu row and open dialog's labels in the new language without running plugin code; a hint from the dialog hook changes only when the hook answers again.
 6. A saved operation and a script made in German run unchanged in English: parameter names and option values are the same.
 7. `plugin.list`, `engine.describe` and the schemas read by MCP give the manifest's text whatever the app's language.
-8. `plugin check` warns about a key naming no field, a text over its limit, an unregistered language file and an unkeyable field name, and still passes.
+8. `plugin check` warns about a key naming no field, a text over its limit, a language file that is neither registered nor a base language, and an unkeyable name, and still passes; it does not warn about `pt.json` when only `pt-BR` is registered.
 9. A plugin with `locale@0.1` reads `de` in a German app and `en` in a headless run; a plugin without it links and runs as before, and one that imports `locale` without listing the capability is refused before it runs.
 10. A translation file cannot change a command id, a parameter, an option value, an effect or a grant: the run, its saved operation and the approval screen are the same with and without the file.
 
