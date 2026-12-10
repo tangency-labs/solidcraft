@@ -80,7 +80,6 @@ mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
 mod cylinder_clear;
-pub mod datum;
 #[cfg(test)]
 mod datum_tests;
 mod delete_face;
