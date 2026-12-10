@@ -55,6 +55,7 @@ pub mod error;
 pub mod eval;
 pub mod exact;
 pub mod exchange;
+pub mod face_debug;
 pub mod face_sources;
 pub mod face_surface;
 pub mod faces;
@@ -67,6 +68,7 @@ pub mod history;
 pub mod lines;
 pub mod look;
 pub mod measure;
+pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
 pub mod picks;
@@ -107,9 +109,10 @@ pub use held::{
 };
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
+pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
-    Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool,
+    SweptCurve, Taper, TrimKeep,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, FacePicks};
@@ -227,6 +230,8 @@ pub enum OpKind {
     /// Bodies measured: volume, area, centre, box, topology counts, inertia and reaches
     /// ([`Measures`]).
     Measure,
+    /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
+    MeshFit,
 }
 
 impl OpKind {
@@ -269,6 +274,7 @@ impl OpKind {
         OpKind::Assemble,
         OpKind::Datum,
         OpKind::Measure,
+        OpKind::MeshFit,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -311,6 +317,7 @@ impl OpKind {
             OpKind::Assemble => "assemble",
             OpKind::Datum => "datum",
             OpKind::Measure => "measure",
+            OpKind::MeshFit => "mesh_fit",
         }
     }
 

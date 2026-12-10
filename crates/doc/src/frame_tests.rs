@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 const SPANDREL: f64 = 1.0 - PI / 4.0;
@@ -40,14 +41,14 @@ fn rects(parts: &[(f64, f64, f64, f64)]) -> (f64, f64, f64, f64, f64) {
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).powi(2)
+            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).det_powi(2)
         })
         .sum();
     let iyy = parts
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).powi(2)
+            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).det_powi(2)
         })
         .sum();
     (a, cx, cy, ixx, iyy)
@@ -80,27 +81,27 @@ fn rounded_bar_loses_four_spandrels() {
     // Fully rounded: a 20 × 20 bar with radius 10 is a circle.
     let s = sec(&profile(serde_json::json!({"kind": "bar", "width": 20, "height": 20, "corner_radius": 10})));
     close(s.area, PI * 100.0, "fully rounded area");
-    close(s.ixx, PI * 10f64.powi(4) / 4.0, "fully rounded Ixx");
+    close(s.ixx, PI * 10f64.det_powi(4) / 4.0, "fully rounded Ixx");
 }
 
 #[test]
 fn round_bar_and_tube() {
     let s = sec(&Profile::RoundBar { diameter: 20.0 });
     close(s.area, PI * 100.0, "bar area");
-    close(s.ixx, PI * 20f64.powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
+    close(s.ixx, PI * 20f64.det_powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
     close(s.iyy, s.ixx, "bar Iyy");
     let s = sec(&Profile::RoundTube { diameter: 42.4, wall: 3.2 });
     let d = 42.4 - 6.4;
-    close(s.area, PI / 4.0 * (42.4f64.powi(2) - d * d), "tube area");
-    close(s.ixx, PI / 64.0 * (42.4f64.powi(4) - d.powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
+    close(s.area, PI / 4.0 * (42.4f64.det_powi(2) - d * d), "tube area");
+    close(s.ixx, PI / 64.0 * (42.4f64.det_powi(4) - d.det_powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
 }
 
 #[test]
 fn rect_tube_sharp_and_rounded() {
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": 60, "height": 40, "wall": 3, "outer_radius": 0})));
     close(s.area, 60.0 * 40.0 - 54.0 * 34.0, "sharp area");
-    close(s.ixx, (60.0 * 40f64.powi(3) - 54.0 * 34f64.powi(3)) / 12.0, "sharp Ixx");
-    close(s.iyy, (40.0 * 60f64.powi(3) - 34.0 * 54f64.powi(3)) / 12.0, "sharp Iyy");
+    close(s.ixx, (60.0 * 40f64.det_powi(3) - 54.0 * 34f64.det_powi(3)) / 12.0, "sharp Ixx");
+    close(s.iyy, (40.0 * 60f64.det_powi(3) - 34.0 * 54f64.det_powi(3)) / 12.0, "sharp Iyy");
     // Defaults: outer radius 2 t = 6, inner radius 3.
     let p = profile(serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}));
     assert_eq!(p.filled(), Profile::RectTube { width: 40.0, height: 40.0, wall: 3.0, outer_radius: Some(6.0), inner_radius: Some(3.0) });
@@ -127,7 +128,7 @@ fn angle_root_adds_and_toes_remove_spandrels() {
     let p = profile(serde_json::json!({"kind": "angle", "width": a, "height": b, "thickness": t}));
     let s = sec(&p);
     // Defaults: root radius t, toe radius t / 2.
-    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).powi(2), "area");
+    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).det_powi(2), "area");
     // An equal angle is symmetric about its diagonal.
     close(s.centroid[0], s.centroid[1], "centroid on the diagonal");
     close(s.ixx, s.iyy, "Ixx = Iyy");
@@ -145,8 +146,8 @@ fn channel_and_i_beam_sharp_match_rectangles() {
     let (h, b, tw, tf) = (100.0, 50.0, 4.5, 7.0);
     let s = sec(&profile(serde_json::json!({"kind": "i_beam", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0})));
     close(s.area, 2.0 * b * tf + (h - 2.0 * tf) * tw, "I area");
-    close(s.ixx, (b * h.powi(3) - (b - tw) * (h - 2.0 * tf).powi(3)) / 12.0, "I Ixx");
-    close(s.iyy, (2.0 * tf * b.powi(3) + (h - 2.0 * tf) * tw.powi(3)) / 12.0, "I Iyy");
+    close(s.ixx, (b * h.det_powi(3) - (b - tw) * (h - 2.0 * tf).det_powi(3)) / 12.0, "I Ixx");
+    close(s.iyy, (2.0 * tf * b.det_powi(3) + (h - 2.0 * tf) * tw.det_powi(3)) / 12.0, "I Iyy");
 }
 
 #[test]
@@ -654,8 +655,8 @@ fn a_taper_flange_channel_keeps_its_area_and_moves_material_to_the_web() {
         serde_json::json!({"kind": "channel", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0, "flange_slope": slope}),
     ));
     close(s.area, h * tw + 2.0 * (b - tw) * tf, "area");
-    let (t, xm) = (slope.to_radians().tan(), (tw + b) / 2.0);
-    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.powi(3) - tw.powi(3)) / 3.0);
+    let (t, xm) = (slope.to_radians().det_tan(), (tw + b) / 2.0);
+    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.det_powi(3) - tw.det_powi(3)) / 3.0);
     let cx = (h * tw * tw / 2.0 + 2.0 * flange_moment) / s.area;
     close(s.centroid[0], cx - b / 2.0, "centroid x, nearer the web than a parallel flange's");
     close(s.centroid[1], 0.0, "centroid y");
@@ -710,7 +711,7 @@ fn a_rect_tube_takes_its_inner_radius_apart_from_the_outer() {
     // BS EN 10210-2 corners: 1.5 t outside, 1.0 t inside.
     let (w, t) = (100.0, 5.0);
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": w, "height": w, "wall": t, "outer_radius": 7.5, "inner_radius": 5})));
-    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).powi(2) - 4.0 * SPANDREL * 25.0), "area");
+    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).det_powi(2) - 4.0 * SPANDREL * 25.0), "area");
     for (j, why) in [
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": 18}), "inner_radius"),
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": -2}), "inner_radius"),
@@ -834,7 +835,7 @@ fn a_tapered_flange_changes_by_half_its_length_times_the_slope_tangent() {
     // A 5 degree taper flange channel (203 x 89, web 8.9, flange 14.2): the ends are the mean
     // thickness less and plus 40.05 tan 5°, and they average back to it.
     let (toe, root) = tapered_flange_ends(89.0 - 8.9, 14.2, 5.0);
-    let change = 40.05 * 5.0_f64.to_radians().tan();
+    let change = 40.05 * 5.0_f64.to_radians().det_tan();
     assert!((toe - (14.2 - change)).abs() < 1e-12 && (root - (14.2 + change)).abs() < 1e-12);
     assert!(((toe + root) / 2.0 - 14.2).abs() < 1e-12);
     // A non-finite input gives a non-finite answer, never a panic.

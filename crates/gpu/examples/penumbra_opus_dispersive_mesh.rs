@@ -1,4 +1,7 @@
 //! Differential numeric probe of native large original Opus retained boundaries.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 use serde_json::{Value, json};
 use solidcraft_engine::{Session, product_scene};
 use solidcraft_geom::{MeshGeom, Vec3Geom};
@@ -235,6 +238,7 @@ fn capture(
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {
         return Err("usage: probe recovered-design master-setup output".into());

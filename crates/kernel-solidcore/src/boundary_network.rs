@@ -854,6 +854,7 @@ fn index(i: usize) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::patch_region;
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::{Loop2, Region2};
 
@@ -1201,7 +1202,7 @@ mod tests {
         let r = 10.0_f64;
         let half = 6.0_f64;
         let h = (r * r - half * half).sqrt();
-        let theta = (half / r).asin();
+        let theta = (half / r).det_asin();
         let up = Seg2::Arc { center: Vec2::new(0.0, -h), radius: r, start: PI / 2.0 + theta, sweep: -2.0 * theta };
         let down = Seg2::Arc { center: Vec2::new(0.0, h), radius: r, start: -PI / 2.0 - theta, sweep: 2.0 * theta };
         let pl = Plane::XY;
@@ -1268,7 +1269,7 @@ mod tests {
             let (_, su, sv) = s.derivs(u, v).unwrap();
             su.cross(sv).normalized().unwrap()
         };
-        n(a).dot(n(b)).abs().clamp(0.0, 1.0).acos().to_degrees()
+        n(a).dot(n(b)).abs().clamp(0.0, 1.0).det_acos().to_degrees()
     }
 
     /// A G1 edge's tangent strength reaches the kernel (#24168): the loft from the sheet's edge
@@ -1597,7 +1598,7 @@ mod tests {
             let s = face_surface(body);
             for k in 0..=90 {
                 let a = sweep * k as f64 / 90.0;
-                let p = Vec3::new(r * a.cos(), r * a.sin(), z);
+                let p = Vec3::new(r * a.det_cos(), r * a.det_sin(), z);
                 let [u, w] = s.project(p, None, f64::INFINITY).unwrap();
                 let d = s.point([u, w]).unwrap().dist(p);
                 assert!(d < 10.0 * FIT_TOLERANCE, "sweep {sweep}: {p:?} is {d} mm from the face");
@@ -1609,7 +1610,7 @@ mod tests {
             for i in 0..=40 {
                 for j in 0..=10 {
                     let q = s.point([u0 + (u1 - u0) * i as f64 / 40.0, v0 + (v1 - v0) * j as f64 / 10.0]).unwrap();
-                    let off = (q.x.hypot(q.y) - r).abs();
+                    let off = (q.x.det_hypot(q.y) - r).abs();
                     assert!(off < 10.0 * FIT_TOLERANCE, "{q:?} is {off} mm off the cylinder");
                 }
             }
@@ -1618,7 +1619,7 @@ mod tests {
         on_face(&loft, PI, 0.0);
         on_face(&loft, 1.5 * PI, 200.0);
         for sweep in [PI, 1.5 * PI] {
-            let end = Vec3::new(r * sweep.cos(), r * sweep.sin(), 0.0);
+            let end = Vec3::new(r * sweep.det_cos(), r * sweep.det_sin(), 0.0);
             let patch = boundary_surface(
                 &[sketch("low", low, vec![arc(sweep)]), sketch("high", high, vec![arc(sweep)])],
                 &[line3("start", Vec3::new(r, 0.0, 0.0), Vec3::new(r, 0.0, 200.0)), line3("end", end, end + Vec3::new(0.0, 0.0, 200.0))],
@@ -1629,7 +1630,7 @@ mod tests {
             on_cylinder(&patch);
         }
         let wall = crate::extrude_sheet(&low, &[vec![arc(1.5 * PI)]], 0.0, 200.0).unwrap();
-        let at = |z: f64| Vec3::new(r * (0.75 * PI).cos(), r * (0.75 * PI).sin(), z);
+        let at = |z: f64| Vec3::new(r * (0.75 * PI).det_cos(), r * (0.75 * PI).det_sin(), z);
         let rim = |l: &str, z: f64| BoundaryCurve {
             label: l.into(),
             source: CurveSource::Edges { body: &wall, at: vec![at(z)] },
@@ -1654,7 +1655,7 @@ mod tests {
         let part = |start: f64| crate::extrude_sheet(&Plane::XY, &[vec![quarter(start)]], 0.0, h).unwrap();
         let wall = crate::stitch(&[&part(0.0), &part(0.5 * PI)], 1e-6).unwrap();
         assert_eq!(crate::merged_topology(&wall).unwrap().faces, 1, "one face to the user");
-        let at = |a: f64, z: f64| Vec3::new(r * a.cos(), r * a.sin(), z);
+        let at = |a: f64, z: f64| Vec3::new(r * a.det_cos(), r * a.det_sin(), z);
         assert_ne!(
             crate::surfaces::edge_near(&wall, at(0.25 * PI, 0.0)),
             crate::surfaces::edge_near(&wall, at(0.75 * PI, 0.0)),
@@ -1725,7 +1726,7 @@ mod tests {
                 (0..5)
                     .map(|i| {
                         let x = 25.0 * f64::from(i);
-                        Vec3::new(x, 12.0 * (PI * x / 100.0).sin(), z)
+                        Vec3::new(x, 12.0 * (PI * x / 100.0).det_sin(), z)
                     })
                     .collect(),
             )
@@ -1739,7 +1740,7 @@ mod tests {
         let by_points = boundary_surface(&[on_points("U1", &near), on_points("U2", &far)], &[]).unwrap();
         assert_eq!((by_path.face_count(), by_path.edge_count()), (1, 4));
         assert_eq!(by_path.record().faces[0].surface, by_points.record().faces[0].surface, "the surface is fitted to the same points");
-        let sag = (25.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+        let sag = (25.0_f64 / 24.0).det_powi(2) * 12.0 * (PI / 100.0).det_powi(2) / 8.0;
         assert!(widest(&by_points) > 1.8 * sag, "the lines: {} vs a sag of {sag}", widest(&by_points));
         assert!(widest(&by_path) < sag, "the spline: {} vs a sag of {sag}", widest(&by_path));
     }
@@ -1807,7 +1808,7 @@ mod tests {
                 (0..12)
                     .map(|k| {
                         let x = 100.0 * f64::from(k) / 11.0;
-                        let z = 8.0 * (PI * x / 100.0).sin() * (PI * y / 160.0).cos() + 0.05 * x;
+                        let z = 8.0 * (PI * x / 100.0).det_sin() * (PI * y / 160.0).det_cos() + 0.05 * x;
                         Vec3::new(0.02 * x, 0.02 * y, 0.02 * z)
                     })
                     .collect(),
@@ -1844,12 +1845,12 @@ mod tests {
             paths.iter().enumerate().map(curve).collect()
         }
         let cases = std::env::var("NETWORK_BENCH").unwrap_or_else(|_| "5x4,13x7".into());
-        let at = |s: f64, t: f64| Vec3::new(550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5));
+        let at = |s: f64, t: f64| Vec3::new(550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.det_powi(5));
         for case in cases.split(',') {
             let Some((nu, nv)) = case.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))) else {
                 panic!("NETWORK_BENCH: `{case}` is not NUxNV");
             };
-            let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+            let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).det_powf(1.6)).collect();
             let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
             let across: Vec<PointPath> = ts.iter().map(|&t| drawn(ss.iter().map(|&s| at(s, t)).collect())).collect();
             let along: Vec<PointPath> = ss.iter().map(|&s| drawn(ts.iter().map(|&t| at(s, t)).collect())).collect();

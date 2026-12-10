@@ -179,6 +179,20 @@ pub fn set_thread_fixes<'a>(
     Ok(())
 }
 
+/// Runs `f` with this thread's calls on exactly the fixes `fixes` ([`set_thread_fixes`] for a
+/// scope), putting back the thread's own setting after it, also when `f` panics: for a thread
+/// that work inside a call starts, whose calls run with that call's fixes.
+pub(crate) fn with_thread_fixes<R>(fixes: UpstreamFixes, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<UpstreamFixes>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_FIXES.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(Some(fixes))));
+    f()
+}
+
 /// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
 /// `Kernel::certify_geometry`), restoring the thread's own setting afterwards, also when `f`
 /// panics. A thread outside it certifies (every proof, as before the setting): the application
@@ -1061,6 +1075,8 @@ pub(crate) fn with_body_proof<T: Answer>(
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
+        // (#27064) a ring offset counts itself; an edit not kept made no ring
+        let rings_before = k.work_counters.cylinder_rings();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
             brep.with_rollback(
@@ -1073,6 +1089,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            k.work_counters.set_cylinder_rings(rings_before);
         } else {
             b.keep_proof(made);
         }

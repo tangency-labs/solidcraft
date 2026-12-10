@@ -10,6 +10,7 @@
 //! same segments: an app that selects the edges running parallel to one asks which edge is
 //! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::brep;
 use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
@@ -309,14 +310,14 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
         }
         brep::Curve::Circle { frame, radius } => {
             let (o, x, y) = (v(frame.origin), v(frame.x_axis), v(frame.y_axis));
-            vec![PathSeg::Arc { a: o + (x * t0.cos() + y * t0.sin()) * *radius, center: o, axis: x.cross(y), angle: t1 - t0 }]
+            vec![PathSeg::Arc { a: o + (x * t0.det_cos() + y * t0.det_sin()) * *radius, center: o, axis: x.cross(y), angle: t1 - t0 }]
         }
         brep::Curve::Ellipse { frame, radii } => {
             // Each span of at most a quarter turn the affine image of a circular arc's rational
             // quadratic: ends on the ellipse, the middle point at the tangents' meeting, weight
             // cos(half the span).
             let (o, x, y) = (v(frame.origin), v(frame.x_axis) * radii[0], v(frame.y_axis) * radii[1]);
-            let at = |t: f64, r: f64| o + (x * t.cos() + y * t.sin()) * r;
+            let at = |t: f64, r: f64| o + (x * t.det_cos() + y * t.det_sin()) * r;
             let m = ((t1 - t0) / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
             if m > MAX_EDGE_SEGS {
                 return Err(bad("ellipse"));
@@ -325,7 +326,7 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
             (0..m)
                 .map(|i| {
                     let a = t0 + d * i as f64;
-                    let w = (d / 2.0).cos();
+                    let w = (d / 2.0).det_cos();
                     let ctrl =
                         [HPoint::weighted(at(a, 1.0), 1.0), HPoint::weighted(at(a + d / 2.0, 1.0 / w), w), HPoint::weighted(at(a + d, 1.0), 1.0)];
                     SpaceBezier::new(&ctrl).map(PathSeg::Bezier).ok_or_else(|| bad("ellipse"))
@@ -414,7 +415,7 @@ pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
 #[must_use]
 pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
     let arr = |v: Vec3| [v.x, v.y, v.z];
-    solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.cos())
+    solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.det_cos())
 }
 
 /// A sketch segment on `plane` as the record curve that is it: kernel-api's, under the path its

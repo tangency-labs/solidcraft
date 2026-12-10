@@ -35,7 +35,9 @@ pub mod build;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
-pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+pub use blend::{
+    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback,
+};
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};
@@ -86,6 +88,7 @@ mod draft_corners;
 pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
+mod face_debug;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
@@ -426,6 +429,13 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use face_debug::BlendKind;
+pub use face_debug::CurveKind;
+pub use face_debug::FaceDebug;
+pub use face_debug::FaceKind;
+pub use face_debug::SplineNet;
+pub use face_debug::face_debug;
+pub use face_debug::face_kinds;
 pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
@@ -745,7 +755,9 @@ pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_with;
+pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
+pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
