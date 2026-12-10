@@ -5917,6 +5917,77 @@ fn fillet_radius_accepts_a_leading_equals_sign() {
     assert!(plain["curves"].is_array());
 }
 
+/// A value typed after a formula's `=` (#4681) also works where the command puts it inside a
+/// larger expression: a radius from a diameter, a coil's pitch from its height, a hole's head gap,
+/// a negative distance flipped to the other side, a radius switched to a diameter, a negative
+/// offset, a turned angle. Each was refused with "unexpected `=`" (or, for `parameters.change`,
+/// left the parameter unflipped).
+#[test]
+fn a_leading_equals_sign_works_inside_the_expression_a_command_builds() {
+    let length = solidcraft_doc::expr::Kind::Length;
+    let input = |s: &Session, key: &str| {
+        let inputs = s.doc.features.last().unwrap().kind.inputs();
+        let (_, e, kind) = inputs.into_iter().find(|(k, ..)| *k == key).unwrap_or_else(|| panic!("no {key}"));
+        s.doc.eval(&e, kind).unwrap()
+    };
+    let solids = [
+        ("solid.sphere", json!({"diameter": "=20"}), "Radius", 10.0),
+        ("solid.sphere", json!({"diameter": "=4 * w"}), "Radius", 4.0),
+        ("solid.cone", json!({"radius": 10, "top_diameter": "=w", "height": 10}), "Top radius", 1.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": 4, "height": "=20", "revolutions": "=k"}), "Pitch", 5.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": 4, "height": "=20", "pitch": "=w"}), "Revolutions", 10.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": "=w", "height": 20, "pitch": 5, "height_measure": "overall"}), "Revolutions", 3.6),
+    ];
+    for (cmd, p, key, want) in solids {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, cmd, p.clone());
+        assert!(close(input(&s, key), want), "{cmd} {p}: {key} {}", input(&s, key));
+    }
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "clearance": "M4", "head": "ISO 4762", "head_gap": "=w"}));
+
+    // A negative distance flips the point and keeps following the parameter.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 0]}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "=-w"}));
+    assert_eq!(d["expression"], "-(-w)");
+    assert!(close(sketch(&s).points[1].pos.x, -10.0));
+    // Changed to a negative formula again, it flips back to the side it was drawn on.
+    let changed = run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "=-w"}));
+    assert_eq!(changed["expression"], "-(-w)");
+    assert!(close(sketch(&s).points[1].pos.x, 10.0), "{}", sketch(&s).points[1].pos.x);
+
+    // A radius switched to a diameter keeps following its parameter.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
+    let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}))["curves"])[0].clone();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [c], "type": "radius", "value": "=w"}));
+    let param = d["param"].as_str().unwrap();
+    let cid = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(param)).unwrap().id.clone();
+    run(&mut s, "sketch.toggle_diameter", json!({"constraint": cid}));
+    assert!(close(s.doc.eval(param, length).unwrap(), 10.0));
+
+    // A negative offset goes the other way.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"]);
+    run(&mut s, "sketch.offset", json!({"curves": line, "distance": "=-w"}));
+
+    // A turned angle keeps its formula and gains the turn.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "30 deg"}));
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"]);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [lines[0].clone()], "type": "angle", "value": "=a"}));
+    run(&mut s, "sketch.transform", json!({"entities": lines, "angle": 90, "center": [0, 0]}));
+    let turned = s.doc.eval(d["param"].as_str().unwrap(), solidcraft_doc::expr::Kind::Angle).unwrap().to_degrees();
+    assert!(close(turned, 120.0), "{turned}");
+}
+
 /// #5074: lines made tangent to a circle by the solver touch it within rounding noise, and the
 /// noise often falls outside, so trim found no cut at the touch and deleted the whole line. Each
 /// line is trimmed back to its tangent point instead: the belt shape (two lines from one point)

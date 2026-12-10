@@ -2712,8 +2712,9 @@ fn a_thin_rim_moves_in() {
 /// The wall of a hole through the block moved 0.0175 into the material, as a modelled thread
 /// sizes its hole (#27064). The block comes from a cut, which keeps no proof, so the call
 /// proves it once (`Expect::of_held`); the room test behind the wall takes that proof and does
-/// not prove the block again. Counted on the kernel: the volume's sign is decided three times,
-/// for the block's proof, the local operation's final gate and the result's proof.
+/// not prove the block again. Counted on the kernel: the volume's sign is decided four times,
+/// for the block's proof, the ring the wall moves by (its four faces proved outward before the
+/// Boolean, #27064), the local operation's final gate and the result's proof.
 #[test]
 fn a_hole_wall_moved_in_proves_the_block_once() {
     use solidcore::kernel::WorkCounters;
@@ -2730,7 +2731,21 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
         offset_faces(&b, &o, &[wall], -0.0175)
     });
     moved.unwrap_or_else(|e| panic!("hole wall moved in: {e:?}"));
-    assert_eq!(decided, 3, "volume signs decided");
+    assert_eq!(decided, 4, "volume signs decided");
+    // the same move on a second block made alike commits the ring the fourth decision proves
+    // outward (one counter is read at a time)
+    let again = crate::boolean::boolean(
+        block(),
+        make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+        offset_faces(&again, &o, &[wall], -0.0175)
+    });
+    moved.unwrap_or_else(|e| panic!("second hole wall moved in: {e:?}"));
+    assert_eq!(rings, 1, "rings committed");
     // the hole's radius grows from 2.5 to 2.5175 through the block's 10, the wall within
     // the body's tolerance of its cylinder
     let expected = ABC - PI * 2.5175 * 2.5175 * 10.0;
@@ -2745,6 +2760,209 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
     b.check_solid().unwrap();
     let report = b.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
+}
+
+/// The whole cylinder wall through `at` of `b` moved `d` along its outward normal (#27064): a
+/// sound, closed solid of `expected` volume (within the wall's tolerance band) with the faces,
+/// edges and vertices it had, and the rings the move committed (`WorkCounters::cylinder_rings`,
+/// counted only once the ring's result passed the final gate): 1 for a wall between two planes
+/// square to its axis, 0 where it moved the general way.
+fn wall_moved(b: &Body, at: [f64; 3], d: f64, expected: f64, wall_area: f64) -> u64 {
+    use solidcore::kernel::WorkCounters;
+    let o = order(b);
+    let wall = through(b, &o, at);
+    let before = b.counts().unwrap();
+    let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+        offset_faces(b, &o, &[wall], d)
+    });
+    moved.unwrap_or_else(|e| panic!("wall through {at:?} moved {d}: {e:?}"));
+    let slack = b.tolerance().unwrap() * wall_area;
+    let measured = volume(b);
+    assert!(
+        (measured - expected).abs() <= slack + 1e-9 * expected,
+        "{measured} vs {expected} within {slack}"
+    );
+    assert_eq!(b.counts().unwrap(), before, "faces, edges and vertices");
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    rings
+}
+
+/// A through hole made smaller, as a modelled thread sizes its hole to the minor diameter
+/// (#27064: M6, radius 2.5 to 2.458734): the wall moves into the hole, so the ring between the
+/// two radii is added by one union. The volume is the block's less the smaller hole, and the
+/// count fails where the general move (no Boolean) runs instead.
+#[test]
+fn a_through_hole_made_smaller_is_filled_by_one_ring() {
+    all_fixes();
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    let b = crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let d = 2.5 - 2.458734;
+    let r = 2.458734_f64;
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        d,
+        ABC - PI * r * r * 10.0,
+        2.0 * PI * 2.5 * 10.0,
+    );
+    assert_eq!(rings, 1, "the ring's union");
+}
+
+/// The same hole made larger: the wall moves into the material, so the ring is cut out by one
+/// difference, and the hole's radius is 3.
+#[test]
+fn a_through_hole_made_larger_is_cut_by_one_ring() {
+    all_fixes();
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    let b = crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        -0.5,
+        ABC - PI * 9.0 * 10.0,
+        2.0 * PI * 3.0 * 10.0,
+    );
+    assert_eq!(rings, 1, "the ring's difference");
+}
+
+/// A blind hole, its floor a plane square to its axis: the ring runs from the floor to the top,
+/// and the floor shrinks with the wall. A boss, its outward normal away from its axis, turned
+/// from a block 20 high (so its top is the block's own plane): moved out it grows by a ring
+/// added, moved in it shrinks by a ring cut out. The direction comes from the distance's sign and
+/// the side the material is on, so all three meet their radii.
+#[test]
+fn a_blind_hole_and_a_boss_move_by_their_rings_either_way() {
+    all_fixes();
+    let hole = make_cylinder([15.0, 10.0, 4.0], 2.5, 7.0).unwrap();
+    let blind = crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let r = 2.3_f64;
+    let rings = wall_moved(
+        &blind,
+        [12.5, 10.0, 7.0],
+        0.2,
+        ABC - PI * r * r * 6.0,
+        2.0 * PI * 2.5 * 6.0,
+    );
+    assert_eq!(rings, 1, "the blind hole's ring");
+    for (d, r) in [(0.5, 3.5_f64), (-0.5, 2.5_f64)] {
+        let b = turned_boss();
+        let rings = wall_moved(
+            &b,
+            [18.0, 10.0, 15.0],
+            d,
+            ABC + PI * r * r * 10.0,
+            2.0 * PI * 3.5 * 10.0,
+        );
+        assert_eq!(rings, 1, "the boss's ring, moved {d}");
+    }
+}
+
+/// The 30 x 20 x 10 block with a boss of radius 3 and height 10 at (15, 10) on its top, turned
+/// from a block 20 high: everything above z = 10 but the boss taken away, so the boss's top is
+/// the high block's plane.
+fn turned_boss() -> Body {
+    let high = make_box([0.0; 3], [30.0, 20.0, 20.0]).unwrap();
+    let above = make_box([-1.0, -1.0, 10.0], [32.0, 22.0, 11.0]).unwrap();
+    let boss = make_cylinder([15.0, 10.0, 9.0], 3.0, 13.0).unwrap();
+    let around = crate::boolean::boolean(above, boss, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    crate::boolean::boolean(high, around, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Walls the ring is not proved for move the general way, with no ring, and come out as before:
+/// a hole cut through the block's side (its wall half a turn), and a boss whose top is a
+/// primitive cylinder's own cap (that cap's plane is stored rounded, z = 19.999999999999996 and
+/// tilted by 1e-15, so it is not proved square to the axis through the rim).
+#[test]
+fn walls_the_ring_is_not_proved_for_move_the_general_way() {
+    all_fixes();
+    let hole = make_cylinder([30.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    let b = crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rings = wall_moved(
+        &b,
+        [27.5, 10.0, 5.0],
+        -0.5,
+        ABC - 0.5 * PI * 9.0 * 10.0,
+        PI * 3.0 * 10.0,
+    );
+    assert_eq!(rings, 0, "no ring for the half hole");
+    let boss = make_cylinder([15.0, 10.0, 10.0], 3.0, 10.0).unwrap();
+    let b = crate::boolean::boolean(block(), boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rings = wall_moved(
+        &b,
+        [18.0, 10.0, 15.0],
+        0.5,
+        ABC + PI * 3.5 * 3.5 * 10.0,
+        2.0 * PI * 3.5 * 10.0,
+    );
+    assert_eq!(rings, 0, "no ring for the boss under a rounded cap");
+}
+
+/// The hole of the ring tests, M6's radius 2.5 through [`block`].
+fn drilled_block() -> Body {
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// A hole moved by less than its body's tolerance (#27064, from the review of #28584): there is no
+/// ring between two radii that close, so the wall moves the general way, and the move still
+/// succeeds. The new support's side is chosen from the move, not by matching each side within
+/// the tolerance: with a quarter of the tolerance both sides match, and the opposite side's
+/// ring, once built, failed as `RadialRimsNotAnnulus`, which now ends the call.
+#[test]
+fn a_hole_moved_by_less_than_its_tolerance_moves_the_general_way() {
+    all_fixes();
+    let b = drilled_block();
+    let d = b.tolerance().unwrap() / 4.0;
+    let r = 2.5 - d;
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        d,
+        ABC - PI * r * r * 10.0,
+        2.0 * PI * 2.5 * 10.0,
+    );
+    assert_eq!(rings, 0, "no ring within the tolerance");
+}
+
+/// A hole whose top rim is split into two arcs (from the review of #28584): a box resting on the
+/// block from x = 15, the hole's axis, imprints the line x = 15 on the top face, which cuts it
+/// in two and the hole's top rim with it, leaving the wall whole. Each arc may carry its own
+/// marks, and the ring maps one old rim onto one new rim, so such a wall moves the general way,
+/// which keeps each arc's marks on its own arc; the volume is the smaller hole's.
+#[test]
+fn a_hole_whose_rim_is_split_into_arcs_moves_the_general_way() {
+    all_fixes();
+    let lid = make_box([15.0, -5.0, 10.0], [30.0, 30.0, 5.0]).unwrap();
+    let (b, cut) = crate::boolean::imprint_with(drilled_block(), lid, Contract::Proved).unwrap();
+    assert!(cut, "the lid's edge splits the top face");
+    let r = 2.458734_f64;
+    let rings = wall_moved(
+        &b,
+        [12.5, 10.0, 5.0],
+        2.5 - r,
+        ABC - PI * r * r * 10.0,
+        2.0 * PI * 2.5 * 10.0,
+    );
+    assert_eq!(rings, 0, "a rim in two arcs");
 }
 
 /// #27064's plate, 60 x 40 x 5, with its four holes of diameter 5, on one kernel: each hole cut
@@ -12321,6 +12539,28 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
         assert!(
             matches!(err, Error::WallsTouch),
             "use_extrude={use_extrude}: expected typed WallsTouch refusal at -0.7071, got {err:?}"
+        );
+    }
+}
+
+/// A ring move that fails once built (#27064, review of #28584) leaves the wall to the general
+/// move, which builds it from the body as it was (the ring's edit rolled back), so the ring never
+/// refuses a wall the general way would move. A cancelled call, or one out of fuel, still stops
+/// with that error rather than starting the general move.
+#[test]
+fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
+    assert_eq!(super::ring_failed(Error::Cancelled), Some(Error::Cancelled));
+    let fuel = Error::OutOfFuel {
+        op: "OffsetFaces",
+        spent: 2,
+        limit: 1,
+    };
+    assert_eq!(super::ring_failed(fuel.clone()), Some(fuel));
+    for failed in [Error::Argument, Error::Empty] {
+        assert_eq!(
+            super::ring_failed(failed.clone()),
+            None,
+            "{failed:?} moves the general way"
         );
     }
 }

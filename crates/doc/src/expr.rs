@@ -943,6 +943,13 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
 }
 
+/// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
+/// The marker is read only at the start, so text that puts an expression inside a larger one
+/// (`-(…)`, `(…) / 2`) puts this in.
+pub fn without_formula_marker(s: &str) -> &str {
+    s.trim_start().strip_prefix('=').unwrap_or(s)
+}
+
 /// The length unit of a design with these units: `mm` unless they name another length unit.
 pub fn length_unit_or_mm(units: &str) -> &str {
     let u = units.trim();

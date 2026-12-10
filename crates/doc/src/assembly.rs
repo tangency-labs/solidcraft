@@ -13,6 +13,7 @@ use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 
+use crate::expr::without_formula_marker;
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 
 /// Column-major 4×4 affine transform (`m[col][row]`).
@@ -666,8 +667,8 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
                 Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
                 Some(_) => {}
                 None if c.abs() < 1e-12 => {}
-                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({e})")),
-                None => terms.push(format!("{c} * ({e})")),
+                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({})", without_formula_marker(e))),
+                None => terms.push(format!("{c} * ({})", without_formula_marker(e))),
             }
         }
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
@@ -754,7 +755,7 @@ impl FeatureKind {
                         let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
                         *e = match (num(e), num(length)) {
                             (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                            _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                         };
                     }
                 }
@@ -785,12 +786,12 @@ impl FeatureKind {
                     }
                     *e = match (num(e), num(length)) {
                         (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                        _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                     };
                 }
                 let back = |e: &crate::Expr| match (num(length), num(e)) {
                     (Some(l), Some(v)) => crate::Expr::new(format!("{}", l - v)),
-                    _ => crate::Expr::new(format!("({length}) - ({e})")),
+                    _ => crate::Expr::new(format!("({}) - ({})", without_formula_marker(length), without_formula_marker(e))),
                 };
                 let (lo, hi) = (back(top_x_max), back(top_x_min));
                 *top_x_min = lo;

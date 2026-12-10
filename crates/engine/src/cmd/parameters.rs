@@ -464,7 +464,8 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
             return None;
         }
     }
-    let flipped_expr = if expr::references(expr_text).is_empty() { s.doc.design_length(-w).1 } else { format!("-({expr_text})") };
+    let flipped_expr =
+        if expr::references(expr_text).is_empty() { s.doc.design_length(-w).1 } else { format!("-({})", expr::without_formula_marker(expr_text)) };
     if s.doc_mut().change_param(name, &flipped_expr, None, None).is_ok() { Some(flipped_expr) } else { None }
 }
 
