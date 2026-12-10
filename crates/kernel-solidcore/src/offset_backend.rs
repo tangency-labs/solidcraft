@@ -580,8 +580,9 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
 pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
-        return Err(KernelError::Invalid("draft angle must be between −90° and 90°".into()));
+    // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
+    if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
+        return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
     }
     let pull = pull.normalized().ok_or_else(|| KernelError::Invalid("pull direction".into()))?;
     let normal = neutral.normal().normalized().ok_or_else(|| KernelError::Invalid("neutral plane".into()))?;

@@ -532,6 +532,10 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 }
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
+    crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+}
+
+fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
