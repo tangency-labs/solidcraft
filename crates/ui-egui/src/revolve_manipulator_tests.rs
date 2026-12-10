@@ -507,3 +507,27 @@ fn to_object_takes_a_construction_point() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&point));
 }
+
+/// To Object takes a part's origin plane, as the view names it (`o:<ids>/origin/YZ`) (#8527): a
+/// part moved along the axis keeps its YZ through the axis, and Edit Feature shows the plane again.
+#[test]
+fn to_object_takes_a_parts_origin_plane_and_edit_shows_it_again() {
+    let mut h = fixture(Harness::new(), json!({}));
+    let created = h.app.run("component.create", json!({"name": "Gauge", "grounded": false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [0, 8, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.frames(4);
+    let key = solidcraft_engine::origins::key(&[occurrence], "YZ");
+    let plane = solidcraft_engine::Sel::Plane { name: key.clone(), feature: None };
+    let (picked, to) =
+        revolve_to(&mut h, crate::viewport::Hit::Plane { name: key.clone(), point: cad_values::Vec3::new(0.0, 2.0, 12.0), feature: None });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": key}));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!((volume(&h) - expected_volume(90.0)).abs() < 1e-6, "{}", volume(&h));
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
