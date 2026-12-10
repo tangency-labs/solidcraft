@@ -244,7 +244,12 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    let depth = expr(p, "depth");
+    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
+    let depth = match p.get("depth") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "depth").ok_or_else(|| bad(cmd, format!("`depth` {}", expr_problem(given))))?),
+    };
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
     }
@@ -822,7 +827,12 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, from_normal) = pick(s, "from", "from_face", held(&from_plane, &from_frame))?;
     let (to, to_normal) = pick(s, "to", "to_face", held(&to_plane, &to_frame))?;
     // A turn about the target's direction after the move.
-    let angle = expr(p, "angle");
+    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
+    let angle = match p.get("angle") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "angle").ok_or_else(|| bad(cmd, format!("`angle` {}", expr_problem(given))))?),
+    };
     if let Some(a) = &angle {
         check_expr(s, a, Kind::Angle, cmd, "angle")?;
         if to_normal.is_none() && !held(&to_plane, &to_frame) {
