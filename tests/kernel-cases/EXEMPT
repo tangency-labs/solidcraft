@@ -551,6 +551,7 @@ render.status                     rendering: images, cameras, stages
 render.surface.import             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.list               rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.remove             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
+route.accept                      the accepted installation and its branch: crates/engine/src/cmd/motion_tests.rs: an_accepted_installation_follows_through_save_and_reopen
 route.body                        crates/engine/src/cmd/motion_tests.rs: a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length (tube volume, follows the hinge and route edits)
 route.check                       a motion analysis report: crates/engine/src/cmd/motion_tests.rs
 route.create                      saved assembly route and anchor identity: crates/engine/src/cmd/motion_tests.rs

@@ -4917,6 +4917,24 @@ M30
         assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
     }
 
+    #[test]
+    fn plugin_data_load_warning_is_shown_even_when_no_file_was_read() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let _language = solidcraft_ui_text::scope("en");
+        for i in 0..2048 {
+            app.session.doc_mut().plugin_data.read_file(&format!("tool/broken-{i:04}.bin"), || Err("unreadable fixture".into()));
+        }
+        app.messages.clear();
+        app.say_plugin_data();
+        let status = &app.status.as_ref().expect("omitted plugin data must set a warning").0;
+        assert_eq!(app.messages.iter().len(), 1, "omissions must not flood the message log");
+        assert!(status.contains("2048 plugin files") && status.contains("tool/broken-0000.bin"), "{status}");
+        assert!(status.contains("Use Save As") && !status.contains("Saving would lose plugin data"), "{status}");
+        let message = app.messages.iter().next().unwrap();
+        assert_eq!(&message.text, status);
+        assert_eq!(message.count, 1, "the warning is recorded once");
+    }
+
     /// `recovered` names the path it brought back. A blank design has nothing for
     /// `say_newer_file` or `say_plugin_data` to say afterwards, so that line is what remains.
     #[cfg(unix)]

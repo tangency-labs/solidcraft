@@ -2,6 +2,7 @@
 //! inputs (geometry picked in the viewport, never typed), then runs its command; it never
 //! changes the design itself. Things selected before the command starts become its input.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 
@@ -8401,7 +8402,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
     if b.dot(cam.up_dir()).abs() > 0.999 {
         // Looking straight up or down: yaw alone turns the image about the view.
         let framed = cam.to_frame(x);
-        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).atan2(framed.x) } else { framed.y.atan2(framed.x) };
+        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).det_atan2(framed.x) } else { framed.y.det_atan2(framed.x) };
         if yaw.is_finite() {
             cam.yaw = yaw;
             cam.roll = 0.0;
@@ -8409,7 +8410,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
         return cam;
     }
     let (right, up, _) = cam.basis();
-    let roll = x.dot(up).atan2(x.dot(right));
+    let roll = x.dot(up).det_atan2(x.dot(right));
     if roll.is_finite() {
         cam.roll = roll;
     }
@@ -9151,18 +9152,19 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {
             let original_all = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin: None, .. }
-                | FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
+                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
+                FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
                 | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
                 | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
                 _ => None,
             };
-            // A thin extrude follows curves and takes no profiles: an extrude of every profile
-            // turned thin in its editor keeps only the curves the dialog sends.
-            let thin_now = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+            // A thin extrude along curves takes no profiles: an extrude of every profile turned
+            // thin along curves in its editor keeps only the curves the dialog sends. One along
+            // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
+            let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
             if let Some(sketch) = original_all
-                && !thin_now
+                && !along_curves
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
@@ -9556,6 +9558,20 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 }
                 p
             };
+            // Areas of one sketch alone: the wall follows their outline, the pieces of the curves
+            // that bound them, and the extrude keeps the areas as its pick (#29484).
+            let areas = sels(d, 0).profiles();
+            let one_sketch_of_areas = !areas.is_empty()
+                && areas.len() == sels(d, 0).len()
+                && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
+            if *thin && one_sketch_of_areas {
+                let (sketch, indices) = profiles();
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                if *wall_side == 3 {
+                    wall_params["thickness2"] = json!(wall2);
+                }
+                return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
+            }
             if *thin {
                 // The picked curves, and the outlines (outer and holes) of picked profiles.
                 let st = crate::open_meshing::session_world(s);
@@ -9843,7 +9859,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             need(0, "objects")?;
             let kept = d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d1 = match (sels(d, 1).first(), kept) {
-                (Some(x), _) => axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
+                (Some(x), _) => picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
                 (None, Some(k)) => k,
                 (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) first".into()),
             };
@@ -9857,7 +9873,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
-                Some(x) => Some(axis_of(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
+                Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept2,
             };
             if let Some(d2) = d2 {
@@ -11287,6 +11303,17 @@ fn sketch_holds_curve(st: &solidcraft_engine::doc::ModelState, sketch: u64, id: 
     st.sketch(sketch).is_some_and(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
 }
 
+/// An axis pick as a dialog's command takes it: [`axis_of`], and also a component's origin axis
+/// picked by its Browser row while that component's Origin folder is off. The folder's eye keeps
+/// its axes out of the view and its pick lists, but the row stays a way in, as it is for a sketch
+/// on a hidden component origin plane (#29270).
+pub(crate) fn picked_axis(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
+    axis_of(app, sel).or_else(|| match sel {
+        Sel::Axis { name, feature: None } if app.session.doc.find_feature(name).is_none() => app.session.origin_axis(name),
+        _ => None,
+    })
+}
+
 /// An axis selection as a line: a point on it and its unit direction (origin axes, or a straight
 /// sketch line).
 pub fn axis_of(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
@@ -11302,8 +11329,9 @@ pub fn axis_of(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
             // A construction axis by name first, so a name that looks like an origin item key
             // still reaches it; then a component origin axis by its key, when no feature
             // carries the name (the case-insensitive `find_feature` lookup, as everywhere the
-            // order is pinned) and its Origin folder is shown (a disabled folder's axis feeds
-            // no preview).
+            // order is pinned) and its Origin folder is shown (a disabled folder's axis is
+            // neither drawn nor offered; one picked by its Browser row reaches a dialog's command
+            // through `picked_axis`).
             n => solidcraft_engine::view::construction_axes(&app.session)
                 .into_iter()
                 .find(|(_, an, _, _)| an == n)
@@ -12484,12 +12512,16 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                 }
             }
-            if let Some(thin) = thin {
+            if let Some(thin) = thin.as_ref().filter(|thin| !thin.outline) {
                 set_thin(&mut d.inputs, true);
                 if let Some(inp) = d.inputs.first_mut() {
                     inp.items = thin.curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
                 }
             } else {
+                // A wall along areas' outline reopens with the areas picked (#29484).
+                if thin.is_some() {
+                    set_thin(&mut d.inputs, true);
+                }
                 let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
                 if let Some(inp) = d.inputs.first_mut() {
                     inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
@@ -14132,6 +14164,7 @@ mod param_refusal_tests {
 #[cfg(test)]
 mod refused_ok_tests {
     //! A refused OK's error lasts only as long as the inputs it was about (#641).
+    use cad_geom::det::DetMath;
 
     use super::*;
     use crate::scenario::Harness;
@@ -15412,7 +15445,7 @@ mod refused_ok_tests {
         assert_eq!(shown(&mut h), None);
         steps(&mut h, &[json!({"key": "Enter"})]);
         assert!(h.app.dialog.is_none());
-        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.powi(2);
+        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.det_powi(2);
         let vol = h.app.session.execute("inspect.measure", &json!({})).unwrap();
         let volume = vol["total"]["volume_mm3"].as_f64().expect("volume");
         assert!((volume - (12_000.0 - cut)).abs() < 1e-3, "bore cuts 3 mm into the plate: {volume}");
@@ -16164,11 +16197,12 @@ mod section_plane_tests {
 mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
-        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
-        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.det_tan() - std::f64::consts::FRAC_PI_8.det_sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.det_cos() - 1.0);
         let want_arc_mid = Vec3::new(15.0, y_mid, z_mid);
 
         for (command, expect_chamfer) in [("solid.fillet", false), ("solid.chamfer", true)] {

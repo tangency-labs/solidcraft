@@ -7,6 +7,8 @@ use serde_json::{Value as Json, json};
 
 use crate::{CancelReason, HostError, Limit, Limits, Maths, Profile, Run, Runtime, ScriptError};
 
+// std's functions on purpose: the tests tell them from the det versions the host passes in.
+#[allow(clippy::disallowed_methods)]
 fn std_maths() -> Maths {
     Maths {
         sin: f64::sin,
@@ -198,6 +200,22 @@ fn nesting_stops_at_the_value_depth_inside_the_script() {
     assert_eq!(limit_of(run("let a = []; let grow = || { a = [a]; }; loop { grow.call(); }")), Limit::ValueDepth);
     assert_eq!(limit_of(run("let a = []; for i in range(0, 100) { a = [a]; } 1")), Limit::ValueDepth);
     assert!(matches!(run("fn f() { this }"), Err(ScriptError::Compile { .. })));
+}
+
+/// A closure holds the values it captured, as an array holds its items, and Rhai measures neither.
+#[test]
+fn closures_count_toward_the_value_depth_and_sizes() {
+    // Each closure captures the one before: a chain Rhai drops recursively. Some 8,000 links
+    // overflowed a 1 MiB stack and aborted the process.
+    let rt = Arc::new(runtime());
+    let chain = on_stack(1024, move || rt.run("let f = || 0; loop { let g = f; f = || g; }", &quiet()).map(|o| o.value));
+    assert_eq!(limit_of(chain), Limit::ValueDepth);
+    // Each curry copies everything captured so far: the copies double, and no limit saw them.
+    assert_eq!(limit_of(run("let f = Fn(\"x\"); for i in range(0, 20) { f = f.curry(f); } 1")), Limit::ArraySize);
+    let text = "let s = \"x\"; for i in range(0, 11) { s += s; } let f = Fn(\"x\"); for i in range(0, 3) { f = f.curry(s); } let g = f; 1";
+    assert_eq!(limit_of(run(text)), Limit::StringSize);
+    // Closures within the limits still work.
+    assert_eq!(run("let k = 2; let f = |x| x * k; let g = |x| f.call(x) + 1; [1, 2].map(g)").unwrap(), json!([3, 5]));
 }
 
 #[test]

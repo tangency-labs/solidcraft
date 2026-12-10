@@ -18,6 +18,8 @@
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
@@ -423,9 +425,9 @@ fn the_tiny_knot_span_block_exports_its_knots_scaled_exactly_and_reads_back_as_t
         assert_eq!(knots.len(), 2, "{entity}");
         assert_eq!(knots[0], 0.0, "{entity}");
         let scale = knots[1] / 1e-7;
-        let k = scale.log2().round() as i32;
+        let k = scale.det_log2().round() as i32;
         assert!(k >= 1, "{entity}: scale {scale}: not rescaled");
-        assert_eq!(knots[1].to_bits(), (1e-7 * 2f64.powi(k)).to_bits(), "{entity}: {} is not 1e-7 · 2^{k}", knots[1]);
+        assert_eq!(knots[1].to_bits(), (1e-7 * 2f64.det_powi(k)).to_bits(), "{entity}: {} is not 1e-7 · 2^{k}", knots[1]);
         splines += 1;
     }
     // The 12 edges' curves, and their pcurves on the same parameter.
