@@ -906,9 +906,8 @@ fn origin_shown_for(session: &solidcraft_engine::Session, preferences: &crate::p
     }
 }
 
-/// The Automatic Origin: shown until the first sketch starts or the design has a body. The
-/// sketch counts from the moment its feature exists, so cancelling it (which removes the feature)
-/// or rolling back before it shows the Origin again.
+/// The Automatic Origin: shown until the first sketch starts or the design has a body. Cancelling
+/// that sketch removes its feature, which is what shows the Origin again.
 pub(crate) fn automatic_origin_shown(session: &solidcraft_engine::Session) -> bool {
     use solidcraft_engine::doc::FeatureKind;
     let reach = session.doc.marker.unwrap_or(usize::MAX);

@@ -8851,6 +8851,10 @@ mod tests {
         assert!(!a.origin_shown());
         a.run("sketch.finish", json!({})).unwrap();
         assert!(!a.origin_shown(), "finishing it keeps it hidden");
+        a.run("timeline.roll_to", json!({"position": 0})).unwrap();
+        assert!(a.origin_shown(), "rolled back before the sketch");
+        a.run("timeline.roll_to", json!({})).unwrap();
+        assert!(!a.origin_shown());
         a.run("sketch.create", json!({"plane": "XZ"})).unwrap();
         a.run("sketch.cancel", json!({})).unwrap();
         assert!(!a.origin_shown(), "cancelling a later sketch changes nothing");
@@ -8861,6 +8865,10 @@ mod tests {
         shown.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         shown.run("sketch.create", json!({"plane": "XY"})).unwrap();
         assert!(shown.origin_shown(), "Shown keeps it");
+        let mut hidden = app();
+        hidden.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
+        hidden.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!hidden.origin_shown(), "Hidden keeps it hidden");
     }
 
     /// The Origin visibility preference on Automatic: the Origin shows until the design has a body (or a sketch), and
