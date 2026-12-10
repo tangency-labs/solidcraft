@@ -162,8 +162,8 @@ fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
 
 /// #29393: every window whose feature cuts with a tool of its own offers Keep Removed Material in
 /// its Options while the operation is Cut, below the Name and Body Name rows, reopens with it
-/// ticked, and drops it once switched to Join. A Box, Revolve, Pipe, Coil and Thicken, each a cut
-/// named Tool into the cube.
+/// ticked, and drops it once switched to Join. A Box, Revolve, Pipe, Coil, Sweep and Thicken, each a
+/// cut named Tool into the cube.
 #[test]
 fn cut_windows_offer_keep_removed_material_in_their_options() {
     use serde_json::Value;
@@ -199,6 +199,18 @@ fn cut_windows_offer_keep_removed_material_in_their_options() {
         ),
         ("coil", vec![("solid.coil", with(json!({"diameter": 8, "revolutions": 1, "pitch": 4, "section_size": 1})))]),
         (
+            "sweep",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+                ("sketch.circle.center", json!({"center": [5, 5], "radius": 2})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": "XZ", "offset": "5 mm", "name": "Path"})),
+                ("sketch.line", json!({"points": [[5, 0], [5, -15]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                ("solid.sweep", with(json!({"sketch": "Profile", "path_sketch": "Path", "path": ["l1"]}))),
+            ],
+        ),
+        (
             "thicken",
             vec![
                 ("sketch.create", json!({"plane": "XY", "name": "S"})),
@@ -217,21 +229,20 @@ fn cut_windows_offer_keep_removed_material_in_their_options() {
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
         h.frames(4);
         assert!(checkbox(&h), "{what}: Keep Removed Material in its Options");
-        // The new Options section ends the form: the Name and Body Name rows stay above it, not
-        // in it. (A coil's Options, Keep Removed Material among them, were above them before.)
-        if what != "coil" {
-            let y = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).map(|r| r.min.y);
-            let keep = y("ui.cut_keep_removed").unwrap();
-            for row in ["Name", "ui.body_name"] {
-                assert!(y(row).is_none_or(|above| above < keep), "{what}: {row} above the Options");
-            }
-            assert!(y("Name").is_some(), "{what}: the feature's Name row");
+        // The Options section ends the form: the Name and Body Name rows stay above it, not in it,
+        // a coil's too, whose own options share the section (#29701).
+        let y = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).map(|r| r.min.y);
+        let keep = y("ui.cut_keep_removed").unwrap();
+        for row in ["Name", "ui.body_name"] {
+            assert!(y(row).is_none_or(|above| above < keep), "{what}: {row} above the Options");
         }
+        assert!(y("Name").is_some(), "{what}: the feature's Name row");
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)), "{what}");
         match h.app.dialog.as_mut().map(|d| &mut d.kind) {
             Some(
                 Kind::Primitive { operation, .. }
                 | Kind::Revolve { operation, .. }
+                | Kind::Sweep { operation, .. }
                 | Kind::Pipe { operation, .. }
                 | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }),
             ) => *operation = JOIN,
@@ -241,6 +252,68 @@ fn cut_windows_offer_keep_removed_material_in_their_options() {
         assert!(!checkbox(&h), "{what}: only a cut offers it");
         let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert!(cmds.iter().all(|(_, p)| p.get("keep_removed").is_none() && p["params"].get("keep_removed").is_none()), "{what}: {cmds:?}");
+    }
+}
+
+/// #29701: in Extrude, Sweep and Coil the Name and Body Name rows stand above the Options and
+/// Advanced sections, not under the last of them, where they looked part of it (and of nothing
+/// when it was closed). Each is a New Body named Tool beside the cube, opened for editing; a
+/// coil's Operation row stands above its Options too.
+#[test]
+fn name_rows_stand_above_options_and_advanced() {
+    let cases: Vec<(&str, Vec<(&str, serde_json::Value)>, &[&str])> = vec![
+        (
+            "extrude",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "Square"})),
+                ("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "Square", "distance": 5, "operation": "new", "name": "Tool", "body_name": "Slab"})),
+            ],
+            &["Options", "Advanced"],
+        ),
+        (
+            "sweep",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+                ("sketch.circle.center", json!({"center": [30, 0], "radius": 2})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": "XZ", "name": "Path"})),
+                ("sketch.line", json!({"points": [[30, 0], [30, -20]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                (
+                    "solid.sweep",
+                    json!({"sketch": "Profile", "path_sketch": "Path", "path": ["l1"], "operation": "new", "name": "Tool", "body_name": "Rod"}),
+                ),
+            ],
+            &["Advanced"],
+        ),
+        (
+            "coil",
+            vec![(
+                "solid.coil",
+                json!({"diameter": 8, "revolutions": 2, "pitch": 4, "section_size": 1, "base": [-30, 0, 0], "operation": "new", "name": "Tool", "body_name": "Spring"}),
+            )],
+            &["Options"],
+        ),
+    ];
+    for (what, commands, sections) in cases {
+        let mut h = cube();
+        for (command, p) in commands {
+            h.app.run(command, p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+        }
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
+        h.frames(4);
+        let y = |target: &str| crate::scenario::rect_of(target).map(|r| r.min.y);
+        let first = sections.iter().map(|title| y(&format!("dialog:section:{title}")).unwrap_or_else(|| panic!("{what}: {title}"))).fold(f32::MAX, f32::min);
+        let mut rows = vec!["Name", "ui.body_name"];
+        if what == "coil" {
+            rows.push("Operation");
+        }
+        for row in rows {
+            let at = y(&format!("dialog:row:{row}")).unwrap_or_else(|| panic!("{what}: the {row} row"));
+            assert!(at < first, "{what}: {row} at {at} above the first section at {first}");
+        }
     }
 }
 
