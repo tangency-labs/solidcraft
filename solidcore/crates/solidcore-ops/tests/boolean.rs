@@ -10659,3 +10659,20 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
         );
     }
 }
+
+/// The boss touches the block only at z = 25: their volumes add exactly.
+#[test]
+fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
+    all_fixes();
+    for overhang in [0.00002, -0.00002, 0.0, 0.00001, 0.00003, 0.00005, 0.0001] {
+        let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let boss = solidcore_ops::make_cylinder([5.0 - overhang, 20.0, 25.0], 5.0, 10.0).unwrap();
+        let joined = boolean(block, boss, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.is_manifold_solid().unwrap());
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let expected = 60000.0 + 250.0 * PI;
+        let measured = volume(&joined);
+        eprintln!("overhang={overhang:e} volume={measured:.15} expected={expected:.15}");
+        assert!((measured - expected).abs() <= expected * 1e-9);
+    }
+}
