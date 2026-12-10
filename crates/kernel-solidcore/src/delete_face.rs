@@ -4153,7 +4153,7 @@ mod tests {
         );
         let hex: Vec<crate::HalfSpace> = (0..6)
             .map(|k| f64::from(k) * std::f64::consts::FRAC_PI_3)
-            .map(|t| half(Vec3::new(t.cos(), t.sin(), 0.0), 30.0 * t.cos() + 20.0 * t.sin() + 8.0))
+            .map(|t| half(Vec3::new(t.det_cos(), t.det_sin(), 0.0), 30.0 * t.det_cos() + 20.0 * t.det_sin() + 8.0))
             .chain([half(-Vec3::Z, -9.0), half(Vec3::Z, 20.0)])
             .collect();
         let hex = join(&convex_polyhedron(&hex).unwrap());
