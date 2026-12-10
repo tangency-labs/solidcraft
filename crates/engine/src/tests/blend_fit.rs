@@ -1024,3 +1024,39 @@ fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
     let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
     assert!((applied - 1.004).abs() < 1e-9, "{out}");
 }
+
+/// #29960: a slab between two S-shaped spline sides, its four long edges rounded (5, 4, 4 and
+/// 3 mm), then the edges round its flat end rounded 1.75 mm. Where the end's round turns from a
+/// spline side onto an earlier round, the section the two rounds share ends on a corner of the
+/// second round's parameter domain. Its trim on that round was the line joining the section's
+/// ends, slipping along the arc by up to 0.14 mm, because the foot of the section's end on the
+/// round was not found there. The display plan refuses a trim farther from its edge than 10
+/// chords, so at the Ultra quality (a 0.0073 mm chord on this 73 mm part) it left the faces beside
+/// the section out of the mesh. Built as the app builds a design without Certify geometry (a few
+/// seconds; certified, these rounds take minutes), every face meshes at Ultra.
+#[test]
+fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
+    use crate::doc::display_quality::DisplayQuality;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 20], [40, 0], [60, 20]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 20], [20, 40], [40, 20], [60, 40]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        for (edge, radius) in [([20, 20, 10], 5), ([20, 40, 10], 4), ([20, 40, 0], 4), ([20, 20, 0], 3)] {
+            run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": radius}));
+        }
+        run(&mut s, "solid.fillet", json!({"faces": [[60, 30, 5]], "radius": 1.75}));
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let ultra = DisplayQuality::Ultra;
+        let tolerance = solidcraft_kernel::MeshTolerance { chord: ultra.chord(body.size()), angle: Some(ultra.angle()) };
+        let plan = body.mesh_plan(&tolerance).unwrap();
+        let meshed = plan.faces_with_triangles(body.face_count());
+        assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
+    });
+}

@@ -1362,6 +1362,21 @@ mod tests {
         assert_eq!(recovered["undo"], before["undo"]);
     }
 
+    /// Every key a Form reply carries is one its output schema names, and the reply matches it:
+    /// `repair` (the retained support that needs reattaching, null when there is none) was in
+    /// every reply and not in the schema.
+    #[test]
+    fn a_form_reply_has_every_key_in_its_output_schema() {
+        let mut s = Session::default();
+        let reply = s.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        let schema = output_schema_for::<params::Reply>();
+        let schema = schema.as_value();
+        let described: Vec<&String> = schema["properties"].as_object().map(|p| p.keys().collect()).unwrap_or_default();
+        let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
+        assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
+        assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
+
     #[test]
     fn history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview() {
         let mut s = Session::default();

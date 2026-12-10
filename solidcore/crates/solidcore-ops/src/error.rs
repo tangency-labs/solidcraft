@@ -7,7 +7,7 @@ use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
-pub use solidcore::error::ErrorClass;
+pub use solidcore::error::{ErrorClass, FailureCode};
 pub use solidcore::topology::brep::SolidTest;
 pub use solidcore_failure::{Bound, FitMeasure};
 
@@ -594,77 +594,6 @@ pub enum Error {
     Develop(crate::develop::DevelopRefusal),
 }
 
-/// What failed, as stable data: the same failure always gives the same code, compared as plain
-/// values, so failures can be grouped and matched without reading their messages.
-///
-/// Every part is a static string or an integer: nothing from the model (no geometry, names or
-/// numbers). [`FailureCode::kind`] is the stable part and the bucket; [`FailureCode::operation`]
-/// splits a coarse kind and follows the kernel's module paths, so a refactor can move it: it is
-/// the second level of a grouping, never its key.
-///
-/// The session gives it for every failed call it runs but a cancelled one
-/// ([`crate::session::take_failure_code`], [`crate::session::Failure::code`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FailureCode {
-    /// The ops call that failed: the session's call name (`"fillet"`, `"boolean"`, ...), as
-    /// [`crate::session::current_call`] gives it while it runs.
-    pub call: &'static str,
-    /// The kernel's [`solidcore::error::ErrorKind::code`] of the error the call failed with,
-    /// never changing meaning once released; [`FailureCode::OPS`] (0) for a failure ops itself
-    /// decided, with no kernel error behind it (an argument refused before the kernel saw it, a
-    /// result the call's own checks refuse, a caught panic).
-    pub kind: u16,
-    /// The kernel routine that failed ([`solidcore::SolidError::operation`], a module path such
-    /// as `"blend::fillet_executive::…"`); for a failure ops decided ([`FailureCode::OPS`]),
-    /// the name of its [`Error`] variant ([`Error::name`]).
-    pub operation: &'static str,
-    /// The kernel's class of the error the call failed with ([`SolidError::class`]: a refusal,
-    /// a defect or a port failure), as solidcore gives it, so a caller never keeps its own
-    /// table of the kinds. [`ErrorClass::Unclassed`] for a kind solidcore does not class and
-    /// for a failure ops decided itself ([`FailureCode::OPS`]).
-    pub class: ErrorClass,
-}
-
-impl FailureCode {
-    /// The kind of a failure ops itself decided, with no kernel error behind it.
-    pub const OPS: u16 = 0;
-
-    /// The kind of a fillet or chamfer whose corner's edges the kernel's executive could not
-    /// compute ([`solidcore::error::ErrorKind::CornerEdgesNotComputed`]), for a caller that
-    /// tells that failure by its kind.
-    pub const CORNER_EDGES_NOT_COMPUTED: u16 =
-        solidcore::error::ErrorKind::CornerEdgesNotComputed.code();
-
-    /// The code of `call` failing with the kernel's error `e`.
-    #[must_use]
-    pub fn of_kernel(call: &'static str, e: &SolidError) -> Self {
-        Self {
-            call,
-            kind: e.kind().code(),
-            operation: e.operation(),
-            class: e.class(),
-        }
-    }
-
-    /// The code of `call` failing with `e`, an error ops decided itself ([`FailureCode::OPS`]).
-    #[must_use]
-    pub fn of_ops(call: &'static str, e: &Error) -> Self {
-        Self {
-            call,
-            kind: Self::OPS,
-            operation: e.name(),
-            class: ErrorClass::Unclassed,
-        }
-    }
-}
-
-/// `call · kind · operation`, as a failure signature writes it (`fillet · 108 · blend::…`).
-impl std::fmt::Display for FailureCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} · {} · {}", self.call, self.kind, self.operation)
-    }
-}
-
 impl Error {
     /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
@@ -704,6 +633,18 @@ impl Error {
             self,
             Error::Status(solidcore::error::SM_ERR_AXIS_INSIDE_FACE)
         )
+    }
+
+    /// The code of the ops call `call` failing with this error, a failure ops decided itself:
+    /// kind [`FailureCode::OPS`], the variant's [`Error::name`] as its operation, unclassed.
+    #[must_use]
+    pub const fn failure_code(&self, call: &'static str) -> FailureCode {
+        FailureCode {
+            call,
+            kind: FailureCode::OPS,
+            operation: self.name(),
+            class: ErrorClass::Unclassed,
+        }
     }
 
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing

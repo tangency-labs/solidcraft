@@ -623,3 +623,45 @@ fn benchmark_mirror_large_sheet() {
         }
     }
 }
+
+/// Regression for #29930: a cylinder of radius 10 and height 30 with a near-full rim fillet
+/// (`r = 9.99999`, leaving a `1e-5` mm offset radius within `inputs.tol = 1e-5`) must build,
+/// keep its exact volume, and still recertify and measure identically after any rigid motion
+/// (translation, quarter turn about Z, quarter turn about X, or a general rotation).
+#[test]
+fn near_full_rim_fillet_measures_after_rotation() {
+    let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+    let rounded = crate::fillet(&cyl, &[Vec3::new(6.0, 8.0, 30.0)], 9.99999).unwrap();
+    let before = crate::measure(&rounded).unwrap();
+    // Exact Pappus volume: pi * R^2 * (H - r) + pi * ((R - r)^2 * r + (R - r) * pi * r^2 / 2 + 2/3 * r^3)
+    let r = 9.99999_f64;
+    let d = 10.0 - r;
+    let pi = std::f64::consts::PI;
+    let expected_vol = pi * 100.0 * (30.0 - r) + pi * (d * d * r + 0.5 * d * pi * r * r + (2.0 / 3.0) * r * r * r);
+    assert!(
+        (before.volume - expected_vol).abs() < 1e-7,
+        "unmoved volume {:.15} != expected {:.15} (faces={})",
+        before.volume,
+        expected_vol,
+        before.faces
+    );
+
+    let trans = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let rot_z = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rot_x = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // Orthonormal general rotation (0.36, 0.48, -0.8) x (-0.8, 0.6, 0.0) = (0.48, 0.64, 0.6).
+    let rot_gen = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+
+    for (label, matrix) in [("translate", trans), ("rot_z", rot_z), ("rot_x", rot_x), ("rot_gen", rot_gen)] {
+        let moved = transform_matrix(&rounded, matrix).unwrap();
+        let after = crate::measure(&moved).unwrap_or_else(|e| panic!("{label}: measure failed: {e}"));
+        assert_eq!(after.faces, before.faces, "{label}: face count changed");
+        assert!((after.volume - expected_vol).abs() < 1e-7, "{label}: volume {:.15} != expected {:.15}", after.volume, expected_vol);
+        let read_back = Body::from_record(moved.record().clone()).unwrap();
+        assert!(
+            matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)),
+            "{label}: read_back validity {:?}",
+            crate::validity(&read_back).smlib
+        );
+    }
+}
