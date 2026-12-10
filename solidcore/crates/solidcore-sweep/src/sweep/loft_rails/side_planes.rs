@@ -52,6 +52,18 @@
 //! `6000 tol` off it, which is `6 tol` of the 1000 sizes they are carried to; a guided point
 //! `tol` off a kept plane its rail lies in lands about `1000 tol` off its rail's point.
 //!
+//! Both bound the point the move gives, `to + M (x - from)`. That point is then stored: each
+//! coordinate of the sum is rounded to the nearest number a coordinate of its size holds, at
+//! most half of `EPSILON` times the coordinate off, so the stored point `x'` is within
+//! `EPSILON |x'| / 2` of the point the move gives (`|x'|` its distance from the origin). A
+//! stored point is therefore within `slack + 4 tol + EPSILON |x'| / 2` of its rail's point and
+//! within `3 slack + EPSILON |x'| / 2` of its kept plane. For a loft about the origin that
+//! rounding is nothing (`1.1e-16` of the loft's size against a `tol` of `1e-9` of it). For a
+//! loft more than about ten million times its size from the origin it passes `tol`: the
+//! coordinates there do not hold a point that near a plane, whichever move made it. The
+//! sections' own points are stored as coarsely and a turned station's are rounded alike, so no
+//! station is turned for it and nothing is decided on it.
+//!
 //! Both are certified from the geometry before a move is built (`decide`): from the sizes the
 //! rails ask, the planes, and bounds on the rounding of the move those sizes make. No move is
 //! built and then tried. A station the certificate does not cover is turned instead (below),
@@ -70,10 +82,11 @@
 //!   `at + w . (x - o)` above that plane: `o` is the plane's point, `at` the height `o` is
 //!   carried to and `w = M^T m`, a closed form in the sizes. `keeps_plane` asks `|at| <= slack`
 //!   and `size |w's part along the plane| <= slack`, so within `size` of `o` the height is
-//!   within `2 slack`, and rounding adds less than `slack`. Planes exactly of the two directions
-//!   never tilt. Two kept planes almost parallel (within [`ANGLE`], or crossing at a hair,
-//!   below) but not one plane are tilted from each other, so rails that size the station
-//!   differently across and along them (a stretch toward a rail along them) turn it.
+//!   within `2 slack`, and the move's rounding adds less than `slack` (the stored point's is
+//!   counted apart, above). Planes exactly of the two directions never tilt. Two kept planes
+//!   almost parallel (within [`ANGLE`], or crossing at a hair, below) but not one plane are
+//!   tilted from each other, so rails that size the station differently across and along them
+//!   (a stretch toward a rail along them) turn it.
 //!
 //! **When the station turns instead.** Each of these is decided from the geometry, before any
 //! move is built:
@@ -91,9 +104,18 @@
 //!   each are sized along the first and its normal instead (below), and turn only where that
 //!   does not keep the second (`keeps_plane`).
 //!
-//! The turn is SolidCraft's construction, unchanged, with its own accuracy. Whichever move its
-//! stations get, the loft bounds every guided edge against its rail afterwards (`loft_rails`,
-//! the certificate).
+//! The turn is SolidCraft's construction. It keeps no plane, and it lands its guided points
+//! within the rounding of its own products: it takes its size `k` and its lean over the
+//! chord's own measure of its part across the loft's direction (`turn_map`), as the kept move
+//! takes its lean (below), so in exact arithmetic the guided points land, and its products
+//! with the chord round by at most `4 ROUNDING reach (1 + k + |lean|)` (`ROUNDING` and `reach`
+//! below; the lean is the rails' lead over the chord's part across, none with one rail: the
+//! move carries the chord once along the direction, `k` times across it and the third way,
+//! and `|lean|` times in its lean, each product off by a few `EPSILON` of what it carries),
+//! and by the stored point's rounding (above). A station turned because its lean is too long
+//! for the kept move's tolerance leans as far turned, so it lands within that rounding, which
+//! can pass `tol`. Whichever move its stations get, the loft bounds every guided edge against
+//! its rail afterwards (`loft_rails`, the certificate).
 //!
 //! **The move's rounding.** The move divides by three numbers the geometry can make small and
 //! multiplies by sizes it can make large. Each is bounded before the move is built, with
@@ -565,7 +587,10 @@ impl Sizing {
 ///   parallel but tilted from each other are only when the rails size both ways alike.
 ///
 /// Each is asked within `slack`, the part along the plane over `size`: every point of the plane
-/// within `size` of `o` is then carried within `2 slack` of the plane.
+/// within `size` of `o` is then carried within `2 slack` of the plane. That bounds the point
+/// the move gives. The rounding of the point as stored (`EPSILON |x'| / 2`; module docs, "What
+/// a kept move guarantees") comes on top and is not asked here: a turned station's points are
+/// rounded alike, so turning the station for it would gain nothing.
 fn keeps_plane(
     pl: &SidePlane,
     s: &Sizing,
@@ -641,7 +666,7 @@ fn other(k: f64, fit: RailFit) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::super::{move_rail_station, station_map, turn_map};
-    use super::{side_planes, SidePlane, FLAT};
+    use super::{side_planes, SidePlane, FLAT, ROUNDING};
     use crate::math::{Point3, Vec3};
     use crate::sweep::stations::RailFit;
 
@@ -1102,13 +1127,43 @@ mod tests {
         }
     }
 
+    /// The rounding of a point stored at `x`, `EPSILON |x| / 2` (module docs, "What a kept move
+    /// guarantees").
+    fn stored(x: Point3) -> f64 {
+        0.5 * f64::EPSILON * x.distance(p(0.0, 0.0, 0.0))
+    }
+
+    /// The rounding a turned station's guided points land within (module docs, "When the
+    /// station turns instead"): `4 ROUNDING reach (1 + k + |lean|)`, with the turn's own size
+    /// `k` and lean, both over the chord's measure of its part across the loft's direction.
+    fn turn_rounding(pairs: &[(Point3, Point3)], middle: Point3, dir: Vec3, size: f64) -> f64 {
+        let (a, r, two) = match pairs {
+            [(g, q)] => (*g - middle, *q - middle, false),
+            [(g1, q1), (g2, q2)] => (*g2 - *g1, *q2 - *q1, true),
+            _ => unreachable!("one or two rails"),
+        };
+        let flat = |v: Vec3| v - dir * v.dot(dir);
+        let across = a.dot(flat(a).unitize().unwrap());
+        let k = flat(r).length() / across;
+        let lean = if two {
+            (r - a).dot(dir).abs() / across
+        } else {
+            0.0
+        };
+        let reach = size.max(a.length()).max(r.length());
+        4.0 * ROUNDING * reach * (1.0 + k + lean)
+    }
+
     /// What a kept move guarantees (module docs), asserted on one station. Where the decision
     /// keeps the planes, the move it makes lands each guided point within `slack + 4 tol` of
     /// its rail's point and carries each kept plane's points (the plane's point, and a size
     /// away from it eight ways) within `3 slack` of the plane. Where it does not, `station_map`
-    /// gives the turn. Either way `station_map` refuses what the turn refuses. (That
-    /// `station_map` gives the kept move where the decision keeps is a check of its wiring
-    /// only: it builds that move from the same decision.) Returns whether the planes were kept.
+    /// gives the turn. Either way `station_map` refuses what the turn refuses, and the turn,
+    /// where it is not refused, lands each guided point within the rounding of its size and
+    /// lean (`turn_rounding`; module docs, "When the station turns instead"). Each bound takes
+    /// the rounding of the point as stored (`stored`). (That `station_map` gives the kept move
+    /// where the decision keeps is a check of its wiring only: it builds that move from the
+    /// same decision.) Returns whether the planes were kept.
     fn guarantee_holds(
         pairs: &[(Point3, Point3)],
         planes: &[SidePlane],
@@ -1121,6 +1176,17 @@ mod tests {
         let turn = turn_map(pairs, middle, dir, fit, size);
         let got = station_map(pairs, planes, middle, dir, fit, size);
         assert_eq!(got.is_ok(), turn.is_ok(), "{}: the turn's refusal", what());
+        if let Ok(turn) = &turn {
+            let rounding = turn_rounding(pairs, middle, dir, size);
+            for (g, r) in pairs {
+                let miss = turn.apply(*g).distance(*r);
+                assert!(
+                    miss <= rounding + stored(*r),
+                    "{}: turned, {g:?} lands {miss:e} off its rail, rounding {rounding:e}",
+                    what()
+                );
+            }
+        }
         let probes = [
             middle,
             middle + Vec3::new(0.3, -0.2, 0.5) * size,
@@ -1154,7 +1220,7 @@ mod tests {
         for (g, r) in pairs {
             let miss = m.apply(*g).distance(*r);
             assert!(
-                miss <= slack + 4.0 * FLAT * size,
+                miss <= slack + 4.0 * FLAT * size + stored(*r),
                 "{}: {g:?} lands {miss:e} off its rail, slack {slack:e}",
                 what()
             );
@@ -1182,9 +1248,10 @@ mod tests {
                 (-0.8, -0.6),
             ] {
                 let x = pl.origin + u * (i * size) + v * (j * size);
-                let off = pl.height(m.apply(x)).abs();
+                let moved = m.apply(x);
+                let off = pl.height(moved).abs();
                 assert!(
-                    off <= 3.0 * slack,
+                    off <= 3.0 * slack + stored(moved),
                     "{}: {x:?} of {pl:?} is carried {off:e} off it, slack {slack:e}",
                     what()
                 );
@@ -1199,7 +1266,8 @@ mod tests {
     ///   1e-9 to 5e-7 apart (one direction), crossing at a hair (2e-6 to 9e-4, moved as one
     ///   direction), crossing well (1e-3 to 45 degrees) and square;
     /// - the loft along the planes' line, off it in the first plane and out of it (1e-6 and
-    ///   0.3), and square to the first plane: exactly, and within 1e-9, 5e-7, 2e-6 and 1e-3;
+    ///   0.3; out of it also by 1e-9, a review's direction), and square to the first plane:
+    ///   exactly, and within 1e-9, 5e-7, 2e-6 and 1e-3;
     /// - two rails: the chord between the guided points across the line by 0.9e-6 of the size
     ///   (nothing to size) up to 0.4, along it by nothing, 0.3 of the size or 20 sizes (as
     ///   near the line as 5.5e-8), lying in the first plane, along its normal, between the
@@ -1213,8 +1281,11 @@ mod tests {
     ///
     /// Every station the decision keeps lands its guided points and keeps its planes within the
     /// stated bounds; every other is turned; each kind of planes has stations of both sorts;
-    /// and stations whose chord is nearly along the line are kept and land too. How many
-    /// stations of each kind are kept and turned is pinned.
+    /// and stations whose chord is nearly along the line are kept and land too. Every station's
+    /// turn that is not refused lands its guided points within the rounding of its size and
+    /// lean, the stations with rails almost in line along the loft among them (a chord 20 sizes
+    /// along the loft and 1.1e-6 of one across it, led by up to 100 sizes). How many stations
+    /// of each kind are kept and turned is pinned.
     #[test]
     fn a_kept_move_lands_and_keeps_over_degenerate_stations() {
         let unit = |v: Vec3| v.unitize().unwrap();
@@ -1268,6 +1339,7 @@ mod tests {
                 unit(n + l * 1e-3),
                 unit(n + l * 1e-9),
                 n,
+                unit(l + n * 1e-9),
             ];
             let middle = o + (b * 0.2 + n * 0.1) * size;
             for (kind, planes) in &sets {
@@ -1336,13 +1408,13 @@ mod tests {
         }
         // the counts are pinned: a change to the decision that moves one says which
         let want: &[(&str, usize, usize)] = &[
-            ("one plane", 18_778, 47_174),
-            ("two planes apart", 10_050, 55_902),
-            ("two planes apart, a hair from parallel", 3_614, 62_338),
-            ("two planes square", 30_212, 35_740),
-            ("two planes a hair from one", 30_388, 101_516),
-            ("two planes crossing at a hair", 33_687, 164_169),
-            ("two planes crossing well", 80_198, 117_658),
+            ("one plane", 20_454, 49_162),
+            ("two planes apart", 10_965, 58_651),
+            ("two planes apart, a hair from parallel", 3_909, 65_707),
+            ("two planes square", 31_864, 37_752),
+            ("two planes a hair from one", 33_143, 106_089),
+            ("two planes crossing at a hair", 36_906, 171_942),
+            ("two planes crossing well", 85_034, 123_814),
         ];
         assert_eq!(
             kinds.as_slice(),
@@ -1350,7 +1422,7 @@ mod tests {
             "kept and turned stations by kind of planes"
         );
         assert_eq!(
-            near_the_line, 61_520,
+            near_the_line, 65_983,
             "kept stations whose chord is nearly along the line"
         );
     }
@@ -1480,6 +1552,85 @@ mod tests {
                 assert!(miss <= 1e-9 * SIZE, "lead {lead}: {miss:e} off");
             }
         }
+    }
+
+    /// Rails almost in line along the loft, one leading the other (from a review): the kept
+    /// plane x = 0, a loft's size of 250 (a tolerance of 2.5e-7), the loft's direction
+    /// (1e-9, 1, 0), the first guided point staying at the origin and the second,
+    /// (0, 200, 3e-4), going to (0, 500, 6e-4). The chord runs 3e-4 across the loft and its
+    /// rail leads it by 300, a lean of a million: more than the kept move carries within the
+    /// tolerance (`leans_well`: `8.9e-16 * 300 * 500 * 3e-4 = 4e-14` against
+    /// `9e-8 * 2.5e-7 = 2.25e-14`), so the station is turned. The direction is a unit vector
+    /// only to the last bit (its length is 1 + 5e-19), which leaves the chord's part across
+    /// it, (-2e-7, 0, 3e-4), 2e-16 along it, and the chord's own measure of that part (its dot
+    /// with the part's unit way) 4.4e-7 of it short of the part's length. With the turn's size
+    /// and lean divided by that length the second guided point landed `300 * 4.4e-7 = 1.33e-4`
+    /// off its rail's point, 500 times the tolerance; divided by the chord's own measure it
+    /// lands within the tolerance, here and stretched.
+    #[test]
+    fn rails_almost_in_line_land_their_second_guided_point_when_the_station_turns() {
+        let o = p(0.0, 0.0, 0.0);
+        let x0 = [plane(o, Vec3::X)];
+        let dir = Vec3::new(1e-9, 1.0, 0.0);
+        let (g, r) = (p(0.0, 200.0, 3e-4), p(0.0, 500.0, 6e-4));
+        let pairs = [(o, o), (g, r)];
+        let size = 250.0;
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            assert!(
+                !guarantee_holds(&pairs, &x0, o, dir, fit, size),
+                "{fit:?}: kept"
+            );
+            let m = station_map(&pairs, &x0, o, dir, fit, size).unwrap();
+            let miss = m.apply(g).distance(r);
+            assert!(
+                miss <= FLAT * size,
+                "{fit:?}: {:?} is {miss:e} off",
+                m.apply(g)
+            );
+            assert_eq!(m.apply(o).distance(o), 0.0, "{fit:?}: {:?}", m.apply(o));
+        }
+    }
+
+    /// A kept move's bounds are on the move, and the point it gives is then stored in
+    /// coordinates (module docs, "What a kept move guarantees"). The plane x = 3 y through
+    /// (3 * 2^20, 2^20, 0), the loft along z and of size 2^-10 (a tolerance of 9.8e-13), the
+    /// station scaled 1.5 about that point, so `slack` is 4.9e-12. The plane's point 2^-31
+    /// times (3, 1, 0) from it, one step of the x coordinate there, goes 1.5 times as far: 4.5
+    /// steps in x, which no coordinate holds, and 3 steps of y, which one does. So the stored
+    /// point is half a step of x (2.3e-10) from the point the move gives and
+    /// `2.3e-10 / sqrt(10) = 7.4e-11` off the plane: past `3 slack` (1.5e-11), and within
+    /// `3 slack` and the stored point's rounding (3.7e-10).
+    #[test]
+    fn a_kept_plane_far_from_the_origin_is_kept_to_its_coordinates_rounding() {
+        // 2^-31, a step of a coordinate from 2^21 to 2^22; 2^-10; 2^20
+        let step = 1.0 / 2_147_483_648.0;
+        let size = 1.0 / 1024.0;
+        let o = p(3.0 * 1_048_576.0, 1_048_576.0, 0.0);
+        let planes = [plane(o, Vec3::new(1.0, -3.0, 0.0).unitize().unwrap())];
+        let chord = Vec3::new(3.0, 1.0, 0.0) * (0.25 * size);
+        let pairs = [(o, o), (o + chord, o + chord * 1.5)];
+        let kept = super::decide(&pairs, &planes, o, Vec3::Z, RailFit::Scale, size).unwrap();
+        let (k1, k2) = (kept.sizing.k1, kept.sizing.k2);
+        assert!(
+            (k1 - 1.5).abs() <= 1e-12 && (k2 - 1.5).abs() <= 1e-12,
+            "{k1} {k2}"
+        );
+        let slack = 2.0 * FLAT * size * 2.5;
+        let m = kept.map();
+        for (g, r) in pairs {
+            let miss = m.apply(g).distance(r);
+            assert!(miss <= slack + 4.0 * FLAT * size + stored(r), "{miss:e}");
+        }
+        let x = o + Vec3::new(3.0, 1.0, 0.0) * step;
+        // in the plane, to the last bit of its normal
+        assert!(planes[0].height(x).abs() <= f64::EPSILON * step, "{x:?}");
+        let moved = m.apply(x);
+        assert_eq!(moved.y, o.y + 1.5 * step, "{moved:?}");
+        let off = planes[0].height(moved).abs();
+        let half_a_step = 0.5 * step / 10.0_f64.sqrt();
+        assert!((off - half_a_step).abs() <= 1e-3 * half_a_step, "{off:e}");
+        assert!(off > 3.0 * slack, "{off:e} against {:e}", 3.0 * slack);
+        assert!(off <= 3.0 * slack + stored(moved), "{off:e}");
     }
 
     /// Sizes the move cannot carry within the tolerance turn the station (module docs, "A large
