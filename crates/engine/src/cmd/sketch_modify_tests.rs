@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_4, TAU};
 use std::time::Instant;
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -387,7 +388,7 @@ fn break_and_trim_keep_each_interval_one_curve() {
     assert_eq!(left.len(), 1, "{left:?}");
     let piece = sk.curve_index(&left[0].id).unwrap();
     for q in sk.polyline(piece) {
-        let ellipse = ((q.x - 20.0) / 15.0).powi(2) + (q.y / 6.0).powi(2);
+        let ellipse = ((q.x - 20.0) / 15.0).det_powi(2) + (q.y / 6.0).det_powi(2);
         assert!((ellipse - 1.0).abs() < 1e-9 && q.x < 25.0 + 1e-9, "{q:?} is off the kept part of the ellipse");
     }
 }
@@ -634,7 +635,7 @@ fn an_ellipse_s_own_axes_do_not_cut_it() {
     run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]], "connect": false}));
     // Clicked 10 degrees round from the major end: the cap right of the line goes, from one
     // crossing to the other, past the major end.
-    let at = Vec2::new(20.0 * 10f64.to_radians().cos(), 8.0 * 10f64.to_radians().sin());
+    let at = Vec2::new(20.0 * 10f64.to_radians().det_cos(), 8.0 * 10f64.to_radians().det_sin());
     run(&mut s, "sketch.trim", json!({"curve": e, "at": [at.x, at.y]}));
     let sk = sketch(&s);
     let left: Vec<usize> =
@@ -1280,7 +1281,7 @@ fn arc_extend_grows_a_free_end_in_place_to_the_first_geometry() {
     // A cutter crossing the circle at `deg`, two millimetres either side of it.
     let cut = |s: &mut Session, deg: f64| {
         let a = deg.to_radians();
-        let (ux, uy) = (a.cos(), a.sin());
+        let (ux, uy) = (a.det_cos(), a.det_sin());
         let (x, y) = (10.0 * ux, 10.0 * uy);
         run(s, "sketch.line", json!({"points": [[x - 2.0 * ux, y - 2.0 * uy], [x + 2.0 * ux, y + 2.0 * uy]], "connect": false, "infer": false}));
     };
@@ -1300,7 +1301,9 @@ fn arc_extend_grows_a_free_end_in_place_to_the_first_geometry() {
     assert_eq!((sk.curves.len(), sk.points.len()), (before.curves.len(), before.points.len()), "the arc itself reaches the stop");
     let (start, sweep) = round(&sk, ci);
     assert!(start.abs() < 1e-6 && (sweep - 200.0).abs() < 1e-6, "{start}, {sweep}");
-    assert!(sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().cos(), 10.0 * 200.0_f64.to_radians().sin())) < 1e-6));
+    assert!(
+        sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().det_cos(), 10.0 * 200.0_f64.to_radians().det_sin())) < 1e-6)
+    );
     // The other way round: clockwise from the arc's start to the 300° cutter, again in place.
     cut(&mut s, 300.0);
     let before = sketch(&s);
@@ -2180,7 +2183,7 @@ fn a_fillet_spending_a_side_of_an_obtuse_corner_keeps_the_profile_closed() {
     // 60 degrees, so a radius r puts the tangent points d = r / tan(60) = r / sqrt(3) from it.
     let half = std::f64::consts::FRAC_PI_3;
     let r = 30.0_f64;
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (la, lb) = (d, 50.0);
     let (ux, uy) = (-0.5_f64, 3.0_f64.sqrt() / 2.0);
     let a = [la, 0.0];
@@ -2213,7 +2216,7 @@ fn a_fillet_spending_a_side_of_an_acute_corner_keeps_the_profile_closed() {
     // 30 degrees, so a radius r puts the tangent points d = r / tan(30) = r sqrt(3) from it.
     let half = std::f64::consts::FRAC_PI_6;
     let r = 10.0_f64;
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (la, lb) = (d, 50.0);
     let (ux, uy) = (0.5_f64, 3.0_f64.sqrt() / 2.0);
     let a = [la, 0.0];
@@ -2401,7 +2404,7 @@ fn rotation_turns_a_rounded_square_whole() {
             let out = run(&mut s, command, json!({"entities": source, "angle": angle, "center": [10, 10]}));
             assert_eq!(out["sketch"]["solved"], true, "{at}: {out}");
             let after = sketch(&s);
-            let (sin, cos) = f64::to_radians(angle).sin_cos();
+            let (sin, cos) = f64::to_radians(angle).det_sin_cos();
             let c = Vec2::new(10.0, 10.0);
             for i in shape {
                 let (p, q) = (before.points[i].pos - c, after.points[i].pos);
@@ -2433,7 +2436,7 @@ fn move_rotation_turns_axis_constraints() {
                 let out = run(&mut s, "sketch.move", json!({"entities": source, "angle": angle, "center": [0, 0], "copy": copy}));
                 assert_eq!(out["sketch"]["solved"], true, "{at}: {out}");
                 let after = sketch(&s);
-                let (sin, cos) = f64::to_radians(angle).sin_cos();
+                let (sin, cos) = f64::to_radians(angle).det_sin_cos();
                 for (i, id) in ids(&out["curves"]).iter().enumerate() {
                     let new = after.curve_index(id).unwrap();
                     let old = before.curves[before.curve_index(&source[i]).unwrap()].kind.point_ids();
@@ -2564,7 +2567,7 @@ fn transform_turns_and_scales_a_dimensioned_rectangle() {
         let result = run(&mut s, "sketch.transform", json!({"entities": curves, "factor": 2, "angle": angle, "center": [0, 0]}));
         assert_eq!(result["sketch"]["solved"], true);
         let after = sketch(&s);
-        let (sin, cos) = angle.to_radians().sin_cos();
+        let (sin, cos) = angle.to_radians().det_sin_cos();
         for id in ["p1", "p2", "p3", "p4"] {
             let p = before.point(before.resolve_point(id).unwrap()).unwrap();
             let expected = Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos) * 2.0;
@@ -4292,7 +4295,7 @@ fn periodic_closed_offset_chain_break_drag_reopen_and_material_volume() {
     let perimeter = (0..=n)
         .map(|i| {
             let t = i as f64 * h;
-            (144.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+            (144.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                 * if i == 0 || i == n {
                     1.0
                 } else if i % 2 == 0 {
@@ -4402,8 +4405,8 @@ fn periodic_offset_extrusion_survives_post_extrude_span_changes_and_cold_reopen(
         let u = axis / axis.len();
         let v = Vec2::new(-u.y, u.x);
         let t: f64 = 0.2;
-        let ellipse = centre + u * (major * t.cos()) + v * (5.0 * t.sin());
-        let gradient = u * (t.cos() / major) + v * (t.sin() / 5.0);
+        let ellipse = centre + u * (major * t.det_cos()) + v * (5.0 * t.det_sin());
+        let gradient = u * (t.det_cos() / major) + v * (t.det_sin() / 5.0);
         let normal = gradient / gradient.len();
         eprintln!("major={major} centre={centre:?} axis={axis:?}");
         assert!(ring.region.contains(ellipse + normal * 1.25), "major={major}, ring area={}", ring.area);
@@ -4414,7 +4417,7 @@ fn periodic_offset_extrusion_survives_post_extrude_span_changes_and_cold_reopen(
         let perimeter = (0..=n)
             .map(|i| {
                 let t = i as f64 * h;
-                (major * major * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+                (major * major * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                     * if i == 0 || i == n {
                         1.0
                     } else if i % 2 == 0 {
@@ -5912,6 +5915,77 @@ fn fillet_radius_accepts_a_leading_equals_sign() {
     assert!((sk.radius(ai).unwrap() - 6.0).abs() < 1e-7);
     let plain = run(&mut s, "sketch.fillet", json!({"point": "c.end", "radius": "= 2 mm"}));
     assert!(plain["curves"].is_array());
+}
+
+/// A value typed after a formula's `=` (#4681) also works where the command puts it inside a
+/// larger expression: a radius from a diameter, a coil's pitch from its height, a hole's head gap,
+/// a negative distance flipped to the other side, a radius switched to a diameter, a negative
+/// offset, a turned angle. Each was refused with "unexpected `=`" (or, for `parameters.change`,
+/// left the parameter unflipped).
+#[test]
+fn a_leading_equals_sign_works_inside_the_expression_a_command_builds() {
+    let length = solidcraft_doc::expr::Kind::Length;
+    let input = |s: &Session, key: &str| {
+        let inputs = s.doc.features.last().unwrap().kind.inputs();
+        let (_, e, kind) = inputs.into_iter().find(|(k, ..)| *k == key).unwrap_or_else(|| panic!("no {key}"));
+        s.doc.eval(&e, kind).unwrap()
+    };
+    let solids = [
+        ("solid.sphere", json!({"diameter": "=20"}), "Radius", 10.0),
+        ("solid.sphere", json!({"diameter": "=4 * w"}), "Radius", 4.0),
+        ("solid.cone", json!({"radius": 10, "top_diameter": "=w", "height": 10}), "Top radius", 1.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": 4, "height": "=20", "revolutions": "=k"}), "Pitch", 5.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": 4, "height": "=20", "pitch": "=w"}), "Revolutions", 10.0),
+        ("solid.coil", json!({"diameter": 40, "section_size": "=w", "height": 20, "pitch": 5, "height_measure": "overall"}), "Revolutions", 3.6),
+    ];
+    for (cmd, p, key, want) in solids {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, cmd, p.clone());
+        assert!(close(input(&s, key), want), "{cmd} {p}: {key} {}", input(&s, key));
+    }
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "clearance": "M4", "head": "ISO 4762", "head_gap": "=w"}));
+
+    // A negative distance flips the point and keeps following the parameter.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 0]}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "=-w"}));
+    assert_eq!(d["expression"], "-(-w)");
+    assert!(close(sketch(&s).points[1].pos.x, -10.0));
+    // Changed to a negative formula again, it flips back to the side it was drawn on.
+    let changed = run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "=-w"}));
+    assert_eq!(changed["expression"], "-(-w)");
+    assert!(close(sketch(&s).points[1].pos.x, 10.0), "{}", sketch(&s).points[1].pos.x);
+
+    // A radius switched to a diameter keeps following its parameter.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
+    let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}))["curves"])[0].clone();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [c], "type": "radius", "value": "=w"}));
+    let param = d["param"].as_str().unwrap();
+    let cid = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(param)).unwrap().id.clone();
+    run(&mut s, "sketch.toggle_diameter", json!({"constraint": cid}));
+    assert!(close(s.doc.eval(param, length).unwrap(), 10.0));
+
+    // A negative offset goes the other way.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"]);
+    run(&mut s, "sketch.offset", json!({"curves": line, "distance": "=-w"}));
+
+    // A turned angle keeps its formula and gains the turn.
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "30 deg"}));
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"]);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [lines[0].clone()], "type": "angle", "value": "=a"}));
+    run(&mut s, "sketch.transform", json!({"entities": lines, "angle": 90, "center": [0, 0]}));
+    let turned = s.doc.eval(d["param"].as_str().unwrap(), solidcraft_doc::expr::Kind::Angle).unwrap().to_degrees();
+    assert!(close(turned, 120.0), "{turned}");
 }
 
 /// #5074: lines made tangent to a circle by the solver touch it within rounding noise, and the
@@ -9090,7 +9164,7 @@ fn line_chain(n: usize) -> Sketch {
     let mut a = batch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     for i in 1..=n {
         let x = i as f64;
-        let b = batch.add_point(Vec2::new(x, (x * 0.7).sin()), None).unwrap();
+        let b = batch.add_point(Vec2::new(x, (x * 0.7).det_sin()), None).unwrap();
         batch.add_curve(CurveKind::Line { a, b }, None).unwrap();
         a = b;
     }
@@ -9109,11 +9183,11 @@ fn random_mirrors_and_copies_match_the_old_code() {
         // A mirror line through a point of the sketch, so that point stays where it is.
         let a = sk.point(rng.below(sk.points.len())).unwrap_or_default();
         let turn = rng.unit() * std::f64::consts::TAU;
-        let u = Vec2::new(turn.cos(), turn.sin());
+        let u = Vec2::new(turn.det_cos(), turn.det_sin());
         assert_same(&sk, &cs, &ps, &reflection(a, u), true, &on_line(a, u), 1.0, &format!("round {round}: mirror"));
         let t = rng.point();
         assert_same(&sk, &cs, &ps, &|q: Vec2| q + t, false, &|_| false, 1.0, &format!("round {round}: copy"));
-        let (s, c) = turn.sin_cos();
+        let (s, c) = turn.det_sin_cos();
         let scale = 0.5 + rng.unit() * 2.0;
         let turned = |q: Vec2| Vec2::new(q.x * c - q.y * s, q.x * s + q.y * c) * scale;
         assert_same(&sk, &cs, &ps, &turned, false, &|q: Vec2| q.x > 0.0, scale, &format!("round {round}: turned, half kept"));
@@ -9431,7 +9505,7 @@ fn random_offset_sketch(rng: &mut OffsetRng, curves: usize) -> Sketch {
         let anchor = anchors[rng.below(anchors.len())];
         let nudge = NUDGES[rng.below(NUDGES.len())];
         let angle = rng.below(8) as f64 * FRAC_PI_4;
-        if let Ok(p) = sk.add_point(Vec2::new(anchor.x + nudge * angle.cos(), anchor.y + nudge * angle.sin()), None) {
+        if let Ok(p) = sk.add_point(Vec2::new(anchor.x + nudge * angle.det_cos(), anchor.y + nudge * angle.det_sin()), None) {
             points.push(p);
         }
     }
@@ -9645,7 +9719,7 @@ fn polygon_among_lines(sides: usize, apart: usize) -> (Sketch, Vec<String>, Stri
     let corners: Vec<usize> = (0..sides)
         .map(|i| {
             let t = i as f64 * TAU / sides as f64;
-            sk.add_point(Vec2::new(20.0 * t.cos(), 20.0 * t.sin()), None).expect("corner")
+            sk.add_point(Vec2::new(20.0 * t.det_cos(), 20.0 * t.det_sin()), None).expect("corner")
         })
         .collect();
     let mut ids = Vec::new();

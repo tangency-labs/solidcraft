@@ -1,6 +1,7 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -84,7 +85,7 @@ fn select_geometry_curved_picks_round_trip_and_add_without_duplicates() {
         run(&mut s, "select.set", json!({"items":[{"type":kind,"body":"Round","index":index}]}));
         let complete = serde_json::to_value(&s.selection[0]).unwrap();
         let pick: cad_values::Vec3 = serde_json::from_value(complete["point"].clone()).unwrap();
-        assert!((pick.x.hypot(pick.y) - 5.0).abs() < 1e-6, "the inferred point lies on the cylinder: {complete}");
+        assert!((pick.x.det_hypot(pick.y) - 5.0).abs() < 1e-6, "the inferred point lies on the cylinder: {complete}");
         let mut partial = complete.clone();
         partial.as_object_mut().unwrap().remove("index");
         run(&mut s, "select.set", json!({"items":[partial, complete],"add":true}));
@@ -350,7 +351,7 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     };
     // The curvature section at its equal-area thumbweight removes (1 - pi/4) r² at the square
     // corner, first moment 0.0474559669443 r³ (Green's theorem on the section).
-    let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.powi(2) + 0.0474559669443 * r.powi(3);
+    let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
     let actual = volume(&s);
     assert!((actual - expected(5.0)).abs() < 0.05, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
@@ -2921,7 +2922,7 @@ fn faces_edges_and_bodies_are_resolved() {
     // The top front edge: y = 0, z = 20, along X.
     let line = edge_pick(&s, |p| p.y.abs() < 1e-9 && (p.z - 20.0).abs() < 1e-9);
     // The hole's rim on the top face.
-    let rim = edge_pick(&s, |p| (p.z - 20.0).abs() < 1e-9 && ((p.x - 20.0).hypot(p.y - 15.0) - 5.0).abs() < 1e-6);
+    let rim = edge_pick(&s, |p| (p.z - 20.0).abs() < 1e-9 && ((p.x - 20.0).det_hypot(p.y - 15.0) - 5.0).abs() < 1e-6);
     let items = json!([top, hole, line, rim, {"type": "body", "name": body}]);
     run(&mut s, "select.set", json!({ "items": items }));
     let revision = s.revision;
@@ -3579,6 +3580,47 @@ fn two_components_may_hold_features_with_the_same_name() {
     assert_eq!(s.doc.feature(left).unwrap().name, "Mid", "the plane of the other component keeps its name");
 }
 
+/// #11258 for sketches: a command given a sketch's name takes the active component's own sketch,
+/// as a plane's name does, never the first sketch of that name in the timeline. From a component
+/// that holds neither, a name two sketches share is refused with their ids.
+#[test]
+fn a_sketch_name_finds_the_sketch_of_the_component_that_asks() {
+    let mut s = Session::default();
+    let profile = |s: &mut Session, size: f64| {
+        let sketch = run(s, "sketch.create", json!({"plane": "XY", "name": "Profile"}))["sketch"].as_u64().unwrap();
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [size, size]}));
+        run(s, "sketch.finish", json!({}));
+        sketch
+    };
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    let left = profile(&mut s, 10.0);
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    let right = profile(&mut s, 20.0);
+    let right_component = s.doc.feature(right).unwrap().component;
+    assert_ne!(s.doc.feature(left).unwrap().component, right_component, "the two sketches are in two components");
+    let sketch_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Extrude { sketch, .. } => sketch.0,
+        other => panic!("not an extrude: {other:?}"),
+    };
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 5}))["feature"].as_u64().unwrap();
+    assert_eq!(sketch_of(&s, extrude), right, "the active component's own sketch is extruded, not the first `Profile`");
+    // The same name opens the same sketch for editing.
+    run(&mut s, "sketch.edit", json!({"sketch": "Profile"}));
+    assert_eq!(s.active_sketch, Some(right), "the active component's own sketch is opened");
+    run(&mut s, "sketch.finish", json!({}));
+    // From the design root, which holds neither sketch, the shared name is refused with both ids.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let features = s.doc.features.len();
+    for (cmd, p) in [("solid.extrude", json!({"sketch": "Profile", "distance": 5})), ("sketch.edit", json!({"sketch": "Profile"}))] {
+        let error = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(error.contains(&format!("several sketches are called `Profile` (ids {left}, {right})")), "{cmd}: {error}");
+    }
+    assert_eq!(s.doc.features.len(), features, "nothing was added");
+    // An id still reaches either sketch.
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch": left, "distance": 5}))["feature"].as_u64().unwrap();
+    assert_eq!(sketch_of(&s, extrude), left);
+}
+
 /// `select.mode` (#4255) names every selection mode and gives it back; anything else is refused.
 /// A window setting: the design, its history and the selection are untouched.
 #[test]
@@ -4034,7 +4076,7 @@ fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
 
     let updated = s.doc.feature(import_id).unwrap();
     assert_eq!(updated.component, comp_id);
-    assert!(updated.inserted);
+    assert_eq!(updated.made_component, Some(comp_id));
     let solidcraft_doc::FeatureKind::Import { step, records, .. } = &updated.kind else {
         panic!("expected Import feature");
     };

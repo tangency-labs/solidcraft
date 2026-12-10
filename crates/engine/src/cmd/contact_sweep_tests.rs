@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
@@ -258,8 +259,8 @@ fn arm(s: &mut Session, z: f64) {
 /// Where the arm's side meets a post of radius 10 at (70, 70), turning about z from x: 22 from the
 /// post's centre to the arm's middle line; and how far along the arm.
 fn arm_meets_post() -> (f64, f64) {
-    let out = 70_f64.hypot(70.0);
-    (std::f64::consts::FRAC_PI_4 - (22.0 / out).asin(), (out * out - 22.0 * 22.0).sqrt())
+    let out = 70_f64.det_hypot(70.0);
+    (std::f64::consts::FRAC_PI_4 - (22.0 / out).det_asin(), (out * out - 22.0 * 22.0).sqrt())
 }
 
 /// An arm turned into a round post, both flat parts, comes to rest within a thousandth of a millimetre
@@ -352,8 +353,8 @@ fn a_stepped_plug_stops_on_its_flange() {
 fn parts_not_flat_along_one_direction_stop_on_their_solids() {
     let turn = 30_f64.to_radians();
     // How far the box, 5 from its middle to each side, reaches along x: 5 times its axes' x put together.
-    let (c, d) = (turn.cos(), (1.0 - turn.cos()) / 3.0);
-    let reach = 5.0 * ((c + d).abs() + (d - turn.sin() / 3_f64.sqrt()).abs() + (d + turn.sin() / 3_f64.sqrt()).abs());
+    let (c, d) = (turn.det_cos(), (1.0 - turn.det_cos()) / 3.0);
+    let reach = 5.0 * ((c + d).abs() + (d - turn.det_sin() / 3_f64.sqrt()).abs() + (d + turn.det_sin() / 3_f64.sqrt()).abs());
     let shape = |name: &str| match name {
         "chamfered" => ("solid.chamfer", json!({"edges": [[15, -5, 0], [15, 0, 5]], "distance": 2})),
         _ => ("solid.move", json!({"bodies": ["Body"], "axis": [1, 1, 1], "origin": [20, 0, 0], "angle": "30 deg"})),
@@ -595,11 +596,11 @@ fn block(lo: [f64; 3], hi: [f64; 3], operation: &str) -> (&'static str, Value) {
 #[test]
 fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
     let (r, from, to) = (100.0_f64, -0.0015_f64, 0.0025_f64);
-    let (y0, z0) = (r * from.sin(), 100.0 - r * from.cos());
+    let (y0, z0) = (r * from.det_sin(), 100.0 - r * from.det_cos());
     let top = z0 - 20.0;
     for (wall_at, stop_at) in [(0.002_f64, Some(0.002_f64)), (0.0005, None)] {
         let mut s = Session::default();
-        let wall = 50.0 + r * wall_at.sin();
+        let wall = 50.0 + r * wall_at.det_sin();
         part(&mut s, "Base", &[block([-20.0, -30.0, -30.0], [20.0, 80.0, top], "new"), block([-20.0, wall, -30.0], [20.0, 80.0, 20.0], "join")]);
         part(&mut s, "Coupler", &[block([-10.0, y0 - 10.0, top], [10.0, y0 + 50.0, z0], "new")]);
         part(&mut s, "Crank", &[block([-1.0, y0 - 1.0, z0 + 20.0], [1.0, y0 + 1.0, z0 + 22.0], "new")]);
@@ -626,7 +627,7 @@ fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
         match stop_at {
             // The base's box is 40 x 110 x 50, and a touch a millionth of its diagonal.
             Some(at) => {
-                let bands = r * (at.sin() - angle.sin()) / (16_200_f64.sqrt() * 1e-6);
+                let bands = r * (at.det_sin() - angle.det_sin()) / (16_200_f64.sqrt() * 1e-6);
                 assert!(stopped && bands > 1.4 && bands < 2.1, "{wall_at}: {angle}, {bands} bands short");
             }
             None => assert!(stopped && value.abs() < 1e-12, "{wall_at}: {angle}"),
