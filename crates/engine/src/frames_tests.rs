@@ -691,6 +691,27 @@ fn an_object_form_pick_in_a_list_maps_into_a_moved_component() {
     assert!((array - object).abs() < 1e-9 * array.max(1.0), "{array} against {object}");
 }
 
+/// Scale of a part moved and turned, with the part or the root active: the body grows about the
+/// point given in the world, the block's corner (30, 20, 0) where the part shows it, which stays.
+#[test]
+fn scale_of_a_moved_and_turned_part_is_about_the_world_point() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+        let corner = solidcraft_doc::apply_point(&s.active_component_frame(), Vec3::new(30.0, 20.0, 0.0));
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "origin": [corner.x, corner.y, corner.z]}));
+        let b = s.model.state().body("Block").unwrap().mesh().bounds();
+        let (lo, hi) = (Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0));
+        assert!(b.min.dist(lo) < 1e-6 && b.max.dist(hi) < 1e-6, "root active {root}: {:?} {:?}", b.min, b.max);
+    }
+}
+
 /// A revolve axis given only by its direction passes through the world origin in a moved
 /// component, as one with `origin: [0, 0, 0]` does: solid and surface revolves, made and edited.
 #[test]
