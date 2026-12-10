@@ -3,6 +3,7 @@
 //! `{sketch, curve}` names the owning sketch; the axis is resolved there and follows it when that
 //! sketch is edited. A bare id keeps resolving in the profile sketch, as saved designs replay.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -30,7 +31,7 @@ fn rel(a: f64, b: f64) -> f64 {
 /// 0 mm); `ProfileSketch` on XY with its own construction line `l1` at x = 15 and a 10 × 10
 /// rectangle at x 10…20, y −5…5. Both sketches hold a curve called `l1`.
 fn colliding_sketches() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "ax", "expression": "0 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "AxisSketch"}));
     run(&mut s, "sketch.line", json!({"points": [["ax", -20.0], ["ax", 20.0]], "construction": true}));
@@ -46,7 +47,7 @@ fn colliding_sketches() -> Session {
 const RING: f64 = PI * (400.0 - 100.0) * 10.0;
 
 fn rectangular_profile(plane: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": plane, "name": "ProfileSketch"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10.0, 5.0], "p1": [20.0, 15.0]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -93,7 +94,7 @@ fn revolve_world_axis_hint_is_omitted_for_crossing_profiles() {
         // of its local axes, so neither is a viable replacement for an off-plane world axis.
         (json!({"origin": [0, 0, 0], "x_dir": [1, 1, 0], "y_dir": [0, 0, 1]}), [-5, -5], [5, 5], "X", "x"),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": plane, "name": "ProfileSketch"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
         run(&mut s, "sketch.finish", json!({}));
@@ -107,7 +108,7 @@ fn revolve_world_axis_hint_is_omitted_for_crossing_profiles() {
 
 #[test]
 fn surface_revolve_world_axis_hint_requires_a_usable_curve_selection() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ProfileSketch"}));
     for (id, points) in
         [("crossing", [[-3, 0], [3, 4]]), ("on_axis", [[0, 10], [0, 14]]), ("off_axis", [[3, 20], [3, 24]]), ("to_axis", [[0, 30], [3, 34]])]
@@ -157,7 +158,7 @@ fn saved_lowercase_world_z_uses_the_uppercase_axis_name_in_its_error() {
     let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &mut sketch.kind else { panic!("expected the profile sketch") };
     *plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let err = reopened.model.results.last().unwrap().error.as_deref().expect("world Z is perpendicular to XY");
     assert!(err.ends_with("the Z axis does not lie in the sketch plane"), "{err}");
 }
@@ -177,7 +178,7 @@ fn revolve_axis_named_by_its_owning_sketch_uses_that_sketch() {
     assert!(matches!(axis, solidcraft_doc::AxisRef::SketchLine { curve, sketch: Some(_) } if curve == "l1"), "kept qualified: {axis:?}");
     // Saved and reopened it still turns about the other sketch's line.
     let saved = s.doc.to_json();
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!(rel(volume(&mut reopened), RING) < 1e-4, "reopened: {}", volume(&mut reopened));
 }
 
@@ -189,7 +190,7 @@ fn revolve_axis_follows_the_owning_sketch_when_it_is_edited() {
     // Move AxisSketch's line to x = 5: the profile spans x 10…20, so the ring becomes
     // π · (15² − 5²) · 10 about the moved axis.
     run(&mut s, "parameters.change", json!({"name": "ax", "expression": "5 mm"}));
-    let expected = PI * (15.0f64.powi(2) - 5.0f64.powi(2)) * 10.0;
+    let expected = PI * (15.0f64.det_powi(2) - 5.0f64.det_powi(2)) * 10.0;
     assert!(rel(volume(&mut s), expected) < 1e-4, "followed the moved axis: {} want {expected}", volume(&mut s));
 }
 

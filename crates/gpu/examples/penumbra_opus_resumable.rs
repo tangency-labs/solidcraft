@@ -37,6 +37,7 @@ fn render(h: &ImageHost, ledger: &mut Ledger, key: &str, i: u64, s: ProductScene
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_geom::MeshGeom;
     use solidcraft_kernel_api::Vec3;
     use solidcraft_render::transmission::Transmission;

@@ -231,13 +231,8 @@ pub fn valid_and_outward_failure(
     k: &mut crate::kernel::Kernel,
     b: &mut crate::topology::Brep,
 ) -> crate::Result<Option<SolidTest>> {
-    let c = validation::check_brep(k, b, validation::CheckLevel::Level0)?;
-    // `AssertValid` does not run (`None`) where a pointer report failed
-    if !c.pointers.is_passed() || c.assert_valid.is_none() {
-        return Ok(Some(SolidTest::PointersInvalid));
-    }
-    if c.assert_valid != Some(true) {
-        return Ok(Some(SolidTest::Invalid));
+    if let Some(test) = validity_failure(k, b)? {
+        return Ok(Some(test));
     }
     crate::mass::integrator::properties::no_unsure_region(b)?;
     Ok(match crate::mass::enclosure::volume_sign(k, b)? {
@@ -245,6 +240,26 @@ pub fn valid_and_outward_failure(
         crate::mass::enclosure::VolumeSign::Negative(_) => Some(SolidTest::VolumeNegative),
         crate::mass::enclosure::VolumeSign::Undecided(_) => Some(SolidTest::VolumeUndecided),
     })
+}
+
+/// The validity check alone, the first tests of [`valid_and_outward_failure`]:
+/// [`SolidTest::PointersInvalid`] where the pointer check fails or leaves `AssertValid` unrun,
+/// [`SolidTest::Invalid`] where `AssertValid` fails (at `Level0`), `None` where both pass. No
+/// volume is computed, so its sign never decides the answer.
+///
+/// # Errors
+///
+/// The validity check's.
+pub fn validity_failure(
+    k: &mut crate::kernel::Kernel,
+    b: &mut crate::topology::Brep,
+) -> crate::Result<Option<SolidTest>> {
+    let c = validation::check_brep(k, b, validation::CheckLevel::Level0)?;
+    // `AssertValid` does not run (`None`) where a pointer report failed
+    if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        return Ok(Some(SolidTest::PointersInvalid));
+    }
+    Ok((c.assert_valid != Some(true)).then_some(SolidTest::Invalid))
 }
 
 #[cfg(test)]
