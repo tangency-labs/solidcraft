@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -439,7 +440,7 @@ fn a_third_preselected_pick_moves_nothing_else() {
 /// face (its x and height), never slid to the pick or to the face's centre.
 #[test]
 fn face_to_face_turns_and_moves_only_along_the_target_normal() {
-    let (s, c) = (25f64.to_radians().sin(), 25f64.to_radians().cos());
+    let (s, c) = (25f64.to_radians().det_sin(), 25f64.to_radians().det_cos());
     let side = Vec3::new(180.0 - 25.0 * s, -90.0 + 25.0 * c, 82.5);
     for flip in [false, true] {
         let mut h = plate_and_cover(0.0);
@@ -562,7 +563,7 @@ fn the_eased_move_ends_exactly_at_the_computed_placement() {
 /// face clicked at its centre, rather than sliding along it as a point would.
 #[test]
 fn a_face_clicked_at_its_snapped_centre_is_the_face() {
-    let (s, c) = (25f64.to_radians().sin(), 25f64.to_radians().cos());
+    let (s, c) = (25f64.to_radians().det_sin(), 25f64.to_radians().det_cos());
     let side = Vec3::new(180.0 - 25.0 * s, -90.0 + 25.0 * c, 82.5);
     let mut h = plate_and_cover(0.0);
     let click = |h: &mut Harness, at: Vec3, yaw: f64| {
