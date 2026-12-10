@@ -104,11 +104,8 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     // Where the later round goes back on: where each of its faces that ran along an edge that
     // stays (none of the selected faces under it) lies.
     let borders_selection = |f: usize| across(rec, f).iter().any(|(_, g)| del.contains(g));
-    let Ok(marks) = later
-        .iter()
-        .filter(|&&f| !borders_selection(f))
-        .map(|&f| Ok((f, crate::surface_untrim::face_point(body, f)?)))
-        .collect::<Result<Vec<(usize, Vec3)>>>()
+    let Some(marks) =
+        later.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, &later, f).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
     else {
         return Ok(None);
     };
@@ -122,7 +119,13 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     let unrounded = match super::heal_selection(body, &whole) {
         Ok(b) => b,
         Err(e) if stopped() => return Err(e),
-        Err(_) => return Ok(None),
+        // (a later round whose own corner the healer takes for another round's patch: its
+        // neighbours extended)
+        Err(_) => match super::heal_extending_curved(body, rec, &later) {
+            Ok(Some(b)) => b,
+            Err(e) if stopped() => return Err(e),
+            _ => return Ok(None),
+        },
     };
     let Some(h1) = unrounded.history().cloned() else { return Ok(None) };
     // 2. The selection off.
@@ -143,12 +146,22 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     };
     let Some(h2) = sharp.history().cloned() else { return Ok(None) };
     // 3. The later round back on, on the edges nearest where its faces were.
-    let tol = crate::body::round_edge_tolerance_at(body.size());
+    // Each mark's edge: the crease of the sharp body nearest it, by its exact distance (a
+    // smooth edge, a support's rail, may lie nearer but has nothing to round).
+    let Ok(creases) = crate::blend::creases(&sharp) else { return Ok(None) };
     let mut edges = BTreeSet::new();
     for &(_, p) in &marks {
+        let mut nearest: Option<(usize, f64)> = None;
+        for (e, _) in creases.iter().enumerate().filter(|(_, crease)| **crease) {
+            if let Ok(Some(d)) = crate::curvature_comb::edge_distance(&sharp, e, p)
+                && nearest.is_none_or(|(_, best)| d < best)
+            {
+                nearest = Some((e, d));
+            }
+        }
+        let Some((e, d)) = nearest else { return Ok(None) };
         // A round's middle lies within its radius of its sharp edge unless the faces meet at
         // less than 60°; well past that, the edge is not this round's.
-        let Ok(Some((e, d))) = sharp.nearest_edge(p, tol) else { return Ok(None) };
         if d > 2.0 * radius {
             return Ok(None);
         }
@@ -200,6 +213,22 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         (0..rounded.edge_count()).map(|e| traced_edge(&steps, e).into_iter().map(|edge| EdgeOrigin::Edge { operand: 0, edge }).collect()).collect();
     let history = crate::record::of_faces(rounded.record(), 1, faces, &edges);
     Ok(rounded.with_history(history, &[body]).ok())
+}
+
+/// A point of face `f` of the later round `later`, to find again where the round lies: a point
+/// inside the face, or where none can be found (a free-form face whose trims the untrimmed
+/// sampling cannot place), the middle of one of its rails, the edges it runs along a face
+/// that is not the round's. Either lies within the round's radius or so of the sharp edge
+/// under it. `None` where neither is found.
+fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize) -> Option<Vec3> {
+    if let Ok(p) = crate::surface_untrim::face_point(body, f) {
+        return Some(p);
+    }
+    across(rec, f).into_iter().filter(|(_, g)| !later.contains(g)).find_map(|(e, _)| {
+        let c = body.edge_curve(e)?;
+        let [t0, t1] = c.interval();
+        c.point(0.5 * (t0 + t1))
+    })
 }
 
 thread_local! {
