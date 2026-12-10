@@ -18,8 +18,7 @@
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
-//!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`;
-//!   `det_hypot` and `det_atan2` are the vector methods `hypot` and `atan2`), when its receiver or an argument reads a coordinate or a vector op;
+//!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
 //!   `closest_on_triangle(..)`.
@@ -170,8 +169,7 @@ fn reads_coordinates(e: &syn::Expr) -> bool {
             visit::visit_expr_field(self, f);
         }
         fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-            let method = m.method.to_string();
-            if vector_method(method.strip_prefix("det_").unwrap_or(&method), m.args.len()).is_some() {
+            if vector_method(&m.method.to_string(), m.args.len()).is_some() {
                 self.0 = true;
             }
             visit::visit_expr_method_call(self, m);
@@ -456,12 +454,12 @@ impl<'ast> Visit<'ast> for Finder {
     }
 
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
-        let method = e.method.to_string();
+        let name = e.method.to_string();
         // `a.det_sin()` (the kernel's `DetMath`) is `a.sin()` with the same bits everywhere.
-        let name = method.strip_prefix("det_").unwrap_or(&method).to_string();
+        let std_name = name.strip_prefix("det_").unwrap_or(&name);
         if let Some(what) = vector_method(&name, e.args.len()) {
             self.note(what);
-        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == name)
+        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == std_name)
             && (reads_coordinates(&e.receiver) || e.args.iter().any(reads_coordinates))
         {
             self.note(what);
@@ -685,8 +683,7 @@ mod tests {
         assert!(!s.contains_key("scalar"));
         assert_eq!(s["det_turn"], ops(&[("components", 2), ("powi", 1), ("sin", 1)]), "DetMath methods count as the std method they replace");
         assert!(!s.contains_key("det_scalar"), "det_cos of a plain angle is not on coordinates");
-        assert_eq!(s["det_angle"], ops(&[("atan2", 1)]), "det_atan2 is the vector method atan2");
-        assert_eq!(s["det_len"], ops(&[("hypot", 1)]), "det_hypot is the vector method hypot");
+        assert!(!s.contains_key("det_angle") && !s.contains_key("det_len"), "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not");
     }
 
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];
