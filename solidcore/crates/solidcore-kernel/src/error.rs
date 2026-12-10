@@ -2449,6 +2449,17 @@ mod tests {
             assert_eq!(e.class(), class, "{e:?}");
             assert_eq!(class.name(), name);
             assert_eq!(class.to_string(), name);
+            // the code of a call failing with it carries the same class, its kind and routine
+            assert_eq!(
+                e.failure_code("call"),
+                FailureCode {
+                    call: "call",
+                    kind: e.kind().code(),
+                    operation: e.operation(),
+                    class,
+                },
+                "{e:?}"
+            );
             assert_eq!(
                 e.class() == ErrorClass::PortFailure,
                 e.is_port_failure(),
