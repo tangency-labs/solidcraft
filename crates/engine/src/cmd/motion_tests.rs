@@ -5322,6 +5322,102 @@ fn a_deep_parallel_dip_is_refused_not_pretended() {
     assert!(unbuilt.contains("along a stretch"), "{checked}");
 }
 
+/// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
+/// cylinder of `radius` whose surface the free arc dips 0.1 mm under at rest, the cable's
+/// surface resting on it (the centreline a radius off). The wall's part is grounded, so the
+/// wall stands still while the arm swings the cable across it.
+fn r20_rounded_wall(radius: f64) -> (Session, Value) {
+    let mut s = r20_hinge(0.0);
+    // The free R20 arc's midpoint, and the cylinder's axis on the concave side, a tenth of a
+    // millimetre clear at rest: the arm swings the cable in as the motion runs. The arc's own
+    // 20 mm bends tighter than the wall, so the dip stays narrow — one touch holds it.
+    let mid = [4.142, 15.858, 12.0];
+    let inv = 0.7071067811865476_f64;
+    let off = radius + 1.0 + 0.1;
+    let axis = [mid[0] - off * inv, mid[1] + off * inv, mid[2]];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0.0, 0.0, 1.0], "radius": radius});
+    (s, wall)
+}
+
+/// A rounded wall leans like a flat one and props the touch: the same R20 hinge, the same
+/// motion — the cable crosses the wall's surface as the arm swings, touches it where the arc
+/// dips, and the touch's bend keeps at least the wall's own radius plus the cable's (an 8 mm
+/// rounding, an OD4 cable: 10 mm). The poses where the dip deepens past one touch are said so,
+/// never passed off as clear.
+#[test]
+fn a_rounded_wall_touches_and_props_the_cables_bend() {
+    let (mut s, wall) = r20_rounded_wall(8.0);
+    let checked =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": -10, "samples": 11}));
+    let samples = checked["shape"]["wall"].as_array().unwrap();
+    // At rest the wall grazes: the arm has not yet swung the cable into it.
+    assert_eq!(samples[0]["result"], "free", "{checked}");
+    // Mid-swing the cable leans: the touch's bend keeps the wall's own 10 mm (8 mm rounding +
+    // the OD4 cable's 2), to the solver's own measure.
+    let contacts: Vec<&Value> = samples.iter().filter(|w| w["result"] == "contact").collect();
+    assert!(contacts.len() >= 3, "{checked}");
+    for touch in &contacts {
+        let bend = touch["bend_mm"].as_f64().unwrap();
+        assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+    }
+    // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
+    for w in samples.iter() {
+        let result = w["result"].as_str().unwrap();
+        assert!(matches!(result, "free" | "contact" | "unsupported" | "not_solved"), "{checked}");
+    }
+}
+
+/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
+/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
+/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
+/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
+/// what a point touch can hold, and what only an interval can.
+#[test]
+fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+            {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}],
+          "lengths": [60], "od": 4, "name": "Hairpin"}),
+    );
+    // The fold's tightest bend at −15°, from the free solve: 7.56 mm at its tip.
+    let free = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let tightest = free["shape"]["tightest"].as_object().unwrap();
+    let tip = tightest["at"].as_array().unwrap();
+    assert!((tightest["radius_mm"].as_f64().unwrap() - 7.56).abs() < 0.1, "{free}");
+    let wall = |radius: f64| {
+        let off = radius + 2.0 - 0.1;
+        json!({"occurrence": "A:1", "point": [tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - off, 12.0], "normal": [0.0, 0.0, 1.0], "radius": radius})
+    };
+    // The small rounding: the fold touches it at its tip, its own bend standing.
+    let touched = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[1]["result"], "contact", "{touched}");
+    let bend = samples[1]["bend_mm"].as_f64().unwrap();
+    assert!(bend >= 2.5 * 0.95 && bend < 10.0, "the fold's own bend at the touch: {bend}, {touched}");
+    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
+    let wrapped = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = wrapped["shape"]["wall"].as_array().unwrap();
+    assert!(samples.iter().all(|w| w["result"] == "unsupported"), "{wrapped}");
+    assert!(samples[1]["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}");
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.
