@@ -6,6 +6,7 @@ use super::{counts, mass_properties, solid_count};
 use crate::check::CheckLevel;
 use crate::measure::MEASURE_ACCURACY;
 use crate::measure::closed::{self, Closed};
+use cad_geom::det::DetMath;
 
 /// The tolerance every quantity meets, relative.
 const TOL: f64 = 1e-9;
@@ -217,7 +218,7 @@ fn sealed_voids() -> [(&'static str, Body); 2] {
 fn a_sealed_void_measures_its_volume() {
     let want = 8000.0 - 1000.0;
     // Ixx of a cube of side s about its centre: s⁵ / 6.
-    let moment = (20.0f64.powi(5) - 10.0f64.powi(5)) / 6.0;
+    let moment = (20.0f64.det_powi(5) - 10.0f64.det_powi(5)) / 6.0;
     for (at, b) in sealed_voids() {
         let m = mass_properties(&b, MEASURE_ACCURACY).unwrap();
         assert!(rel(m.volume, want) < TOL, "{at}: volume {}", m.volume);

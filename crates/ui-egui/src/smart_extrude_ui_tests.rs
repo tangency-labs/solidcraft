@@ -262,7 +262,11 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    // Test change: aimed 200 px above the face, kept 20 to 60 px into the panel, not always 60 px
+    // into it. The panels below the view navigator put the panel's top at y 289 instead of 165, so
+    // the old aim gave only a 90 px pull that ended at 12 mm with and without the panel. A panel
+    // as high as before keeps the old aim.
+    let b = egui::pos2(panel.center().x, (a.y - 200.0).clamp(panel.min.y + 20.0, panel.min.y + 60.0));
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);

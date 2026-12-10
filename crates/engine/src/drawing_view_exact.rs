@@ -16,6 +16,7 @@
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
+use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -967,7 +968,8 @@ fn in_front(reference: &[bool], hide_model: bool, boxes: &[ViewBox], drawn: &mut
 }
 
 /// A piece's `geometry` (on the view's plane) on paper, as lines and arcs, with its accuracy there.
-/// A conic that is a circular arc becomes that arc, and arcs of one circle join; another conic (a
+/// A conic that is a circular arc becomes that arc, and arcs of one circle join; a conic seen edge-on
+/// (a shaft's end circle in a side view) is the line it covers ([`edge_on`], #29148); another conic (a
 /// circle seen at an angle) is cut into chords within `chord` on paper, a proven bound. Anything else
 /// is chords of its polyline, sampled, as is geometry already `chorded` by [`clipped`].
 fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
@@ -976,8 +978,8 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
     for seg in geometry {
         match frame.seg_to_paper(seg) {
             seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) => joined(&mut path, seg),
-            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w) {
-                Some(arc) => joined(&mut path, arc),
+            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
+                Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
                 None => {
                     flattened = true;
                     proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
@@ -1013,6 +1015,36 @@ fn joined(path: &mut Vec<Seg2>, seg: Seg2) {
     path.push(seg);
 }
 
+/// The conic from `a` round `apex` to `b` with weight `w` as the straight path it draws when the
+/// view sees it edge-on (a shaft's end circle in a side view, #29148), or `None` for any other
+/// conic. The kernel certifies the line and the interval it covers ([`linear_image`], with the
+/// roundoff budget `conic_projection::classify_control` uses). The path runs from `a` to `b`, by
+/// way of the interval's end when that lies beyond both (the arc turns back there), so the pieces
+/// of one edge stay end to end.
+///
+/// [`linear_image`]: solidcraft_kernel::curves::linear_image
+fn edge_on(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Vec<Seg2>> {
+    let scale = [a, apex, b].into_iter().fold(1.0_f64, |s, p| s.max(p.len()));
+    let roundoff = 64.0 * f64::EPSILON * scale;
+    let [low, high] = solidcraft_kernel::curves::linear_image(&[a, apex, b], 2, &[0., 0., 0., 1., 1., 1.], &[1., w, 1.], roundoff).ok()??;
+    // The kernel pads each end of the interval by its accuracy, at most 8192 ε of the span (1e-10
+    // at least): an end counts as a turn only when it lies past the segment a-b by more than that.
+    let span = [apex, b].into_iter().fold(1.0_f64, |s, p| s.max(a.dist(p)));
+    let tolerance = 4.0 * (8192.0 * f64::EPSILON * span).max(1e-10) + 2.0 * roundoff;
+    if low.dist(high) <= tolerance {
+        return None;
+    }
+    let beyond = |p: Vec2| a.dist(p) + p.dist(b) - a.dist(b);
+    let turn = [low, high].into_iter().filter(|p| beyond(*p) > tolerance).max_by(|p, q| beyond(*p).total_cmp(&beyond(*q)));
+    let ends = match turn {
+        Some(turn) => vec![a, turn, b],
+        None => vec![a, b],
+    };
+    let path: Vec<Seg2> =
+        ends.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })).filter(|seg| seg.length() > tolerance).collect();
+    (!path.is_empty()).then_some(path)
+}
+
 /// The circular arc the conic from `a` round `apex` to `b` with weight `w` is, or `None` when it
 /// is another conic: its legs are equal, and `w` is the cosine of the angle each makes with the
 /// chord, both to 1e-9.
@@ -1027,8 +1059,8 @@ fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.acos();
-    let radius = length / half.tan();
+    let half = w.det_acos();
+    let radius = length / half.det_tan();
     let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
@@ -1320,6 +1352,39 @@ mod tests {
         let (a, apex, b) = quarter(false);
         assert_eq!(circular(squashed(a), squashed(apex), squashed(b), FRAC_1_SQRT_2), None);
         assert_eq!(circular(a, apex, b, 0.8), None);
+    }
+
+    /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view
+    /// (#29148): each quarter is one line when it doesn't turn back and two, out to where it turns,
+    /// when it does; the four run end to end and cover the whole diameter, -2 to 2, past every
+    /// quarter's ends. A quarter seen face on is no edge-on conic.
+    #[test]
+    fn an_edge_on_circle_draws_end_to_end_over_its_whole_diameter() {
+        let (r, phase, w) = (2.0, 20_f64.to_radians(), FRAC_1_SQRT_2);
+        let on = |angle: f64| Vec2::new(3.0 + r * (angle - phase).det_cos(), 5.0);
+        let mut path: Vec<Seg2> = Vec::new();
+        let mut turned = 0;
+        for k in 0..4 {
+            let (from, to) = (f64::from(k) * FRAC_PI_2, f64::from(k + 1) * FRAC_PI_2);
+            let apex = Vec2::new(3.0 + r * ((from + to) / 2.0 - phase).det_cos() / w, 5.0);
+            let segs = edge_on(on(from), apex, on(to), w).unwrap();
+            assert!(segs.iter().all(|seg| matches!(seg, Seg2::Line { .. })), "{segs:?}");
+            if segs.len() == 2 {
+                turned += 1;
+            } else {
+                assert_eq!(segs.len(), 1, "{segs:?}");
+            }
+            assert!(segs[0].start().dist(on(from)) < 1e-12 && segs.last().unwrap().end().dist(on(to)) < 1e-12, "{segs:?}");
+            path.extend(segs);
+        }
+        assert_eq!(turned, 2, "the quarters holding 0 and 180 degrees of the view turn back: {path:?}");
+        assert!(path.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-12), "{path:?}");
+        let xs = path.iter().flat_map(|seg| [seg.start().x, seg.end().x]);
+        let (low, high) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+        assert!((low - 1.0).abs() < 1e-9 && (high - 5.0).abs() < 1e-9, "{low} {high}");
+        assert!(path.iter().all(|seg| seg.start().y == 5.0 && seg.end().y == 5.0), "{path:?}");
+        let (a, apex, b) = quarter(false);
+        assert_eq!(edge_on(a, apex, b, w), None);
     }
 
     /// A quarter ellipse is cut into chords each within the bound, end to end from its start to its

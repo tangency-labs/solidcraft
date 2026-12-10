@@ -36,6 +36,7 @@
 //!   4.5.2.9's maximum ([`AWS_EDGE`]). The plates are read on the exact faces at each joint
 //!   ([`plate`]).
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
@@ -790,8 +791,8 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
 /// legs `z1`, `z2` the third side of their triangle.
 fn face_width(size: Size, angle: f64) -> f64 {
     match size {
-        Size::Throat(a) => 2.0 * a * (angle / 2.0).tan(),
-        Size::Legs([z1, z2]) => (z1 * z1 + z2 * z2 - 2.0 * z1 * z2 * angle.cos()).max(0.0).sqrt(),
+        Size::Throat(a) => 2.0 * a * (angle / 2.0).det_tan(),
+        Size::Legs([z1, z2]) => (z1 * z1 + z2 * z2 - 2.0 * z1 * z2 * angle.det_cos()).max(0.0).sqrt(),
         _ => 0.0,
     }
 }
@@ -841,6 +842,7 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::api::Vec3;
     use solidcraft_kernel::{BoolOp, box_solid};
 
@@ -1103,7 +1105,7 @@ mod tests {
 
     /// Half the foot along x of a plate 8 thick leaning `lean` degrees over its base.
     fn half_foot_at(lean: f64) -> f64 {
-        4.0 / lean.to_radians().sin()
+        4.0 / lean.to_radians().det_sin()
     }
 
     /// A plate 8 thick leaning left at [`LEAN`] over a base 120 wide (x from -60 to 60) and 8
@@ -1135,7 +1137,7 @@ mod tests {
     /// The two joints of [`leaning`]: its angle (degrees), a point on the foot's edge, a point on
     /// the plate's side 20 up from it, a point on the base 40 out from x = 0 on that side.
     fn leaning_joints() -> [(f64, [f64; 3], [f64; 3], [f64; 3]); 2] {
-        let (h, (s, c)) = (half_foot(), LEAN.to_radians().sin_cos());
+        let (h, (s, c)) = (half_foot(), LEAN.to_radians().det_sin_cos());
         let up = |x: f64| [x - 20.0 * c, 0.0, 20.0 * s];
         [(LEAN, [-h, 0.0, 0.0], up(-h), [-40.0, 0.0, 0.0]), (180.0 - LEAN, [h, 0.0, 0.0], up(h), [40.0, 0.0, 0.0])]
     }
@@ -1162,9 +1164,9 @@ mod tests {
         for (degrees, _, side, on_base) in leaning_joints() {
             let t = degrees.to_radians();
             for (size, area) in [
-                (FilletSize::Legs([6.0, 6.0]), 18.0 * t.sin()),
-                (FilletSize::Throat(2.0), 4.0 * (t / 2.0).tan()),
-                (FilletSize::Legs([3.0, 6.0]), 9.0 * t.sin()),
+                (FilletSize::Legs([6.0, 6.0]), 18.0 * t.det_sin()),
+                (FilletSize::Throat(2.0), 4.0 * (t / 2.0).det_tan()),
+                (FilletSize::Legs([3.0, 6.0]), 9.0 * t.det_sin()),
             ] {
                 let mut w = weld(&plate, vec![FilletPick::Faces([side, on_base])], size, FilletFace::Flat);
                 w.others = vec![&base];
@@ -1192,7 +1194,7 @@ mod tests {
         for (degrees, foot, _, _) in leaning_joints() {
             let got = fillet_weld(&weld(&part, vec![FilletPick::Edge(foot)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat))
                 .unwrap_or_else(|e| panic!("{degrees}°: {e}"));
-            close(got.body.volume_at(1e-9).unwrap(), 18.0 * degrees.to_radians().sin() * 40.0, &format!("{degrees}°"));
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * degrees.to_radians().det_sin() * 40.0, &format!("{degrees}°"));
             assert!(
                 matches!(
                     got.notices.as_slice(),
@@ -1220,7 +1222,7 @@ mod tests {
             assert!(fit > 0.0 && fit <= room + 0.01, "{degrees}°: fits {fit}, room {room}");
             w.size = FilletSize::Legs([fit, fit]);
             let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{degrees}° at the fit {fit}: {e}"));
-            close(got.body.volume_at(1e-9).unwrap(), 0.5 * fit * fit * degrees.to_radians().sin() * 40.0, &format!("{degrees}° at the fit"));
+            close(got.body.volume_at(1e-9).unwrap(), 0.5 * fit * fit * degrees.to_radians().det_sin() * 40.0, &format!("{degrees}° at the fit"));
         }
     }
 
@@ -1291,13 +1293,13 @@ mod tests {
         for (lean, corner, want) in [(65.0, false, vec!["preparation"]), (65.0, true, vec![]), (50.0, false, vec!["fusion faces", "preparation"])] {
             let h = half_foot_at(lean);
             let (plate, base) = leaning_at(lean, [-60.0, if corner { h } else { 60.0 }]);
-            let (s, c) = f64::to_radians(lean).sin_cos();
+            let (s, c) = f64::to_radians(lean).det_sin_cos();
             let side = [-h - 20.0 * c, 0.0, 20.0 * s];
             let mut w = weld(&plate, vec![FilletPick::Faces([side, [-40.0, 0.0, 0.0]])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
             w.others = vec![&base];
             let what = format!("{lean}° corner {corner}");
             let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
-            close(got.body.volume_at(1e-9).unwrap(), 18.0 * f64::to_radians(lean).sin() * 40.0, &what);
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * f64::to_radians(lean).det_sin() * 40.0, &what);
             let told: Vec<&str> = got
                 .notices
                 .iter()
@@ -1447,7 +1449,7 @@ mod tests {
     fn a_leaning_plate_s_thickness_is_read_past_its_cut_foot() {
         let lean: f64 = 60.0;
         let (plate, base) = leaning_at(lean, [-60.0, 60.0]);
-        let (h, (s, c)) = (half_foot_at(lean), lean.to_radians().sin_cos());
+        let (h, (s, c)) = (half_foot_at(lean), lean.to_radians().det_sin_cos());
         let side = [h - 20.0 * c, 0.0, 20.0 * s];
         let mut w = weld(&plate, vec![FilletPick::Faces([side, [40.0, 0.0, 0.0]])], FilletSize::Throat(2.0), FilletFace::Flat);
         w.others = vec![&base];
@@ -1472,5 +1474,33 @@ mod tests {
         assert!(!aws.iter().any(|n| matches!(n, FilletNotice::LegUnderMinimum { .. })), "{aws:?}");
         let flat = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), FilletFace::Flat)).unwrap().notices;
         assert!(throats_told(&flat).is_empty(), "{flat:?}");
+    }
+
+    /// A 20 mm branch tube from the axis of a 40 mm main tube along x, as one part, the branch
+    /// turned `turn` degrees about its own axis first (its seam elsewhere, the same tubes), and
+    /// points picking the branch's side and the main's far side.
+    fn tube_branch(turn: f64) -> (Body, [[f64; 3]; 2]) {
+        let (o, x) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let main = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -60.0), Vec3::new(0.0, 0.0, 1.0), 20.0, 120.0).unwrap();
+        let branch = solidcraft_kernel::cylinder(o, x, 10.0, 60.0).unwrap();
+        let branch = solidcraft_kernel::transform(&branch, o, o, x, turn.to_radians()).unwrap();
+        let part = solidcraft_kernel::boolean(&main, &branch, BoolOp::Union).unwrap().unwrap();
+        (part, [[40.0, 10.0, 0.0], [-20.0, 0.0, -30.0]])
+    }
+
+    /// #24180 W80: round a 20 mm branch on a 40 mm main a fillet weld of constant legs builds at
+    /// the sizes whose feet cross a tube's seam: 2.5 and 4 as the branch is made, 3 and 4 with
+    /// it turned 90 degrees. Before, a foot just past the seam did not converge, so the weld
+    /// failed at those sizes and built at the ones between.
+    #[test]
+    fn a_fillet_weld_round_a_branch_tube_builds_where_its_feet_cross_a_seam() {
+        for (turn, legs) in [(0.0, 2.5), (0.0, 4.0), (90.0, 3.0), (90.0, 4.0)] {
+            let (part, picks) = tube_branch(turn);
+            let before = part.record().clone();
+            let got = fillet_weld(&weld(&part, vec![FilletPick::Faces(picks)], FilletSize::Legs([legs, legs]), FilletFace::Flat))
+                .unwrap_or_else(|e| panic!("turned {turn}, legs {legs}: {e}"));
+            assert!(got.body.volume_at(1e-6).is_some_and(|v| v > 0.0), "turned {turn}, legs {legs}");
+            assert!(part.record() == &before, "the tubes changed");
+        }
     }
 }

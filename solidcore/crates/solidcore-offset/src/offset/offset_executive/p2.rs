@@ -75,6 +75,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::attributes;
+use super::meeting_index::MeetingIndex;
 use super::p1::{
     OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
@@ -472,7 +473,6 @@ fn meeting_planar_insets(
     operation: &'static str,
 ) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
-    use crate::math::Point3;
     use crate::offset::wall_room::{shell_wall_room, WallRoom};
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
@@ -483,49 +483,23 @@ fn meeting_planar_insets(
         return Ok(none);
     }
     let tolerance = original.tolerance();
-    let planar: Vec<_> = planar_walls(kernel, original, open, operation)?
-        .into_iter()
-        .map(|w| (w.face, w.at, w.inward, w.extent, w.edges, w.offset))
-        .collect();
-    // a planar face sharing an edge with both `a` and `b` whose interior lies strictly between
-    // their planes (the cap of the protrusion they bound: its edges with both are convex)
-    let capped = |a: usize, b: usize, pa: Point3, ma: Vec3, gap: f64| {
-        let (Some((_, _, _, _, ea, _)), Some((_, _, _, _, eb, _))) = (planar.get(a), planar.get(b))
-        else {
-            return false;
-        };
-        planar.iter().any(|(_, pc, _, _, ec, _)| {
-            let depth = (*pc - pa).dot(ma);
-            depth > tolerance
-                && depth < gap - tolerance
-                && ec.iter().any(|e| ea.contains(e))
-                && ec.iter().any(|e| eb.contains(e))
-        })
-    };
+    let planar = planar_walls(kernel, original, open, operation)?;
+    // the pairs the opposite-normals, gap and cap tests keep, found without testing every
+    // pair (`MeetingIndex`: the same tests, on the pairs a pre-filter lets through)
+    let index = MeetingIndex::new(&planar, tolerance, wall);
     // every pair of faces whose offsets meet, with its gap, in face order
     let mut pairs = Vec::new();
-    for (i, &(a, pa, ma, ea, _, offset_a)) in planar.iter().enumerate() {
+    for (i, wa) in planar.iter().enumerate() {
         kernel.check_cancelled(operation)?;
-        if !offset_a {
+        if !wa.offset {
             continue;
         }
-        for (j, &(b, pb, mb, eb, _, offset_b)) in planar.iter().enumerate().skip(i + 1) {
-            if !offset_b {
+        for (j, gap) in index.pairs_with(i) {
+            let Some(wb) = planar.get(j) else {
                 continue;
-            }
-            // opposite to within the tolerance over both faces' extent
-            if (ma + mb).length() * ea.union(&eb).max_dimension() > tolerance {
-                continue;
-            }
-            let gap = (pb - pa).dot(ma);
-            // the two insets land on one plane: where they cross instead (a rib or floor
-            // thinner than two walls) the offset leaves that material solid and builds
-            if !(gap > tolerance && (gap - 2.0 * wall).abs() <= tolerance) {
-                continue;
-            }
-            if !capped(i, j, pa, ma, gap) {
-                continue;
-            }
+            };
+            let (a, pa, ma) = (wa.face, wa.at, wa.inward);
+            let (b, pb, mb) = (wb.face, wb.at, wb.inward);
             let mut overlap = false;
             for (from, normal, onto) in [(pa, ma, b), (pb, mb, a)] {
                 let Some(uv) = plane_uv(original, onto, from + normal * gap)? else {
@@ -640,18 +614,18 @@ fn plane_uv(b: &Brep, f: FaceId, p: crate::math::Point3) -> Result<Option<crate:
 }
 
 /// A planar face of a closed solid, as the inset refusals above and below read it.
-struct PlanarWall {
-    face: FaceId,
+pub(super) struct PlanarWall {
+    pub(super) face: FaceId,
     /// An interior point.
-    at: crate::math::Point3,
+    pub(super) at: crate::math::Point3,
     /// The unit normal into the material.
-    inward: Vec3,
+    pub(super) inward: Vec3,
     /// The face's box.
-    extent: crate::geom::extent3d::Extent3d,
+    pub(super) extent: crate::geom::extent3d::Extent3d,
     /// The face's edges.
-    edges: Vec<EdgeId>,
+    pub(super) edges: Vec<EdgeId>,
     /// Whether the face is offset (not open).
-    offset: bool,
+    pub(super) offset: bool,
 }
 
 /// Each planar face of `original` with an interior point and a unit normal into the material
@@ -2134,6 +2108,45 @@ impl OffsetExecutive {
                 }
             }
 
+            // Not upstream: the intersections of the mates this loop is about to make worked
+            // out ahead on the kept workers, each taken by its mate only where its inputs
+            // read as they did here (`edgeuse::work_out_mates_ahead`). The pairs are the
+            // loop's own, found by the same reads of the input with the marks it will set;
+            // a pair that is not mated, or is mated otherwise, is only work done for
+            // nothing. Nothing here writes to the B-reps, and a failed read only leaves
+            // the mates to work their intersections out themselves.
+            if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
+                let mut will_mark = marked.clone();
+                let mut pairs = Vec::new();
+                for &edgeuse in &mapped {
+                    let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
+                    if self.radial_collapsed_face(original, radial)?.is_some() {
+                        continue;
+                    }
+                    will_mark.insert(edgeuse);
+                    if will_mark.contains(&radial) {
+                        continue;
+                    }
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    // (a lamina edge is extended, not mated)
+                    if eu::edge_is_lamina(original, edge)? {
+                        continue;
+                    }
+                    if let Some(radial) = select_radial(original, radial, &mapped, &will_mark)? {
+                        pairs.push((edgeuse, radial));
+                    }
+                }
+                Ok(pairs)
+            })() {
+                let _ = super::edgeuse::work_out_mates_ahead(
+                    kernel,
+                    self,
+                    original,
+                    &pairs,
+                    notifications.result_key_of,
+                );
+            }
+
             let mut deferred_shell_tangents = Vec::new();
             let open_lenses = self.open_lens_candidates(original)?;
             let mut after_open_lenses = Vec::new();
@@ -2224,6 +2237,8 @@ impl OffsetExecutive {
                 notifications,
                 OP_EXTENDED,
             )?;
+            // (those no mate took)
+            self.mate_ssis_ahead.clear();
 
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -4316,19 +4331,24 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    // A consumed protrusion contributes no inner cavity. Rebuild only the private
-    // offset source: shell_difference must still subtract from the original solid.
+    // Both a consumed protrusion and a chart seam crossed by an expanding bore
+    // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
         && options.offset.extend_convex_edges
         && brep_is_manifold_solid(original)?
     {
-        let mut attributed = original.clone_standing_for_self()?;
+        let t = -options.offset.distance;
+        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
         attributes::write_back_attributes(
             &mut attributed,
             notifications.original_key_of,
             notifications.attributes,
         )?;
-        super::consumed::regularize(kernel, &attributed, faces, -options.offset.distance)?
+        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let was_clipped = clipped.is_some();
+        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let recharted = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
+        (was_clipped || recharted).then_some((source, open))
     } else {
         None
     };

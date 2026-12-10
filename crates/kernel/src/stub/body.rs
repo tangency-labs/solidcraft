@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
@@ -16,6 +17,7 @@ pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
 };
+pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
@@ -159,7 +161,10 @@ impl Body {
     /// kernel gives none (the adapter's own fallback).
     #[must_use]
     pub fn size(&self) -> f64 {
-        let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
+        let d = self
+            .held
+            .bounds()
+            .map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).det_powi(2) + (hi[1] - lo[1]).det_powi(2) + (hi[2] - lo[2]).det_powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
@@ -211,6 +216,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_area(&self, _face_index: usize) -> Result<Option<f64>> {
         refused("the area of a face")
+    }
+
+    /// The area of face `face_index` and its centroid.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_centroid(&self, _face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        refused("the centroid of a face")
     }
 
     /// A mesh of the body within `tolerance`.
@@ -399,6 +412,21 @@ impl Body {
     #[must_use]
     pub fn same_shape(&self, other: &Body) -> bool {
         self.same(other)
+    }
+
+    /// Whether `other` has the same content: in the stub build, the same held body (its kernel
+    /// compares no geometry here).
+    #[must_use]
+    pub fn same_content(&self, other: &Body) -> bool {
+        self.same(other)
+    }
+
+    /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no curve.
+    pub fn rim_on_plane(&self, _point: Vec3, _outward: Vec3, _tol: f64) -> Result<bool> {
+        refused("whether a rim lies on a plane")
     }
 
     /// Identity of the solid: clones of a body share it, as they share the body its kernel holds.
@@ -599,6 +627,12 @@ impl Body {
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
         unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// Each face's box: none in the stub build.
+    #[must_use]
+    pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
+        unanswered("Body::face_boxes", None)
     }
 
     /// The face within `tol` of `p`: none in the stub build.
@@ -954,6 +988,19 @@ pub fn brep_record(_body: &Body) -> Result<solidcraft_kernel_api::record::brep::
 /// As [`brep_record`].
 pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::record::brep::Brep>> {
     refused("the body's record")
+}
+
+/// The kind of every face of `b` (the Surface Types view): counted, since the stub reads no
+/// face's surface; each face is [`FaceKind::Other`].
+#[must_use]
+pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
+    unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
+}
+
+/// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
+#[must_use]
+pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
+    unanswered("face_debug", None)
 }
 
 /// The label of face `face` of `b`: counted, since the stub reads no face's surface.
