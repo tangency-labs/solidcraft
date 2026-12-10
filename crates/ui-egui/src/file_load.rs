@@ -2316,6 +2316,8 @@ fn show_provisional(app: &mut SolveApp) {
     }
     app.home.open = false;
     crate::open_meshing::start(app, None);
+    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
+    crate::documents::show_opened_home(app);
     let tab = app.docs.active_tab();
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
@@ -2539,6 +2541,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
+                crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
             }
             if rebind_agent_tab
@@ -2804,7 +2807,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // In place of the saved model the person may have turned around: their view stays.
                     if provisional.is_some() {
                         app.cam = camera;
+                        // Nor framed again once the layout is known: the meshing above asked for it.
+                        app.pending_fit = None;
                         crate::open_meshing::keep_camera(app);
+                    } else if request.kind == Kind::Open {
+                        // A design with a Home view of its own comes up at it (#28968).
+                        crate::documents::show_opened_home(app);
                     }
                     crate::frame_watch::step(app, "start meshing and frame");
                     // A caller that said which way is up has been answered: no offer to stand the part up.
