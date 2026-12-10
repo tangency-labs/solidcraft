@@ -188,8 +188,9 @@ mod tests {
             for j in (r..=2).rev() {
                 let i = k - 2 + j;
                 let alpha = (t - knots[i]) / (knots[i + 3 - r] - knots[i]);
-                for c in 0..4 {
-                    work[j][c] = (1.0 - alpha) * work[j - 1][c] + alpha * work[j][c];
+                let prev = work[j - 1];
+                for (w, p) in work[j].iter_mut().zip(prev) {
+                    *w = (1.0 - alpha) * p + alpha * *w;
                 }
             }
         }
