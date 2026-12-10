@@ -25,7 +25,7 @@ fn walks() -> usize {
 
 /// A root box, then `n` grounded-free components `C0..` of one 20 mm box each, 30 mm apart.
 fn many_boxes(n: usize) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":20,"width":20,"height":10,"corner":[-60,0,0]})).unwrap();
     for i in 0..n {
         s.execute("component.activate", &json!({"component":"root"})).unwrap();
@@ -102,7 +102,7 @@ fn bodies_placed_at_matches_placement_of_body_for_every_path() {
 /// copied inside `Asm`, then `Asm` copied on top of itself and 60 mm along Y. The copies share
 /// the part's own occurrence, so the world names tell the instances apart.
 fn copied_assembly() -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":20,"width":20,"height":10,"corner":[-60,0,0]})).unwrap();
     let asm = s.execute("component.create", &json!({"name":"Asm","activate":true})).unwrap()["occurrence"].as_u64().unwrap();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,30,0]})).unwrap();

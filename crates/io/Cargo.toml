@@ -27,11 +27,14 @@ test-support = []
 trust-unknown-source = []
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
 solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-format = { workspace = true }

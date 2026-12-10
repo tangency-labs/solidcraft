@@ -10,6 +10,7 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -642,9 +643,9 @@ impl HeightFrom {
     /// `radius` and `thickness`: the smallest height that fits (a flange with no leg).
     pub fn before_leg(self, angle: f64, radius: f64, thickness: f64) -> f64 {
         match self {
-            Self::Outer => (radius + thickness) * (angle / 2.0).tan(),
-            Self::Inner => radius * (angle / 2.0).tan(),
-            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).tan(),
+            Self::Outer => (radius + thickness) * (angle / 2.0).det_tan(),
+            Self::Inner => radius * (angle / 2.0).det_tan(),
+            Self::Tangent if angle <= std::f64::consts::FRAC_PI_2 => (radius + thickness) * (angle / 2.0).det_tan(),
             Self::Tangent => radius + thickness,
         }
     }
@@ -691,8 +692,9 @@ pub struct SheetPerforation {
     pub margin: f64,
     pub square: bool,
     /// The grid runs from the flat's right edge instead of its left: the field of a mirrored
-    /// copy, whose holes are the mirror image of its source's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// copy, whose holes are the mirror image of its source's. A field saved without it runs
+    /// from the left: that is how every field is written while this is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_right: bool,
     /// The field's outline in the flat: holes only inside these regions, margin clear of their
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
@@ -840,6 +842,13 @@ impl Letters {
 /// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a sheet made from surfaces
 /// reports what each face of its body was made for, and the model names the face, #7990), so such
 /// a name finds no face: a sketch attached by one has lost its face.
+/// Why `body` is refused by a sheet metal command or feature: it is no sheet metal body, and a
+/// plain solid of even thickness (modelled or imported) becomes one with Recognize Sheet Metal
+/// (#29495), so the refusal says so instead of reading as a fault of the command.
+pub fn not_sheet_metal(body: &str) -> String {
+    format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }

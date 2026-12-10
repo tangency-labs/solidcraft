@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_command_is_on_the_sketch_tab() {
-        let spec = solidcraft_engine::find_command("sketch.inspect").unwrap();
+        let spec = solidcraft_engine_app::find_command("sketch.inspect").unwrap();
         assert_eq!((spec.tab, spec.panel), ("SKETCH", "INSPECT"));
         // While a sketch is open the Sketch tab shows it, not the Inspect tab's drop-down.
         let mut h = Harness::new();

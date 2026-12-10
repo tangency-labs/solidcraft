@@ -42,7 +42,8 @@ pub enum SelectItem {
 /// both `index` and `point` (even `null`) is read as a [`Sel`], so is any other type; a face or
 /// edge with at most one of them is read as a [`PartialPick`], which reads only `body`, `index`
 /// and `point`.
-pub(crate) fn read_item(value: Value) -> Result<SelectItem, String> {
+#[doc(hidden)]
+pub fn read_item(value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
         return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
@@ -365,7 +366,3 @@ pub struct BoundaryResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "select_tests.rs"]
-mod tests;
