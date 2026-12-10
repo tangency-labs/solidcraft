@@ -2544,6 +2544,18 @@ pub(crate) fn member_axes(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
     untrimmed_member_sections(doc, vals, f, st, lines).into_iter().map(|r| r.map(|(section, ..)| section.normal())).collect()
 }
 
+/// The untrimmed section plane of each of `lines` of `f`, as [`member_axes`] finds its normal: its x and y are the
+/// profile's as laid on the line.
+pub(crate) fn member_section_planes(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    lines: &[&str],
+) -> Vec<Result<Plane>> {
+    untrimmed_member_sections(doc, vals, f, st, lines).into_iter().map(|r| r.map(|(section, ..)| section)).collect()
+}
+
 fn untrimmed_member_section(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<MemberSection> {
     untrimmed_member_sections(doc, vals, f, st, &[line])
         .pop()

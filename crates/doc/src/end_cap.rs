@@ -70,6 +70,13 @@ pub fn member_axes(doc: &Document, st: &ModelState, source: &crate::Feature, lin
     crate::eval::frame_member::member_axes(doc, &vals, source, st, lines)
 }
 
+/// The untrimmed section plane of each of `lines` of the Frame Member feature `source`, one answer each: its normal
+/// is [`member_axes`]'s direction, its x and y the profile's x and y as laid on the line (after any turn about it).
+pub fn member_sections(doc: &Document, st: &ModelState, source: &crate::Feature, lines: &[&str]) -> Vec<Result<Plane>> {
+    let vals = doc.evaluation_values();
+    crate::eval::frame_member::member_section_planes(doc, &vals, source, st, lines)
+}
+
 /// The point `member` turns about, halfway along its line (the centre of its profile's bounding
 /// box), in its component's frame as [`member_axis`] is.
 pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<cad_values::Vec3> {
