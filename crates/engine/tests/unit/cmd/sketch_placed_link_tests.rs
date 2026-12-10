@@ -20,7 +20,7 @@ fn near(a: Vec2, b: Vec2) -> bool {
 /// placed once at the origin, with a sketch on its XY plane. Returns (session, A, a1, a2, B, b1,
 /// sketch).
 fn assembly() -> (Session, u64, u64, u64, u64, u64, u64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let a = run(&mut s, "component.create", json!({"name":"A","grounded":false}));
     let (comp_a, a1) = (a["component"].as_u64().unwrap(), a["occurrence"].as_u64().unwrap());
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"}));
@@ -154,7 +154,7 @@ fn dependent_profile_and_extrude_follow_the_placement() {
 
 #[test]
 fn nested_parent_moves_are_followed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let outer = run(&mut s, "component.create", json!({"name":"Frame","grounded":false}));
     let (frame, f1) = (outer["component"].as_u64().unwrap(), outer["occurrence"].as_u64().unwrap());
     let inner = run(&mut s, "component.create", json!({"name":"A","parent":frame}));
@@ -229,7 +229,7 @@ fn lost_placement_keeps_last_geometry_and_never_switches_copies() {
 /// stands taller than the base, so the join merges none of the faces along the edge.
 #[test]
 fn a_root_bodys_edge_stays_found_after_the_body_is_joined() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Base"}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":20,"corner":[20,0,0],"body_name":"Tool"}));
     run(&mut s, "component.create", json!({"name":"B"}));
@@ -299,7 +299,7 @@ fn hostile_placement_paths_never_panic() {
 /// A 10 mm square box whose length is `w`, placed at x = 0 and x = 50, with a receiver
 /// in another component. The far vertical edge is (50 + w, 10, z), z in [0, 10].
 fn parametric_box_copies() -> (Session, u64, u64, u64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name":"w","expression":"10 mm"}));
     let a1 = run(&mut s, "component.create", json!({"name":"A","grounded":false}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length":"w","width":10,"height":10,"body_name":"Plate"}));
@@ -357,7 +357,7 @@ fn an_included_edge_of_the_picked_copy_follows_moves_edits_and_reopens_lost() {
     check(&s, 90., false);
     let stored = s.doc.sketch(sketch).unwrap();
     let last_good = stored.wires[stored.link_wires(&link)[0]].clone();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened, 90., false);
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "selection.delete", json!({"items":[{"type":"occurrence","path":[a2]}]}));
@@ -366,7 +366,7 @@ fn an_included_edge_of_the_picked_copy_follows_moves_edits_and_reopens_lost() {
     let sk = &state.sketch(sketch).unwrap().sketch;
     assert_eq!(sk.wires[sk.link_wires(&link)[0]], last_good, "lost copy retains the last exact wire, not A:1's edge");
     assert_eq!(run(&mut s, "sketch.references", json!({"sketch":sketch}))["references"][0]["status"], "lost");
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened, 90., true);
 }
 
@@ -415,14 +415,14 @@ fn the_picked_copys_silhouette_follows_moves_edits_and_reopens_lost() {
         sk.link_curves(&link).iter().map(|c| (sk.curves[*c].id.clone(), sk.curve_link_geom(*c).unwrap())).collect::<Vec<_>>()
     };
     let last_good = geometry(&s);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened, 70., 20., false);
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "selection.delete", json!({"items":[{"type":"occurrence","path":[a2]}]}));
     check(&s, 70., 20., true);
     assert_eq!(geometry(&s), last_good, "lost copy retains its silhouette, not A:1's outline");
     assert_eq!(run(&mut s, "sketch.references", json!({"sketch":sketch}))["references"][0]["status"], "lost");
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened, 70., 20., true);
     assert_eq!(geometry(&reopened), last_good);
 }
@@ -512,7 +512,7 @@ fn other_receiver_placements_keep_main_by_default_and_strict_refusal_is_atomic()
 fn occurrence_compatibility_never_allows_own_or_future_sketch_geometry() {
     for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
         for policy in [None, Some(false), Some(true)] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             let earlier = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
             run(&mut s, "sketch.line", json!({"points":[[0,0],[5,0]],"ids":["own"]}));
             run(&mut s, "sketch.finish", json!({}));
@@ -538,7 +538,7 @@ fn occurrence_compatibility_never_allows_own_or_future_sketch_geometry() {
 fn references_inside_another_receiver_copy_keep_main_unless_strict() {
     for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
         for policy in [None, Some(false), Some(true)] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             let parent = run(&mut s, "component.create", json!({"name":"Receiver","grounded":false}));
             let receiver = parent["component"].as_u64().unwrap();
             let first = parent["occurrence"].as_u64().unwrap();

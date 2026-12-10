@@ -5,6 +5,7 @@
 //! on paper. There, an edge that is a circle, or part of one, in a plane parallel to the view is
 //! drawn as its exact arc ([`exact_arcs`]), cut where the mesh says its visibility changes.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -606,7 +607,7 @@ pub(super) fn on_arc(arc: &Seg2, points: &[Vec2], only: bool, near: impl Fn(f64)
     let full = std::f64::consts::TAU;
     let sense = sweep.signum();
     // How far round from the arc's start, in its own sense: 0 up to a full turn.
-    let along = |p: Vec2| (((p.y - center.y).atan2(p.x - center.x) - start) * sense).rem_euclid(full);
+    let along = |p: Vec2| (((p.y - center.y).det_atan2(p.x - center.x) - start) * sense).rem_euclid(full);
     if only && points.len() > 2 && first.dist(last) <= near(radius) {
         // One closed run: the whole circle.
         return ((sweep.abs() - full).abs() <= 1e-9).then_some((*arc, true));
@@ -702,6 +703,7 @@ fn refused(e: Refused) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]
@@ -968,7 +970,7 @@ mod tests {
 
     fn at(degrees: f64) -> Vec2 {
         let a = degrees.to_radians();
-        Vec2::new(5.0 * a.cos(), 5.0 * a.sin())
+        Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())
     }
 
     fn near(_: f64) -> f64 {
@@ -1163,7 +1165,7 @@ mod tests {
         run(&mut split, "solid.split_face", json!({"body": "Block", "faces": [[50, 0, 10]], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
         let mut creased = Session::default();
         run(&mut creased, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-        let rise = 50.0 * 0.2_f64.to_radians().tan();
+        let rise = 50.0 * 0.2_f64.to_radians().det_tan();
         run(&mut creased, "sketch.line", json!({"points": [[0, 0], [50, 0], [100, rise], [100, 30], [0, 30]], "closed": true, "infer": false}));
         run(&mut creased, "sketch.finish", json!({}));
         run(&mut creased, "solid.extrude", json!({"distance": 20, "operation": "new"}));

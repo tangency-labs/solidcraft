@@ -221,7 +221,7 @@ fn a_sketch_on_the_xy_plane_shown_after_standing_up_extrudes_up() {
     // stays flat, the view looks down on it and the extrude goes up, though the stood-up
     // component's own XY is now upright.
     let (normal, back, b) = sketched_and_extruded(|h| {
-        solidcraft_ui_egui::dialogs::start_sketch(&mut h.app, &solidcraft_engine::Sel::Plane { name: "XY".into() }).unwrap();
+        solidcraft_ui_egui::dialogs::start_sketch(&mut h.app, &solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }).unwrap();
     });
     assert!(near(normal, [0.0, 0.0, 1.0]), "faces up: {normal:?}");
     assert!((back.z - 1.0).abs() < 1e-3, "looks down on it: {back:?}");

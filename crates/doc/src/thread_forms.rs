@@ -8,8 +8,8 @@
 //! groove is at a radius. This module reads a designation through it ([`read_thread`],
 //! [`tapped_thread`]) and words its refusals, lists the series and their sizes ([`thread_series`],
 //! [`series_sizes`]), and holds a thread's options (hand, tip, the buttress's steep flank). It
-//! keeps one rule of the last release, as history: the series a Thread saved with no form was read
-//! in ([`formless_series`]). docs/threads.md.
+//! keeps the series of older threads saved without a form ([`formless_series`]) and the automatic
+//! metric sizes used to model them (`fit_saved_metric`). See docs/threads.md.
 //!
 //! The catalogue's last series, Custom, is a thread off the standards' lists: its designation
 //! names its diameter, pitch and profile (`Custom 10x1.5x60`, `Custom Tr20x2.5`, [`custom_designation`]), and the
@@ -123,6 +123,420 @@ pub fn custom_designation(profile: CustomProfile, diameter: f64, pitch: f64) -> 
 pub fn custom_parts(designation: &str) -> Option<(CustomProfile, f64, f64)> {
     let thread = read_thread(designation).ok()?;
     Some((thread.custom?, thread.major_diameter, thread.pitch))
+}
+
+/// One slot (diameter, pitch, or V angle) of a custom thread designation: either a literal number
+/// (millimetres for lengths, degrees for angles) or an authored parameter expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CustomSlot {
+    Literal(f64),
+    Expr(String),
+}
+
+/// The parsed profile and slots of a custom thread designation — either a literal designation
+/// (`Custom 10x1.5x60`, `Custom Tr20x2.5`) or a parametric words expression (`'Custom ' +
+/// number((ScrewDiameter + 0 mm) / 1 mm, 6) + 'x2x60'`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomExprParts {
+    /// For V profiles with a literal angle, `CustomProfile::V(angle_deg)`; for V profiles with an
+    /// expression angle, `CustomProfile::V(60.0)` with `angle = Some(CustomSlot::Expr(_))`;
+    /// otherwise the named profile (`Trapezoidal`, `Acme`, `MetricButtress`, `InchButtress`, `Square`).
+    pub profile: CustomProfile,
+    pub diameter: CustomSlot,
+    pub pitch: CustomSlot,
+    pub angle: Option<CustomSlot>,
+}
+
+/// Build the evaluated literal custom thread designation and the authored designation (a words
+/// expression when any of `diameter_expr`, `pitch_expr`, or `angle_expr` is `Some`, else the
+/// literal designation). Length expressions are coerced to millimetres via `((expr) + 0 mm) / 1 mm`
+/// so both unitless and length parameters resolve consistently in millimetres across design units
+/// and unit-kind changes; leading `=` formula markers, inline definitions, and spaced inch/foot
+/// unit marks are normalised, and the authored expression is validated through `doc.eval_words`.
+pub fn custom_expr_designation(
+    doc: &crate::Document,
+    profile: CustomProfile,
+    diameter: f64,
+    diameter_expr: Option<&str>,
+    pitch: f64,
+    pitch_expr: Option<&str>,
+    angle_expr: Option<&str>,
+) -> Result<(String, String), String> {
+    let evaluated = custom_designation(profile, diameter, pitch)?;
+    if diameter_expr.is_none() && pitch_expr.is_none() && angle_expr.is_none() {
+        return Ok((evaluated.clone(), evaluated));
+    }
+    let length_term = |raw: &str| {
+        let body = normalize_unit_marks(expr_body(raw));
+        if is_simple_atom(&body) { format!("number(({body} + 0 mm) / 1 mm, 6)") } else { format!("number((({body}) + 0 mm) / 1 mm, 6)") }
+    };
+    let angle_term = |raw: &str| format!("number({}, 6)", normalize_unit_marks(expr_body(raw)));
+    let authored =
+        build_custom_expr(profile, diameter, diameter_expr.map(length_term), pitch, pitch_expr.map(length_term), angle_expr.map(angle_term));
+    let vals = doc.param_values().0;
+    let authored = if doc.eval_words(&authored, &vals).is_ok() { authored } else { evaluated.clone() };
+    Ok((evaluated, authored))
+}
+
+/// Parse a literal custom designation (`Custom Tr20x2.5`) or a six-place parametric custom words
+/// expression (`'Custom ' + number((ScrewDiameter + 0 mm) / 1 mm, 6) + 'x2x60'`) into its profile
+/// and slots, recovering user parameter expressions verbatim. Hand-authored expressions using a
+/// different `number(...)` precision (such as `number(D, 0)`) return `None` so their precision is
+/// left untouched.
+pub fn custom_expr_parts(designation: &str) -> Option<CustomExprParts> {
+    if let Some((profile, diameter, pitch)) = custom_parts(designation) {
+        let angle = match profile {
+            CustomProfile::V(a) => Some(CustomSlot::Literal(a)),
+            _ => None,
+        };
+        return Some(CustomExprParts { profile, diameter: CustomSlot::Literal(diameter), pitch: CustomSlot::Literal(pitch), angle });
+    }
+    parse_custom_expr(designation)
+}
+
+fn six_places(value: f64) -> String {
+    let text = format!("{value:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Strip a leading formula marker (`=expr`) or inline parameter definition (`name = expr`) so the
+/// expression body can be embedded inside `number(...)`.
+fn expr_body(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('=') {
+        return crate::expr::without_formula_marker(trimmed).trim();
+    }
+    crate::expr::definition(trimmed).map_or(trimmed, |(_, rhs)| rhs.trim())
+}
+
+/// Normalize inch (`"`) and foot (`'`) unit marks in a numeric expression so `text_params`'s
+/// `number(...)` scanner accepts them (closing up `0.01 "` to `0.01"` and spelling standalone marks
+/// as `in` / `ft`).
+fn normalize_unit_marks(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    for c in expr.chars() {
+        if c == '"' || c == '\'' {
+            let trimmed_len = out.trim_end_matches(char::is_whitespace).len();
+            let after_num = out.get(..trimmed_len).and_then(|s| s.chars().last()).is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
+            if after_num {
+                out.truncate(trimmed_len);
+                out.push(c);
+            } else {
+                if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(if c == '"' { "in" } else { "ft" });
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+enum CustomExprPart {
+    Literal(String),
+    Term(String),
+}
+
+fn is_simple_atom(s: &str) -> bool {
+    let bare = !s.is_empty() && s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    bare || has_outer_parens(s)
+}
+
+fn has_outer_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < bytes.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn build_custom_expr(
+    profile: CustomProfile,
+    diameter: f64,
+    diameter_term: Option<String>,
+    pitch: f64,
+    pitch_term: Option<String>,
+    angle_term: Option<String>,
+) -> String {
+    let prefix = match profile {
+        CustomProfile::V(_) => "Custom ",
+        CustomProfile::Trapezoidal => "Custom Tr",
+        CustomProfile::Acme => "Custom Acme",
+        CustomProfile::MetricButtress => "Custom S",
+        CustomProfile::InchButtress => "Custom Butt",
+        CustomProfile::Square => "Custom Square",
+    };
+    let mut parts = Vec::new();
+    parts.push(CustomExprPart::Literal(prefix.to_string()));
+    match diameter_term {
+        Some(t) => parts.push(CustomExprPart::Term(t)),
+        None => parts.push(CustomExprPart::Literal(six_places(diameter))),
+    }
+    parts.push(CustomExprPart::Literal("x".to_string()));
+    match pitch_term {
+        Some(t) => parts.push(CustomExprPart::Term(t)),
+        None => parts.push(CustomExprPart::Literal(six_places(pitch))),
+    }
+    if let CustomProfile::V(angle_deg) = profile {
+        parts.push(CustomExprPart::Literal("x".to_string()));
+        match angle_term {
+            Some(t) => parts.push(CustomExprPart::Term(t)),
+            None => parts.push(CustomExprPart::Literal(six_places(angle_deg))),
+        }
+    }
+    let mut terms = Vec::new();
+    let mut literal = String::new();
+    let flush = |literal: &mut String, terms: &mut Vec<String>| {
+        if !literal.is_empty() {
+            terms.push(format!("'{literal}'"));
+            literal.clear();
+        }
+    };
+    for part in parts {
+        match part {
+            CustomExprPart::Literal(s) => literal.push_str(&s),
+            CustomExprPart::Term(t) => {
+                flush(&mut literal, &mut terms);
+                terms.push(t);
+            }
+        }
+    }
+    flush(&mut literal, &mut terms);
+    terms.join(" + ")
+}
+
+enum ParsedCustomTerm {
+    Text(String),
+    Number(String),
+}
+
+fn tokenize_custom_expr(s: &str) -> Option<Vec<ParsedCustomTerm>> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let at = |i: usize| cs.get(i).map_or(s.len(), |x| x.0);
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut want_term = true;
+    while let Some(&(_, c)) = cs.get(i) {
+        if c.is_whitespace() {
+            i += 1;
+        } else if !want_term {
+            if c != '+' {
+                return None;
+            }
+            want_term = true;
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match cs.get(i).map(|x| x.1) {
+                    None => return None,
+                    Some(d) if d == c && cs.get(i + 1).is_some_and(|x| x.1 == c) => {
+                        text.push(c);
+                        i += 2;
+                    }
+                    Some(d) if d == c => {
+                        i += 1;
+                        break;
+                    }
+                    Some(d) => {
+                        text.push(d);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(ParsedCustomTerm::Text(text));
+            want_term = false;
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || x.1 == '_') {
+                i += 1;
+            }
+            let word = s.get(at(start)..at(i))?;
+            if word != "number" {
+                return None;
+            }
+            while cs.get(i).is_some_and(|x| x.1.is_whitespace()) {
+                i += 1;
+            }
+            if !cs.get(i).is_some_and(|x| x.1 == '(') {
+                return None;
+            }
+            i += 1;
+            let arg_start = i;
+            let mut depth = 0usize;
+            let mut end = i;
+            while let Some(&(_, ch)) = cs.get(end) {
+                match ch {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => break,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => break,
+                    '\'' | '"' if end > i && cs.get(end - 1).is_some_and(|x| x.1.is_ascii_digit() || x.1 == '.') => {}
+                    '\'' | '"' => return None,
+                    _ => {}
+                }
+                end += 1;
+            }
+            let inner = s.get(at(arg_start)..at(end))?.trim();
+            if inner.is_empty() {
+                return None;
+            }
+            let mut close = end;
+            // Only recover `number(..., 6)` terms authored at six places so hand-authored
+            // expressions with custom rounding (such as `number(D, 0)`) stay untouched.
+            if !cs.get(close).is_some_and(|x| x.1 == ',') {
+                return None;
+            }
+            close += 1;
+            while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
+                close += 1;
+            }
+            let d_start = close;
+            while cs.get(close).is_some_and(|x| x.1.is_ascii_digit()) {
+                close += 1;
+            }
+            if s.get(at(d_start)..at(close)) != Some("6") {
+                return None;
+            }
+            while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
+                close += 1;
+            }
+            if !cs.get(close).is_some_and(|x| x.1 == ')') {
+                return None;
+            }
+            out.push(ParsedCustomTerm::Number(inner.to_string()));
+            i = close + 1;
+            want_term = false;
+        } else {
+            return None;
+        }
+    }
+    if want_term || !out.iter().any(|t| matches!(t, ParsedCustomTerm::Number(_))) {
+        return None;
+    }
+    Some(out)
+}
+
+fn unwrap_mm_expr(inner: &str) -> String {
+    fn strip_parens(s: &str) -> &str {
+        if has_outer_parens(s) { s.get(1..s.len() - 1).unwrap_or(s).trim() } else { s }
+    }
+    let trimmed = inner.trim();
+    let Some(before_div) = trimmed.strip_suffix("/ 1 mm").or_else(|| trimmed.strip_suffix("/ (1 mm)")).map(str::trim) else {
+        return trimmed.to_string();
+    };
+    let unwrapped = strip_parens(before_div);
+    if let Some(before_zero) = unwrapped.strip_suffix("+ 0 mm").map(str::trim) {
+        strip_parens(before_zero).to_string()
+    } else {
+        unwrapped.to_string()
+    }
+}
+
+fn parse_custom_expr(designation: &str) -> Option<CustomExprParts> {
+    let terms = tokenize_custom_expr(designation)?;
+    let mut iter = terms.into_iter();
+    let ParsedCustomTerm::Text(head) = iter.next()? else { return None };
+    let trimmed_head = head.trim_start();
+    let prefix = trimmed_head.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("custom") {
+        return None;
+    }
+    let after_custom = trimmed_head.get(6..)?;
+    if !after_custom.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = after_custom.trim_start();
+    let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let (symbol, first_tail) = rest.split_at_checked(letters)?;
+    let named_profile = match symbol.to_ascii_lowercase().as_str() {
+        "" => None,
+        "tr" => Some(CustomProfile::Trapezoidal),
+        "acme" => Some(CustomProfile::Acme),
+        "s" => Some(CustomProfile::MetricButtress),
+        "butt" => Some(CustomProfile::InchButtress),
+        "square" => Some(CustomProfile::Square),
+        _ => return None,
+    };
+
+    let mut slots: Vec<CustomSlot> = Vec::new();
+    let mut current_lit = String::new();
+    let push_lit = |buf: &mut String, slots: &mut Vec<CustomSlot>| -> Option<()> {
+        let s = buf.trim();
+        if !s.is_empty() {
+            let n: f64 = s.replace(',', ".").parse().ok()?;
+            if !n.is_finite() || n <= 0.0 {
+                return None;
+            }
+            slots.push(CustomSlot::Literal(n));
+            buf.clear();
+        }
+        Some(())
+    };
+    let feed_text = |text: &str, buf: &mut String, slots: &mut Vec<CustomSlot>| -> Option<()> {
+        for (idx, piece) in text.split(['x', 'X', '×']).enumerate() {
+            if idx > 0 {
+                push_lit(buf, slots)?;
+            }
+            buf.push_str(piece);
+        }
+        Some(())
+    };
+    feed_text(first_tail, &mut current_lit, &mut slots)?;
+    for term in iter {
+        match term {
+            ParsedCustomTerm::Text(t) => feed_text(&t, &mut current_lit, &mut slots)?,
+            ParsedCustomTerm::Number(expr) => {
+                if !current_lit.trim().is_empty() {
+                    return None;
+                }
+                current_lit.clear();
+                slots.push(CustomSlot::Expr(expr));
+            }
+        }
+    }
+    push_lit(&mut current_lit, &mut slots)?;
+
+    let length_slot = |slot: CustomSlot| match slot {
+        CustomSlot::Literal(n) => CustomSlot::Literal(n),
+        CustomSlot::Expr(e) => CustomSlot::Expr(unwrap_mm_expr(&e)),
+    };
+    match (named_profile, slots.as_slice().len()) {
+        (None, 3) => {
+            let mut s = slots.into_iter();
+            let diameter = length_slot(s.next()?);
+            let pitch = length_slot(s.next()?);
+            let angle_slot = s.next()?;
+            let profile = match &angle_slot {
+                CustomSlot::Literal(a) => CustomProfile::V(*a),
+                CustomSlot::Expr(_) => CustomProfile::V(60.0),
+            };
+            Some(CustomExprParts { profile, diameter, pitch, angle: Some(angle_slot) })
+        }
+        (Some(profile), 2) => {
+            let mut s = slots.into_iter();
+            let diameter = length_slot(s.next()?);
+            let pitch = length_slot(s.next()?);
+            Some(CustomExprParts { profile, diameter, pitch, angle: None })
+        }
+        _ => None,
+    }
 }
 
 /// The thread service's refusal of a custom thread's numbers ([`custom_designation`]), worded for
@@ -641,6 +1055,48 @@ pub fn fit(series: ThreadItem, diameter: f64, internal: bool, rule: FitRule) -> 
     kernel_threads::fit(series, diameter, side_of(internal), rule).and_then(|size| read_thread(&size).ok())
 }
 
+/// The automatic ISO metric coarse sizes and tap drills used by format 76 and earlier.
+/// These pairs are saved-design compatibility data from 0.53.0's ISO_COARSE and METRIC_DRILLS.
+/// The kernel still supplies the thread itself once its designation is known.
+pub(crate) fn fit_saved_metric(diameter: f64, internal: bool, rule: FitRule) -> Option<ScrewThread> {
+    const SIZES: &[(f64, f64)] = &[
+        (1.6, 1.25),
+        (2.0, 1.6),
+        (2.5, 2.1),
+        (3.0, 2.5),
+        (4.0, 3.3),
+        (5.0, 4.2),
+        (6.0, 5.0),
+        (8.0, 6.8),
+        (10.0, 8.5),
+        (12.0, 10.3),
+        (14.0, 12.0),
+        (16.0, 14.0),
+        (18.0, 15.5),
+        (20.0, 17.5),
+        (22.0, 19.5),
+        (24.0, 21.0),
+        (27.0, 24.0),
+        (30.0, 26.5),
+        (36.0, 32.0),
+        (42.0, 37.5),
+        (48.0, 43.0),
+        (56.0, 50.5),
+    ];
+    if !(diameter.is_finite() && diameter > 0.0) {
+        return None;
+    }
+    let nominal = internal && rule == FitRule::Nominal;
+    let target = |(major, drill): (f64, f64)| if internal { drill } else { major };
+    let distance = |size| (target(size) - diameter).abs();
+    let (major, _) = SIZES
+        .iter()
+        .copied()
+        .find(|(major, _)| nominal && (major - diameter).abs() <= 0.01 * diameter + 0.03)
+        .or_else(|| SIZES.iter().copied().min_by(|a, b| distance(*a).total_cmp(&distance(*b))).filter(|s| distance(*s) <= 0.15 * diameter))?;
+    read_thread(&format!("M{major}")).ok()
+}
+
 /// The side of a thread: a hole's (internal) or a shaft's (external).
 fn side_of(internal: bool) -> ThreadSide {
     if internal { ThreadSide::Internal } else { ThreadSide::External }
@@ -759,6 +1215,7 @@ fn show(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::threads::ThreadProfile;
 
     const INCH: f64 = 25.4;
@@ -772,7 +1229,7 @@ mod tests {
         let series = thread_series();
         let items: Vec<(ThreadItem, String)> = kernel_threads::items().into_iter().map(|i| (i.item, i.name)).collect();
         assert_eq!(series, items);
-        assert_eq!(series.len(), 30);
+        assert_eq!(series.len(), 31);
         assert_eq!(series.first().map(|s| s.0), Some(ThreadItem::IsoMetricCoarse));
         assert_eq!(series.last(), Some(&(ThreadItem::Custom, "Custom".to_string())));
         let custom_group: Vec<ThreadItem> = kernel_threads::items().into_iter().filter(|i| i.group == ThreadGroup::Custom).map(|i| i.item).collect();
@@ -969,6 +1426,18 @@ mod tests {
             }
         }
         assert_eq!(kernel_threads::designations_on(ThreadItem::BsptR, ThreadSide::Internal).len(), 2 * series_sizes(ThreadItem::BsptR).len());
+    }
+
+    #[test]
+    fn saved_metric_sizes_keep_the_old_drills_nominal_range_and_limits() {
+        let pick = |dia, internal, rule| fit_saved_metric(dia, internal, rule).map(|t| t.designation);
+        assert_eq!(pick(12.1, true, FitRule::Nominal).as_deref(), Some("M12"));
+        assert_eq!(pick(12.1, true, FitRule::DrillOnly).as_deref(), Some("M14"));
+        // 11.13 is nearer the saved M12 drill (10.3) than M14's (12.0).
+        assert_eq!(pick(11.13, true, FitRule::DrillOnly).as_deref(), Some("M12"));
+        // A 9 mm shaft lies halfway between two entries. The first one wins.
+        assert_eq!(pick(9.0, false, FitRule::Nominal).as_deref(), Some("M8"));
+        assert!(pick(70.0, false, FitRule::Nominal).is_none());
     }
 
     /// Automatic sizing picks from the series' catalogue sizes made on the face's side, the
@@ -1547,7 +2016,7 @@ mod tests {
         assert!(close(square.crest_r, 10.0) && close(square.root_r, 8.0) && close(square.crest_flat, 2.0), "{square:?}");
         assert!(close(square.flank_lo, 0.0) && close(square.flank_hi, 0.0) && close(kernel_threads::groove_width(&square, 9.0), 2.0), "{square:?}");
         // H = P / (2 tan 30°), so D1 = d - 5 P / (8 tan 30°).
-        let d1 = 10.0 - 5.0 * 1.5 / (8.0 * 30f64.to_radians().tan());
+        let d1 = 10.0 - 5.0 * 1.5 / (8.0 * 30f64.to_radians().det_tan());
         let t = read_thread("Custom 10x1.5x60").unwrap();
         assert!(close(t.modelled_crest_diameter(false, None).unwrap(), 10.0) && close(t.modelled_crest_diameter(true, None).unwrap(), d1));
         let tapped = tapped_thread("Custom 10x1.5x60").unwrap();
@@ -1596,5 +2065,102 @@ mod tests {
         let unknown = refusal("Custom Hex10x1", &ThreadRefusal::NotFound { what: "thread".into() });
         assert!(unknown.starts_with("unknown custom thread `Custom Hex10x1`") && unknown.contains("Custom <d>x<P>x<angle>"), "{unknown}");
         assert!(CUSTOM_NEEDS_DESIGNATION.starts_with("a custom thread needs its profile, diameter and pitch"));
+    }
+
+    /// Parametric custom thread designations (`custom_expr_designation` / `custom_expr_parts`)
+    /// round-trip across profiles, compound expressions, inch designs, unitless-to-length parameter
+    /// changes, leading `=` formulas, and spaced inch/foot marks, while leaving literal designations
+    /// literal and hand-authored non-6-place `number(...)` designations untouched.
+    #[test]
+    fn custom_expr_designation_round_trips_and_handles_units_and_syntax() {
+        let mut doc = crate::Document::new("test");
+        doc.units = "in".into();
+        doc.set_param("ScrewDiameter", "15 mm", Some("mm"), None).unwrap();
+        doc.set_param("ShaftD", "8 mm", Some("mm"), None).unwrap();
+        doc.set_param("UnitlessD", "8", Some(""), None).unwrap();
+        doc.set_param("ThreadPitch", "1.25 mm", Some("mm"), None).unwrap();
+        doc.set_param("FlankAngle", "45 deg", Some("deg"), None).unwrap();
+
+        // Literal values stay literal designations and parse back as literal slots.
+        let (eval, authored) = custom_expr_designation(&doc, CustomProfile::V(60.0), 15.0, None, 2.0, None, None).unwrap();
+        assert_eq!(eval, "Custom 15x2x60");
+        assert_eq!(authored, eval);
+        let lit = custom_expr_parts(&authored).unwrap();
+        assert_eq!(
+            lit,
+            CustomExprParts {
+                profile: CustomProfile::V(60.0),
+                diameter: CustomSlot::Literal(15.0),
+                pitch: CustomSlot::Literal(2.0),
+                angle: Some(CustomSlot::Literal(60.0)),
+            }
+        );
+
+        // Simple length parameter in an inch design still evaluates in millimetres and round-trips.
+        let (eval, authored) = custom_expr_designation(&doc, CustomProfile::V(60.0), 15.0, Some("ScrewDiameter"), 2.0, None, None).unwrap();
+        assert_eq!(eval, "Custom 15x2x60");
+        assert!(authored.contains("ScrewDiameter"), "{authored}");
+        let resolved = doc.eval_thread_designation(&authored, &doc.param_values().0);
+        assert_eq!(read_thread(&resolved).unwrap().designation, "Custom 15x2x60");
+        assert_eq!(
+            custom_expr_parts(&authored).unwrap(),
+            CustomExprParts {
+                profile: CustomProfile::V(60.0),
+                diameter: CustomSlot::Expr("ScrewDiameter".into()),
+                pitch: CustomSlot::Literal(2.0),
+                angle: Some(CustomSlot::Literal(60.0)),
+            }
+        );
+
+        // Compound length expression (`ShaftD + 0 mm`), pitch parameter, and angle parameter.
+        let (_, authored) =
+            custom_expr_designation(&doc, CustomProfile::V(45.0), 8.0, Some("ShaftD + 0 mm"), 1.25, Some("ThreadPitch"), Some("FlankAngle")).unwrap();
+        let resolved = doc.eval_thread_designation(&authored, &doc.param_values().0);
+        assert_eq!(read_thread(&resolved).unwrap().designation, "Custom 8x1.25x45");
+        assert_eq!(
+            custom_expr_parts(&authored).unwrap(),
+            CustomExprParts {
+                profile: CustomProfile::V(60.0),
+                diameter: CustomSlot::Expr("ShaftD + 0 mm".into()),
+                pitch: CustomSlot::Expr("ThreadPitch".into()),
+                angle: Some(CustomSlot::Expr("FlankAngle".into())),
+            }
+        );
+
+        // Named profiles (Trapezoidal, Acme, MetricButtress, InchButtress, Square) round-trip.
+        for profile in
+            [CustomProfile::Trapezoidal, CustomProfile::Acme, CustomProfile::MetricButtress, CustomProfile::InchButtress, CustomProfile::Square]
+        {
+            let (_, authored) = custom_expr_designation(&doc, profile, 15.0, Some("ScrewDiameter"), 2.0, None, None).unwrap();
+            let parsed = custom_expr_parts(&authored).unwrap();
+            assert_eq!(parsed.profile, profile);
+            assert_eq!(parsed.diameter, CustomSlot::Expr("ScrewDiameter".into()));
+            assert_eq!(parsed.pitch, CustomSlot::Literal(2.0));
+            assert_eq!(parsed.angle, None);
+        }
+
+        // Leading `=` formula marker and spaced inch mark (`ShaftD + 0.01 "`) evaluate cleanly.
+        let (_, eq_authored) = custom_expr_designation(&doc, CustomProfile::V(60.0), 8.0, Some("=ShaftD"), 1.25, None, None).unwrap();
+        assert!(!eq_authored.contains("=ShaftD"), "{eq_authored}");
+        assert_eq!(read_thread(&doc.eval_thread_designation(&eq_authored, &doc.param_values().0)).unwrap().designation, "Custom 8x1.25x60");
+
+        let (_, in_authored) = custom_expr_designation(&doc, CustomProfile::V(60.0), 8.254, Some("ShaftD + 0.01 \""), 1.25, None, None).unwrap();
+        let in_thread = read_thread(&doc.eval_thread_designation(&in_authored, &doc.param_values().0)).unwrap();
+        assert!((in_thread.major_diameter - 8.254).abs() < 1e-6, "{}", in_thread.major_diameter);
+
+        // Unitless parameter (`UnitlessD = 8`) stays in mm when it later changes to `0.5 in` in an inch design.
+        let (_, ul_authored) = custom_expr_designation(&doc, CustomProfile::V(60.0), 8.0, Some("UnitlessD"), 1.25, None, None).unwrap();
+        assert_eq!(read_thread(&doc.eval_thread_designation(&ul_authored, &doc.param_values().0)).unwrap().designation, "Custom 8x1.25x60");
+        doc.set_param("UnitlessD", "0.5 in", Some("in"), None).unwrap();
+        let after_len = read_thread(&doc.eval_thread_designation(&ul_authored, &doc.param_values().0)).unwrap();
+        assert!((after_len.major_diameter - 12.7).abs() < 1e-6, "{}", after_len.major_diameter);
+
+        // Legacy `number(ScrewDiameter / 1 mm, 6)` form still parses cleanly.
+        let legacy = custom_expr_parts("'Custom ' + number(ScrewDiameter / 1 mm, 6) + 'x2x60'").unwrap();
+        assert_eq!(legacy.diameter, CustomSlot::Expr("ScrewDiameter".into()));
+
+        // Hand-authored custom precision (`number(D, 0)`) is rejected so its precision stays untouched.
+        assert!(custom_expr_parts("'Custom ' + number(UnitlessD, 0) + 'x1x60'").is_none());
+        assert!(custom_expr_parts("'Custom ' + number(UnitlessD) + 'x1x60'").is_none());
     }
 }

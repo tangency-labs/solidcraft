@@ -13,14 +13,18 @@
 //! The cases taken: a screw sweep (live, or its label) of at least a whole turn with no radial
 //! law (a law moves the profile off its radius as it turns), a cylinder whose axis is the
 //! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile of straight spans that crosses the radius inside them.
-//! Anything else is `None`, and the general intersection runs as before.
+//! round the whole turn, and a profile of straight spans that either crosses the radius inside
+//! them or stays strictly away from it (certified on the net's own control grid, not on the
+//! label's profile). Anything else is `None`, and the general intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per profile span, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
-//! the seam's samples and bisections per crossing.
+//! the seam's samples and bisections per crossing; a miss reads each control point of the net
+//! once (rows times spans), with a cancellation check per span.
 
+use super::section_order::{Affine, Flank};
 use super::{Motion, ProceduralSweep};
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
@@ -71,13 +75,14 @@ pub(crate) fn intersect(
     if m.law().is_some() || !cylinder.is_cylinder() || !(tolerance > 0.0) {
         return Ok(None);
     }
+    let normal = !sweep.is_label() && sweep.normal_offset_source().is_some();
     // A wall that turns less than a whole turn is a piece of a thread built in half-turn faces,
     // the construction designs saved before continuous flanks still name their faces by: it keeps
     // the general intersection, so those faces come out in the order the names were saved for.
     let (Some(&first), Some(&last)) = (sweep.stations().first(), sweep.stations().last()) else {
         return Ok(None);
     };
-    if !(last - first >= std::f64::consts::TAU) {
+    if !normal && !(last - first >= std::f64::consts::TAU) {
         return Ok(None);
     }
     let natural = net.natural_uv_domain();
@@ -98,10 +103,19 @@ pub(crate) fn intersect(
     // How far the cylinder's axis may be from the screw's over the wall's reach: added to each
     // edge's deviation.
     let misaligned = off.length() + tilt * reach;
-    let Some((h_lo, h_hi)) = face_heights(k, other, other_domain, c_origin, c_axis, cylinder)?
-    else {
-        return Ok(None);
-    };
+    let (h_lo, h_hi, sector) =
+        if let Some((lo, hi)) = face_heights(k, other, other_domain, c_origin, c_axis, cylinder)? {
+            (lo, hi, None)
+        } else if normal {
+            let Some((heights, sector)) =
+                partial_cylinder_face(k, other, other_domain, c_origin, c_axis, cylinder)?
+            else {
+                return Ok(None);
+            };
+            (heights.0, heights.1, Some(sector))
+        } else {
+            return Ok(None);
+        };
     // Which of the face's parameters is the profile's: (w, t) is (u, v), or (v, u) swapped.
     let (a, b, swapped) = sweep.definition_map();
     let (w_dir, p_ivl, q_ivl) = if swapped {
@@ -118,13 +132,34 @@ pub(crate) fn intersect(
     };
     let w_lo = to_w(p_ivl.min()).min(to_w(p_ivl.max()));
     let w_hi = to_w(p_ivl.min()).max(to_w(p_ivl.max()));
-    let Some(ws) = line_crossings(profile, o, k_axis, radius, w_lo, w_hi, tolerance)? else {
+    let ws = if normal {
+        monotone_crossing(profile, o, k_axis, radius, w_lo, w_hi)?
+    } else {
+        line_crossings(profile, o, k_axis, radius, w_lo, w_hi, tolerance)?
+    };
+    let Some(ws) = ws else {
         return Ok(None);
     };
     let roots: Vec<f64> = ws.iter().map(|&w| (w - a[0]) / b[0]).collect();
-    // No crossing found: leave the pair to the general intersection rather than answer that
-    // there is none.
+    // No crossing found: certify directly on the NURBS net's control grid that every point of the
+    // wall over `p_ivl` stays strictly away from the cylinder's radius, and return empty without
+    // invoking general SSI.
     if roots.is_empty() {
+        let h_abs = h_lo.abs().max(h_hi.abs());
+        let off_len = off.length();
+        let origin_shift = (o - c_origin).length();
+        if net_strictly_off_cylinder(
+            k,
+            net,
+            sweep,
+            o,
+            k_axis,
+            radius,
+            (p_ivl.min(), p_ivl.max()),
+            (tolerance, off_len, tilt, origin_shift, h_abs),
+        )? {
+            return Ok(Some(SurfaceIntersection::default()));
+        }
         return Ok(None);
     }
     // The side the cylinder's natural normal faces: out of the axis (+1) or into it (-1).
@@ -147,6 +182,15 @@ pub(crate) fn intersect(
     let mut result = SurfaceIntersection::default();
     for p0 in roots {
         let residual = gap(p0)?.abs();
+        let source_error = if normal {
+            let Some(bound) = exact_section_rail_error(k, sweep, radius, [w_lo, w_hi], to_w(p0))?
+            else {
+                return Ok(None);
+            };
+            bound
+        } else {
+            0.0
+        };
         // Along the iso curve the height above the cylinder's origin; its stretch within the
         // face's heights is the intersection.
         let point = |q: f64| {
@@ -177,9 +221,24 @@ pub(crate) fn intersect(
             Ok(crate::math::det::atan2(r.dot(y_axis), r.dot(x_axis)))
         };
         let samples = 8 * sweep.stations().len() + 64;
-        let Some(cuts) = seam_cuts(&angle, q0, q1, samples)? else {
+        let Some(mut cuts) = seam_cuts(&angle, q0, q1, samples)? else {
             return Ok(None);
         };
+        if let Some(sector) = &sector {
+            let y = c_axis.cross(sector.opposite_end);
+            let end_angle = |q: f64| -> Result<f64> {
+                let r = point(q)? - c_origin;
+                Ok(crate::math::det::atan2(
+                    r.dot(y),
+                    r.dot(sector.opposite_end),
+                ))
+            };
+            let Some(end_cuts) = seam_cuts(&end_angle, q0, q1, samples)? else {
+                return Ok(None);
+            };
+            cuts.extend(end_cuts);
+            cuts.sort_by(f64::total_cmp);
+        }
         // A cut at an end, or within rounding of one, is the end itself (a helix that starts or
         // stops on the seam).
         let lead = m.pitch() / std::f64::consts::TAU;
@@ -198,6 +257,14 @@ pub(crate) fn intersect(
             };
             if !(qa < qb) {
                 continue;
+            }
+            let mid = 0.5 * qa + 0.5 * qb;
+            if let Some(sector) = &sector {
+                let across = (sector.sense * (angle(mid)? + std::f64::consts::PI))
+                    .rem_euclid(std::f64::consts::TAU);
+                if !(across < sector.width) {
+                    continue;
+                }
             }
             let iso_domain = if swapped {
                 Extent2d::from_bounds(qa, p_ivl.min(), qb, p_ivl.max())
@@ -222,7 +289,6 @@ pub(crate) fn intersect(
             let rounding = 64.0 * f64::EPSILON * (reach + h_hi.abs().max(h_lo.abs()));
             // Each curve runs along the cross product of the first surface's normal and the
             // second's, as the general intersection's do: the boolean reads its sides from that.
-            let mid = 0.5 * (qa + qb);
             let uv_mid = if swapped {
                 Point2::new(mid, p0)
             } else {
@@ -265,9 +331,12 @@ pub(crate) fn intersect(
             }
             result.curves_3d.push(curve_3d);
             result.curve_types.push(TsectCurveType::Crossing);
-            result
-                .deviations
-                .push(residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding);
+            let deviation =
+                residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding;
+            if normal && deviation + source_error > tolerance {
+                return Ok(None);
+            }
+            result.deviations.push(deviation + source_error);
             result.surface1_uv_curves.push(uv);
             result.surface2_uv_curves.push(None);
         }
@@ -277,6 +346,69 @@ pub(crate) fn intersect(
         return Ok(None);
     }
     Ok(Some(result))
+}
+
+struct AngularSector {
+    opposite_end: Vec3,
+    sense: f64,
+    width: f64,
+}
+
+/// The sector cut from a full cylindrical chart. Require both angular bounds
+/// on the proved polar conversion and keep the original axial interval.
+fn partial_cylinder_face(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    origin: Point3,
+    axis: Vec3,
+    cylinder: &Cone,
+) -> Result<Option<((f64, f64), AngularSector)>> {
+    let Some(polar) = cylinder.rev().polar_curve() else {
+        return Ok(None);
+    };
+    let angular = polar.canonical().domain;
+    if angular.max() - angular.min() != 360.0 {
+        return Ok(None);
+    }
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    if !(natural.contains_point(domain.min(), 0.0) && natural.contains_point(domain.max(), 0.0)) {
+        return Ok(None);
+    }
+    let mut whole = *domain;
+    let line_is_u = cylinder.canonical().swap_uv;
+    let end = if line_is_u {
+        whole.min.y = natural.min.y;
+        whole.max.y = natural.max.y;
+        Point2::new(domain.min.x, domain.max.y)
+    } else {
+        whole.min.x = natural.min.x;
+        whole.max.x = natural.max.x;
+        Point2::new(domain.max.x, domain.min.y)
+    };
+    let Some(heights) = face_heights(k, surface, &whole, origin, axis, cylinder)? else {
+        return Ok(None);
+    };
+    let (a, exact_a) = cylinder.convert_uv_from_nurbs_to_step_exact(k, domain.min())?;
+    let (b, exact_b) = cylinder.convert_uv_from_nurbs_to_step_exact(k, end)?;
+    let turn = (b.x - a.x).to_radians();
+    if !(exact_a && exact_b && turn.abs() > 0.0 && turn.abs() < std::f64::consts::TAU) {
+        return Ok(None);
+    }
+    let q = surface.evaluate_point(k, end)? - origin;
+    let r = q - axis * q.dot(axis);
+    let length = r.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((
+        heights,
+        AngularSector {
+            opposite_end: r * (-1.0 / length),
+            sense: turn.signum(),
+            width: turn.abs(),
+        },
+    )))
 }
 
 /// The heights above `origin` along `axis` the cylinder's face `domain` spans, when the face goes
@@ -333,6 +465,138 @@ fn face_heights(
         hi = hi.max(h);
     }
     Ok((lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi)))
+}
+
+/// Compare the represented rail with the screw image of the unique crossing
+/// of the true normal-offset section. The two images use the same turn chart.
+fn exact_section_rail_error(
+    k: &Kernel,
+    sweep: &ProceduralSweep,
+    radius: f64,
+    [w0, w1]: [f64; 2],
+    fitted: f64,
+) -> Result<Option<f64>> {
+    let (Some(source), Some(motion)) = (sweep.normal_offset_source(), sweep.screw()) else {
+        return Ok(None);
+    };
+    let [p0, p1] = source.points;
+    let arm = p0 - motion.origin();
+    let axis = motion.axis();
+    let radial = arm - axis * arm.dot(axis);
+    let length = radial.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    let radial = radial / length;
+    let component = |v: Point3, direction: Vec3| {
+        Ivl::from(v.x) * Ivl::from(direction.x)
+            + Ivl::from(v.y) * Ivl::from(direction.y)
+            + Ivl::from(v.z) * Ivl::from(direction.z)
+    };
+    let flank = Flank {
+        section: source.section(motion)?,
+        radius: Affine {
+            origin: component(p0, radial) - component(motion.origin(), radial),
+            rate: component(p1, radial) - component(p0, radial),
+        },
+        distance: Affine {
+            origin: Ivl::from(source.distance),
+            rate: Ivl::from(0.0),
+        },
+        radial,
+        cancel: k.cancel_token().cloned(),
+    };
+    let [lo, hi] = source.parameters;
+    let domain = (Ivl::new(w0, w1) - Ivl::from(lo)) / (Ivl::from(hi) - Ivl::from(lo));
+    let radius = Affine {
+        origin: Ivl::from(radius),
+        rate: Ivl::from(0.0),
+    };
+    let root = flank.inverse(domain, radius, Ivl::from(0.0))?;
+    let [x, y, z] = flank.section.point_enclosure(root.parameter())?;
+    let net = sweep.profile().evaluate_point(fitted)?;
+    let [dx, dy, dz] = [
+        x - Ivl::from(net.x),
+        y - Ivl::from(net.y),
+        z - Ivl::from(net.z),
+    ]
+    .map(|v| Ivl::from(v.mag()));
+    // The seed point difference is invariant under a unit-axis screw. The
+    // sweep certificate adds the fit, lift and surface-evaluation allowance.
+    let gap = (dx * dx + dy * dy + dz * dz).sqrt() + Ivl::from(sweep.bound());
+    Ok(gap.is_finite().then_some(gap.hi))
+}
+
+/// A certified normal-offset wall has a fitted linear profile whose radius
+/// is strictly monotone in this class. Prove it on the written controls.
+/// A root coincident with an internal knot is still the one crossing: both
+/// linear spans agree there. The constructed iso curve is checked separately.
+fn monotone_crossing(
+    profile: &BSplineCurve,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    lo: f64,
+    hi: f64,
+) -> Result<Option<Vec<f64>>> {
+    type Box3 = [Ivl; 3];
+    let c = profile.canonical()?;
+    if c.degree != 1
+        || c.control_points.len() != c.knots.len()
+        || !c.weights.is_empty()
+        || !(lo < hi)
+    {
+        return Ok(None);
+    }
+    let box_point = |p: Vec3| [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)];
+    let subtract = |[a, b, c]: Box3, [x, y, z]: Box3| [a - x, b - y, c - z];
+    let dot = |[a, b, c]: Box3, [x, y, z]: Box3| a * x + b * y + c * z;
+    let k = box_point(axis);
+    let o = box_point(origin);
+    let radial = |p: Point3| {
+        let v = subtract(box_point(p), o);
+        let height = dot(v, k);
+        subtract(v, k.map(|d| d * height))
+    };
+    let mut sense = 0.0;
+    for span in c.control_points.windows(2) {
+        let [a, b] = *span else { continue };
+        let (a, b) = (radial(a), radial(b));
+        let direction = subtract(b, a);
+        let derivatives = [dot(a, direction), dot(b, direction)];
+        let sign = if derivatives.iter().all(|e| e.lo > 0.0) {
+            1.0
+        } else if derivatives.iter().all(|e| e.hi < 0.0) {
+            -1.0
+        } else {
+            return Ok(None);
+        };
+        if sense != 0.0 && sense != sign {
+            return Ok(None);
+        }
+        sense = sign;
+    }
+    let gap = |w: f64| -> Result<f64> {
+        let q = profile.evaluate_point(w)? - origin;
+        Ok((q - axis * q.dot(axis)).length() - radius)
+    };
+    if !(sense * gap(lo)? < 0.0 && sense * gap(hi)? > 0.0) {
+        return Ok(None);
+    }
+    let (mut a, mut b) = (lo, hi);
+    for _ in 0..BISECTIONS {
+        let mid = 0.5 * a + 0.5 * b;
+        if !(a < mid && mid < b) {
+            break;
+        }
+        if sense * gap(mid)? <= 0.0 {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    let crossing = if gap(a)?.abs() < gap(b)?.abs() { a } else { b };
+    Ok((lo < crossing && crossing < hi).then(|| vec![crossing]))
 }
 
 /// The profile parameters in `[lo, hi]` where a profile of straight spans (degree 1) crosses
@@ -614,4 +878,214 @@ fn seam_cuts(
         previous = current;
     }
     Ok(Some(cuts))
+}
+
+/// Certifies directly on `net`'s control grid (without trusting the stored profile between knots)
+/// that `net` is a degree-1 (profile) by degree-2 (turn) rational quadratic screw net whose rows
+/// share uniform arc weights per span and sweep rigidly by `sweep.turn_at` about `(origin, axis)`,
+/// and that every active span of the net's own radial polyline over `[p_lo, p_hi]` stays strictly
+/// away from `radius` by a margin covering `tolerance`, axis offset/tilt, arc slack and rounding.
+#[allow(clippy::too_many_arguments)]
+fn net_strictly_off_cylinder(
+    k: &Kernel,
+    net: &BSplineSurface,
+    sweep: &ProceduralSweep,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    p_bounds: (f64, f64),
+    err_terms: (f64, f64, f64, f64, f64),
+) -> Result<bool> {
+    use crate::math::det;
+    use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+    let (p_lo, p_hi) = p_bounds;
+    let (tol, off_len, tilt, origin_shift, h_abs) = err_terms;
+    if !(p_lo < p_hi
+        && [radius, tol, off_len, tilt, origin_shift, h_abs]
+            .into_iter()
+            .all(f64::is_finite))
+    {
+        return Ok(false);
+    }
+    let Some(nurb) = net.gw_nurb() else {
+        return Ok(false);
+    };
+    let (a_map, b_map, swapped) = sweep.definition_map();
+    let (p_deg, q_deg, n_prof, n_turn, prof_knots, turn_knots) = if swapped {
+        (
+            nurb.q(),
+            nurb.p(),
+            nurb.m(),
+            nurb.n(),
+            nurb.v_knots(),
+            nurb.u_knots(),
+        )
+    } else {
+        (
+            nurb.p(),
+            nurb.q(),
+            nurb.n(),
+            nurb.m(),
+            nurb.u_knots(),
+            nurb.v_knots(),
+        )
+    };
+    let (n_prof_pts, n_turn_pts) = (n_prof + 1, n_turn + 1);
+    if p_deg != 1
+        || q_deg != 2
+        || n_prof_pts < 2
+        || n_turn_pts < 3
+        || n_turn_pts % 2 == 0
+        || turn_knots.len() != n_turn_pts + 3
+        || prof_knots.len() != n_prof_pts + 2
+        || turn_knots.first() != turn_knots.get(2)
+        || turn_knots.get(n_turn_pts) != turn_knots.get(n_turn_pts + 2)
+        || prof_knots.first() != prof_knots.get(1)
+        || prof_knots.get(n_prof_pts) != prof_knots.get(n_prof_pts + 1)
+    {
+        return Ok(false);
+    }
+    let n_spans = (n_turn_pts - 1) / 2;
+    if (1..n_spans).any(|s| turn_knots.get(2 * s + 1) != turn_knots.get(2 * s + 2)) {
+        return Ok(false);
+    }
+
+    let get = |i: usize, j: usize| -> Result<Option<(Point3, f64)>> {
+        let cp: CPoint = if swapped {
+            nurb.cpt(j, i)?
+        } else {
+            nurb.cpt(i, j)?
+        };
+        if cp.z == NOZ {
+            return Ok(None);
+        }
+        Ok(if cp.w == NOW {
+            Some((Point3::new(cp.x, cp.y, cp.z), 1.0))
+        } else if cp.w > 0.0 && cp.w.is_finite() {
+            Some((Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w), cp.w))
+        } else {
+            None
+        })
+    };
+    let radial = |pt: Point3| -> Vec3 {
+        let q = pt - origin;
+        q - axis * q.dot(axis)
+    };
+    let safe_len = |v: Vec3| -> f64 {
+        let s = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        if s == 0.0 || !s.is_finite() {
+            s
+        } else {
+            s * (v * (1.0 / s)).length()
+        }
+    };
+
+    let Some(&k_start) = turn_knots.get(2) else {
+        return Ok(false);
+    };
+    let th0 = sweep.turn_at(a_map[1] + b_map[1] * k_start).0;
+    let mut base_radials = Vec::new();
+    for i in 0..n_prof_pts {
+        let Some((p0, _)) = get(i, 0)? else {
+            return Ok(false);
+        };
+        let r0 = radial(p0);
+        if !safe_len(r0).is_finite() {
+            return Ok(false);
+        }
+        base_radials.push(r0);
+    }
+
+    // 1. Check active spans of the net's own piecewise-linear radial polyline over `[p_lo, p_hi]`.
+    let mut active_span = false;
+    for (i, pair) in base_radials.windows(2).enumerate() {
+        k.check_cancelled("cylinder_section")?;
+        let [ra, rb] = *pair else { continue };
+        let (Some(&k0), Some(&k1)) = (prof_knots.get(i + 1), prof_knots.get(i + 2)) else {
+            return Ok(false);
+        };
+        if !(k1 > k0) || k1 < p_lo || k0 > p_hi {
+            continue;
+        }
+        let s_lo = ((p_lo.max(k0) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        let s_hi = ((p_hi.min(k1) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        if !(s_lo < s_hi) {
+            continue;
+        }
+        active_span = true;
+        let d = rb - ra;
+        let (r_a, r_b) = (safe_len(ra + d * s_lo), safe_len(ra + d * s_hi));
+        let (mut r_min, r_max) = (r_a.min(r_b), r_a.max(r_b));
+        let scale = r_max.max(safe_len(d));
+        if !scale.is_finite() {
+            return Ok(false);
+        }
+        if scale > 0.0 {
+            let (a_s, d_s) = (ra * (1.0 / scale), d * (1.0 / scale));
+            let dd = d_s.dot(d_s);
+            if dd > 0.0 {
+                let sf = -a_s.dot(d_s) / dd;
+                if sf > s_lo && sf < s_hi {
+                    r_min = r_min.min(safe_len(ra + d * sf));
+                }
+            }
+        }
+        let margin = tol
+            + off_len
+            + tilt * (r_max + origin_shift + h_abs)
+            + 2.0 * ARC_SLACK * r_max.max(1.0)
+            + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
+        if !(margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)) {
+            return Ok(false);
+        }
+    }
+    if !active_span {
+        return Ok(false);
+    }
+
+    // 2. Certify every turn span rotates every profile row rigidly with uniform row weights.
+    let rot = |v: Vec3, sin: f64, cos: f64| v * cos + axis.cross(v) * sin;
+    for s in 0..n_spans {
+        k.check_cancelled("cylinder_section")?;
+        let (Some(&ka), Some(&kb)) = (turn_knots.get(2 * s + 2), turn_knots.get(2 * s + 3)) else {
+            return Ok(false);
+        };
+        let th_a = sweep.turn_at(a_map[1] + b_map[1] * ka).0;
+        let th_b = sweep.turn_at(a_map[1] + b_map[1] * kb).0;
+        let h = 0.5 * (th_b - th_a);
+        let cos_h = det::cos(h);
+        if !(h.abs() > 0.0 && h.abs() <= super::MAX_HALF_ANGLE && cos_h > 0.0) {
+            return Ok(false);
+        }
+        let (da, db, inv_cos_h) = (th_a - th0, th_b - th0, 1.0 / cos_h);
+        let ((sa, ca), (sb, cb), (sm, cm)) = (
+            det::sin_cos(da),
+            det::sin_cos(db),
+            det::sin_cos(0.5 * (da + db)),
+        );
+        let mut ref_w0: Option<f64> = None;
+        for (i, &r0) in base_radials.iter().enumerate() {
+            let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+                (get(i, 2 * s)?, get(i, 2 * s + 1)?, get(i, 2 * s + 2)?)
+            else {
+                return Ok(false);
+            };
+            if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0) {
+                return Ok(false);
+            }
+            let w_base = *ref_w0.get_or_insert(w0);
+            let slack = ARC_SLACK * safe_len(r0).max(1.0);
+            let geom_ok = safe_len(radial(p0) - rot(r0, sa, ca)) <= slack
+                && safe_len(radial(p1) - rot(r0, sm, cm) * inv_cos_h) <= slack
+                && safe_len(radial(p2) - rot(r0, sb, cb)) <= slack;
+            let weights_ok = (w0 - w_base).abs() <= ARC_SLACK * w_base
+                && (w1 / (w0 * cos_h) - 1.0).abs() <= ARC_SLACK
+                && (w2 / w0 - 1.0).abs() <= ARC_SLACK;
+            if !(geom_ok && weights_ok) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
