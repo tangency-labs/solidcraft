@@ -7975,11 +7975,11 @@ pub(crate) fn object_point(inputs: &[SelInput], label: &str) -> Option<Value> {
     })
 }
 
-/// An extrude's To or From Object pick as its parameter ([`object_point`]), where the end of
-/// another sketch's curve, picked as the point it woke, is that sketch's point `{sketch, point}`,
-/// so the extrude follows it when the sketch changes (#29553). A curve's middle or centre stays
-/// the place it was picked.
-fn extrude_object(app: &SolveApp, inputs: &[SelInput], label: &str) -> Option<Value> {
+/// An extrude's To or From Object pick, or a hole's To Object, as its parameter
+/// ([`object_point`]), where the end of another sketch's curve, picked as the point it woke, is
+/// that sketch's point `{sketch, point}`, so the feature follows it when the sketch changes
+/// (#29553). A curve's middle or centre stays the place it was picked.
+fn followed_object(app: &SolveApp, inputs: &[SelInput], label: &str) -> Option<Value> {
     use solidcraft_engine::snap::SnapKind;
     if let Some(Sel::Vertex { body, point }) = inputs.iter().find(|i| i.label == label).and_then(|i| i.items.first())
         && body.is_empty()
@@ -9540,7 +9540,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 common["through_all"] = json!(true);
             }
             if to_object_on(&d.inputs) {
-                common["to"] = extrude_object(app, &d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
+                common["to"] = followed_object(app, &d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
             }
             // The To bodies join only from Target Bodies, where the window shows them: an edited
@@ -9549,7 +9549,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 common["to_body_apart"] = json!(true);
             }
             if object_on(&d.inputs, FROM_OBJECT) {
-                common["from"] = extrude_object(app, &d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
+                common["from"] = followed_object(app, &d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             // Join, Cut and Intersect use the bodies picked in Target Bodies. None picked: every body the
             // extrusion touches, with no default stored at OK (the box says so).
@@ -10668,7 +10668,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     params["direction"] = direction.clone();
                 }
                 if to_object_on(&d.inputs) {
-                    params["to"] = to_object_point(&d.inputs).ok_or("select the object to drill to")?;
+                    params["to"] = followed_object(app, &d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }

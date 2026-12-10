@@ -1246,22 +1246,23 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
-        // A construction point, or a point of another sketch (#29553), where its component puts
-        // it, as for a plane: the end follows the point when the design changes.
-        g @ (GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. }) => {
-            let owner = match g {
-                GeoRef::ConstructPoint { name } => construct_owner(ctx, name),
-                GeoRef::SketchPoint { sketch, .. } => {
-                    // Not drawn yet where the timeline stands: refused, as a later plane is.
-                    if ctx.st.sketch(*sketch).is_none() {
-                        let name = ctx.doc.feature(*sketch).map_or_else(|| sketch.to_string(), |f| f.name.clone());
-                        return Err(bad(format!("`{name}` must come before the feature that uses it in the timeline")));
-                    }
-                    ctx.doc.feature(*sketch).map_or(ctx.component, |f| f.component)
-                }
-                _ => ctx.component,
-            };
+        // A point of a sketch (#29553), where the sketch stands now: an evaluated sketch already
+        // stands where its part puts it, as the profiles do, so the end follows the point and
+        // its part.
+        g @ GeoRef::SketchPoint { sketch, .. } => {
+            // Gone, or not drawn yet where the timeline stands: refused, as a later plane is.
+            if ctx.st.sketch(*sketch).is_none() {
+                return Err(match ctx.doc.feature(*sketch) {
+                    Some(f) => bad(format!("`{}` must come before the feature that uses it in the timeline", f.name)),
+                    None => bad("the sketch of the picked point is no longer in the design: pick the point again"),
+                });
+            }
+            Ok(ObjectAt::Point(point(ctx, g)?))
+        }
+        // A construction point of another component, where that component puts it, as for a plane.
+        g @ GeoRef::ConstructPoint { name } => {
             let p = point(ctx, g)?;
+            let owner = construct_owner(ctx, name);
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }

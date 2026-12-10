@@ -2828,4 +2828,7 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     let d = h.app.dialog.as_ref().unwrap();
     let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
     assert_eq!(picked, Some(Sel::ExternalSketchPoint { sketch: side, id: "post.end".into() }));
+    // OK on the reopened extrude sends the point again, not where it is now.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
 }

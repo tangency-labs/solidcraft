@@ -1571,6 +1571,43 @@ fn extrude_between_points_of_another_sketch_follows_them() {
     assert!(err.contains("must come before"), "{err}");
 }
 
+/// To Object on a point of a sketch inside a part ends where the part puts it, and follows the
+/// part when it moves (#29553): the extrude reads the part's placement, so the move rebuilds it.
+#[test]
+fn extrude_to_a_point_of_a_parts_sketch_follows_the_part() {
+    let mut s = base_rectangle();
+    run(&mut s, "component.create", json!({"name": "Marker"}));
+    let marker = s.doc.occurrence_of(s.doc.find_component("Marker").unwrap()).unwrap().id;
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, -20]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": side, "point": point}, "body_name": "Post"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 0.0, 20.0));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 15], "move_grounded": true}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 35.0, 0.0, 35.0));
+    // In a part moved up 5 mm: to a point of its own sketch, 20 mm up in the part, and to the
+    // other part's point, at z 35 in the world.
+    run(&mut s, "component.create", json!({"name": "Holder", "parent": 0}));
+    let holder = s.doc.occurrence_of(s.doc.find_component("Holder").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "translate": [0, 0, 5], "move_grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let own = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OwnSide"}))["sketch"].as_u64().unwrap();
+    let own_point = run(&mut s, "sketch.point", json!({"point": [70, -20]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": {"sketch": own, "point": own_point}, "body_name": "Leg"}));
+    assert_block(&mut s, "Leg", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": {"sketch": side, "point": point}, "body_name": "Reach"}));
+    assert_block(&mut s, "Reach", (20.0 * 10.0 * 30.0, 5.0, 35.0));
+    // Moving the other part again rebuilds the extrude in this one, which reads its placement:
+    // the point goes to z 45, and the leg to its own point stays as it was.
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 10], "move_grounded": true}));
+    assert_block(&mut s, "Reach", (20.0 * 10.0 * 40.0, 5.0, 45.0));
+    assert_block(&mut s, "Leg", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+}
+
 /// From Object on one construction plane and To Object on another: the extrusion runs between
 /// them and follows both (#8527).
 #[test]
