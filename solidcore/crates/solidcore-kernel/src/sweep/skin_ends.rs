@@ -80,7 +80,7 @@ use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve
 use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
 use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
 use crate::nurbs::crv_tool::p2::{
-    make_compatible_knot_tol_mapped, make_compatible_knots_mapped, KnotMap,
+    make_compatible_knot_tol_mapped, make_compatible_knots_resolved_mapped, KnotMap,
 };
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
@@ -414,11 +414,14 @@ pub(crate) fn skinned_surface_leaving(
 /// compatible knots, the same linear image of the new control points ([`drafted_rider`]).
 ///
 /// With `exact` the curves are made compatible on the union of their knots, so each stays the
-/// curve it was (not upstream, SolidCraft #15863); without it as upstream's
-/// `N_CrvsMakeCompatibleKnotTol` makes them, which moves distinct knots of different sections
-/// within a thousandth of the range to one value and keeps the control points: every such
-/// section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes through
-/// the changed sections. The union keeps short spans that upstream's tolerance merges.
+/// curve it was (not upstream, SolidCraft #15863), except that knots of different sections
+/// closer than the kernel's knot resolution (`EFF_ZERO_PARAM`) become the least of them
+/// ([`make_compatible_knots_resolved_mapped`]): a B-spline surface keeps no two distinct knots
+/// that close, so the skin keeps the knots it is made on. Without `exact` they are made as
+/// upstream's `N_CrvsMakeCompatibleKnotTol` makes them, which moves distinct knots of different
+/// sections within a thousandth of the range to one value and keeps the control points: every
+/// such section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes
+/// through the changed sections. The union keeps short spans that upstream's tolerance merges.
 fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
@@ -428,7 +431,7 @@ fn prepared(
 ) -> Result<Vec<f64>> {
     let compatible = |all: &mut [Curve], maps: Option<&mut [Option<KnotMap>]>| {
         if exact {
-            make_compatible_knots_mapped(all, maps)
+            make_compatible_knots_resolved_mapped(all, maps)
         } else {
             make_compatible_knot_tol_mapped(all, 0.0, maps)
         }
@@ -494,8 +497,11 @@ fn prepared(
 /// #15863), the others free: at the first section each control point's derivative across it is
 /// the step to the same control point of the second section over their parameters' step, at
 /// the last the step from the one before, homogeneous. The sections are made compatible on the
-/// union of their knots ([`prepared`] exactly), so the skin passes through each section as it
-/// was and its ends are its end sections; at `section_params` or, with `None`, the chord-length
+/// union of their knots ([`prepared`] exactly, at the kernel's knot resolution), so the skin
+/// passes through each section as it was and its ends are its end sections; the surface is
+/// wrapped on the sections' knots it was made on (no two distinct ones closer than that
+/// resolution, which the wrap's knot fix-up would move), and the maps say where they are. At `section_params`
+/// or, with `None`, the chord-length
 /// parameters; `degree`, `approx_tol` and `want_maps` as
 /// [`skinned_surface_with_end_tangents`] takes them.
 ///
@@ -506,9 +512,12 @@ fn prepared(
 ///
 /// # Errors
 ///
-/// `InvalidInput` for fewer than two sections, neither end asked for, sections with no
-/// parameter step between an end and its neighbour, and a derivative that is not finite; those
-/// of the curves' conversion, [`prepared`] and [`skin_through_fields`].
+/// Named [`SweepFailure`] causes of class `InvalidInput`: fewer than two sections
+/// ([`SweepFailure::LoftChordEndSections`]), no parameter step between an end section and its
+/// neighbour ([`SweepFailure::LoftChordEndNoStep`]), a leaving derivative that is not finite
+/// ([`SweepFailure::LoftChordEndNotFinite`]); a [`SweepFailure::Defect`] for compatible
+/// sections that do not pair control point for control point; those of the curves'
+/// conversion, [`prepared`] and [`skin_through_fields`].
 pub(crate) fn skinned_surface_with_chord_ends(
     cross_sections: &[BSplineCurve],
     ends: [bool; 2],
@@ -517,7 +526,13 @@ pub(crate) fn skinned_surface_with_chord_ends(
     section_params: Option<&[f64]>,
     want_maps: bool,
 ) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
-    let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+    let sections = cross_sections.len();
+    if sections < 2 {
+        return Err(SolidError::sweep(
+            OP,
+            SweepFailure::LoftChordEndSections { sections },
+        ));
+    }
     let mut curves: Vec<Curve> = cross_sections
         .iter()
         .map(create_nlib_curve)
@@ -535,25 +550,31 @@ pub(crate) fn skinned_surface_with_chord_ends(
         &mut Vec::new(),
         true,
     )?;
-    let k = curves
-        .len()
-        .checked_sub(1)
-        .filter(|k| *k >= 1)
-        .ok_or_else(|| bad("a skin with an end condition needs two sections"))?;
-    // The step from section `from` to section `to`, control point by control point, over
-    // their parameters' step.
-    let chord = |from: usize, to: usize| -> Result<Vec<CPoint>> {
+    // (two sections or more, checked above; [`prepared`] keeps one curve per section)
+    let k = sections.saturating_sub(1);
+    // The step from section `from` to section `to` at end `end`, control point by control
+    // point, over their parameters' step.
+    let chord = |end: usize, from: usize, to: usize| -> Result<Vec<CPoint>> {
         let (Some(a), Some(b), Some(ta), Some(tb)) =
             (curves.get(from), curves.get(to), ts.get(from), ts.get(to))
         else {
-            return Err(bad("an end section"));
+            return Err(SolidError::sweep_defect(
+                OP,
+                "the prepared sections or their parameters are fewer than the sections given",
+            ));
         };
         let dt = tb - ta;
         if !(dt > 0.0 && dt.is_finite()) {
-            return Err(bad("no parameter step between an end section and the next"));
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftChordEndNoStep { end },
+            ));
         }
         if a.cpts().len() != b.cpts().len() {
-            return Err(bad("the sections are not compatible"));
+            return Err(SolidError::sweep_defect(
+                OP,
+                "sections made compatible do not have the same number of control points",
+            ));
         }
         a.cpts()
             .iter()
@@ -564,14 +585,19 @@ pub(crate) fn skinned_surface_with_chord_ends(
                 {
                     Ok(d)
                 } else {
-                    Err(bad("an end derivative that is not a finite number"))
+                    Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftChordEndNotFinite { end },
+                    ))
                 }
             })
             .collect()
     };
     let fields = [
-        ends[0].then(|| chord(0, 1)).transpose()?,
-        ends[1].then(|| chord(k.saturating_sub(1), k)).transpose()?,
+        ends[0].then(|| chord(0, 0, 1)).transpose()?,
+        ends[1]
+            .then(|| chord(1, k.saturating_sub(1), k))
+            .transpose()?,
     ];
     let skin = skin_through_fields(&curves, fields, degree, approx_tol, Direction::U, &ts)?;
     Ok((BSplineSurface::from_gw_nurb(&skin), maps))
@@ -1711,6 +1737,7 @@ impl AngleFrame {
 mod tests {
     use super::*;
     use crate::math::det;
+    use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::knots::Side;
     use crate::nurbs::math::NOW;
 
@@ -1733,6 +1760,62 @@ mod tests {
             CPoint::new(0.0, r, z, 1.0),
         ];
         Curve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// A cubic at height `z` with one interior knot `knot`: control points along x, bowed in y.
+    fn bowed(z: f64, knot: f64) -> BSplineCurve {
+        let pts = (0..5u8)
+            .map(|j| {
+                let x = f64::from(j);
+                CPoint::new(x, x * (4.0 - x) / 4.0, z, NOW)
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, knot, 1.0, 1.0, 1.0, 1.0];
+        BSplineCurve::from_gw_nurb(3, &Curve::new(pts, 3, knots).unwrap())
+    }
+
+    /// The chord-ends skin is wrapped on the knots its sections were made compatible on: a
+    /// knot a billionth from another section's (under the kernel's knot resolution) becomes
+    /// that one, and one farther apart is kept, so the wrap's knot fix-up moves nothing; each
+    /// section's knot map is kept.
+    #[test]
+    fn the_chord_ends_skin_keeps_the_knots_it_is_made_on() {
+        let res = crate::math::EFF_ZERO_PARAM;
+        let far = 0.5 + 2.0 * res;
+        let sections = [bowed(0.0, 0.5), bowed(1.0, 0.5 + 1e-9), bowed(3.0, far)];
+        let (s, maps) =
+            skinned_surface_with_chord_ends(&sections, [true, false], 2, 0.0, None, true).unwrap();
+        let (u, _) = s.knots(SurfParamType::U, None).unwrap();
+        let (v, _) = s.knots(SurfParamType::V, None).unwrap();
+        let along = [0.0, 0.5, far, 1.0];
+        assert!(
+            u == along || v == along,
+            "the knots along the sections are {u:?} and {v:?}, not {along:?}"
+        );
+        let maps = maps.unwrap();
+        assert_eq!(maps.len(), 3);
+        assert!(maps.iter().all(Option::is_some));
+    }
+
+    /// The chord end condition's checks of its sections name their cause.
+    #[test]
+    fn chord_ends_refuse_one_section_and_coincident_sections_by_name() {
+        let one =
+            skinned_surface_with_chord_ends(&[bowed(0.0, 0.5)], [true, false], 2, 0.0, None, false)
+                .unwrap_err();
+        assert_eq!(
+            one.sweep_failure(),
+            Some(&SweepFailure::LoftChordEndSections { sections: 1 })
+        );
+        let same = [bowed(0.0, 0.5), bowed(1.0, 0.5), bowed(1.0, 0.5)];
+        let e =
+            skinned_surface_with_chord_ends(&same, [false, true], 2, 0.0, None, false).unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput, "{e}");
+        assert_eq!(
+            e.sweep_failure(),
+            Some(&SweepFailure::LoftChordEndNoStep { end: 1 }),
+            "{e}"
+        );
     }
 
     fn tangent(weight: f64) -> EndTangent {
