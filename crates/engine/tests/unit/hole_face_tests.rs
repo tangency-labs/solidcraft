@@ -1350,14 +1350,17 @@ fn a_hole_moved_off_the_part_says_it_removes_no_material() {
 }
 
 /// Widening a hole until it takes all of the part away says so (#10702). A hole across the
-/// part's width keeps the remaining material silently, even if it is in two pieces.
+/// part's width keeps the remaining material with no removal warning; it leaves two pieces, so it
+/// only says which pieces the cut split the body into (#29302).
 #[test]
 fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "hd", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": "hd", "name": "H1"}));
-    assert_eq!(said(&s, "H1"), "");
+    // Test change: the hole leaves two bodies (checked just below), so the cut's split note is
+    // the only thing it says; it never says it removes material it keeps.
+    assert!(said(&s, "H1").starts_with("the cut split `Body1` into 2 bodies:"), "{}", said(&s, "H1"));
     // At y = 30 the circle touches the plate edge at x = 10. To either side of that
     // contact the right piece spans the full plate, while the left piece exists only
     // where the circle's left branch is inside the plate, y > 10 + sqrt(300).
