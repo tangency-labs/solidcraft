@@ -6888,6 +6888,197 @@ fn mirror_combine_unmerged_copies_inherit_seed_material() {
     }
 }
 
+#[test]
+fn body_patterns_and_mirror_follow_seed_appearance_and_material_changes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "Seed"}));
+    // Sketch line for a path pattern along +Y.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, 80]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Assign both a physical material and an appearance on Seed before creating patterns.
+    run(&mut s, "material.assign", json!({"bodies": ["Seed"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": "ABS - Red"}));
+    let red = s.doc.appearances.bodies.get("Seed").cloned().expect("Seed red appearance");
+
+    let rect_id = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}))["feature"]
+        .as_u64()
+        .unwrap();
+    let circ_id = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"bodies": ["Seed"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 3, "angle": "180 deg"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let path_id =
+        run(&mut s, "solid.pattern.path", json!({"bodies": ["Seed"], "path_sketch": "Path", "path": ["l1"], "count": 3, "spacing": 25}))["feature"]
+            .as_u64()
+            .unwrap();
+    let mirror_id = run(&mut s, "solid.mirror", json!({"bodies": ["Seed"], "plane": "YZ", "combine": false}))["feature"].as_u64().unwrap();
+    let mirror_combine_id =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Seed"], "plane": {"origin": [0, -30, 0], "normal": [0, 1, 0]}, "combine": true}))["feature"]
+            .as_u64()
+            .unwrap();
+    let move_id = run(&mut s, "solid.move", json!({"bodies": ["Seed"], "translate": [0, 0, 30], "copy": true}))["feature"].as_u64().unwrap();
+
+    let copies_of =
+        |s: &Session, fid: u64| -> Vec<String> { s.model.state().bodies.iter().filter(|b| b.feature == fid).map(|b| b.name.clone()).collect() };
+    let rect_copies = copies_of(&s, rect_id);
+    let circ_copies = copies_of(&s, circ_id);
+    let path_copies = copies_of(&s, path_id);
+    let mirror_copies = copies_of(&s, mirror_id);
+    let mirror_combine_copies = copies_of(&s, mirror_combine_id);
+    let move_copies = copies_of(&s, move_id);
+    assert_eq!(rect_copies.len(), 2);
+    assert_eq!(circ_copies.len(), 2);
+    assert_eq!(path_copies.len(), 2);
+    assert_eq!(mirror_copies.len(), 1);
+    assert_eq!(mirror_combine_copies.len(), 1);
+    assert_eq!(move_copies.len(), 1);
+
+    let all_copies: Vec<String> = rect_copies
+        .iter()
+        .chain(&circ_copies)
+        .chain(&path_copies)
+        .chain(&mirror_copies)
+        .chain(&mirror_combine_copies)
+        .chain(&move_copies)
+        .cloned()
+        .collect();
+    for copy in &all_copies {
+        assert_eq!(s.doc.body_material(copy), "Steel", "{copy} initial material");
+        assert_eq!(s.doc.appearances.bodies.get(copy), Some(&red), "{copy} initial appearance");
+    }
+
+    // Override one rectangular copy explicitly and explicitly clear one circular copy.
+    run(&mut s, "appearance.assign", json!({"bodies": [rect_copies[0].as_str()], "appearance": "Copper"}));
+    let copper = s.doc.appearances.bodies.get(&rect_copies[0]).cloned().expect("Copper override");
+    run(&mut s, "appearance.assign", json!({"bodies": [circ_copies[0].as_str()]}));
+    assert_eq!(s.doc.appearances.bodies.get(&circ_copies[0]), None);
+
+    // Changing Seed's appearance updates every non-overridden copy across all pattern types, mirror, and move.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": "ABS - Blue"}));
+    let blue = s.doc.appearances.bodies.get("Seed").cloned().expect("Seed blue appearance");
+    assert_eq!(s.doc.appearances.bodies.get(&rect_copies[0]), Some(&copper), "explicit copy override preserved");
+    assert_eq!(s.doc.appearances.bodies.get(&circ_copies[0]), None, "explicit copy clear preserved");
+    for copy in [
+        rect_copies[1].as_str(),
+        circ_copies[1].as_str(),
+        path_copies[0].as_str(),
+        path_copies[1].as_str(),
+        mirror_copies[0].as_str(),
+        mirror_combine_copies[0].as_str(),
+        move_copies[0].as_str(),
+    ] {
+        assert_eq!(s.doc.appearances.bodies.get(copy), Some(&blue), "{copy} follows Seed appearance");
+    }
+
+    // Clearing Seed's appearance clears copies following Seed so they fall back to Seed's physical material.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed"]}));
+    run(&mut s, "material.assign", json!({"bodies": ["Seed"], "material": "Brass"}));
+    let brass_look = s.doc.material_look("Brass");
+    assert_eq!(s.doc.appearances.bodies.get(&rect_copies[0]), Some(&copper));
+    for copy in [
+        rect_copies[1].as_str(),
+        circ_copies[0].as_str(),
+        circ_copies[1].as_str(),
+        path_copies[0].as_str(),
+        path_copies[1].as_str(),
+        mirror_copies[0].as_str(),
+        mirror_combine_copies[0].as_str(),
+        move_copies[0].as_str(),
+    ] {
+        assert_eq!(s.doc.appearances.bodies.get(copy), None, "{copy} cleared with Seed");
+        assert_eq!(s.doc.body_material(copy), "Brass", "{copy} follows Seed material");
+        let mb = s.model.state().body(copy).cloned().expect("copy exists");
+        assert_eq!(s.doc.model_body_look(&mb), brass_look, "{copy} shows Brass look");
+    }
+
+    // Assigning one physical material to Seed + all copies together (as Component/Root -> Physical Material does)
+    // keeps copies inheriting so a later seed-only material change updates every copy.
+    let mut batch = vec!["Seed".to_string()];
+    batch.extend(all_copies.iter().cloned());
+    run(&mut s, "material.assign", json!({"bodies": batch, "material": "Aluminum"}));
+    for copy in &all_copies {
+        assert!(!s.doc.materials.contains_key(copy), "{copy} should stay inherited when assigned with its seed");
+        assert_eq!(s.doc.body_material(copy), "Aluminum", "{copy}");
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Seed"], "material": "Copper"}));
+    for copy in &all_copies {
+        assert_eq!(s.doc.body_material(copy), "Copper", "{copy} follows Seed after batch assign");
+    }
+}
+
+#[test]
+fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chain() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SeedA"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new", "body_name": "SeedB"}));
+    run(&mut s, "material.assign", json!({"bodies": ["SeedA"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["SeedB"], "material": "Aluminum"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["SeedA"], "appearance": "ABS - Red"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["SeedB"], "appearance": "ABS - Blue"}));
+    let blue = s.doc.appearances.bodies.get("SeedB").cloned().expect("SeedB blue");
+
+    let pat_id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["SeedA"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "body_names": ["CopyA"]}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let nested_id = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["CopyA"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 25}))["feature"]
+        .as_u64()
+        .unwrap();
+    let nested_copy = s.model.state().bodies.iter().find(|b| b.feature == nested_id).map(|b| b.name.clone()).expect("nested copy");
+
+    // Explicit material override and explicit appearance clear on CopyA from when it copied SeedA.
+    run(&mut s, "material.assign", json!({"bodies": ["CopyA"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["CopyA"]}));
+    assert_eq!(s.doc.body_material("CopyA"), "Copper");
+    assert_eq!(s.doc.body_material(&nested_copy), "Copper");
+    assert_eq!(s.doc.appearances.bodies.get("CopyA"), None);
+    assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None);
+
+    // Updating spacing/count via timeline.redefine without changing the seed preserves CopyA's
+    // material override and explicit appearance clear, and gives the new copy SeedA's looks.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": pat_id,
+            "command": "solid.pattern.rectangular",
+            "params": {"bodies": ["SeedA"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}
+        }),
+    );
+    let red = s.doc.appearances.bodies.get("SeedA").cloned().expect("SeedA red");
+    let extra_copy =
+        s.model.state().bodies.iter().find(|b| b.feature == pat_id && b.name != "CopyA").map(|b| b.name.clone()).expect("extra pattern copy");
+    assert_eq!(s.doc.body_material("CopyA"), "Copper", "unchanged copy keeps explicit override on timeline.redefine");
+    assert_eq!(s.doc.appearances.bodies.get("CopyA"), None, "unchanged copy keeps explicit clear on timeline.redefine");
+    assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None, "downstream copy stays cleared");
+    assert_eq!(s.doc.body_material(&extra_copy), "Steel", "new copy inherits SeedA material");
+    assert_eq!(s.doc.appearances.bodies.get(&extra_copy), Some(&red), "new copy inherits SeedA appearance");
+
+    // Re-seeding the pattern via timeline.redefine (the UI Edit Feature path) clears CopyA's stale
+    // material override and propagates SeedB's appearance and material to CopyA and its nested copy.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({
+            "feature": pat_id,
+            "command": "solid.pattern.rectangular",
+            "params": {"bodies": ["SeedB"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "body_names": ["CopyA"]}
+        }),
+    );
+    assert_eq!(s.doc.body_material("CopyA"), "Aluminum");
+    assert_eq!(s.doc.body_material(&nested_copy), "Aluminum");
+    assert_eq!(s.doc.appearances.bodies.get("CopyA"), Some(&blue));
+    assert_eq!(s.doc.appearances.bodies.get(&nested_copy), Some(&blue));
+}
+
 /// A pattern count that works out to less than one is refused with its range, not accepted.
 #[test]
 fn a_pattern_count_below_one_is_refused() {

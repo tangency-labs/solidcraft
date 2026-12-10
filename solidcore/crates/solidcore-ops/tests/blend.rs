@@ -19414,6 +19414,124 @@ fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
     );
 }
 
+/// #29999: rounding three or all twelve edges of a box far from the origin (or a large
+/// block whose far corners lie tens of metres from the origin) must build a valid closed
+/// solid matching the exact closed-form volume. At a ball-patch corner pole far from the
+/// origin, evaluating the rational homogeneous boundary `(w_i * P, w_i)` introduces
+/// `O(eps * |P|)` rounding which previously exceeded `EFF_ZERO * (1 + size_along)` in
+/// `Surface::find_singularities` and tripped `Bad Surf Pole Approximation`.
+#[test]
+fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
+    rig_fixes();
+    let corner_vol = |a: f64, b: f64, c: f64, r: f64, all_twelve: bool| {
+        let strip = (1.0 - PI / 4.0) * r * r;
+        let ball = (1.0 - PI / 6.0) * r * r * r;
+        if all_twelve {
+            a * b * c - strip * 4.0 * (a + b + c - 6.0 * r) - 8.0 * ball
+        } else {
+            a * b * c - strip * ((a - r) + (b - r) + (c - r)) - ball
+        }
+    };
+    let all_edge_picks = |o: [f64; 3], s: [f64; 3]| -> Vec<[f64; 3]> {
+        let [ox, oy, oz] = o;
+        let [lx, ly, lz] = s;
+        vec![
+            [ox + 0.5 * lx, oy, oz],
+            [ox + 0.5 * lx, oy, oz + lz],
+            [ox + 0.5 * lx, oy + ly, oz],
+            [ox + 0.5 * lx, oy + ly, oz + lz],
+            [ox, oy + 0.5 * ly, oz],
+            [ox, oy + 0.5 * ly, oz + lz],
+            [ox + lx, oy + 0.5 * ly, oz],
+            [ox + lx, oy + 0.5 * ly, oz + lz],
+            [ox, oy, oz + 0.5 * lz],
+            [ox, oy + ly, oz + 0.5 * lz],
+            [ox + lx, oy, oz + 0.5 * lz],
+            [ox + lx, oy + ly, oz + 0.5 * lz],
+        ]
+    };
+
+    let cases = [
+        (
+            "20mm cube far 3 edges r=8",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            8.0,
+            false,
+        ),
+        (
+            "20mm cube far all 12 r=8",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            8.0,
+            true,
+        ),
+        (
+            "20mm cube far all 12 r=2",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            2.0,
+            true,
+        ),
+        (
+            "0.2mm cube far all 12 r=0.08",
+            [10000.0, -20000.0, 5000.0],
+            [0.2, 0.2, 0.2],
+            0.08,
+            true,
+        ),
+        (
+            "60x40x25m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [60000.0, 40000.0, 25000.0],
+            2.0,
+            true,
+        ),
+        (
+            "30x20x12.5m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [30000.0, 20000.0, 12500.0],
+            2.0,
+            true,
+        ),
+        (
+            "15x10x6.25m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [15000.0, 10000.0, 6250.0],
+            2.0,
+            true,
+        ),
+    ];
+
+    for (label, origin, size, r, all_twelve) in cases {
+        let b = make_box(origin, size).unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let picks = if all_twelve {
+            all_edge_picks(origin, size)
+        } else {
+            vec![
+                [origin[0] + 0.5 * size[0], origin[1], origin[2]],
+                [origin[0], origin[1] + 0.5 * size[1], origin[2]],
+                [origin[0], origin[1], origin[2] + 0.5 * size[2]],
+            ]
+        };
+        let edges: Vec<_> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let radii = vec![r; edges.len()];
+        blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: blend failed: {e:?}"));
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {check}");
+        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold");
+        let vol = b.volume(1e-9).unwrap();
+        let want = corner_vol(size[0], size[1], size[2], r, all_twelve);
+        assert!(
+            (vol - want).abs() <= 1e-8 * want.abs(),
+            "{label}: volume {vol:.12} != expected {want:.12}"
+        );
+    }
+}
+
 /// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30°, 2 high, half-angle 30°) cut by
 /// a plane 0.3 in from its side turned `e` off the generator, the cut's edge rounded 0.5. Near
 /// the generator the offsets' section is an ellipse or hyperbola whose centre runs off to
