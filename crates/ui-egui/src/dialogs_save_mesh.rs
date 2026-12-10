@@ -1328,10 +1328,10 @@ mod tests {
     /// dialog opened, and "export the plain design instead" still wins.
     #[test]
     fn save_as_mesh_writes_the_intent_the_view_shows_at_ok_and_the_plain_override_wins() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-intent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        // Saving a mesh runs on the export worker, so each save is waited for (`settle`).
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.clone();
+        let app = &mut h.app;
         app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         app.run(
             "solid.hole",
@@ -1346,27 +1346,26 @@ mod tests {
         let Some(dialog) = app.dialog.clone() else { panic!("no dialog") };
         let Kind::SaveMesh(k) = &dialog.kind else { panic!("not Save As Mesh") };
         assert!(!k.intent);
-        let size_after = |app: &mut SolveApp, dialog: &crate::dialogs::Dialog, name: &str| -> u64 {
+        let size_after = |h: &mut crate::scenario::Harness, dialog: &crate::dialogs::Dialog, name: &str| -> u64 {
             let path = dir.join(name).to_string_lossy().into_owned();
             let chosen = path.clone();
-            app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
-            crate::dialogs::run_dialog(app, dialog).unwrap();
-            crate::file_picker::tick(app, &egui::Context::default());
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            crate::dialogs::run_dialog(&mut h.app, dialog).unwrap();
+            h.settle();
             std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
         };
-        let plain = size_after(&mut app, &dialog, "plain.stl");
+        let plain = size_after(&mut h, &dialog, "plain.stl");
         assert!(plain > 0, "the file was written");
         // The view now shows the intent: the same open dialog writes it into the file.
-        app.intent_shown.set(true);
-        let with_intent = size_after(&mut app, &dialog, "intent.stl");
+        h.app.intent_shown.set(true);
+        let with_intent = size_after(&mut h, &dialog, "intent.stl");
         assert_ne!(with_intent, plain, "the intent the view shows now is in the file");
         // "Export the plain design instead" is the per-export override, over the view.
         let mut override_dialog = dialog.clone();
         if let Kind::SaveMesh(k) = &mut override_dialog.kind {
             k.plain = true;
         }
-        assert_eq!(size_after(&mut app, &override_dialog, "override.stl"), plain, "plain wins over the view");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(size_after(&mut h, &override_dialog, "override.stl"), plain, "plain wins over the view");
     }
 
     #[test]
