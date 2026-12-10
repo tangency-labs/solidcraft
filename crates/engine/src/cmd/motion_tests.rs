@@ -5327,12 +5327,12 @@ fn a_deep_parallel_dip_is_refused_not_pretended() {
 /// surface resting on it (the centreline a radius off). The wall's part is grounded, so the
 /// wall stands still while the arm swings the cable across it.
 fn r20_rounded_wall(radius: f64) -> (Session, Value) {
-    let mut s = r20_hinge(0.0);
+    let s = r20_hinge(0.0);
     // The free R20 arc's midpoint, and the cylinder's axis on the concave side, a tenth of a
     // millimetre clear at rest: the arm swings the cable in as the motion runs. The arc's own
     // 20 mm bends tighter than the wall, so the dip stays narrow — one touch holds it.
     let mid = [4.142, 15.858, 12.0];
-    let inv = 0.7071067811865476_f64;
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
     let off = radius + 1.0 + 0.1;
     let axis = [mid[0] - off * inv, mid[1] + off * inv, mid[2]];
     let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0.0, 0.0, 1.0], "radius": radius});
@@ -5407,7 +5407,7 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     let samples = touched["shape"]["wall"].as_array().unwrap();
     assert_eq!(samples[1]["result"], "contact", "{touched}");
     let bend = samples[1]["bend_mm"].as_f64().unwrap();
-    assert!(bend >= 2.5 * 0.95 && bend < 10.0, "the fold's own bend at the touch: {bend}, {touched}");
+    assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
     // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
     let wrapped = run(
         &mut s,

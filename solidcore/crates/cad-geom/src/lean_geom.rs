@@ -40,8 +40,14 @@ impl LeanWall {
     /// distance, the one implementation of it; a cylinder's is its radial one.
     pub fn clearance(&self, p: Vec3) -> f64 {
         match *self {
-            LeanWall::Plane { point, normal } => crate::constraint::plane_distance(v_of(p), v_of(point), v_of(normal)),
-            LeanWall::Cylinder { origin, axis, radius } => (p - origin - axis * (p - origin).dot(axis)).len() - radius,
+            LeanWall::Plane { point, normal } => {
+                crate::constraint::plane_distance(v_of(p), v_of(point), v_of(normal))
+            }
+            LeanWall::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => (p - origin - axis * (p - origin).dot(axis)).len() - radius,
         }
     }
 
@@ -51,7 +57,9 @@ impl LeanWall {
     pub fn outward(&self, p: Vec3) -> Option<Vec3> {
         match *self {
             LeanWall::Plane { normal, .. } => Some(normal),
-            LeanWall::Cylinder { origin, axis, .. } => (p - origin - axis * (p - origin).dot(axis)).normalized(),
+            LeanWall::Cylinder { origin, axis, .. } => {
+                (p - origin - axis * (p - origin).dot(axis)).normalized()
+            }
         }
     }
 }
