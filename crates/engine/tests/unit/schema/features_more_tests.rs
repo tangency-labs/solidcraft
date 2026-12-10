@@ -155,6 +155,7 @@ fn schemas_and_the_key_check_agree() {
             "end_cut",
             "height",
             "height_measure",
+            "keep_removed",
             "name",
             "new_component",
             "operation",

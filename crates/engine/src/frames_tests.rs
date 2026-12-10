@@ -1018,6 +1018,26 @@ fn primitives_in_a_turned_active_component_take_world_axes() {
     }
 }
 
+/// A box's corner and sizes typed after a formula's `=` (#4681), with a turned component active,
+/// are read as without it: the corner is mapped into the component's frame, and the size along an
+/// axis that points the other way is taken from it. Both put the text inside a larger expression,
+/// where the `=` was refused.
+#[test]
+fn a_box_in_a_turned_active_component_takes_a_leading_equals_sign() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let p = json!({"corner": ["=w", "=0", "=5 * w"], "length": "=4", "width": "=w", "height": "=w / 2", "operation": "new", "body_name": "Key"});
+    run(&mut s, "solid.box", p);
+    let (lo, hi) = world_bbox(&s, "Key");
+    assert!(near(lo, Vec3::new(2.0, 0.0, 10.0)) && near(hi, Vec3::new(6.0, 2.0, 11.0)), "{lo:?} {hi:?}");
+}
+
 /// The volume of one body in its own frame (a component's body once, however often it is placed).
 fn body_volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).measure().unwrap().volume

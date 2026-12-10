@@ -13,6 +13,7 @@
 //! v flipped as the built-in surfaces have it (then the map's green points along the
 //! projection's v in both). Any other normal map is left out, with a warning.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cadmpeg_core::text::NonBlankString;
@@ -224,7 +225,7 @@ pub(crate) fn optics_properties(optics: &crate::OpticsPlan) -> Vec<(String, f64)
     let mut out =
         vec![("ior".to_string(), optics.ior), (format!("{OPEN_PBR}/transmission_weight"), 1.0), (format!("{OPEN_PBR}/base_metalness"), 0.0)];
     for (channel, a) in ["r", "g", "b"].iter().zip(optics.absorption_per_mm) {
-        out.push((format!("{OPEN_PBR}/transmission_color.{channel}"), (-a).exp()));
+        out.push((format!("{OPEN_PBR}/transmission_color.{channel}"), (-a).det_exp()));
     }
     out.push((format!("{OPEN_PBR}/transmission_depth"), TRANSMISSION_DEPTH_M));
     if optics.thin_sheet {
@@ -253,6 +254,7 @@ pub(crate) fn same(a: &SurfacePlan, b: &SurfacePlan, glass: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
 
     fn plan(flip_v: bool) -> SurfacePlan {
@@ -319,8 +321,8 @@ mod tests {
         assert_eq!(get(&p, "transmission_weight"), Some(1.0));
         assert_eq!(get(&p, "base_metalness"), Some(0.0));
         assert_eq!(get(&p, "transmission_color.r"), Some(1.0));
-        assert!((get(&p, "transmission_color.g").unwrap() - (-0.1f64).exp()).abs() < 1e-15);
-        assert!((get(&p, "transmission_color.b").unwrap() - (-2.0f64).exp()).abs() < 1e-15);
+        assert!((get(&p, "transmission_color.g").unwrap() - (-0.1f64).det_exp()).abs() < 1e-15);
+        assert!((get(&p, "transmission_color.b").unwrap() - (-2.0f64).det_exp()).abs() < 1e-15);
         assert_eq!(get(&p, "transmission_depth"), Some(1e-3));
         assert_eq!(get(&p, "geometry_thin_walled"), None);
         optics.thin_sheet = true;
