@@ -16,7 +16,7 @@
 #   main skip them too (the `ci-merge` profile below); the nightly run and Run workflow run them.
 #   That list is the `ci-merge` profile's default filter, copied here word for word
 #   (xtask's `nightly_tests_are_left_out_of_pull_requests_too` checks it).
-# Keep both lists in sync with docs/book/src/dev/testing.md and CONTRIBUTING.md.
+# Keep both lists in sync with docs/book/src/dev/testing.md.
 default-filter = """
 not (
     (package(solidcraft-engine) & (
