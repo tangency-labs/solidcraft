@@ -75,6 +75,16 @@ const BOX_EDIT: &str = "solid.box (edit)";
 const PICKED_PLANES: [&str; 4] =
     ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
 
+/// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
+/// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
+const PICKED_AXES: [&str; 5] = [
+    "construct.axis.through_cylinder",
+    "construct.axis.normal_to_face",
+    "construct.axis.two_planes",
+    "construct.axis.two_points",
+    "construct.axis.edge",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -153,7 +163,6 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
-        "inspect.curvature_comb" | "inspect.minimum_radius" | "inspect.isocurve" => &[("edges", Picks), ("faces", Picks)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
         "parts.insert" | "parts.fastener" => &[("point", Make), ("direction", Dir)],
@@ -224,7 +233,7 @@ fn minus(a: &Value, b: &Value) -> Option<(Value, Option<String>)> {
     }
     let text = |v: &Value| match v {
         Value::Number(n) => crate::params::number_text(n),
-        Value::String(t) => Some(t.trim().to_string()),
+        Value::String(t) => Some(solidcraft_doc::expr::without_formula_marker(t).trim().to_string()),
         _ => None,
     };
     let a = text(a)?;
@@ -927,6 +936,12 @@ pub fn inner_undoable() -> bool {
 /// A command running inside another (its parameters are already in component frames).
 pub struct Nested;
 
+/// How many commands are running on this thread: 0 outside any, 1 inside a command asked for
+/// directly, more inside a command that command runs for itself.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(std::cell::Cell::get)
+}
+
 impl Nested {
     /// Enter command `id`; true when it is the outermost one.
     pub fn enter(id: &str) -> (Nested, bool) {
@@ -1216,7 +1231,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // Use the same name/id precedence as timeline.redefine, not the final model:
         // the existing transform or a later feature can have moved or removed this face.
         let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name(name).ok(),
+            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
             Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
             None => None,
         };
@@ -1536,6 +1551,21 @@ fn map_local_with_input(
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
+            out[key] = serde_json::to_value(reference).ok()?;
+        }
+        return Some(out);
+    }
+    if PICKED_AXES.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of an axis, as of a picked plane: its references
+        // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
+        // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
+        // put them into the feature's own frame.
+        let def = crate::cmd::picked_axis(s, id, params).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &kind else { return None };
+        let mut out = params.clone();
+        for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }
         return Some(out);

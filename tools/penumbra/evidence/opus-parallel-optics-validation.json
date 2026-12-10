@@ -1,0 +1,136 @@
+{
+  "scope": "parallel contact geometry, authored material provenance, and independent overlap and finite-light references",
+  "original_asset_modified": false,
+  "original_opus_rendered": false,
+  "shared_plane_geometry": {
+    "actual_glass_triangles": 6728,
+    "actual_carrier_triangles": 12,
+    "patch_primitive_ordinals": 100,
+    "strict_center_witnesses_each_precision": 100,
+    "independent_fraction_cross_precision_ordinal_set_equal": true,
+    "tilted_synthetic_patch_primitives": 6,
+    "unit_tests_passed": 2,
+    "native_compiled": true,
+    "renderer_admitted": false
+  },
+  "authored_material_provenance": {
+    "source_unchanged": true,
+    "rendered": false,
+    "contact_bindings_exact": true,
+    "mathematical_index_candidates_are_not_authored_optical_constants": true,
+    "complex_index_inferred_or_written": false,
+    "method": "camera-relative retained payload SHA binding to stable archived material and native inventory",
+    "contact_types": {
+      "shared_support_face": {
+        "contact_bodies": 1,
+        "verified_saved_base_models": {
+          "explicit_opaque_pbr": 1
+        },
+        "bound_catalog_surfaces": 0,
+        "bound_clear_coats": 0,
+        "per_face_appearances": 0,
+        "minimum_authored_roughness": 0.32,
+        "maximum_authored_roughness": 0.32,
+        "max_in_glass_normal_reflectance_divergence_from_same_air_F0": 0.12565795613357467,
+        "max_in_glass_60deg_reflectance_divergence_from_same_air_F0": 0.3577148553673314
+      },
+      "transverse": {
+        "contact_bodies": 2,
+        "verified_saved_base_models": {
+          "explicit_opaque_pbr": 2
+        },
+        "bound_catalog_surfaces": 0,
+        "bound_clear_coats": 0,
+        "per_face_appearances": 0,
+        "minimum_authored_roughness": 0.48,
+        "maximum_authored_roughness": 0.53,
+        "max_in_glass_normal_reflectance_divergence_from_same_air_F0": 0.14372216802050355,
+        "max_in_glass_60deg_reflectance_divergence_from_same_air_F0": 0.36565378885216027
+      }
+    },
+    "negative_controls": {
+      "saved_shot_mismatch": true,
+      "color_mismatch": true,
+      "retained_hash_mismatch": true
+    }
+  },
+  "transverse_interpenetration_reference": {
+    "scope": "exact rational closed-box geometry, scalar Beer transport and passive specular witness",
+    "source_geometry_or_scene_changed": false,
+    "original_opus_rendered": false,
+    "index_matched_glass": true,
+    "inside_reflection": {
+      "glass_mm": 6.0,
+      "returned_rgb": [
+        0.055782540037107455,
+        0.024893534183931972,
+        0.0018590641324997689
+      ]
+    },
+    "exterior_reflection": {
+      "glass_mm": 0.0,
+      "returned_rgb": [
+        0.25,
+        0.5,
+        0.75
+      ]
+    },
+    "oblique_reflection": {
+      "glass_mm": 6.708203932499369,
+      "returned_rgb": [
+        0.046731101814100735,
+        0.017470367014078794,
+        0.0009156411708198371
+      ]
+    },
+    "axial_holdout": {
+      "crossings": 961,
+      "bypasses": 2760,
+      "maximum_rgb_error": 0.0
+    }
+  },
+  "finite_transmission_reference": {
+    "single_pass_reference": {
+      "partition": "single transmitted path, no reflected series, blockers, MIS, or authored scene geometry",
+      "rectangle": {
+        "air": 0.16582782143110514,
+        "slab": 0.12667914887783954,
+        "midpoint_delta_96_192": 6.216276859094538e-07,
+        "independent_richardson_delta": 4.6055659286281525e-12
+      },
+      "point": {
+        "air": 0.00017719051205446784,
+        "slab": 0.0001345951382300604
+      },
+      "spot": {
+        "air": 0.0001148016384055256,
+        "slab": 7.477626797528564e-05,
+        "off_cone_slab": 0.0
+      }
+    },
+    "native_executor_changed": false,
+    "original_opus_aggregate": {
+      "lights": {
+        "rectangle": {
+          "emitters": 4,
+          "glass_bound_pairs": 0,
+          "emitters_with_glass_bound_overlap": 0
+        },
+        "point": {
+          "emitters": 5,
+          "glass_bound_pairs": 0,
+          "emitters_with_glass_bound_overlap": 0
+        },
+        "spot": {
+          "emitters": 2,
+          "glass_bound_pairs": 0,
+          "emitters_with_glass_bound_overlap": 0
+        }
+      },
+      "glass_bodies": 30,
+      "glass_bodies_requesting_straight_shadows": 30,
+      "mixed_finite_rig_refused_by_straight_shadow_compatibility": true,
+      "bounds_are_conservative_not_surface_contact_certificates": true
+    }
+  }
+}

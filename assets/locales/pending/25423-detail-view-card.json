@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_detail.edit_title": "Edit Detail View",
+    "ui.drawing_detail.view_settings": "View settings…"
+  },
+  "ar": {
+    "ui.drawing_detail.edit_title": "تحرير المسقط التفصيلي",
+    "ui.drawing_detail.view_settings": "إعدادات المسقط…"
+  },
+  "de": {
+    "ui.drawing_detail.edit_title": "Detailansicht bearbeiten",
+    "ui.drawing_detail.view_settings": "Ansichtseinstellungen…"
+  },
+  "es": {
+    "ui.drawing_detail.edit_title": "Editar vista de detalle",
+    "ui.drawing_detail.view_settings": "Ajustes de la vista…"
+  },
+  "fr": {
+    "ui.drawing_detail.edit_title": "Modifier la vue de détail",
+    "ui.drawing_detail.view_settings": "Réglages de la vue…"
+  },
+  "he": {
+    "ui.drawing_detail.edit_title": "עריכת מבט פרט",
+    "ui.drawing_detail.view_settings": "הגדרות מבט…"
+  },
+  "ja": {
+    "ui.drawing_detail.edit_title": "詳細図を編集",
+    "ui.drawing_detail.view_settings": "ビューの設定…"
+  },
+  "ko": {
+    "ui.drawing_detail.edit_title": "상세도 편집",
+    "ui.drawing_detail.view_settings": "뷰 설정…"
+  },
+  "vi": {
+    "ui.drawing_detail.edit_title": "Chỉnh sửa hình chi tiết",
+    "ui.drawing_detail.view_settings": "Cài đặt hình chiếu…"
+  },
+  "zh": {
+    "ui.drawing_detail.edit_title": "编辑局部视图",
+    "ui.drawing_detail.view_settings": "视图设置…"
+  }
+}

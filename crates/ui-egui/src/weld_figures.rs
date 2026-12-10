@@ -1,6 +1,7 @@
 //! Technical weld sections, in the specification's 176 × 120 drawing coordinates.
 //! These are illustrations only; dimension hit targets focus the corresponding form field.
 
+use cad_geom::det::DetMath;
 use egui::{Color32, FontId, Painter, Pos2, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
@@ -444,7 +445,7 @@ impl Drawing<'_> {
         let ellipse: Vec<_> = (0..96)
             .map(|i| {
                 let angle = std::f32::consts::TAU * i as f32 / 96.0;
-                pos2(85. + radius * angle.cos(), 60. + 11. * angle.sin())
+                pos2(85. + radius * angle.det_cos(), 60. + 11. * angle.det_sin())
             })
             .collect();
         self.weld(&ellipse);

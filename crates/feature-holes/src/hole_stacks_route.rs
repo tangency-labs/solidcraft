@@ -3,7 +3,8 @@
 use crate::hole_stacks::Bore;
 use crate::hole_stacks_api::HoleStacksRefused;
 use crate::hole_stacks_data::{Options, Stacks};
-use solidcore_record::brep::Brep;
+use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::Brep;
 
 /// The hole stacks among `records`: every set of coaxial holes through two or more touching
 /// bodies, and the holes in no stack, shaped by `o`.
@@ -14,13 +15,15 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksR
     crate::ops::hole_stacks::hole_stacks(records, o)
 }
 
-/// The bores of one `record`: every round hole (a wall a keyway interrupts too) and every
-/// obround slot, each with its diameter and extent and the record's faces and rim edges that
+/// The bores of one `body`: every round hole (a wall a keyway interrupts too) and every
+/// obround slot, each with its diameter and extent and the body's faces and rim edges that
 /// make it.
 ///
 /// # Errors
-/// The refusal, in its words: a record of more than 20000 faces.
-pub fn hole_bores(record: &Brep) -> Result<Vec<Bore>, HoleStacksRefused> {
+/// The refusal, in its words: a body of more than 20000 faces, or one the kernel holds no record
+/// of.
+pub fn hole_bores(body: &Body) -> Result<Vec<Bore>, HoleStacksRefused> {
+    let record = body.try_record().map_err(|e| HoleStacksRefused(e.to_string()))?;
     crate::hole_stacks::bores(record).map_err(|e| HoleStacksRefused(e.to_string()))
 }
 
@@ -43,7 +46,7 @@ mod tests {
     #[test]
     fn routed_hole_bores_are_the_crates() {
         let a = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 2.0)).unwrap();
-        let routed = hole_bores(a.record()).unwrap();
+        let routed = hole_bores(&a).unwrap();
         assert_eq!(routed, crate::hole_stacks::bores(a.record()).unwrap());
         assert!(routed.is_empty(), "a plain block has no bores: {routed:?}");
     }

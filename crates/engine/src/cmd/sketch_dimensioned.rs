@@ -31,7 +31,7 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
         }
         // A circle is dimensioned by its diameter unless a radius is given.
         "sketch.circle.center" | "sketch.circle.two_point" | "sketch.circle.three_point" => &["diameter", "radius"],
-        "sketch.arc.center_point" => &["radius", "sweep"],
+        "sketch.arc.center_point" => &["radius", "diameter", "sweep"],
         "sketch.ellipse" => &["major_radius", "minor_radius"],
         "sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point" => &["length", "width"],
         // The first edge's whole length, and the width across from it (#4798).
@@ -48,7 +48,7 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
 /// The sizes of a creator that takes typed values only: never placed as drawn or located, so a
 /// plain click draws what it did before. The 3-Point Arc's Radius and Sweep boxes (#20719).
 fn typed_roles(creator: &str) -> Option<&'static [&'static str]> {
-    (creator == "sketch.arc.three_point").then_some(&["radius", "sweep"][..])
+    (creator == "sketch.arc.three_point").then_some(&["radius", "diameter", "sweep"][..])
 }
 
 /// Roles that measure the same size two ways: a shape takes one of each pair. Only the edge
@@ -185,7 +185,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             ("sketch.rectangle.edge_center", "width") => (vec![curve(1)?], "length"),
             (c, "width" | "height") if c.starts_with("sketch.rectangle.") => (vec![curve(usize::from(role == "height"))?], "length"),
             (c, "radius" | "diameter") if c.starts_with("sketch.circle.") => (vec![curve(0)?], role),
-            ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "sweep") => (vec![curve(0)?], role),
+            ("sketch.arc.center_point" | "sketch.arc.three_point", "radius" | "diameter" | "sweep") => (vec![curve(0)?], role),
             // `sketch.dimension` gives an ellipse its major radius as `major`, else its minor one.
             ("sketch.ellipse", "major_radius") => (vec![curve(0)?], "major"),
             ("sketch.ellipse", "minor_radius") => (vec![curve(0)?], "radius"),
@@ -236,8 +236,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let located = if locate {
         // The freedom left once the shape and its sizes are in, read from the sketch itself: `added`
-        // is keyed by role, so its last entry is not the last dimension placed.
-        let dof = solve_now(&scratch, &params).map(|solve| solve.dof as u64);
+        // is keyed by role, so its last entry is not the last dimension placed. Counted as
+        // [`dof_of`] reads each placement's reply (the planar sketch's, an infinite line's
+        // sliding points included, #28843), so a dimension that locates something lowers it.
+        let dof = solve_now(&scratch, &params).map(|solve| solve.planar_dof.unwrap_or(solve.dof) as u64);
         place_from_origin(&mut scratch, &out, &params, dof)
     } else {
         Vec::new()

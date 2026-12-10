@@ -60,6 +60,10 @@ impl Planar for Solidcore {
         sketch_arc::left_side_inside_circle(centre, radius, sweep, c, r, tol)
     }
 
+    fn shorter_piece_middle(&self, c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
+        sketch_arc::shorter_piece_middle(c, r, toward, x)
+    }
+
     fn joint_turn(&self, before: [f64; 2], after: [f64; 2]) -> Result<f64, PlanarRefused> {
         joint_turn::joint_turn(before, after).map_err(|e| PlanarRefused(e.to_string()))
     }

@@ -32,24 +32,25 @@
 //! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`],
 //! [`open_stretches_among`] and [`Body::open_stretches`], which also cuts an inside corner's run
 //! set off its corner), and where a kept stretch lies along its run, and how far and where the run
-//! is set off its corner, is the weld feature crate's ([`run::fractions`],
+//! is set off its corner, is solidcore's maths ([`run::fractions`],
 //! [`run::corner_standoff`], [`run::off_corner`]): this module only names what they find, as apps
 //! compute no geometry.
 //!
 //! # Not covered
 //!
-//! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
-//! has no joints.
+//! Curved faces and curved edges are searched only for flush runs round a bend (two flanges bent
+//! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
+//! part has no joints.
 
+use cad_geom::run;
 use cad_values::Vec3;
-use solidcraft_feature_weld::run;
-use solidcraft_kernel::{Body, Contact, ContactKind, Result, open_stretches_among};
+use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;
 
 /// How far apart parts may be for their joint to be found: AWS D1.1's largest fillet root
-/// opening (D1.1:2000 5.22.1, D1.1:2020 7.21.1), the widest gap the weld tolerances build.
+/// opening (D1.1:2025 7.21.1; 2000: 5.22.1), the widest gap the weld tolerances build.
 pub const DEFAULT_REACH_MM: f64 = 5.0;
 
 /// What a found joint is.
@@ -80,8 +81,11 @@ pub struct FoundJoint {
     pub faces: [PartFace; 2],
     /// `(part, record edge)`: the edge lying on the other part (inside corner), part 0's edge (flush).
     pub edge: (usize, usize),
-    /// The straight run along that edge where the joint is, its two ends.
+    /// The run along that edge where the joint is, its two ends.
     pub path: [[f64; 3]; 2],
+    /// The arc the run turns along between its two ends, where flush edges go round a bend (a
+    /// flanged sheet's corner); None for a straight run.
+    pub arc: Option<RunArc>,
     /// The gap across the joint at the path's two ends; negative where the parts overlap.
     pub gap: [f64; 2],
     /// The unit direction off the path into the open space where the weld lies: into the inside
@@ -122,6 +126,8 @@ pub enum NotApplied {
     /// The joint is another seam round a flush tab in a slot that a joint given before it already
     /// welds: a butt or edge weld there runs all round the slot (T264), so the slot gets one.
     SameSlot,
+    /// The joint's run goes round a bend: welds are made along straight runs only so far.
+    RoundABend,
 }
 
 /// The welds the current settings make on the picked joints (T265: weld all found joints).
@@ -169,6 +175,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::WrongJoint));
             continue;
         }
+        if picked.joint.arc.is_some() {
+            out.not_applied.push((i, NotApplied::RoundABend));
+            continue;
+        }
         let mut faces = picked.joint.faces;
         faces.sort_by_key(|f| f.part);
         let named = picked.parts.map(|at| parts.get(at).zip(names.get(at)));
@@ -190,6 +200,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
                     index: Some(face.face),
                     name: None,
                     from_edges: None,
+                    source: None,
                 })
             })
             .collect();
@@ -251,7 +262,7 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
     let picked = [PartFace { part: 0, face: f }, PartFace { part: 1, face: g }];
     let runs: Vec<FoundJoint> = find_joints(parts, reach)?
         .into_iter()
-        .filter(|j| kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
+        .filter(|j| j.arc.is_none() && kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
         .collect();
     let found = match (runs.len(), settings.contact) {
         (1, None) => runs.into_iter().next(),
@@ -283,10 +294,11 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
-/// Inside corners first (part 0's edges, then part 1's), then flush joints. A corner found along
-/// an edge of each part (two plates edge to edge) is given once, from part 0's edge. An inside
-/// corner's run is cut where the parts close its space within `reach` of its faces. A mesh part,
-/// or a `reach` that is not finite and at least 0, has none.
+/// Inside corners first (part 0's edges, then part 1's), then flush joints, then flush joints
+/// round a bend (with their [`FoundJoint::arc`]). A corner found along an edge of each part (two
+/// plates edge to edge) is given once, from part 0's edge. An inside corner's run is cut where the
+/// parts close its space within `reach` of its faces. A mesh part, or a `reach` that is not finite
+/// and at least 0, has none.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge.
@@ -318,7 +330,7 @@ fn found_joint(c: Contact) -> FoundJoint {
         ContactKind::InsideCorner => JointKind::InsideCorner,
         ContactKind::Flush => JointKind::Flush,
     };
-    FoundJoint { kind, faces: c.faces.map(|(part, face)| PartFace { part, face }), edge: c.edge, path: c.run, gap: c.gap, air: c.air }
+    FoundJoint { kind, faces: c.faces.map(|(part, face)| PartFace { part, face }), edge: c.edge, path: c.run, arc: c.arc, gap: c.gap, air: c.air }
 }
 
 /// The joints between every two of `parts`, as placed, no farther apart than `reach` mm
@@ -340,7 +352,13 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
             let tol = tolerance(&[a, b]);
             let others: Vec<&Body> = parts.iter().enumerate().filter(|&(k, _)| k != i && k != j).map(|(_, &p)| p).collect();
             for (n, joint) in pair.iter().enumerate() {
-                let same = |k: &FoundJoint| k.faces == joint.faces;
+                // A run round a bend is kept whole: not cut by other parts, not counted among the
+                // straight runs its faces meet in.
+                if joint.arc.is_some() {
+                    out.push(PickedJoint { parts: [i, j], joint: joint.clone(), stretch: None, contact: None });
+                    continue;
+                }
+                let same = |k: &FoundJoint| k.arc.is_none() && k.faces == joint.faces;
                 let runs = pair.iter().filter(|k| same(k)).count();
                 let contact = (runs > 1).then(|| [pair.iter().take(n).filter(|k| same(k)).count(), runs]);
                 for open in open_stretches_among(&others, joint.path, joint.gap, joint.air, tol)? {
@@ -351,6 +369,39 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
         }
     }
     Ok(out)
+}
+
+/// `joints` (from [`find_joints_among`]) joined into connected runs (T347): the flush joints
+/// between the same two parts whose runs meet end to end within `tol`, straight and round a
+/// bend, as [`run::joined`] gives them: each run as `(joint, reversed)` in order along it. A
+/// flange's top edge going round a corner is one run (straight, the bend, straight); an inside
+/// corner, and a flush joint that meets no other, is a run of its own.
+#[must_use]
+pub fn joined_runs(joints: &[PickedJoint], tol: f64) -> Vec<Vec<(usize, bool)>> {
+    let mut groups: Vec<([usize; 2], Vec<usize>)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, j) in joints.iter().enumerate() {
+        if j.joint.kind != JointKind::Flush {
+            out.push((i, vec![(i, false)]));
+            continue;
+        }
+        match groups.iter_mut().find(|(parts, _)| *parts == j.parts) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((j.parts, vec![i])),
+        }
+    }
+    for (_, members) in groups {
+        let paths: Vec<[[f64; 3]; 2]> = members.iter().filter_map(|&i| joints.get(i)).map(|j| j.joint.path).collect();
+        for chain in run::joined(&paths, tol) {
+            let chain: Vec<(usize, bool)> = chain.into_iter().filter_map(|(k, rev)| members.get(k).map(|&i| (i, rev))).collect();
+            if let Some(first) = chain.iter().map(|&(i, _)| i).min() {
+                out.push((first, chain));
+            }
+        }
+    }
+    // In the order of each run's lowest joint.
+    out.sort_by_key(|(first, _)| *first);
+    out.into_iter().map(|(_, chain)| chain).collect()
 }
 
 /// The stretches of an inside corner's run `corner` whose space the two parts leave open: the run
