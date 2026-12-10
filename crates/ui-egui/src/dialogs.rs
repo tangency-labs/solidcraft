@@ -1003,6 +1003,12 @@ pub struct Dialog {
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
     /// hover (`viewport::list_hover`).
     pub(crate) list_hover: Option<(usize, Sel)>,
+    /// The listed item (and its input) whose member or plate is under the pointer in the view:
+    /// its row is lit and scrolled into sight (`viewport::preview_row_hover`).
+    pub(crate) view_hover: Option<(usize, Sel)>,
+    /// The listed item a plain click in the view picked again: kept, and its row lit and scrolled
+    /// into sight until the pointer is on another row or item (`viewport::mark_picked_row`).
+    pub(crate) marked: Option<(usize, Sel)>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
@@ -1416,6 +1422,8 @@ impl Dialog {
             pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
+            view_hover: None,
+            marked: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
             pick_listing: Default::default(),
@@ -5577,6 +5585,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
+        // The row of the item lit from the view (under the pointer there, or clicked again).
+        let lit = d
+            .view_hover
+            .as_ref()
+            .or(d.marked.as_ref())
+            .filter(|(j, _)| *j == i)
+            .and_then(|(_, item)| (0..count).find(|&row| item_at(row) == Some(item)));
         let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
@@ -5589,7 +5604,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
+            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList {
+                count,
+                label: &label_at,
+                missing: gone,
+                lit,
+                turn: Some(&turn_at),
+            }),
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5639,6 +5660,7 @@ impl PickSlot {
                 count: self.listed.len(),
                 label: &*self.list_label,
                 missing: 0,
+                lit: None,
                 turn: Some(&*self.list_turn),
             }),
         }
@@ -6852,6 +6874,13 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
+/// Endplate Connector and Frame Member start at the top of the view and take its full height:
+/// the axis view and the view's controls move left of them ([`crate::shell::navigator_clears`]).
+/// Every other dialog starts below the axis view and covers the controls it is dragged over.
+pub(crate) fn takes_full_height(kind: &Kind) -> bool {
+    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_))
+}
+
 /// Show the active dialog (if any), docked flush to an edge of the viewport just below the axis
 /// view, sized to its content. The right edge is its place, except while a sketch is open: the
 /// Sketch Palette keeps the right there, and the dialog takes the left so both stay on screen.
@@ -6869,6 +6898,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_feature_edit(app);
     app.op_check.poll();
     crate::command_sketch::tick(app);
+    // Where last frame's dialog stood, which this frame's view controls were placed around.
+    let placed_around = app.viewport.dialog_rect;
     if app.tree.redefine.is_none() {
         app.viewport.dialog_rect = None;
     }
@@ -6936,7 +6967,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let placement = crate::shell::editor_space(app, vp);
     let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
+    let top = if takes_full_height(&d.kind) {
+        crate::shell::content_rect(app, placement).top()
+    } else {
+        crate::shell::panel_top(app, placement, placement.bottom(), side)
+    };
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
         app.dialog = Some(d);
@@ -7170,8 +7205,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::scenario::publish_target("dialog:card", r);
     }
     // Endplate Connector's Edit Plate window, beside the dialog.
+    let plate_window = |d: &Dialog| match &d.kind {
+        Kind::EndPlate(k) => k.canvas.window_rect,
+        _ => None,
+    };
+    let was = (placed_around, plate_window(&d));
     if let Kind::EndPlate(k) = &mut d.kind {
         crate::end_plate_canvas::show_window(app, ctx, k);
+    }
+    // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
+    // and the window stood last frame: once they move, it takes its place on the next.
+    if takes_full_height(&d.kind) && was != (app.viewport.dialog_rect, plate_window(&d)) {
+        ctx.request_repaint();
     }
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
@@ -10187,6 +10232,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     need(0, "a plane")?;
                     match sels(d, 0).first() {
                         Some(Sel::Plane { name, feature }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))),
+                        // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
+                        Some(face @ Sel::Face { .. }) if offset_plane_fixed(d) => {
+                            let mut base = plane_arg(app, Some(face))?;
+                            base["fixed"] = json!(true);
+                            base
+                        }
                         pick => plane_arg(app, pick)?,
                     }
                 }
@@ -11242,7 +11293,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
-            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && (k == "keep_origin" || k == OFFSET_FIXED_FACE) {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -12313,6 +12364,60 @@ fn plane_arg(app: &SolveApp, sel: Option<&Sel>) -> Result<Value, String> {
 pub(crate) fn offset_base_sketch(s: &Session, sel: &Sel) -> Option<u64> {
     let Sel::Feature { id } = sel else { return None };
     s.doc.feature(*id).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id)
+}
+
+/// The face an Offset Plane dialog was told to use as a fixed plane ("Use fixed plane"), kept in
+/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
+pub(crate) const OFFSET_FIXED_FACE: &str = "fixed_face";
+
+/// What the command says when a face can't keep an attachment and a fixed plane would do: the
+/// refusal that "Use fixed plane" answers.
+const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
+
+/// The Offset Plane's Plane pick when it is a face, as `extra` keeps it.
+fn offset_plane_face(d: &Dialog) -> Option<Value> {
+    sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
+}
+
+/// Whether the Offset Plane's picked face goes to the command as a fixed plane.
+pub(crate) fn offset_plane_fixed(d: &Dialog) -> bool {
+    offset_plane_face(d).is_some_and(|face| d.extra.get(OFFSET_FIXED_FACE) == Some(&face))
+}
+
+/// Offset Plane on a face whose history can't name it: OK is refused with a fixed plane named as
+/// the way out, and the panel offers it as Create Sketch does ("Use fixed plane"). Once chosen, the
+/// refusal is cleared, OK offsets the plane from the face's plane as it is now, and the panel says
+/// so (#29494).
+pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    // An edited plane keeps the base it was made from (`extra.base`): no face pick to fix.
+    if !matches!(d.kind, Kind::OffsetPlane { .. }) || d.extra.contains_key("base") {
+        return;
+    }
+    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.offset_plane_use_fixed_plane_explained"));
+    if offset_plane_fixed(d) {
+        render(host, [explained()]);
+        return;
+    }
+    // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
+    d.extra.remove(OFFSET_FIXED_FACE);
+    let Some(face) = offset_plane_face(d) else { return };
+    // Offset Plane has no live preview: the refusal comes on OK, and stays while the picks do.
+    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
+        return;
+    }
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [explained()]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    if use_fixed {
+        d.extra.insert(OFFSET_FIXED_FACE.into(), face);
+        d.error = None;
+    }
 }
 
 /// The point an Offset Plane dialog puts its plane through, when one is picked.
