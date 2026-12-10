@@ -6643,14 +6643,18 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     // Restore original Revolute doc for adopt_solved_sketches test.
     model.evaluate(&doc);
 
-    // Mutate dx so the linked sketch re-solves, then adopt_solved_sketches.
-    doc.set_param("dx", "55 mm", Some("mm"), None).unwrap();
+    // Mutate dx so the linked sketch re-solves, then adopt it into a shared document. The shared
+    // form keeps the model's proof, so the engine's end of command finds it current without
+    // fingerprinting the whole timeline again.
+    let mut doc = std::sync::Arc::new(doc);
+    std::sync::Arc::make_mut(&mut doc).set_param("dx", "55 mm", Some("mm"), None).unwrap();
     model.evaluate(&doc);
     assert!(model.is_current(&doc));
-    assert_eq!(model.adopt_solved_sketches(&mut doc), 1);
-    assert!(model.is_current(&doc), "is_current must remain true after adopt_solved_sketches");
+    assert_eq!(model.adopt_solved_sketches_shared(&mut doc), 1);
+    assert!(model.is_current(&doc), "is_current must remain true after adopt_solved_sketches_shared");
+    assert!(model.fingerprinted_for(&doc), "the shared adoption keeps the model proven current");
     model.evaluate(&doc);
-    assert_eq!(model.last_recomputed, 0, "evaluate after adopt_solved_sketches must not recompute");
+    assert_eq!(model.last_recomputed, 0, "evaluate after adopt_solved_sketches_shared must not recompute");
 }
 
 #[test]
