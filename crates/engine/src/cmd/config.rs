@@ -1830,6 +1830,29 @@ mod tests {
         assert_eq!(preview["trace"][1]["matched"], true);
     }
 
+    /// A rule keeps the unit it was written in. Edited after the design went to inches, its bare
+    /// number for a feature length is still read in mm, so the next unit change writes `mm` after
+    /// it, not the inches the design had.
+    #[test]
+    fn a_rule_with_its_own_unit_keeps_its_feature_length_through_two_unit_changes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":20,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        let rule = |value: &str| json!({"rule":{"id":"drive","name":"Stock","condition":{"type":"always"},"effect":{"type":"drive_parameter","parameter":length,"expression":value}}});
+        run(&mut s, "config.rule", rule("12"));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "config.rule", rule("13"));
+        assert_eq!(s.doc.configs.rules[0].length_unit.as_deref(), Some("mm"));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "13 mm long in the inch design");
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        let rule = serde_json::to_value(&s.doc.configs.rules[0]).unwrap();
+        assert_eq!(rule["effect"]["expression"], "13 mm");
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "still 13 mm long in the cm design");
+    }
+
     #[test]
     fn configuration_rule_edits_enforce_existing_rows_and_are_undoable() {
         let mut s = Session::default();

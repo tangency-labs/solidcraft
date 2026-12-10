@@ -1,0 +1,1 @@
+boolean: a boolean on a part that came in failing only warning-level curve tests (near-kinks, slow speed points, repeated control points) keeps those warnings on what it never touched and builds, instead of being refused (solidcore#3653)
