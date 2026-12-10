@@ -1413,7 +1413,7 @@ mod tests {
         let radius = 15.0;
         let pt = |k: usize| {
             let a = std::f64::consts::TAU * (k % total) as f64 / total as f64;
-            Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+            Vec3::new(radius * cad_geom::det::cos(a), radius * cad_geom::det::sin(a), 0.0)
         };
         let cap_face = arcs as u32;
         let mut m = Mesh::default();
@@ -1738,7 +1738,7 @@ mod tests {
             let mut p = Vec3::ZERO;
             let mut a = 0.0f64;
             for _ in 0..4 {
-                let q = p + Vec3::new(a.cos(), a.sin(), 0.0) * 5.0;
+                let q = p + Vec3::new(cad_geom::det::cos(a), cad_geom::det::sin(a), 0.0) * 5.0;
                 m.edges.push(vec![p, q]);
                 m.edge_faces.push(vec![0]);
                 (p, a) = (q, a + bend_deg.to_radians());
