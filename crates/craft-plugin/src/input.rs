@@ -23,22 +23,26 @@ pub fn font_field(schema: &Value) -> Result<bool> {
 /// with its own title (`"x-solidcraft-choices": "hook"`); programmatic values remain strings.
 pub const HOOK_CHOICES_KEY: &str = "x-solidcraft-choices";
 
-/// Validate the optional hook-choices annotation: `"hook"` on a string property that declares no
-/// `enum` or `oneOf` of its own.
+/// Validate the optional hook-choices annotation: `"hook"` on a plain string property, one that
+/// declares no `enum` or `oneOf` of its own and no `format`, font or folder grant. A listed
+/// field is a dropdown of titles, so it must not stand in for a control that shows its value: a
+/// folder path the user grants access to, or a font.
 pub fn hook_choices_field(schema: &Value) -> Result<bool> {
     match schema.get(HOOK_CHOICES_KEY) {
         None => Ok(false),
         Some(Value::String(source))
             if source == "hook"
                 && schema.get("type").and_then(Value::as_str) == Some("string")
-                && schema.get("enum").is_none()
-                && schema.get("oneOf").is_none() =>
+                && ["enum", "oneOf", "format", FONT_KEY, "x-solidcraft-grant"].iter().all(|key| schema.get(key).is_none()) =>
         {
             Ok(true)
         }
-        Some(_) => Err(bad(HOOK_CHOICES_KEY, "must be \"hook\" on a string property without enum or oneOf")),
+        Some(_) => Err(bad(HOOK_CHOICES_KEY, HOOK_CHOICES_RULE)),
     }
 }
+
+/// What [`hook_choices_field`] requires, as its error says.
+pub const HOOK_CHOICES_RULE: &str = "must be \"hook\" on a string property without enum, oneOf, format, font or folder grant";
 
 /// How deep a schema and value are followed.
 const MAX_DEPTH: usize = 32;

@@ -1911,6 +1911,25 @@ fn dialog_hook_lists_a_strings_choices_by_title_and_sends_the_chosen_value() {
     h.step(&json!({"click":{"handle":"dialog:Tool:T8 60 deg V-bit"}})).unwrap();
     let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
     assert_eq!(params(fields).unwrap()["tool"], "T8", "the title is shown, the value sent");
+    // A listed empty value is sent when chosen, as a declared `""` const is.
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let update = solidcraft_engine::plugin::dialog::apply(
+        &dialog.hook.as_ref().unwrap().schema,
+        &json!({"width":1,"size":"large","tool":"T8"}),
+        &Default::default(),
+        Some(r#"{"tool":{"choices":[{"const":"","title":"No tool"},{"const":"T8","title":"T8 60 deg V-bit"}]}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(update.warning.is_none());
+    let generation = dialog.hook.as_ref().unwrap().generation;
+    assert!(apply_hook_reply(&mut dialog, generation, update));
+    h.app.plugin_menu.dialogs.push(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:tool"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Tool:No tool"}})).unwrap();
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    assert_eq!(params(fields).unwrap()["tool"], "", "the empty choice is sent, not left out");
 }
 
 #[test]

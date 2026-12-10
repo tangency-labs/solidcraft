@@ -1122,8 +1122,10 @@ lists them, each with the title the dropdown shows:
                       {"const": "T8", "title": "T8 60° V-bit"}], "default": "T2"}}
 ```
 
-- **What it is.** The annotation is `"hook"` on a `string` property that declares no `enum` or
-  `oneOf`; anything else is refused at install. The value stays a plain string, so scripts, MCP
+- **What it is.** The annotation is `"hook"` on a plain `string` property: one that declares no
+  `enum`, `oneOf` or `format`, no `x-solidcraft-font` and no `x-solidcraft-grant`, since a dropdown
+  of titles must not hide a folder the user grants or replace the font picker. Anything else is
+  refused at install. The value stays a plain string, so scripts, MCP
   tools and `plugin.run` send it as before, and the tool schema doesn't change.
 - **What the hook lists.** Up to 256 choices, each `{"const": value, "title": shown}` or a bare
   string (shown as it is). Each value must fit the property (`minLength`, `maxLength`) and appear
@@ -1132,7 +1134,9 @@ lists them, each with the title the dropdown shows:
 - **What the dialog shows.** While the hook's reply lists choices, the field is a dropdown of their
   titles, and choosing one sets the value to its `const`. A value the list doesn't offer (typed
   before the reply, or remembered) stays shown first until another is chosen, and Run checks it
-  as below. Until the hook replies, or when it lists none, the field is a text box.
+  as below. A listed empty value (`{"const": "", "title": "None"}`) is sent as `""` when chosen.
+  Until the hook replies, or when it lists none, the field is a text box, and the hook's `default`
+  or `value` for it may be any string.
 - **What Run checks.** As with narrowed choices: a value outside the list fails with
   `invalid_input` naming `params.<field>`. With no list, the field takes any string.
 

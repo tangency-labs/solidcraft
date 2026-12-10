@@ -167,6 +167,9 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
                 next = index + 1;
             }
         }
+        // A listed string with no choices listed is a text box: its default or value is any string.
+        let unlisted = properties.get(key).is_some_and(|p| crate::hook_choices_field(p).unwrap_or(false))
+            && field.get("choices").and_then(Value::as_array).is_some_and(Vec::is_empty);
         for value in [field.get("default"), field.get("value")].into_iter().flatten() {
             if let Some(options) = properties.get(key).and_then(|p| p.get("oneOf")).and_then(Value::as_array)
                 && let Some(index) = options.iter().position(|option| option.get("const").is_some_and(|c| crate::conditions::scalar_equal(c, value)))
@@ -174,10 +177,11 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
             {
                 return Err(bad(key, "hook value violates a declarative condition"));
             }
-            if field
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(choice_value(c), value)))
+            if !unlisted
+                && field
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(choice_value(c), value)))
             {
                 return Err(bad(key, "hook default/value is outside its choices"));
             }

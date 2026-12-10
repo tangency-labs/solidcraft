@@ -1760,6 +1760,10 @@ fn hook_choices_annotation_is_a_plain_string_and_does_not_restrict_input() {
         json!({"type":"string","x-solidcraft-choices":"panel"}),
         json!({"type":"string","x-solidcraft-choices":"hook","enum":["a"]}),
         json!({"type":"string","x-solidcraft-choices":"hook","oneOf":[{"const":"a"}]}),
+        // A dropdown of titles would hide the folder granted, or replace the font picker.
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory","x-solidcraft-grant":"read"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","x-solidcraft-font":true}),
     ] {
         value["runtime"]["entries"][0]["input_schema"]["properties"]["tool"] = property.clone();
         assert!(parse(&value).is_err(), "{property} must be rejected");
@@ -1784,6 +1788,10 @@ fn dialog_hook_lists_titled_choices_for_an_annotated_string() {
     assert_eq!(dialog::apply(&schema, &json!({"tool":"T2"}), &edited, Some(reply), true).unwrap().values["tool"], "T2");
     // No list: the field takes any string, as without a hook.
     assert_eq!(dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(r#"{"tool":{"choices":[]}}"#), true).unwrap().values["tool"], "T9");
+    // ... and the hook may set it to any string.
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(r#"{"tool":{"choices":[],"default":"T2"}}"#), true).unwrap();
+    assert!(update.warning.is_none(), "{:?}", update.warning);
+    assert_eq!(update.values["tool"], "T2");
     let long = (0..=dialog::MAX_LISTED_CHOICES).map(|i| json!(format!("T{i}"))).collect::<Vec<_>>();
     for patch in [
         json!({"tool":{"choices":[{"const":"T2","title":"T2"},{"const":"T2","title":"again"}]}}),

@@ -685,8 +685,6 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
-/// A number typed into a field that has none yet: a length in the design's units (millimetres
-/// for the plugin), else a plain number.
 /// The choices the dialog hook's standing reply lists for a [`Field::listed`] field: each value
 /// sent and the title shown for it (the value itself when the hook gives no title). Empty when the
 /// field isn't listed or the reply lists none.
@@ -706,6 +704,14 @@ fn listed_choices(field: &Field) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether the hook lists an empty value for this field: then an empty field shows that choice
+/// as chosen, and sends it, as a declared `""` const does.
+fn lists_empty(field: &Field) -> bool {
+    listed_choices(field).iter().any(|(value, _)| value.is_empty())
+}
+
+/// A number typed into a field that has none yet: a length in the design's units (millimetres
+/// for the plugin), else a plain number.
 fn typed_number(field: &Field, text: &str) -> Option<f64> {
     match field.length_scale {
         Some(scale) => crate::prefs::parse_length_mm(text, scale),
@@ -719,7 +725,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Number(n) => Some(json!(n)),
         Input::Integer(n) => Some(json!(n)),
         Input::Boolean(b) => Some(json!(b)),
-        Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
+        Input::Text(s) if !s.is_empty() || field.prefilled || lists_empty(field) => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
             _ => typed_number(field, s).map(|n| json!(n)),
@@ -851,7 +857,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled => None,
+            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
