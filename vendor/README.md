@@ -139,6 +139,9 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
+  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
+  module constant, a `deprecated` warning wherever egui is built from this folder.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
