@@ -81,10 +81,13 @@ See [machine-readable evidence](../../tools/penumbra/evidence/tiled-final-film.j
 
 Tiled Final has no fixed triangle-count ceiling. Packed triangle and BVH
 buffers must each fit the adapter-negotiated storage/buffer envelope and their
-native index/address ranges. Geometry, preparation, film and encoding still
-share the 2 GiB per-job qualification envelope, and the host's reservation
-ledger also applies under its configured memory policy. The 4,096-body
-qualification, optical/material constraints, normal host and older
+native index/address ranges. Geometry, preparation, film and encoding are
+still charged together. Tiled Final uses the native image host's existing
+software ceiling and shares its RAM and cgroup reservation ledger with other
+image jobs. It does not impose a separate 2 GiB cap. The default available-RAM
+policy remains in force; selecting the existing software-only policy does not
+bypass binding or address-space checks. The 4,096-body qualification,
+optical/material constraints, normal host and older
 750,000-triangle benchmark are unchanged. Film tiling does not page geometry;
 an adapter with too small a single storage binding still refuses explicitly.
 

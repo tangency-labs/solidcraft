@@ -166,9 +166,11 @@ fn prepare_run(
     Ok((run, studio, sun, rgb, glass))
 }
 
-// Tiled Final is opt-in. The shared native memory ledger, the local
-// working/encode estimate and each negotiated GPU binding still apply.
-pub(super) const TILED_WORK_LIMIT: u64 = 2048 << 20;
+// This is an address-space ceiling, not a budget granted to the job.
+// Tiled executors are installed in native ImageHost, which leases the
+// complete estimate against measured RAM/cgroup and concurrent jobs.
+// Keep separate limits for negotiated GPU buffers.
+pub(super) const TILED_HOST_POOL_CEILING: u64 = ImageHost::registered_pool_ceiling_bytes();
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
@@ -210,11 +212,12 @@ impl ImageExecutor for TiledExecutor {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {
-        TILED_WORK_LIMIT
+        TILED_HOST_POOL_CEILING
     }
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
         let mut d = self.base.descriptor()?;
-        d.limits = RenderLimits { max_dimension: 8192, max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS, max_scratch_bytes: TILED_WORK_LIMIT };
+        d.limits =
+            RenderLimits { max_dimension: 8192, max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS, max_scratch_bytes: TILED_HOST_POOL_CEILING };
         d.profiles.retain(|p| p.mode == RenderMode::Final);
         for p in &mut d.profiles {
             p.features.retain(|f| *f != RenderFeature::Progressive);
@@ -230,8 +233,11 @@ impl ImageExecutor for TiledExecutor {
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
-        a.estimated_total_bytes = a.geometry_bytes + a.pixel_scratch_bytes + a.preparation_bytes + a.encoded_limit + full_exr;
-        if a.estimated_total_bytes > TILED_WORK_LIMIT {
+        a.estimated_total_bytes = [a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr]
+            .into_iter()
+            .try_fold(0_u64, |sum, term| sum.checked_add(term))
+            .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
+        if a.estimated_total_bytes > TILED_HOST_POOL_CEILING {
             return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
         }
         Ok(a)

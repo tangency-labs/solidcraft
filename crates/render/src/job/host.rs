@@ -1944,13 +1944,19 @@ impl ImageHost {
         Ok(Self(Arc::new(Owner { executor: None, shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
     }
 
+    /// Address-space ceiling for a registered native image pool. An
+    /// individual request still needs a measured shared RAM/cgroup lease.
+    pub const fn registered_pool_ceiling_bytes() -> u64 {
+        if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT }
+    }
+
     /// Start an isolated bounded native worker. GPU discovery occurs before registration.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_executor(executor: Arc<dyn ImageExecutor>) -> Result<Self> {
         let descriptor = executor.descriptor()?;
         validate_image_profiles(&descriptor)?;
         let limit = executor.memory_limit_bytes();
-        let ceiling = if usize::BITS >= 64 { super::NATIVE_CPU_POOL_BYTES } else { MEMORY_LIMIT };
+        let ceiling = Self::registered_pool_ceiling_bytes();
         if limit == 0 || limit > ceiling {
             return Err(JobError::new(ErrorCode::InvalidRequest, "registered image pool exceeds supported address space"));
         }

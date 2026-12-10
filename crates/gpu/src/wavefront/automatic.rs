@@ -75,7 +75,7 @@ impl ImageExecutor for Automatic {
         true
     }
     fn memory_limit_bytes(&self) -> u64 {
-        film::TILED_WORK_LIMIT
+        film::TILED_HOST_POOL_CEILING
     }
     fn preview_max_pixels(&self) -> Option<u64> {
         Some(LIMITS.max_pixels)
