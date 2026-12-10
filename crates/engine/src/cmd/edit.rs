@@ -2357,7 +2357,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Before the names: a point that keeps or loses its reference names a face or not.
-    keep_object_refs(&f, &mut nf, [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref")]);
+    keep_object_refs(
+        &f,
+        &mut nf,
+        [sets_path(set, "extent.to_ref") || sets_path(set, "to_ref"), sets_path(set, "extent.from_ref"), sets_path(set, "extent.to2_ref")],
+    );
     // New face points: their faces' names now. So are the points an edit sends even when they
     // equal the stored ones: that is how a broken reference is picked again (#16661), where
     // the stored name would be kept and fail the same way. An edit that sends no point (a new
@@ -3915,14 +3919,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
-/// An extrude's To and From references, and a hole's To reference (#8527), through an edit. The
-/// Extrude and Hole dialogs reopen a reference as the point stored with it and send that point
-/// back unchanged: the same point keeps the reference, so the feature still follows it. Another
-/// point replaces it. An edit that gives a reference itself, or clears it, says what it is:
-/// `given` holds that for To and From. A point that keeps its reference names no face, so the
-/// name made for it goes. `new`'s names must already follow `new`'s picks as they are before the
-/// references come back.
-fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
+/// An extrude's To, From and second side's To references, and a hole's To reference (#8527),
+/// through an edit. The Extrude and Hole dialogs reopen a reference as the point stored with it
+/// and send that point back unchanged: the same point keeps the reference, so the feature still
+/// follows it. Another point replaces it. An edit that gives a reference itself, or clears it,
+/// says what it is: `given` holds that for To, From and the second side's To. A point that keeps
+/// its reference names no face, so the name made for it goes. `new`'s names must already follow
+/// `new`'s picks as they are before the references come back.
+fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
     match (&old.kind, &mut new.kind) {
@@ -3934,9 +3938,17 @@ fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
             if !given[1] {
                 b.from_ref = if same(a.from, b.from) { a.from_ref.clone() } else { None };
             }
+            if !given[2] {
+                b.to2_ref = if same(a.to2, b.to2) { a.to2_ref.clone() } else { None };
+            }
             let now = b.named_picks();
-            // The names follow the picks: To, then From. The From slot first, so the To slot stays put.
+            // The names follow the picks: To, From, then the second side's To. The last slot first,
+            // so the slots before it stay put.
             let from_at = usize::from(named[0]);
+            let to2_at = from_at + usize::from(named[1]);
+            if named[2] && !now[2] && to2_at < new.face_names.len() {
+                new.face_names.remove(to2_at);
+            }
             if named[1] && !now[1] && from_at < new.face_names.len() {
                 new.face_names.remove(from_at);
             }
@@ -4761,9 +4773,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
     }
     let given = match &new.kind {
-        FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some()],
-        FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false],
-        _ => [false; 2],
+        FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
+        FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
+        _ => [false; 3],
     };
     keep_object_refs(&old, &mut new, given);
     // A boundary surface's loop of sketch curves and its curve network are one command's two

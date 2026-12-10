@@ -2759,9 +2759,9 @@ fn step_insert_delete_removes_assembly_and_undo_restores_it() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"}));
     let kept = s.doc_mut().add_component(Some("Kept"), 0).unwrap();
     let kept_occurrence = s.doc.occurrence_of(kept).unwrap().clone();
-    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "name": "Imported"}));
+    let imported = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "name": "Imported"}))["component"].as_u64().unwrap();
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert!(reopened.find_feature("Imported").unwrap().inserted, "the insert keeps its mark through save");
+    assert_eq!(reopened.find_feature("Imported").unwrap().made_component, Some(imported), "the insert keeps the component it made through save");
     run(&mut s, "solid.mirror", json!({"bodies": ["Part"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}}));
     assert!(s.model.state().body("Part (3)").is_some());
     assert!(!s.doc.assembly.rigid_groups.is_empty());
@@ -3885,6 +3885,36 @@ fn section_folder_hides_and_shows_its_planes() {
     assert_eq!(r["folder"], Value::Null, "{r}");
     let shown = s.execute("inspect.section", &json!({"plane": "YZ", "offset": "0 mm", "add": true})).unwrap_err();
     assert!(shown.to_string().contains("already cuts"), "on show, it does cut: {shown}");
+}
+
+/// `inspect.face_kernel_info` names the label the kernel stores a face on, its surface data, the
+/// curves its edges lie on, its exact area, and the feature that made it with that feature's build
+/// time; a face or body that is not there is refused.
+#[test]
+fn face_kernel_info_names_a_face_s_kind_data_and_the_feature_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "body_name": "Rod"}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Rod"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let index = |kind: &str| faces.iter().find(|f| f["surface_type"] == kind).and_then(|f| f["index"].as_u64()).unwrap();
+    let wall = run(&mut s, "inspect.face_kernel_info", json!({"body": "Rod", "face": index("cylinder")}));
+    assert_eq!(wall["kind"], "cylinder");
+    assert!((wall["cylinder"]["radius"].as_f64().unwrap() - 5.0).abs() < 1e-9, "{wall}");
+    let area = 2.0 * std::f64::consts::PI * 5.0 * 12.0;
+    assert!((wall["area"].as_f64().unwrap() - area).abs() < 1e-6, "{wall}");
+    assert!(wall["edge_curves"].as_array().unwrap().iter().any(|c| c["curve"] == "circle"), "{wall}");
+    assert!(wall["loops"].as_u64().unwrap() >= 1 && wall["edges"].as_u64().unwrap() >= 2, "{wall}");
+    assert!(wall["tolerance"].as_f64().is_some_and(|t| t > 0.0), "{wall}");
+    let made = &wall["made_by"];
+    assert_eq!(made["id"], wall["body_built_by"]["id"], "one feature made the body and the wall: {wall}");
+    assert!(made["name"].as_str().is_some_and(|n| !n.is_empty()) && made["ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{wall}");
+    let cap = run(&mut s, "inspect.face_kernel_info", json!({"body": "Rod", "face": index("plane")}));
+    assert_eq!(cap["kind"], "plane");
+    assert!(cap.get("cylinder").is_none() && cap.get("net").is_none(), "{cap}");
+    assert!((cap["area"].as_f64().unwrap() - std::f64::consts::PI * 25.0).abs() < 1e-6, "{cap}");
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": faces.len()})).is_err());
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Nothing", "face": 0})).is_err());
+    assert!(s.execute("inspect.face_kernel_info", &json!({"body": "Rod", "face": -1})).is_err());
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,

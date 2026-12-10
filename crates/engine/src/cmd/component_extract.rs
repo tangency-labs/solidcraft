@@ -710,6 +710,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut removed_owners = BTreeMap::new();
     for f in &mut part.features {
         f.component = to_root(f.component);
+        // An insert that made the extracted component (now the new design itself) made nothing.
+        f.made_component = f.made_component.map(to_root).filter(|made| *made != 0);
         // Bodies numbered or suffixed after the other bodies here (Body2, `X (2)`) keep those
         // names in the new design, where later features and sketches still look them up by them
         if let Some(&(i, result)) = positions.get(&f.id) {
@@ -942,9 +944,9 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     let d = s.doc_mut();
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.
-    for f in d.features.iter_mut().filter(|f| f.inserted && sc.inside.contains(&f.id)) {
+    for f in d.features.iter_mut().filter(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
         if f.component == sc.comp || sc.pulled.contains(&f.id) {
-            f.inserted = false;
+            f.made_component = None;
         }
     }
     for id in &sc.inside {
@@ -1627,7 +1629,7 @@ fn bring_history(
     let mesh = link_mesh_feature(s, comp, link.feature).map(|(f, _)| f);
     let linked = |b: &ModelBody| b.feature == link.feature || Some(b.feature) == mesh;
     let old_bodies: Vec<&ModelBody> = old_state.bodies.iter().filter(|b| linked(b)).collect();
-    if s.doc.feature(link.feature).is_some_and(|f| f.inserted) {
+    if s.doc.feature(link.feature).is_some_and(|f| f.made_component.is_some()) {
         return Err("its Import feature holds a component tree of its own".into());
     }
     let before = Before::take(s).map_err(text)?;
