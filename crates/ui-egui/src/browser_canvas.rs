@@ -5,7 +5,7 @@
 //! horizontal, vertical or at a typed angle (#11989).
 
 use cad_values::{Plane, Vec2};
-use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{CursorIcon, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 
@@ -1608,7 +1608,7 @@ pub(crate) fn paint_marks(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter
     {
         painter.line_segment([a, b], Stroke::new(1.5, t.accent));
         let label = distance_preview_label(app, panel);
-        let mid = pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let mid = a.lerp(b, 0.5);
         let dir = b - a;
         let dir_len = dir.length();
         let perp = if dir_len > 1e-3 {
