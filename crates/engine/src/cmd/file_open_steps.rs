@@ -78,7 +78,7 @@ impl OpenSteps {
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();

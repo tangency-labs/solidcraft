@@ -1067,22 +1067,34 @@ const OPEN_REBUILD_IDLE: f32 = 1.5;
 
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
-/// the window has been idle a moment (no input, no file being read or saved), so it never
-/// competes with what the user does first, and taken on an idle frame too. The running rebuild
-/// asks for no frames: it wakes the window once when it ends, and a body that came out
-/// differently is said on the status line with the feature that made it.
+/// the window has been idle a moment (no input, no file being read or saved, no feature editor
+/// open), so it never competes with what the user does first, and taken on an idle frame too.
+/// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
+/// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
     // written, for OPEN_REBUILD_IDLE since the last of them.
     let (now, active) =
         ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
     let busy = active || app.file_load.busy() || app.saving.is_some();
+    // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
+    // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
+    // then would change it (#29683). The window is not idle while one is open.
+    let editing = app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
-    if busy {
+    if busy || editing {
         ctx.data_mut(|d| d.insert_temp(last, now));
     }
     // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
     if !app.session.rechecking() {
+        return;
+    }
+    if editing {
+        // Looked at again once the editor has closed, without asking for frames meanwhile: the
+        // click or key that closes it asks for the next frame, which waits out the idle time.
         return;
     }
     let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);

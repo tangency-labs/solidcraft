@@ -166,7 +166,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -1102,7 +1102,7 @@ fn describe(s: &mut Session, p: &Value) -> Result<Value> {
         state: super::state::command_state(s, &super::state::StateOverlay::default(), spec.id),
         params: spec.params.to_string(),
         input: spec.contract.map(|c| c.input_schema().to_value()),
-        output: spec.output.map(|f| f().to_value()),
+        output: spec.output.map(|f| crate::schema::published_output_schema(spec.id, f)),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
@@ -1235,6 +1235,14 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
                 None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
             };
+            // A clear at the point a look is stored at takes that look away, face or no face: a
+            // rebuild can leave the point on none, and its look could not be removed (#29206).
+            let named = v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body"));
+            let stored = || {
+                let a = &s.doc.appearances;
+                a.faces.iter().find(|f| f.point.dist(pt) < 1e-9 && named.is_none_or(|n| f.body == n)).map(|f| f.body.clone())
+            };
+            let body = body.or_else(|| if look.is_none() { stored() } else { None });
             faces.push((body.ok_or_else(|| bad(cmd, format!("no face at {pt}")))?, pt));
         }
     }

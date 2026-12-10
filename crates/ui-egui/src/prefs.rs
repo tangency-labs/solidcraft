@@ -4677,6 +4677,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::wheel_zoom_speed(&p) {
         p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
     }
+    if !accepted::look_at_speed(&p) {
+        p.look_at_speed = Prefs::default().look_at_speed;
+    }
     if !accepted::home_fit_size(&p) {
         p.home_fit_size = Prefs::default().home_fit_size;
     }
@@ -4993,6 +4996,9 @@ fn prepare_preferences(
     if !accepted::wheel_zoom_speed(&new) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
     }
+    if !accepted::arcball_sensitivity(&new) {
+        return Err("`arcball_sensitivity` must be 0.25…4".into());
+    }
     // Before `migrate`, which puts a template this version doesn't have back to the default.
     for (key, chosen, assembly) in
         [("part_drawing_template", &new.part_drawing_template, false), ("assembly_drawing_template", &new.assembly_drawing_template, true)]
@@ -5022,6 +5028,10 @@ fn prepare_preferences(
     }
     if !accepted::mass_decimals(&new) {
         return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // Before `migrate`, which puts a saved speed out of range back to the default.
+    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
+        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
@@ -5139,9 +5149,6 @@ fn prepare_preferences(
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     if !once(&new.hidden_toolbar_tabs, &allowed) {
         return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
-    }
-    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
-        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());
@@ -14915,6 +14922,36 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
+    /// speed does, so a view change never takes minutes.
+    #[test]
+    fn a_saved_look_at_speed_out_of_range_reads_as_the_default() {
+        for bad in [0.001, 0.1, 40.0] {
+            assert_eq!(lenient(&json!({"look_at_speed": bad})).look_at_speed, 1.0, "{bad}");
+        }
+        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).look_at_speed, 2.5, "a value in range is kept");
+        // `ui.prefs` still refuses one out of range, and keeps the value it had.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"look_at_speed": 2.5})).unwrap();
+        for bad in [0.1, 40.0] {
+            assert!(set(&mut app, &json!({"look_at_speed": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.look_at_speed, 2.5, "a refused value changes nothing");
+    }
+
+    /// The Rounded Arcball's speed takes only 0.25…4 through `ui.prefs`, as the wheel zoom speed
+    /// does: a value out of range is refused and changes nothing.
+    #[test]
+    fn arcball_sensitivity_out_of_range_is_refused() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"arcball_sensitivity": 3.0})).unwrap();
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0);
+        for bad in [0.1, 4.5, -1.0, 100.0] {
+            assert!(set(&mut app, &json!({"arcball_sensitivity": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0, "a refused value changes nothing");
     }
 
     #[test]

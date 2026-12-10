@@ -365,13 +365,12 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
-Scripts and MCP can drill a hole to a construction plane or point: `to: {plane: "Floor"}` (or
-just the plane's name) drills to where the hole's axis meets the plane, and
-`to: {construct_point: "P1"}` drills level with the point, along the axis. The hole follows the
-plane or the point when a parameter moves it. A pattern's copies drill to the plane or the point
-moved with each copy, as they do to a picked point. A plane the hole runs
-along gives no end, so it is refused. The Hole dialog doesn't offer these picks yet; editing such
-a hole in the dialog keeps its plane or point unless you pick another target.
+**To Object** also takes an origin or construction plane, or a construction point. A plane
+drills to where the hole's axis meets it, and a point drills level with it, along the axis. The
+hole follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
+Scripts and MCP use `to: {plane: "Floor"}` (or just the plane's name) and
+`to: {construct_point: "P1"}`. A pattern's copies drill to the plane or the point moved with each
+copy, as they do to a picked point. A plane the hole runs along gives no end, so it is refused.
 
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the

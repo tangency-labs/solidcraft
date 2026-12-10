@@ -811,6 +811,18 @@ impl FeatureKind {
                 rotate_axis.0 = -rotate_axis.0;
             }
         }
+        // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
+        // in, not a point.
+        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0
+                && let Some(axis) = rotate_axis
+            {
+                axis.0 = -axis.0;
+            }
+        }
     }
 }
 
