@@ -378,27 +378,52 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Whether the sketch being edited is as it was when it was opened: nothing was done in it, so
+/// the newest undo step is the one before it was opened, not one of its own.
+fn sketch_edit_untouched(s: &Session) -> bool {
+    let Some(entry) = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && !s.sheet_sketching()) else {
+        return false;
+    };
+    entry.edit_redo_len == Some(s.redo.len())
+        && s.undo.len() == entry.undo_len
+        && match (&entry.undo_top, s.undo.last()) {
+            (Some(top), Some(last)) => std::sync::Arc::ptr_eq(top, &last.doc),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
+    // Edit Sketch adds no undo step, so with nothing done in the sketch, Undo would go on to the
+    // step before it and take the last feature back (#29572): it closes the editing instead.
+    if sketch_edit_untouched(s) {
+        let spec = super::find_command("sketch.cancel").ok_or_else(|| EngineError::UnknownCommand("sketch.cancel".into()))?;
+        spec.run_nested(s, &json!({}))?;
+        s.refresh();
+        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
+    }
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
+    let steps = prev.steps;
     let now = go_to(s, prev, "edit.undo")?;
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
     s.trim_step_evaluations();
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, param_warnings: Vec::new() })
+    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.redo, s.history_part()).ok_or_else(|| nothing(s, "redo"))?;
     let next = s.redo.get(at).cloned().ok_or_else(|| nothing(s, "redo"))?;
+    let steps = next.steps;
     let now = go_to(s, next, "edit.redo")?;
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
     s.trim_undo_history();
     s.trim_step_evaluations();
-    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, param_warnings: Vec::new() })
+    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, redone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
 }
 
 const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AssistantParams> = crate::schema::TypedContract::new();
@@ -478,8 +503,13 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // undoing it again) takes the results it has.
     let was = Snapshot {
         part: snap.part,
+        steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
-        evaluated: if snap.part.is_none() { s.model.kept_evaluation() } else { None },
+        evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
+            s.model.kept_evaluation()
+        } else {
+            None
+        },
         ..Snapshot::of(s, &snap.label)
     };
     // And the step's own, offered to the evaluation that takes the session there (`execute`
@@ -639,7 +669,7 @@ fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
 pub(super) fn feature_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64> {
     match v {
         Some(Value::Number(n)) => n.as_u64().and_then(|id| s.doc.feature(id)).map(|f| f.id).ok_or_else(|| bad(cmd, format!("no feature `{n}`"))),
-        Some(Value::String(name)) => s.doc.resolve_feature_name(name).map(|f| f.id).map_err(|e| bad(cmd, e.to_string())),
+        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).map(|f| f.id).map_err(|e| bad(cmd, e.to_string())),
         _ => Err(bad(cmd, "`feature` must be an id or name")),
     }
 }
@@ -778,7 +808,10 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
     let old = s.doc.feature(id).map(|f| f.name.clone()).ok_or_else(|| bad(cmd, "feature"))?;
-    if s.doc.features.iter().any(|f| f.name == name && f.id != id) {
+    // A name belongs to the component that holds the feature (#11258): the name another
+    // component holds is free here, and the name this component holds is refused.
+    let component = s.doc.feature(id).map(|f| f.component).unwrap_or(0);
+    if s.doc.features.iter().any(|f| f.name == name && f.id != id && f.component == component) {
         return Err(bad(cmd, format!("another feature is called `{name}`")));
     }
     if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. })) {
@@ -796,7 +829,6 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     for f in doc.features.iter_mut() {
         f.kind.remap_refs(&sketches, &names);
     }
-    doc.rename_feature_keys(&old, name);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
         if let Sel::Plane { name: n, .. } = sel
@@ -1717,20 +1749,55 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 /// the name and suppression, which timeline.rename and timeline.suppress change.
 const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
 
-/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes
-/// (#1134): each name in the merged definition resolves to the feature's id, refused when it
-/// finds no feature, as the commands that take names refuse it.
-fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &str) -> Result<()> {
+/// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
+/// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
+fn typed_like(set: &mut Value, stored: &Value, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let (Value::Object(o), Value::Object(stored)) = (set, stored) else { return };
+    if !o.contains_key("type")
+        && o.get("name").is_some_and(Value::is_string)
+        && let Some(kind) = stored.get("type").and_then(Value::as_str).filter(|k| matches!(*k, "construction" | "axis" | "construct_point"))
+    {
+        o.insert("type".into(), json!(kind));
+    }
+    for (key, x) in o.iter_mut() {
+        if let Some(y) = stored.get(key) {
+            typed_like(x, y, depth + 1);
+        }
+    }
+}
+
+/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes,
+/// axes and points (#1134, #28953): each name in the merged definition resolves to the feature's
+/// id, refused when it finds no feature, as the commands that take names refuse it.
+fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, component: u64, cmd: &str) -> Result<()> {
     match v {
         Value::Object(o) => {
-            if o.get("type").and_then(Value::as_str) == Some("construction") {
-                // Only a construction plane's name becomes an id: a revolve axis with the same
-                // shape names a construction axis, which is still keyed by name.
-                if let Some(name) = o.get("name").and_then(Value::as_str)
-                    && let Some(f) = doc.find_feature(name).filter(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. }))
-                {
-                    o.remove("name");
-                    o.insert("feature".into(), json!(f.id));
+            // A construction plane or axis (`construction`), or a construction axis or point a
+            // construction feature is built from, by its name. An axis called X, Y or Z, or a
+            // datum key, is an origin axis, as the commands read it.
+            let origin = |name: &str| {
+                matches!(name.to_ascii_uppercase().as_str(), "X" | "Y" | "Z") || solidcraft_doc::construct::DatumRef::parse_key(name).is_some()
+            };
+            let wanted: Option<fn(&FeatureKind) -> bool> = match o.get("type").and_then(Value::as_str) {
+                Some("construction") => Some(|k| matches!(k, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. })),
+                Some("axis") => Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. })),
+                Some("construct_point") => Some(|k| matches!(k, FeatureKind::ConstructionPoint { .. })),
+                _ => None,
+            };
+            if let Some(wanted) = wanted {
+                if let Some(name) = o.get("name").and_then(Value::as_str).filter(|name| !origin(name)) {
+                    let found = doc.find_one_feature_in(name, Some(component), |f| wanted(&f.kind)).map_err(|ids| {
+                        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        bad(cmd, format!("several construction features are called `{name}` (ids {ids}): give its id"))
+                    })?;
+                    if let Some(f) = found {
+                        let id = f.id;
+                        o.remove("name");
+                        o.insert("feature".into(), json!(id));
+                    }
                 }
                 return Ok(());
             }
@@ -1744,27 +1811,27 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, cmd: &st
                 if let Some(entries) = skips.as_array_mut() {
                     for item in entries {
                         if let Some(name) = item.get(1).and_then(Value::as_str) {
-                            let id = doc.seed_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id;
+                            let id = doc.seed_feature_in(name, component).map_err(|e| bad(cmd, e.to_string()))?.id;
                             item[1] = json!(id);
                         }
                     }
                 }
             }
             for (_, x) in o.iter_mut() {
-                resolve_feature_names(x, doc, cmd)?;
+                resolve_feature_names(x, doc, component, cmd)?;
             }
             if let Some(Value::Array(seeds)) = o.get_mut("features") {
                 for s in seeds.iter_mut() {
                     if let Value::String(name) = s {
                         let name = name.clone();
-                        let id = doc.seed_feature(&name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                        let id = doc.seed_feature_in(&name, component).map_err(|e| bad(cmd, e.to_string()))?;
                         *s = json!(id.id);
                     }
                 }
             }
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names(x, doc, cmd)),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| resolve_feature_names(x, doc, component, cmd)),
         _ => Ok(()),
     }
 }
@@ -1971,6 +2038,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             });
         }
     }
+    // Names become ids before the fields are checked: `def.a.name` is read as `def.a.feature`.
+    // A part of a reference (`axis.name`) is of the kind the stored reference is.
+    typed_like(&mut set, &before, 0);
+    resolve_feature_names(&mut set, &s.doc, f.component, cmd)?;
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
@@ -1982,7 +2053,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         object.remove("mirror_outward");
     }
-    resolve_feature_names(&mut v, &s.doc, cmd)?;
+    resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
@@ -2037,6 +2108,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         && let FeatureKind::Thread { face_as_drawn, .. } | FeatureKind::Hole { face_as_drawn, .. } = &mut nf.kind
     {
         *face_as_drawn = false;
+    }
+    // A tapped hole's half-turn flank faces stay through an edit.
+    if let (FeatureKind::Hole { half_turn_flanks: was, .. }, FeatureKind::Hole { half_turn_flanks, .. }) = (&f.kind, &mut nf.kind) {
+        *half_turn_flanks = *was;
     }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
@@ -4575,6 +4650,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // A tapped hole's half-turn flank faces stay through a redefine.
+    if let (FeatureKind::Hole { half_turn_flanks: before, .. }, FeatureKind::Hole { half_turn_flanks: after, .. }) = (&old.kind, &mut new.kind) {
+        *after = *before;
     }
     // The older design's drill the edit keeps (above), with its mark.
     if let Some((drill, size, follows)) = saved_drill
