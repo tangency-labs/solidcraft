@@ -1439,6 +1439,7 @@ solid.tab_slot .thickness_clearance LengthExpr
 solid.tab_slot .tip_chamfer LengthExpr
 solid.tab_slot .width_jitter LengthExpr
 solid.thread .chamfer_depth LengthExpr
+solid.thread .clearance LengthExpr
 solid.thread .ease_out<ThreadRunout> LengthExpr
 solid.thread .face<ThreadFacePoint> Point3
 solid.thread .face<ThreadFacePoint>.point Point3

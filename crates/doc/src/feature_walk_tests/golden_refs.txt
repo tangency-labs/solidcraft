@@ -82,6 +82,7 @@ hole_countersink
 hole_references
 hole_hardware
 thread
+thread_with_clearance
 shaft_spline
 loft
   sketches: [4, 5, 6, 7]
