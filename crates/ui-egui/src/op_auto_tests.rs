@@ -305,7 +305,8 @@ fn name_rows_stand_above_options_and_advanced() {
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
         h.frames(4);
         let y = |target: &str| crate::scenario::rect_of(target).map(|r| r.min.y);
-        let first = sections.iter().map(|title| y(&format!("dialog:section:{title}")).unwrap_or_else(|| panic!("{what}: {title}"))).fold(f32::MAX, f32::min);
+        let first =
+            sections.iter().map(|title| y(&format!("dialog:section:{title}")).unwrap_or_else(|| panic!("{what}: {title}"))).fold(f32::MAX, f32::min);
         let mut rows = vec!["Name", "ui.body_name"];
         if what == "coil" {
             rows.push("Operation");
