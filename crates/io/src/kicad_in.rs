@@ -10,6 +10,8 @@
 //! rotation alone. 3D models are authored for the front and get a half turn about X on a back
 //! footprint, which also puts them below the board.
 
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -298,6 +300,7 @@ pub struct KicadText {
     pub width: f64,
     /// Stroke width in millimetres (the outlines are filled, so it only records the file's value).
     pub thickness: f64,
+    /// Bold, as the file says. The built-in font has no bold face, so bold text is drawn in its regular one.
     pub bold: bool,
     pub italic: bool,
     /// The text reads from the other side of the board.
@@ -1213,7 +1216,7 @@ fn poly_points(expr: &Expr<'_>) -> Option<Vec<[f64; 2]>> {
 }
 
 fn distance2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2)).sqrt()
 }
 
 fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
@@ -1224,7 +1227,7 @@ fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+            [center[0] + radius * a.det_cos(), center[1] + radius * a.det_sin()]
         })
         .collect()
 }
@@ -1252,7 +1255,7 @@ fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
             (0..=n)
                 .map(|i| {
                     let t = start + sweep * i as f64 / n as f64;
-                    [center.x + radius * t.cos(), center.y + radius * t.sin()]
+                    [center.x + radius * t.det_cos(), center.y + radius * t.det_sin()]
                 })
                 .collect()
         }
@@ -1344,7 +1347,7 @@ const CONTOUR_DETAIL: f64 = 0.02;
 
 /// A filled contour without its degenerate details, or `None` when what is left is no polygon.
 fn clean_contour(points: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
-    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= CONTOUR_DETAIL;
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).det_hypot(a[1] - b[1]) <= CONTOUR_DETAIL;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
     for &p in points {
         if !(p[0].is_finite() && p[1].is_finite()) {
@@ -1389,7 +1392,7 @@ fn clean_contour(points: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
             let (bx, by) = (next[0] - cur[0], next[1] - cur[1]);
             let cross = ax * by - ay * bx;
             let dot = ax * bx + ay * by;
-            let scale = (ax.hypot(ay) * bx.hypot(by)).max(1.0);
+            let scale = (ax.det_hypot(ay) * bx.det_hypot(by)).max(1.0);
             if cross.abs() <= 1e-9 * scale && dot > 0.0 {
                 continue;
             }
@@ -1649,7 +1652,7 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
             // A millionth of the joining-distance square rejects zero-area debris
             // without discarding ordinary small features.
             let area = outline.signed_area().abs();
-            if supported && area.is_finite() && area > OUTLINE_JOIN_DISTANCE.powi(2) * 1e-6 {
+            if supported && area.is_finite() && area > OUTLINE_JOIN_DISTANCE.det_powi(2) * 1e-6 {
                 contours.push(outline);
             } else {
                 warnings.push("skipped a degenerate Edge.Cuts contour".into());
@@ -1724,10 +1727,10 @@ fn weld_micro_edges(mut segs: Vec<Seg2>) -> Option<Vec<Seg2>> {
             };
             // Each arc keeps its circle and its far end; the end that met the sliver moves to
             // the meeting point, a fraction of the sliver's length around its own circle.
-            let towards = f64::atan2(meet.y - c1.y, meet.x - c1.x);
+            let towards = det::atan2(meet.y - c1.y, meet.x - c1.x);
             let turn = shortest_angle(towards - (s1 + w1));
             segs[previous] = Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 + turn };
-            let towards = f64::atan2(meet.y - c2.y, meet.x - c2.x);
+            let towards = det::atan2(meet.y - c2.y, meet.x - c2.x);
             let turn = shortest_angle(towards - s2);
             segs[following] = Seg2::Arc { center: c2, radius: r2, start: s2 + turn, sweep: w2 - turn };
         } else {
@@ -2612,7 +2615,7 @@ fn clean_loop(points: &[[f64; 2]]) -> Option<Loop2> {
         if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > MAX_NUMBER || p[1].abs() > MAX_NUMBER {
             return None;
         }
-        if pts.last().is_none_or(|q: &Vec2| (q.x - p[0]).hypot(q.y - p[1]) > 1e-9) {
+        if pts.last().is_none_or(|q: &Vec2| (q.x - p[0]).det_hypot(q.y - p[1]) > 1e-9) {
             pts.push(Vec2::new(p[0], p[1]));
         }
     }
@@ -2806,7 +2809,7 @@ fn notch_loop(outer: &Loop2, drill: &Loop2, center: Vec2) -> Option<Loop2> {
     }
     let points = drill.polyline(CURVE_TOLERANCE);
     for turn in [0.0_f64, 0.001, -0.0023, 0.0057] {
-        let (sin, cos) = turn.sin_cos();
+        let (sin, cos) = turn.det_sin_cos();
         let mut b = cavalier_contours::polyline::Polyline::<f64>::new_closed();
         for p in &points {
             let (dx, dy) = (p.x - center.x, p.y - center.y);
@@ -2839,15 +2842,15 @@ fn slot_loop(center: Vec2, width: f64, height: f64, angle: f64) -> Loop2 {
     let mut pts = Vec::new();
     for i in 0..=n {
         let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         pts.push(if vertical { Vec2::new(center.x + dy, center.y + half + dx) } else { Vec2::new(center.x + half + dx, center.y + dy) });
     }
     for i in 0..=n {
         let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         pts.push(if vertical { Vec2::new(center.x + dy, center.y - half + dx) } else { Vec2::new(center.x - half + dx, center.y + dy) });
     }
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     for p in &mut pts {
         let (x, y) = (p.x - center.x, p.y - center.y);
         *p = Vec2::new(center.x + c * x - s * y, center.y + s * x + c * y);
@@ -2903,13 +2906,13 @@ fn region_loops(region: &Region2) -> Result<Vec<Vec<[f64; 2]>>> {
             if !(p[0].is_finite() && p[1].is_finite()) {
                 return Err(IoError::Invalid("a KiCad copper outline has a non-finite point".into()));
             }
-            if points.last().is_some_and(|last: &[f64; 2]| (last[0] - p[0]).hypot(last[1] - p[1]) <= 1e-9) {
+            if points.last().is_some_and(|last: &[f64; 2]| (last[0] - p[0]).det_hypot(last[1] - p[1]) <= 1e-9) {
                 continue;
             }
             points.push(p);
         }
         while points.len() > 1
-            && points.first().zip(points.last()).is_some_and(|(first, last)| (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-9)
+            && points.first().zip(points.last()).is_some_and(|(first, last)| (first[0] - last[0]).det_hypot(first[1] - last[1]) <= 1e-9)
         {
             points.pop();
         }
@@ -3133,7 +3136,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
             }
             let mean = if count > 0.0 { [sum[0] / count, sum[1] / count] } else { [home[0] + 1.0, home[1]] };
             let (dx, dy) = (mean[0] - home[0], mean[1] - home[1]);
-            let length = dx.hypot(dy);
+            let length = dx.det_hypot(dy);
             let step = if length > 1e-12 { [dx / length * PINCH_GAP, dy / length * PINCH_GAP] } else { [PINCH_GAP, 0.0] };
             let Ok(copy) = u32::try_from(points.len()) else { continue };
             points.push([home[0] + step[0], home[1] + step[1]]);
@@ -3168,7 +3171,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > MAX_NUMBER || p[1].abs() > MAX_NUMBER {
             return None;
         }
-        if pts.last().is_none_or(|q: &[f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]) > 1e-9) {
+        if pts.last().is_none_or(|q: &[f64; 2]| (q[0] - p[0]).det_hypot(q[1] - p[1]) > 1e-9) {
             pts.push(p);
         }
     }
@@ -3177,7 +3180,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
     }
     let half = width * 0.5;
     // A stroke that comes back to its start is one closed ring: its seam is a corner too.
-    let repeats = pts.len() > 2 && pts.first().zip(pts.last()).is_some_and(|(f, l)| (l[0] - f[0]).hypot(l[1] - f[1]) <= 1e-9);
+    let repeats = pts.len() > 2 && pts.first().zip(pts.last()).is_some_and(|(f, l)| (l[0] - f[0]).det_hypot(l[1] - f[1]) <= 1e-9);
     let closed = closed || repeats;
     if repeats {
         pts.pop();
@@ -3204,10 +3207,10 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         let steps = ((sweep.abs() / std::f64::consts::TAU * full as f64).ceil() as usize).max(1);
         for i in 0..=steps {
             let a = from + sweep * i as f64 / steps as f64;
-            out.push(Vec2::new(p[0] + half * a.cos(), p[1] + half * a.sin()));
+            out.push(Vec2::new(p[0] + half * a.det_cos(), p[1] + half * a.det_sin()));
         }
     };
-    let angle = |v: [f64; 2]| v[1].atan2(v[0]);
+    let angle = |v: [f64; 2]| v[1].det_atan2(v[0]);
     let mut left: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     let mut right: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     for (k, &p) in pts.iter().enumerate() {
@@ -3224,7 +3227,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
                 // is where the legs' edges cross, or both edges' ends where they would cross far
                 // off, as for a miter.
                 let (n0, n1) = (normal(d0), normal(d1));
-                let turn = (d0[0] * d1[1] - d0[1] * d1[0]).atan2(d0[0] * d1[0] + d0[1] * d1[1]);
+                let turn = (d0[0] * d1[1] - d0[1] * d1[0]).det_atan2(d0[0] * d1[0] + d0[1] * d1[1]);
                 let (mx, my) = (n0[0] + n1[0], n0[1] + n1[1]);
                 let miter = (mx * mx + my * my).sqrt();
                 let cos = if miter > 1e-9 { (mx / miter) * n0[0] + (my / miter) * n0[1] } else { 0.0 };
@@ -3417,7 +3420,7 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             (0..=n)
                 .map(|i| {
                     let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    Vec2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                    Vec2::new(c.x + r * a.det_cos(), c.y + r * a.det_sin())
                 })
                 .collect()
         }
@@ -3426,8 +3429,8 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             if !(r.is_finite() && r > 1e-9) {
                 return Vec::new();
             }
-            let start = (a.y - c.y).atan2(a.x - c.x);
-            let mut end = (b.y - c.y).atan2(b.x - c.x);
+            let start = (a.y - c.y).det_atan2(a.x - c.x);
+            let mut end = (b.y - c.y).det_atan2(b.x - c.x);
             while end <= start {
                 end += std::f64::consts::TAU;
             }
@@ -3435,7 +3438,7 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             (0..=n)
                 .map(|i| {
                     let t = start + (end - start) * i as f64 / n as f64;
-                    Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
                 })
                 .collect()
         }
@@ -3507,7 +3510,9 @@ fn glyph_loops(geometry: &[solidcraft_sketch::LinkGeom]) -> Vec<Vec<Vec2>> {
 
 /// The filled glyph outlines of a text item, in world coordinates.
 fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
-    let style = solidcraft_sketch::TextStyle { bold: text.bold, italic: text.italic, ..Default::default() };
+    // The built-in font has no bold face, and asking for one is refused: bold text is set in the regular face rather
+    // than dropped (KiCad's own bold only thickens its strokes).
+    let style = solidcraft_sketch::TextStyle { italic: text.italic, ..Default::default() };
     let Ok(geometry) = solidcraft_sketch::text_geometry_styled(None, &text.text, Vec2::new(0.0, 0.0), text.height, 0.0, &style, None) else {
         return Vec::new();
     };
@@ -3540,7 +3545,7 @@ fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
     // `size` gives the height and the (possibly different) glyph width.
     let wider = (text.width / text.height).max(1e-9);
     let mirror = if text.mirror { -1.0 } else { 1.0 };
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     let mut loops = Vec::with_capacity(contours.len());
     for contour in &contours {
         let mut points = Vec::with_capacity(contour.len());
@@ -3968,11 +3973,11 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
     }
     let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
     for (p, q) in pieces {
-        if (q[0] - p[0]).hypot(q[1] - p[1]) <= 1e-12 {
+        if (q[0] - p[0]).det_hypot(q[1] - p[1]) <= 1e-12 {
             continue;
         }
         if let Some(run) = runs.last_mut()
-            && run.last().is_some_and(|last| (last[0] - p[0]).hypot(last[1] - p[1]) <= 1e-9)
+            && run.last().is_some_and(|last| (last[0] - p[0]).det_hypot(last[1] - p[1]) <= 1e-9)
         {
             run.push(q);
             continue;
@@ -4402,7 +4407,7 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
             (0..n)
                 .map(|i| {
                     let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    [r * a.cos(), r * a.sin()]
+                    [r * a.det_cos(), r * a.det_sin()]
                 })
                 .collect()
         }
@@ -4422,7 +4427,7 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
 /// A vector in the pad's own frame turned by the pad's rotation, into the footprint frame (KiCad's
 /// Y down, where a positive rotation turns anticlockwise as the board is seen).
 fn turn_in_pad(pad: &KicadPad, x: f64, y: f64) -> [f64; 2] {
-    let (s, c) = pad.at[2].to_radians().sin_cos();
+    let (s, c) = pad.at[2].to_radians().det_sin_cos();
     [c * x + s * y, -s * x + c * y]
 }
 
@@ -4455,7 +4460,7 @@ fn pad_drill_points(pad: &KicadPad) -> Option<Vec<[f64; 2]>> {
     let hole = if (size[0] - size[1]).abs() <= 1e-6 {
         Loop2::circle_from(center, size[0] * 0.5, 0.0)
     } else {
-        slot_loop(center, size[0], size[1], uy.atan2(ux))
+        slot_loop(center, size[0], size[1], uy.det_atan2(ux))
     };
     Some(hole.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect())
 }
@@ -4508,12 +4513,12 @@ fn oval_points(sx: f64, sy: f64) -> Vec<[f64; 2]> {
     let mut points = Vec::new();
     for i in 0..=n {
         let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         points.push(if vertical { [dy, half + dx] } else { [half + dx, dy] });
     }
     for i in 0..=n {
         let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         points.push(if vertical { [dy, -half + dx] } else { [-half + dx, dy] });
     }
     points
@@ -4534,7 +4539,7 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
     ] {
         for i in 0..=n {
             let a = start + std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
-            points.push([cx + r * a.cos(), cy + r * a.sin()]);
+            points.push([cx + r * a.det_cos(), cy + r * a.det_sin()]);
         }
     }
     points
@@ -4770,8 +4775,12 @@ fn parse_text(expr: &Expr<'_>, text_index: usize) -> Option<KicadText> {
         if let Some(t) = field(font, "thickness").and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied()) {
             thickness = t;
         }
-        bold = children(font).iter().any(|e| atom(e) == Some("bold"));
-        italic = children(font).iter().any(|e| atom(e) == Some("italic"));
+        // KiCad 6 writes a bare `bold`; KiCad 7 and later write `(bold yes)`.
+        let flag = |name: &str| {
+            children(font).iter().any(|e| atom(e) == Some(name)) || field(font, name).is_some_and(|e| children(e).get(1).and_then(atom) != Some("no"))
+        };
+        bold = flag("bold");
+        italic = flag("italic");
     }
     if !(height.is_finite() && height > 1e-6 && height < 1e6 && width.is_finite() && width > 1e-6 && width < 1e6) {
         return None;

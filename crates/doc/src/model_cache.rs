@@ -389,12 +389,16 @@ struct BodyKey {
     feature: u64,
     component: u64,
     transferred: bool,
+    kept_removed: bool,
     envelope: bool,
+    sheet: bool,
+    sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    split_from: Option<String>,
 }
 
 impl BodyKey {
@@ -413,12 +417,16 @@ impl BodyKey {
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
+            kept_removed: b.kept_removed,
             envelope: b.envelope,
+            sheet: b.sheet,
+            sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            split_from: b.split_from.clone(),
         }
     }
 }
@@ -592,11 +600,28 @@ impl Writer {
         if b.transferred {
             r["transferred"] = json!(true);
         }
+        if b.kept_removed {
+            r["kept_removed"] = json!(true);
+        }
+        // A piece a feature split off a body names that body: a hole callout finds the lump a join
+        // left of the hole's own body by it.
+        if let Some(from) = &b.split_from {
+            r["split_from"] = json!(from);
+        }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // A surface body whose shells close is no solid until Stitch makes it one (#21969).
+        if b.sheet {
+            r["sheet"] = json!(true);
+        }
+        // The frame a sketch on each face is drawn in, where what built the body gives one (a
+        // sheet's panel: the flat pattern's, #7990).
+        if let Some(frames) = b.sketch_frames.as_deref() {
+            r["sketch_frames"] = serde_json::to_value(frames).ok()?;
         }
         // The faces built with Certify Geometry off and not proved: the application's to keep,
         // not the record's ([`kernel::rigor`]).
@@ -1003,6 +1028,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1156,12 +1184,26 @@ impl SavedModel {
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
+            b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep none: their pieces read as bodies of their own until the
+            // design is evaluated again.
+            b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep neither: their closed surfaces read as solids and their
+            // panels' sketches as the model's frames, until the design is evaluated again.
+            b.sheet = r.get("sheet").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(frames) = r.get("sketch_frames") {
+                let frames: Vec<Option<Plane>> = serde_json::from_value(frames.clone()).map_err(|_| bad("saved model: sketch frames"))?;
+                if frames.len() > b.body.face_count() {
+                    return Err(bad("saved model: sketch frames"));
+                }
+                b.sketch_frames = Some(Arc::new(frames));
+            }
             if let Some(faces) = r.get("unchecked_faces") {
                 let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
                 if faces.iter().any(|&f| f >= b.body.face_count()) {
@@ -1426,6 +1468,8 @@ impl SavedModel {
                 // What a join added is read against the evaluation that made it.
                 grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
+                // Like the hole's note, read from the evaluation that made the cut.
+                cut_splits: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1766,6 +1810,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1857,6 +1904,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2368,6 +2419,11 @@ fn cache_adopted_result(
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
     key.reached
+}
+
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
 }
 
 #[cfg(test)]

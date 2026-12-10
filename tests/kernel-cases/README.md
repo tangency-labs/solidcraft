@@ -223,8 +223,10 @@ Pull requests, merge groups and batches keep the rig's correctness checks (the c
 recorded for the same cases on its own rig run of the main commit the change is merged onto (every
 run on main keeps its `results.json`, 90 days): no build and no repeated run. When main has no
 finished run of that commit (a newer push cancelled it), a main run of a commit with the same kernel
-code and cases counts; failing that, main's last run before it is compared in report-only mode, and
-with none the check is left out with a warning.
+code and cases counts; failing that, main's last run before it is compared, and fails the same way
+(main's changes since passed this check in the merge queue, so a difference is the change's), and
+with none the check is left out with a warning. The base is fetched after the build, so a main run
+still going when the change's run starts has that long to finish.
 
 | A case fails when the change makes it | Measured |
 |---|---|
@@ -239,6 +241,23 @@ compared: one that now fails is the rig's own gate's, and one that now passes do
 Every failure says where the time or the calls went, what it means and what to do; every case's
 numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
 and the issue.
+
+**Red means failed, yellow means shown** (#28168). When a check does not block, because the run
+only reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
+why first. A red error annotation always means the check failed. A pull request compared with an
+older main run (`KERNEL_PERF_GATE=older`) is blocked like any other: main's changes since passed
+this check in the merge queue, which would fail the same finding, and the report's note says which
+run it compared with. Every finding ends with the
+command that checks its case on your machine, in its annotation and in the job summary:
+
+- **A pull request's finding:** `cargo xtask perf --area <area>` (or `--ladder`) before you push
+  again. It compares your branch with its merge-base, while CI compares with main as it is now:
+  merge the current upstream/main into your branch first, so both use the same main.
+- **A nightly finding:** check out that run's main commit and run the command its annotation
+  names, `cargo xtask perf --base-commit <last night's main> --area <area>` (or `--ladder`). The nightly
+  compared tonight's main with last night's; the pull-request command would compare tonight's
+  main with itself and show nothing.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
@@ -282,7 +301,8 @@ is on main, so this is where you see it first:
 cargo xtask perf --area fillets       # one area against main (upstream/main, else origin/main)
 cargo xtask perf --ladder             # the ladder
 cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder
-cargo xtask perf --all                # every area; --base REF for another base
+cargo xtask perf --all                # every area; --base REF for another base (its merge-base),
+                                      # --base-commit REF for that commit itself
 cargo xtask perf --cli A --base-cli B # two builds you already have
 ```
 

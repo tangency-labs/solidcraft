@@ -8,10 +8,12 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 
+use crate::expr::without_formula_marker;
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 
 /// Column-major 4×4 affine transform (`m[col][row]`).
@@ -175,6 +177,26 @@ pub fn is_placement(m: &Mat) -> bool {
         && (m[3][3] - 1.0).abs() < 1e-9
 }
 
+/// Whether `m`, a product of at most `placements` placements that each passed [`is_placement`]
+/// (a world placement down a design's nesting, say), is one: as [`is_placement`], with the
+/// rotation's deviation allowed to reach `placements` times [`ROTATION_TOLERANCE`], what that
+/// many rotations rounded within the tolerance carry together (and a hundredth more for the
+/// products of their errors). Store such a product only as [`exact_placement`] gives it.
+pub fn is_composed_placement(m: &Mat, placements: usize) -> bool {
+    rotation_deviation(m) < ROTATION_TOLERANCE * placements.max(1) as f64 * 1.01 && exact_placement(m).is_some()
+}
+
+/// `m` with its rotation replaced by the nearest exact one (the rest kept), when that is a
+/// placement ([`is_placement`]); `None` when `m` is singular, mirrored or out of range.
+pub fn exact_placement(m: &Mat) -> Option<Mat> {
+    let rotation = nearest_rotation(m)?;
+    let mut out = *m;
+    for (row, exact) in out.iter_mut().zip(rotation).take(3) {
+        row[..3].copy_from_slice(&exact[..3]);
+    }
+    is_placement(&out).then_some(out)
+}
+
 /// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
 /// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
 pub fn is_turn(m: &Mat) -> bool {
@@ -279,14 +301,18 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                     return Ok(());
                 }
                 let source_frame = doc.component_transform(source.component);
-                if !is_placement(frame) || !is_placement(&source_frame) {
+                // Each frame is the product of the placements down to its component, and carries
+                // their rounding; the captured placement is stored exact.
+                let placements = |component: u64| doc.component_ancestors(component).len().saturating_sub(1);
+                let (by_author, by_source) = (placements(author), placements(source.component));
+                if !is_composed_placement(frame, by_author) || !is_composed_placement(&source_frame, by_source) {
                     return Err(DocError::Invalid("invalid construction plane capture frame".into()));
                 }
                 let inverse = mat_inverse(frame).ok_or_else(|| DocError::Invalid("sketch author placement cannot be inverted".into()))?;
                 let captured = mat_mul(&inverse, &source_frame);
-                if !is_placement(&captured) {
-                    return Err(DocError::Invalid("invalid captured construction plane placement".into()));
-                }
+                let captured = exact_placement(&captured)
+                    .filter(|_| is_composed_placement(&captured, by_author + by_source))
+                    .ok_or_else(|| DocError::Invalid("invalid captured construction plane placement".into()))?;
                 *placement = Some(captured);
                 return Ok(());
             }
@@ -332,7 +358,7 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
 /// A rigid transform: rotation by `angle` about `axis` through `origin`, then a translation.
 pub fn rigid(translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Mat {
     let k = axis.normalized().unwrap_or(Vec3::Z);
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     let r = [
         [t * k.x * k.x + c, t * k.x * k.y + s * k.z, t * k.x * k.z - s * k.y],
@@ -665,8 +691,8 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
                 Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
                 Some(_) => {}
                 None if c.abs() < 1e-12 => {}
-                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({e})")),
-                None => terms.push(format!("{c} * ({e})")),
+                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({})", without_formula_marker(e))),
+                None => terms.push(format!("{c} * ({})", without_formula_marker(e))),
             }
         }
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
@@ -753,7 +779,7 @@ impl FeatureKind {
                         let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
                         *e = match (num(e), num(length)) {
                             (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                            _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                         };
                     }
                 }
@@ -784,12 +810,12 @@ impl FeatureKind {
                     }
                     *e = match (num(e), num(length)) {
                         (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                        _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                     };
                 }
                 let back = |e: &crate::Expr| match (num(length), num(e)) {
                     (Some(l), Some(v)) => crate::Expr::new(format!("{}", l - v)),
-                    _ => crate::Expr::new(format!("({length}) - ({e})")),
+                    _ => crate::Expr::new(format!("({}) - ({})", without_formula_marker(length), without_formula_marker(e))),
                 };
                 let (lo, hi) = (back(top_x_max), back(top_x_min));
                 *top_x_min = lo;
@@ -807,6 +833,18 @@ impl FeatureKind {
             map_vector_expr(m, translate);
             if linear_determinant(m) < 0.0 {
                 rotate_axis.0 = -rotate_axis.0;
+            }
+        }
+        // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
+        // in, not a point.
+        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0
+                && let Some(axis) = rotate_axis
+            {
+                axis.0 = -axis.0;
             }
         }
     }
@@ -1341,9 +1379,15 @@ impl Document {
     }
 
     /// Move the occurrences as [`Document::expressed_move_shifts`] worked out.
+    /// Each occurrence is found by its id from one look through the design (the first with the
+    /// id, as a search finds it): a parameter can move every placement.
     pub fn apply_expressed_shifts(&mut self, shifts: &[ExpressedShift]) {
+        let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (i, o) in self.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
+        }
         for s in shifts {
-            let Some(o) = self.occurrences.iter_mut().find(|o| o.id == s.occurrence) else { continue };
+            let Some(o) = at.get(&s.occurrence).and_then(|&i| self.occurrences.get_mut(i)) else { continue };
             for (i, v) in [s.shift.x, s.shift.y, s.shift.z].into_iter().enumerate() {
                 if let Some(t) = o.transform[3].get_mut(i) {
                     *t += v;
@@ -1604,7 +1648,7 @@ thread_local!(pub(crate) static VISITED: std::cell::Cell<usize> = const { std::c
 mod occurrence_batch_tests;
 
 /// The most occurrences a design holds.
-pub(crate) const MAX_OCCURRENCES: usize = 100_000;
+pub const MAX_OCCURRENCES: usize = 100_000;
 
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000

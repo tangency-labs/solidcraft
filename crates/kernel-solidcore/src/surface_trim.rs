@@ -208,6 +208,97 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
     pieces(stopped.ok_or_else(missed)?, long)
 }
 
+/// What an extrude To Next found ([`extrude_to_next`]). Bodies are named by their position in
+/// the bodies given.
+#[derive(Clone, Debug)]
+pub enum ToNextEnd {
+    /// Every part of the profile ends at the first face it meets: the kept solid, the bodies its
+    /// ends lie on, and whether it started inside their material (and ends where it leaves it).
+    Stopped {
+        /// The kept solid; its history is over `[prism, bodies…]`.
+        body: Box<Body>,
+        /// The bodies the ends lie on, least first.
+        hit: Vec<usize>,
+        /// The profile started inside the bodies' material.
+        inside: bool,
+    },
+    /// Part of the profile meets no body: `near` lies on the far end of that part.
+    Missed {
+        /// A point on the far end of the part that meets nothing.
+        near: Vec3,
+    },
+    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which
+    /// faces away from the start somewhere.
+    RunsOnPast {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Whether face `face` of body `body` faces the start all over is not proved.
+    Unproved {
+        /// The body.
+        body: usize,
+        /// Its face.
+        face: usize,
+    },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+    /// No solid body lies in the prism's way.
+    NoBody,
+}
+
+/// A solid extrude To Next, as solidcore-ops does it ([`solidcore_ops::stop::extrude_to_next`]):
+/// the straight prism `prism`, run along `along` from its start cap past every body, cut where
+/// each part of it first meets the material of `bodies`, or, where it starts inside it, where it
+/// leaves it. Mesh bodies and bodies apart from the prism stop nothing. The kept solid's faces
+/// are each the prism's face or the body's face it is a piece of: its history is over
+/// `[prism, bodies…]`.
+pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    const NAME: &str = "the extrude To Next";
+    use solidcore_ops::stop::{NextFace, ToNext};
+    let _span = solidcraft_profile::span("kernel", "extrude_to_next");
+    prism.require_brep("extrude To Next")?;
+    let no_form = || KernelError::Failed(format!("{NAME}: a body has no solidcore form"));
+    let form = prism.ops_body().ok_or_else(no_form)?;
+    let mut forms = Vec::new();
+    let mut given = Vec::new();
+    for (j, b) in bodies.iter().enumerate() {
+        if b.is_mesh() || crate::apart(prism, b)? {
+            continue;
+        }
+        forms.push(b.ops_body().ok_or_else(no_form)?);
+        given.push(j);
+    }
+    if forms.is_empty() {
+        return Ok(ToNextEnd::NoBody);
+    }
+    let tools: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    let found = stopped(NAME, || solidcore_ops::stop::extrude_to_next(&form.0, &form.1, &tools, [along.x, along.y, along.z]))?;
+    let body_of = |k: usize| given.get(k).copied().ok_or_else(|| KernelError::Internal(format!("{NAME}: no body {k}")));
+    Ok(match found {
+        ToNext::Stopped(next) => {
+            let kept = Body::from_record(next.record)?.with_color(prism.color());
+            let faces = next
+                .from
+                .iter()
+                .map(|f| match *f {
+                    NextFace::Prism(p) => Ok(crate::record::from_face(0, p, crate::history::Change::Kept)),
+                    NextFace::Body { body, face } => Ok(crate::record::from_face(1 + body_of(body)?, face, crate::history::Change::Modified)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let operands: Vec<&Body> = std::iter::once(prism).chain(bodies.iter().copied()).collect();
+            let body = crate::record::attach(kept, &crate::record::counts(&operands), Some(faces), &[]);
+            let hit = next.hit.iter().map(|&k| body_of(k)).collect::<Result<Vec<_>>>()?;
+            ToNextEnd::Stopped { body: Box::new(body), hit, inside: next.inside }
+        }
+        ToNext::Missed { near } => ToNextEnd::Missed { near: Vec3::new(near[0], near[1], near[2]) },
+        ToNext::RunsOnPast { body, face } => ToNextEnd::RunsOnPast { body: body_of(body)?, face },
+        ToNext::Unproved { body, face } => ToNextEnd::Unproved { body: body_of(body)?, face },
+        ToNext::Mixed => ToNextEnd::Mixed,
+    })
+}
+
 /// A solidcore-ops stop run under this call's cancellation, its errors as this crate's.
 fn stopped<T>(name: &str, stop: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     match solidcraft_smlib::stop::token() {
@@ -399,6 +490,7 @@ mod tests {
     use crate::PointClass::{OnBoundary, Outside};
     use crate::history::{Change, FaceOrigin};
     use crate::{extrude_sheet, measure, patch_region, stitch};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
@@ -593,7 +685,7 @@ mod tests {
         let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
-        let f = |phi: f64| 2.0 * a * a * phi.cos().powi(2) * r / (r * r - (a * phi.sin()).powi(2)).sqrt();
+        let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
         let h = PI / n as f64;
         let ends = (0..=n)
             .map(|k| {
@@ -609,7 +701,7 @@ mod tests {
             .sum::<f64>()
             * h
             / 3.0;
-        let inside = 16.0 * 2.0 * r * (a / r).asin() + ends;
+        let inside = 16.0 * 2.0 * r * (a / r).det_asin() + ends;
         let on = Vec3::new(0.0, r, 20.0);
         let kept = trim(&half, &tool, on).unwrap();
         eprintln!("slot on the cylinder: {} measured, {inside} analytic", area(&kept));
@@ -648,7 +740,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { origin: Vec3::new(0.0, d, 0.0), y: Vec3::Z, ..Plane::XZ };
-        let inside = 32.0 * r * (a / d).atan() + 2.0 * PI * r * ((a * a + d * d).sqrt() - d);
+        let inside = 32.0 * r * (a / d).det_atan() + 2.0 * PI * r * ((a * a + d * d).sqrt() - d);
         let all = PI * r * 40.0;
         let bound = 45e-6 * 2.0 * PI * a;
         let (on, beside) = (Vec3::new(0.0, r, 20.0), Vec3::new(r, 0.0, 20.0));
@@ -834,6 +926,27 @@ mod tests {
         assert!(stop_at_bodies(&wall, &[&slab], &[], up).is_err());
         assert!(stop_at_bodies(&wall, &[&slab], &starts, Vec3::ZERO).is_err());
         assert!(stop_at_bodies(&wall, &[&slab], &[Vec3::new(f64::NAN, 0.0, 0.0)], up).is_err());
+    }
+
+    /// A solid To Next keeps the column up to the first body's underside, each face a piece of
+    /// the prism's or the body's, and names the body it ends on (#24796). 10 x 10 x 20 = 2000.
+    #[test]
+    fn a_solid_to_next_ends_at_the_first_body() {
+        let column = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 50.0)).unwrap();
+        let aside = crate::box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap();
+        let slab = crate::box_solid(Vec3::new(-1.0, -1.0, 20.0), Vec3::new(11.0, 11.0, 22.0)).unwrap();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let ToNextEnd::Stopped { body, hit, inside } = extrude_to_next(&column, &[&aside, &slab], up).unwrap() else { panic!("not stopped") };
+        assert!(hit == [1] && !inside, "{hit:?}");
+        let v = measure(&body).unwrap().volume;
+        assert!(rel(v, 2000.0) < 1e-9, "{v}");
+        let h = body.history().unwrap();
+        assert_eq!(h.faces.len(), 6);
+        let on_slab = h.faces.iter().filter(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 2, .. }])).count();
+        assert_eq!(on_slab, 1, "{h:?}");
+        // Nothing in the way: no body; a direction of no length: refused.
+        assert!(matches!(extrude_to_next(&column, &[&aside], up).unwrap(), ToNextEnd::NoBody));
+        assert!(extrude_to_next(&column, &[&slab], Vec3::ZERO).is_err());
     }
 
     /// The normal of each face of `b`, from its display triangles' winding (each face is flat).

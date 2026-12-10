@@ -396,8 +396,8 @@ ordinary `<plugin>.<entry>` command for panels, scripts and MCP. The group's lab
 **Plugins** menu. Manage plugins in **Preferences › Plugins** (File › Plugins… opens it): install, turn on or off, and remove. Disabled entries remain listed but cannot be selected. Discovery examines at most 1,024
 package folders and 8,192 host slot items. Only enabled plugins contribute host menu and ribbon
 items. The host draws each slot item with the plugin's name,
-a plugin badge and the entry name. Plugins declare placement in their manifests and supply no
-widget, menu or ribbon code.
+a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
+Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
 | Declared slot | Placement (names ignore case) |
 |---|---|
@@ -410,6 +410,48 @@ The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
 For example, `{"kind":"menu","name":"File"}` places an entry in File;
 `{"kind":"ribbon","name":"Model"}` places it in Model.
+
+### Button and menu labels
+
+A slot can carry its own `label`, the text its button or menu item shows, so an entry named
+`quick-save` can read **Quick save**:
+
+```json
+"slots": [{"kind": "ribbon", "name": "Model", "label": "Quick save"}]
+```
+
+A button in the Model tab's **Plugins** group shows the first of these that is set:
+
+1. the `label` of the entry's `ribbon` slot;
+2. the entry's own `label`;
+3. the `ribbon` slot's `name`, when it is not a tab's name;
+4. the `menu` slot's `name`;
+5. the plugin's name, for a plugin with one entry;
+6. the entry's name.
+
+An item in another tab, or in the File or Help menu, shows that slot's `label`, else the entry's
+`label`, else the entry's name.
+
+Rows in the Plugins menu and the entry's dialog show the first of these that is set: the entry's
+schema `title`; the `menu` slot's `label`; the entry's `label`; the `menu` slot's `name`; the
+`ribbon` slot's `label`; the `ribbon` slot's `name`, when it is not a tab's name; the plugin's name,
+for a plugin with one entry; the entry's name. So an entry with an unlabelled `menu` slot named
+`File` and a `ribbon` slot labelled `Quick save` reads **File** in the Plugins menu and **Quick
+save** on its button: give the `menu` slot a `label` too.
+
+A slot's `label`, when given, must have some text (at most 80 characters, on one line): leave it
+out rather than give it empty. An empty entry `label` counts as not set, and labels are trimmed.
+The command id stays `<plugin-id>.<entry>` whatever the label.
+
+To keep an entry's own button out of the Model tab's Plugins group, for example because it has a
+button in another tab, set `"model_group": false` on the entry. Setting it on the entry's `ribbon`
+slot works too, unless the entry sets `model_group` itself: the entry's value wins. `model_group`
+changes neither of these: an entry in one of the plugin's
+[`ribbon_groups`](#grouping-ribbon-buttons) stays in that group's drop-down, and an entry the user
+pinned to the ribbon keeps its button.
+
+Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
+[`ribbon_groups`](#grouping-ribbon-buttons).
 
 ### Grouping ribbon buttons
 
@@ -469,7 +511,10 @@ The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The di
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
 existing `plugin.run` transaction. By default, importer menu entries show options before choosing
-a file, and File › Open and drag-and-drop import their paths directly.
+a file, and File › Open and drag-and-drop import their paths directly. So does a file named on the
+command line (`solidcraft part.smp`, also with `--read-only`), handed to a running SolidCraft by a
+second launch, or opened by the system: it goes to the importer that claims its extension, or, when
+none does, says that an importer plugin could open it.
 An importer entry may set `"file_first": true` in its manifest to choose the file before its
 options appear, so they can match the file. Its menu entry asks for the file first, and File › Open
 and drag-and-drop already have a path and go straight to the same form. Open file opens it as a
@@ -1928,6 +1973,10 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 `exhausted` (`limit` is `fuel`, `memory_mib`, `host_calls`, `stack_kib`, `deadline_ms` or `design_mib`, with
 `allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
 
+Native `file` and `doc` commands also stay within the caller's file scope. Plugin grants cannot widen it.
+Plugin scopes exclude hidden descendants, including when the caller explicitly approves a folder.
+Named grants and read-only input grants retain these caller restrictions.
+
 ## Plugin data in a design
 
 A plugin chooses the lifetime of each setting. Keep values that determine a particular part
@@ -2001,9 +2050,28 @@ Revoking approvals or disabling the plugin keeps its settings.
 
 ### Design storage (`storage@0.1`)
 
-A design container reserves `plugins/<plugin-id>/` for a plugin's own files. They are kept and
-saved back untouched when the plugin is missing, and opening a design never fails because a plugin
-is missing.
+A design container reserves `plugins/<plugin-id>/` for a plugin's own files. A supported key is
+`<plugin-id>/<relative-path>`, at most 255 bytes including the id and separators. The id has
+1..64 lowercase ASCII letters, digits or internal hyphens. Each path component contains ASCII
+letters, digits, `.`, `_` or `-`; it must be nonempty and cannot start with `.`. Unsupported names
+are ignored.
+
+SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
+excess files and unreadable supported data never prevent a design from opening. Readable files
+within the limit remain available, and warnings name supported files left out and the reasons.
+An incomplete design remains editable and autosaves normally. Use **Save As** to save your work
+to a different .sc file: it keeps all readable data and the warning, but cannot recreate the
+omitted files. SolidCraft refuses to overwrite the original source (including its filesystem
+aliases) while plugin data is missing. Recovery snapshots and partial copies record the omitted
+filenames, reasons and original source paths, so reopening or recovering them keeps this
+protection. It survives undo, cloning and edits to loaded files; saving the copy again is allowed.
+Keep the original to recover its unread data separately. Plain JSON still cannot carry loaded
+binary files; use a container for those.
+
+When nothing is missing, readable files are saved back byte for byte even if the plugin is absent.
+Every container writer checks the file count once before writing, including designs without mesh
+imports. Low-level byte encoders can make partial snapshots with omission evidence; file writers
+must check the recorded source paths before replacing a file.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it

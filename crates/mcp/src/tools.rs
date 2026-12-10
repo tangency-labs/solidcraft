@@ -730,7 +730,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "new_design",
             "New design",
             "Start a new, empty design (unsaved changes to the current one are discarded). With `new_tab: true` in the desktop app it opens in a \
-             tab of its own and the current design stays open; every later call acts on the new design, and `document_id` in the reply \
+             tab of its own and the current design stays open; this client's later calls that name no `document` act on the new design, \
+             even when another client or the person shows another tab, until this client turns to another tab, and `document_id` in the reply \
              names it (`document.list` and `document.activate` list and switch between the open designs, through `execute`).",
             object(
                 json!({
@@ -807,11 +808,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         ),
     ];
     for def in &mut defs {
-        if let Some(name) = def["name"].as_str()
-            && is_document_targeted_tool(name)
+        let arg = def["name"].as_str().filter(|name| is_document_targeted_tool(name)).map(document_arg);
+        if let Some(arg) = arg
             && let Some(props) = def.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut)
         {
-            props.entry("document").or_insert_with(document_arg);
+            props.entry("document").or_insert(arg);
         }
     }
     defs
@@ -837,10 +838,18 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
     )
 }
 
-fn document_arg() -> Value {
+/// The `document` argument of `tool`. Its default follows the server: pictures show the window,
+/// and clients sharing one HTTP server have no tab of their own (#27584).
+fn document_arg(tool: &str) -> Value {
+    let default = if matches!(tool, "screenshot" | "compare_picture") {
+        "the active tab"
+    } else {
+        "the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with \
+         `document.activate` (refused once that tab is closed)"
+    };
     json!({
         "anyOf": [{"type": "string"}, {"type": "integer"}],
-        "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: active tab)"
+        "description": format!("Target open tab by `document_id`, `tab_id`, file path, or title (default: {default})")
     })
 }
 
@@ -1090,6 +1099,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn in_process(&self) -> bool {
         self.inner.in_process()
+    }
+
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
     }
 
     fn notice(&self) -> Option<String> {
@@ -1458,6 +1471,8 @@ fn command_error(command: &str, error: String) -> String {
     if normalized.is_empty() {
         return error;
     }
+    let near = (normalized.len() / 4).max(2);
+    let verb = id.rsplit(['.', ' ', '-']).find(|s| !s.is_empty());
     let words: Vec<_> = id.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
     let mut closest: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
@@ -1465,10 +1480,13 @@ fn command_error(command: &str, error: String) -> String {
             let candidate = normalize(spec.id);
             let distance = command_distance(&normalized, &candidate);
             let shared = spec.id.split('.').filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
+            let same_verb = verb.is_some_and(|v| spec.id.rsplit('.').next().is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id);
-            (alternative || distance <= (normalized.len() / 4).max(2) || shared > 0).then_some((
+            (alternative || distance <= near || same_verb || shared > 0).then_some((
                 normalized != candidate,
                 !alternative,
+                distance > near,
+                !same_verb,
                 distance,
                 std::cmp::Reverse(shared),
                 spec.id,
@@ -1476,7 +1494,7 @@ fn command_error(command: &str, error: String) -> String {
         })
         .collect();
     closest.sort_unstable();
-    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, id)| format!("`{id}`")).collect();
+    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, _, _, id)| format!("`{id}`")).collect();
     let mut message = format!("unknown command `{command}`");
     if !hints.is_empty() {
         message.push_str(&format!("; closest: {}", hints.join(", ")));
@@ -1996,6 +2014,25 @@ impl Narrow {
     }
 }
 
+/// Whether engine command `c` (its canonical id) with `params` can change the app's active design
+/// tab: a tab switch, an opened or imported file, a closed tab or a new design in a tab of its own.
+pub(crate) fn command_turns_tab(c: &str, params: Option<&Value>) -> bool {
+    matches!(c, "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import")
+        || (c == "file.new" && params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))
+}
+
+/// The engine command batch `step` runs (a command, or a tool or `execute` standing for one), as
+/// its canonical id, with its params; `None` for a step that is no command.
+pub(crate) fn batch_step_command(step: &Value) -> Option<(&'static str, Value)> {
+    let (command, params, _) = batch_step(step).ok()?;
+    let (id, params) = if command.is_empty() {
+        (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params").cloned().unwrap_or(Value::Null))
+    } else {
+        (command.as_str(), params)
+    };
+    solidcraft_engine::find_command(id).map(|spec| (spec.id, params))
+}
+
 /// A `batch` step as the engine command it runs: an engine command as it is, or one of these
 /// tools' names (an agent writes the tool it knows) with that tool's arguments as its params.
 /// `Ok((command, params, narrow))`: `narrow` cuts the step's result down as the tool would; an empty
@@ -2127,6 +2164,16 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
     }
+}
+
+/// A step that names a tool takes that tool's arguments as its `params`, so they are checked
+/// against the tool's schema (`defs`) as the tool's own call checks them. Unchecked, the mapping
+/// in [`batch_step`] dropped what it did not know and the step ran without it: a `call_command`
+/// step whose `params` came as text ran its command with none.
+fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+    let arguments = step.get("params").filter(|p| !p.is_null()).cloned().unwrap_or(json!({}));
+    solidcraft_mcp_server::check_arguments(defs, tool, &arguments)
 }
 
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
@@ -2320,6 +2367,12 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
             Err(e) => json!({"omitted": omitted, "error": e}),
         };
     }
+}
+
+/// The steps of the script file a `batch` call names as `path`, read as the batch reads them;
+/// `None` when it names none or the file can't be read (the batch then fails unsent).
+pub(crate) fn batch_file_steps(args: &Value) -> Option<Vec<Value>> {
+    script_file(args.as_object()?).ok().flatten()
 }
 
 /// The steps of the script file `batch` was given as `path` (`None`: it was given `commands`).
@@ -2609,7 +2662,7 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), ctx);
+    let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
@@ -2734,6 +2787,7 @@ fn batch_run(
     report: bool,
     delta: bool,
     expect: Option<&Expect>,
+    opts: Options,
     ctx: &CallContext,
 ) -> BatchOutcome {
     let from_file = match script_file(a) {
@@ -2760,10 +2814,15 @@ fn batch_run(
     // fails the batch before anything is sent.
     let mut mapped: Vec<Value> = Vec::with_capacity(steps.len());
     let mut narrows: Vec<(usize, Narrow)> = Vec::new();
+    // The tools' schemas, built when the first step names a tool.
+    let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
+            if !command.is_empty() {
+                tool_step_arguments(step, tool_defs.get_or_insert_with(|| tool_definitions_with(opts)))?;
+            }
             let (id, command_params) = if command.is_empty() {
                 (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params"))
             } else {
@@ -2776,14 +2835,7 @@ fn batch_run(
                 Some(c @ ("component.edit_in_place" | "component.finish_edit")) => {
                     Err(format!("`{c}` goes to another design's tab: send it on its own, not in a batch"))
                 }
-                Some(c)
-                    if rollback
-                        && b.has_ui()
-                        && (matches!(
-                            c,
-                            "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import"
-                        ) || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
-                {
+                Some(c) if rollback && b.has_ui() && command_turns_tab(c, command_params) => {
                     Err(format!("`{c}` can change the active design tab: run it separately or use `rollback: false`"))
                 }
                 _ => Ok((command, params, narrow)),

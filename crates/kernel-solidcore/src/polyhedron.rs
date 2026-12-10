@@ -4,6 +4,7 @@
 //! planes (vertices are triple-plane intersections, edges lines, faces planes, pcurves exact),
 //! taken by SMLib and checked there.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
@@ -67,7 +68,7 @@ fn combinatorics(hs: &[HalfSpace]) -> Result<(Vec<Vec3>, Vec<(usize, Vec<usize>)
         let w = h.n.cross(u);
         let mut ordered = on.clone();
         ordered.sort_by(|a, b| {
-            let ang = |i: usize| verts.get(i).map(|v| (*v - c).dot(w).atan2((*v - c).dot(u))).unwrap_or(0.0);
+            let ang = |i: usize| verts.get(i).map(|v| (*v - c).dot(w).det_atan2((*v - c).dot(u))).unwrap_or(0.0);
             ang(*a).total_cmp(&ang(*b))
         });
         faces_idx.push((hi, ordered));

@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use super::*;
@@ -93,7 +94,7 @@ fn a_cube_edge_in_an_isometric_view() {
 #[test]
 fn a_bevel_reads_its_angles_to_the_view_and_the_model() {
     let rise = 30f64.to_radians();
-    let bevel = (Vec3::ZERO, Vec3::new(rise.cos(), 0.0, rise.sin()) * 10.0);
+    let bevel = (Vec3::ZERO, Vec3::new(rise.det_cos(), 0.0, rise.det_sin()) * 10.0);
     let upright = Edge(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0));
     for (from, value) in [(AngleFrom::Horizontal, 30.0), (AngleFrom::Vertical, 60.0), (ModelAxis(Vec3::X), 30.0), (upright, 60.0)] {
         let m = angle(&front(), bevel, from, Projected).unwrap();
@@ -336,16 +337,16 @@ fn a_cones_silhouettes_are_its_sides_the_view_sees_edge_on() {
     let ([a, b], foreshortened) = cone.silhouettes(&front()).unwrap();
     assert!(!foreshortened);
     for side in [a, b] {
-        assert!(close(side.len(), 1.0) && close(side.dot(Vec3::X), quarter.cos()) && side.dot(front().normal()).abs() < 1e-12, "{side:?}");
+        assert!(close(side.len(), 1.0) && close(side.dot(Vec3::X), quarter.det_cos()) && side.dot(front().normal()).abs() < 1e-12, "{side:?}");
     }
-    assert!(close(a.dot(b), (2.0 * quarter).cos()), "{a:?} {b:?}");
+    assert!(close(a.dot(b), (2.0 * quarter).det_cos()), "{a:?} {b:?}");
     // Its axis up the view's normal's slant: each side still holds the view's direction in its tangent plane.
     let tilted = Cone { axis: Vec3::Z, half_angle: PI / 6.0, ..cone };
     let ([a, b], foreshortened) = tilted.silhouettes(&iso()).unwrap();
     assert!(foreshortened);
     for side in [a, b] {
         let normal = side.cross(Vec3::Z.cross(side));
-        assert!(close(side.dot(Vec3::Z), (PI / 6.0).cos()) && normal.dot(iso().normal()).abs() < 1e-12, "{side:?}");
+        assert!(close(side.dot(Vec3::Z), (PI / 6.0).det_cos()) && normal.dot(iso().normal()).abs() < 1e-12, "{side:?}");
     }
     refused(Cone { axis: front().normal(), ..cone }.silhouettes(&front()), "end-on");
     refused(Cone { axis: Vec3::Z, half_angle: PI / 3.0, ..cone }.silhouettes(&iso()), "end-on");

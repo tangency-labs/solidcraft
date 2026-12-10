@@ -69,6 +69,7 @@ impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
 impl Answer for Vec<(usize, [f64; 3])> {}
+impl Answer for Vec<[[f64; 3]; 2]> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -718,23 +719,6 @@ pub fn centroid_and_mean_radius(points: &[[f64; 2]]) -> Result<PointSetSummary> 
         centroid: summary.centroid.to_array(),
         mean_distance: summary.mean_distance,
     })
-}
-
-/// The cosine of the angle between the directions `a` and `b` in a plane, held to `[-1, 1]`
-/// (`query::api_queries::direction_cosine_2d`). `None` when either has no length.
-///
-/// # Errors
-/// [`Error::Argument`] for a coordinate that is not finite.
-pub fn direction_cosine_2d(a: [f64; 2], b: [f64; 2]) -> Result<Option<f64>> {
-    let finite = |v: [f64; 2]| v.iter().all(|x| x.is_finite());
-    if !finite(a) || !finite(b) {
-        return Err(Error::Argument);
-    }
-    q::direction_cosine_2d(
-        solidcore::Vec2::new(a[0], a[1]),
-        solidcore::Vec2::new(b[0], b[1]),
-    )
-    .map_err(status)
 }
 
 /// The vector from point `from` to point `to`.
@@ -1929,6 +1913,30 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// Each record face's box, least corner then greatest, in record order
+    /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
+    /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
+    /// the zone tolerance the closest-point solve works to. A point further than `r` from a face's
+    /// box is further than `r` from the face, by any distance the kernel measures to it
+    /// ([`Body::closest_to_point`]). The body is only read.
+    ///
+    /// # Errors
+    /// The kernel's error for a face it cannot box.
+    pub fn face_boxes(&self, order: &Order) -> Result<Vec<[[f64; 3]; 2]>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("face_boxes", self, |k, b| {
+            faces
+                .iter()
+                .map(|&f| {
+                    let x = q::face_reach_box(k, b, f)?;
+                    Ok([array(x.min()), array(x.max())])
+                })
+                .collect::<solidcore::Result<Vec<_>>>()
         })
     }
 
@@ -4923,6 +4931,44 @@ pub(crate) mod tests {
         })
         .unwrap()
         .unwrap();
+    }
+
+    /// The boxes are the kernel's (`face_reach_box`, tested there), one per record face in record
+    /// order: each holds the point the kernel finds nearest on its own face, and the hole's wall
+    /// is boxed on its own, not as the plate (#28826).
+    #[test]
+    fn face_boxes_forward_the_kernels_box_of_each_record_face() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = kernel_order(&body);
+        let boxes = body.face_boxes(&order).unwrap();
+        assert_eq!(boxes.len(), order.faces.len());
+        let holds =
+            |[lo, hi]: [[f64; 3]; 2], p: [f64; 3]| (0..3).all(|i| lo[i] <= p[i] && p[i] <= hi[i]);
+        let mut walls = 0;
+        for (f, &b) in boxes.iter().enumerate() {
+            for p in [
+                [0.0, 0.0, 0.5],
+                [3.0, 1.0, 1.0],
+                [-7.0, 2.0, 4.0],
+                [0.5, -9.0, -2.0],
+            ] {
+                let d = body
+                    .closest_to_point(&order, &[f], &[], p)
+                    .unwrap()
+                    .unwrap();
+                assert!(holds(b, d.to), "face {f} {b:?} {p:?}: {d:?}");
+            }
+            if body.face_plane_normal(&order, f).unwrap().is_none() {
+                walls += 1;
+                assert!(b[0][0] > -2.001 && b[1][0] < 2.001, "{b:?}");
+            }
+        }
+        assert!(walls > 0);
     }
 
     #[test]

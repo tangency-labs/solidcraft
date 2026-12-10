@@ -14,6 +14,8 @@
 //! linkage, a slider-crank) are met by moving the values of the other joints around the loop;
 //! those that still disagree are reported.
 
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -40,8 +42,8 @@ pub const MAX_JOINTS: usize = 10_000;
 #[serde(untagged)]
 pub enum AxisRef {
     Target(AxisTarget),
-    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes, or a construction axis
-    /// feature name.
+    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes. A design saved before
+    /// #28953 could name a construction axis here; it opens as a [`AxisTarget::Construction`].
     Name(String),
 }
 
@@ -51,8 +53,8 @@ pub enum AxisRef {
 pub enum AxisTarget {
     /// An origin axis: "X", "Y", or "Z" (the side's own component's).
     Origin { axis: String },
-    /// A construction axis feature, by name, bound to the component that owns it.
-    Construction { name: String },
+    /// A construction axis feature, by id (#28953), bound to the component that owns it.
+    Construction { feature: crate::FeatureId },
     /// An origin datum of an exact placement (`o:2/3/origin/X`), re-resolved at every solve.
     Datum { datum: DatumRef },
     /// An axis from model or sketch geometry.
@@ -64,8 +66,8 @@ impl AxisRef {
         AxisRef::Target(AxisTarget::Origin { axis: axis.into() })
     }
 
-    pub fn construction(name: impl Into<String>) -> Self {
-        AxisRef::Target(AxisTarget::Construction { name: name.into() })
+    pub fn construction(feature: impl Into<crate::FeatureId>) -> Self {
+        AxisRef::Target(AxisTarget::Construction { feature: feature.into() })
     }
 
     pub fn datum(datum: DatumRef) -> Self {
@@ -83,6 +85,18 @@ impl AxisRef {
     pub fn geo(geo: crate::construct::GeoRef) -> Self {
         AxisRef::Target(AxisTarget::Geo { geo })
     }
+}
+
+/// A between-faces pair in the order its frame is built from, whichever order the walls were
+/// picked in: by face name, then by pick. The second wall gives the frame's z.
+pub(super) fn walls_in_order<'p>(a: &'p FacePick, b: &'p FacePick) -> (&'p FacePick, &'p FacePick) {
+    let order = a
+        .face
+        .cmp(&b.face)
+        .then_with(|| a.pick.x.total_cmp(&b.pick.x))
+        .then_with(|| a.pick.y.total_cmp(&b.pick.y))
+        .then_with(|| a.pick.z.total_cmp(&b.pick.z));
+    if order.is_gt() { (b, a) } else { (a, b) }
 }
 
 /// One face of a between-faces pair: its persistent name and a pick in component coordinates
@@ -944,6 +958,12 @@ pub struct Joint {
     /// Baseline DOF expressions before timeline `CapturePosition` features are applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_exprs: Vec<Option<String>>,
+    /// The `CapturePosition` marker the joint holds from (#26617): the timeline before it builds
+    /// with the joint's parts where they stood before it was made. `None` (older designs, joints
+    /// that moved nothing as they were made) and a marker that is gone or suppressed hold it from
+    /// the start of the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<u64>,
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
@@ -1570,15 +1590,15 @@ fn frame_with_x_policy(o: Vec3, z: Vec3, x: Option<Vec3>, strict_x: bool) -> Opt
 }
 
 fn rot_z(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn rot_x(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn rot_y(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn shift(x: f64, y: f64, z: f64) -> Mat {
@@ -1732,23 +1752,20 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("X") => Ok((Vec3::ZERO, Vec3::X)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Y") => Ok((Vec3::ZERO, Vec3::Y)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Z") => Ok((Vec3::ZERO, Vec3::Z)),
-        AxisRef::Target(AxisTarget::Construction { name }) | AxisRef::Name(name) => {
-            let mut match_comp = None;
-            for c in &st.construct {
-                if c.name == *name {
-                    if let ConstructGeom::Axis { origin, dir } = &c.geom {
-                        let feat_comp = doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-                        if feat_comp == comp {
-                            match_comp = Some((*origin, *dir));
-                            break;
-                        }
-                    } else {
-                        return Err(DocError::Invalid(format!("construction `{name}` is not an axis")));
-                    }
-                }
+        AxisRef::Target(AxisTarget::Construction { feature }) => {
+            // Named as the design knows it (#28953): a deleted axis by the name it had.
+            let label = doc.feature_label(feature.0);
+            let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| DocError::Unknown(format!("construction axis `{label}`")))?;
+            let ConstructGeom::Axis { origin, dir } = &c.geom else {
+                return Err(DocError::Invalid(format!("construction `{label}` is not an axis")));
+            };
+            // Only in the component that owns it: no reach into another component.
+            if doc.feature(c.feature).map_or(0, |f| f.component) != comp {
+                return Err(DocError::Unknown(format!("construction axis `{label}` in this component")));
             }
-            match_comp.ok_or_else(|| DocError::Unknown(format!("construction axis `{name}`")))
+            Ok((*origin, *dir))
         }
+        AxisRef::Name(name) => Err(DocError::Unknown(format!("axis `{name}`"))),
         AxisRef::Target(AxisTarget::Datum { datum }) => {
             // Through the core: the datum in the world (its exact placement), then into the
             // side's frame. `resolve_datum_in`'s component mapping is not used here: it goes
@@ -1982,13 +1999,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
             let comp = component_of(doc, o.occurrence)?;
             // Use a stable wall as the normal source, including for faces parallel only within
             // tolerance. Reversing the pick order must leave the whole joint frame unchanged.
-            let order = a
-                .face
-                .cmp(&b.face)
-                .then_with(|| a.pick.x.total_cmp(&b.pick.x))
-                .then_with(|| a.pick.y.total_cmp(&b.pick.y))
-                .then_with(|| a.pick.z.total_cmp(&b.pick.z));
-            let (a, b) = if order.is_gt() { (b, a) } else { (a, b) };
+            let (a, b) = walls_in_order(a, b);
             let fa = face::between_face(doc, st, comp, a)?;
             let fb = face::between_face(doc, st, comp, b)?;
             if std::ptr::eq(fa.body, fb.body) && fa.face == fb.face {
@@ -2325,7 +2336,7 @@ fn mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     // angles to rounding.
     let c = |i: usize, k: usize| (0..3).map(|n| a[i][n] * b[k][n]).sum::<f64>();
     let sin2 = Vec3::new(c(1, 2) - c(2, 1), c(2, 0) - c(0, 2), c(0, 1) - c(1, 0)).len();
-    (t, sin2.atan2(c(0, 0) + c(1, 1) + c(2, 2) - 1.0))
+    (t, sin2.det_atan2(c(0, 0) + c(1, 1) + c(2, 2) - 1.0))
 }
 
 /// Passes over the motion links at most: a chain of up to this many links carries its value
@@ -4136,8 +4147,19 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     placed.remove(&0);
     // A placement that is not a rigid motion within range (values that ran off to infinity, say)
-    // is not applied: the joints placing that occurrence report it.
-    let bad: Vec<u64> = placed.iter().filter(|(_, m)| !crate::is_placement(m)).map(|(occ, _)| *occ).collect();
+    // is not applied: the joints placing that occurrence report it. A world placement is the
+    // product of the placements down to it, and a joint takes one from the other side's, so it
+    // carries the rounding of as many placements as the design's deepest nesting holds.
+    // (The nesting is measured only when a placement needs it.)
+    let mut measured = None;
+    let mut deepest = || {
+        *measured.get_or_insert_with(|| {
+            let index = OccurrenceIndex::new(doc);
+            doc.occurrences.iter().map(|o| index.depth(o.id) + 1).max().unwrap_or(1)
+        })
+    };
+    let bad: Vec<u64> =
+        placed.iter().filter(|(_, m)| !crate::is_placement(m) && !crate::is_composed_placement(m, deepest())).map(|(occ, _)| *occ).collect();
     for occ in bad {
         placed.remove(&occ);
         for j in asm.joints.iter().chain(&held_contents).filter(|j| !j.suppressed && (j.a.occurrence == occ || j.b.occurrence == occ)) {
@@ -4709,12 +4731,11 @@ impl Document {
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
             let at = occurrence_at.get(occ).copied();
-            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| {
-                let (dt, da) = mismatch(&o.transform, &local);
-                dt > 1e-9 || da > 1e-10
-            });
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| placement_moved(&o.transform, &local));
             if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
-                o.transform = local;
+                // A placement composed of rounded ones is stored as the exact rotation nearest
+                // it, as one placement must be for the design to open again.
+                o.transform = crate::exact_placement(&local).unwrap_or(local);
                 changed = true;
             }
         }
@@ -4759,7 +4780,7 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
 #[path = "joints_relations.rs"]
 mod relations;
 
@@ -4862,6 +4883,19 @@ pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
 }
 
+/// The largest gap a joint solve leaves in a loop it still keeps closed: `loose_gap` at its
+/// widest. A placement that differs by less than this is the solve's own rounding, not a move.
+pub const SOLVED_PLACEMENT_MM: f64 = CONFLICT_MM / 4.0;
+pub const SOLVED_PLACEMENT_RAD: f64 = CONFLICT_RAD / 4.0;
+
+/// Whether `b` places a part further from where `a` has it than a joint solve's own rounding.
+/// Writing a smaller step back makes the next solve write the same residual, so the refresh
+/// after a solve never settles (#29937). No feature or person reads a placement this close.
+pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
+    let (dt, da) = mismatch(a, b);
+    dt > SOLVED_PLACEMENT_MM || da > SOLVED_PLACEMENT_RAD
+}
+
 /// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
 /// occurrences in their current world poses.
 #[derive(Clone, Debug)]
@@ -4931,7 +4965,7 @@ pub fn keep_in_place_params(
         let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
         if r.abs() < 1e-12 { 0.0 } else { r }
     };
-    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
+    let parallel_err = det::atan2(det::hypot(bz.x, bz.y), bz.z.abs());
     let require_parallel = |what: &str| -> std::result::Result<(), String> {
         if parallel_err > ANG_TOL {
             return Err(format!(
@@ -4946,36 +4980,36 @@ pub fn keep_in_place_params(
         if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
     };
     let zyz_from_rot = |r: &Mat| -> [f64; 3] {
-        let pitch = r[2][2].clamp(-1.0, 1.0).acos();
-        if pitch.sin().abs() > 1e-9 {
-            let yaw = f64::atan2(r[2][1], r[2][0]);
-            let roll = f64::atan2(r[1][2], -r[0][2]);
+        let pitch = r[2][2].clamp(-1.0, 1.0).det_acos();
+        if pitch.det_sin().abs() > 1e-9 {
+            let yaw = det::atan2(r[2][1], r[2][0]);
+            let roll = det::atan2(r[1][2], -r[0][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else if r[2][2] >= 0.0 {
-            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let yaw = det::atan2(r[0][1], r[0][0]);
             [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
         } else {
-            let yaw = f64::atan2(-r[0][1], -r[0][0]);
+            let yaw = det::atan2(-r[0][1], -r[0][0]);
             [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
         }
     };
     let zyx_from_rot = |r: &Mat| -> [f64; 3] {
-        let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
-        if pitch.cos().abs() > 1e-9 {
-            let yaw = f64::atan2(r[0][1], r[0][0]);
-            let roll = f64::atan2(r[1][2], r[2][2]);
+        let pitch = (-r[0][2]).clamp(-1.0, 1.0).det_asin();
+        if pitch.det_cos().abs() > 1e-9 {
+            let yaw = det::atan2(r[0][1], r[0][0]);
+            let roll = det::atan2(r[1][2], r[2][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else {
-            let yaw = f64::atan2(-r[1][0], r[1][1]);
+            let yaw = det::atan2(-r[1][0], r[1][1]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
         }
     };
 
     let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
-    let theta = f64::atan2(bx.y, bx.x);
+    let theta = det::atan2(bx.y, bx.x);
     let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
 
-    let (flip, offset_xy, offset, angle, values) = match j.kind {
+    let (flip, mut offset_xy, offset, angle, values) = match j.kind {
         JointKind::Rigid => {
             require_parallel("axes")?;
             (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
@@ -5045,7 +5079,7 @@ pub fn keep_in_place_params(
             (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
         }
         JointKind::Perpendicular => {
-            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            let perp_err = det::atan2(bz.z.abs(), det::hypot(bz.x, bz.y));
             if perp_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -5056,21 +5090,21 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
-            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
+            let turn = det::atan2(s_z * bz.x, -s_z * bz.y);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::Angle => {
             let flip = j.flip;
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
-            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
-            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
+            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).det_acos());
+            let turn = if tilt.det_sin().abs() > 1e-9 { det::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::PointOnPlane => {
@@ -5085,7 +5119,7 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let angle = j.angle;
             let offset_xy = if forbids_lateral {
-                let lat_err = f64::hypot(p.x, p.y);
+                let lat_err = det::hypot(p.x, p.y);
                 if lat_err > POS_TOL {
                     return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
                 }
@@ -5106,7 +5140,7 @@ pub fn keep_in_place_params(
             (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
         }
         JointKind::LineOnPlane => {
-            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            let plane_err = det::atan2(bz.z.abs(), det::hypot(bz.x, bz.y));
             if plane_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -5116,13 +5150,16 @@ pub fn keep_in_place_params(
             }
             let flip = j.flip;
             let f_flip = flip_mat(flip);
-            let turn = f64::atan2(bz.y, bz.x);
+            let turn = det::atan2(bz.y, bz.x);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
     };
+    if forbids_lateral && offset_xy != [0.0, 0.0] && offset_xy[0].det_hypot(offset_xy[1]) <= POS_TOL {
+        offset_xy = [0.0, 0.0];
+    }
 
     if !offset_xy[0].is_finite()
         || !offset_xy[1].is_finite()
@@ -5337,6 +5374,7 @@ mod tests {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             })
@@ -5454,6 +5492,11 @@ mod tests {
         assert!((a - 1e-9).abs() < 1e-15, "{a}");
         let (_, a) = mismatch(&rot_z(3.0), &IDENTITY);
         assert!((a - 3.0).abs() < 1e-12, "{a}");
+        // A solve's own rounding is not a move: the gap a loop solve leaves at its widest.
+        assert!(!placement_moved(&IDENTITY, &shift(1e-6, 0.0, 0.0)));
+        assert!(!placement_moved(&IDENTITY, &rot_z(1e-7)));
+        assert!(placement_moved(&IDENTITY, &shift(1e-3, 0.0, 0.0)));
+        assert!(placement_moved(&IDENTITY, &rot_z(1e-6)));
     }
 
     /// Applying a solution stores each occurrence in its parent's frame as the loop has left it:
@@ -5492,6 +5535,10 @@ mod tests {
         let values: Vec<_> = doc.assembly.joints.iter().map(|j| j.values.clone()).collect();
         assert_eq!(values, vec![vec![0.0], vec![0.75]]);
         assert!(!doc.apply_joint_solution(&Solution { world, ..Solution::default() }), "applied twice, nothing moves");
+        // A solve that leaves a part a rounding step away moved nothing: writing it back would
+        // make the next solve write the same residual.
+        let rounding = BTreeMap::from([(10, mat_mul(&w10, &shift(1.2e-7, 0.0, 0.0)))]);
+        assert!(!doc.apply_joint_solution(&Solution { world: rounding, ..Solution::default() }), "a solve's rounding is not a move");
     }
 
     /// A part nested in a component the same solution moves lands where the solution puts it,
@@ -5742,7 +5789,7 @@ mod tests {
         assert_eq!(apply_vector(&m_z, Vec3::Z), Vec3::Z);
 
         // 5. Construction axis
-        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::Name("Spine".into())), pick: None, x: None });
+        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::construction(spine_feature)), pick: None, x: None });
         let m_spine = resolve_origin(&doc, &st, &o_spine).unwrap();
         assert_eq!(apply_point(&m_spine, Vec3::ZERO), Vec3::new(10.0, 5.0, 0.0));
         assert_eq!(apply_vector(&m_spine, Vec3::Z), Vec3::Z);

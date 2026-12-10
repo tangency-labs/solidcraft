@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -197,7 +198,7 @@ fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
             let distance = {
                 let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let t = (-(a.0 * dx + a.1 * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                (a.0 + t * dx).hypot(a.1 + t * dy)
+                (a.0 + t * dx).det_hypot(a.1 + t * dy)
             };
             assert!(distance > rounding, "{p:?} is on the boundary of face {face}");
             if (a.1 > 0.0) != (b.1 > 0.0) && a.0 + (b.0 - a.0) * (0.0 - a.1) / (b.1 - a.1) > 0.0 {

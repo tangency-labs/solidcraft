@@ -669,7 +669,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (`blend/touching_faces.rs`); ops cuts and rounds. Where the cut does
   not leave the cylinder (the difference fails at an end of the cylinder, where it touches a
   plane on an edge of the body), the corner is refused, naming the vertex; the rounds are
-  not built together there. Rails that cross only
+  not built together there. A second such vertex is built: the side wall of a rounded edge
+  has no height there, because a ridge joined in front of the wall just reaches the edge's
+  other face (a ring whose lip touches the face it stands on). The wall is left as plane
+  faces in one plane that only touch at the vertex, the edge is in two pieces that run on
+  into each other there, and the ridge's two faces and its line make five edges. The round
+  on each side has no wall at the vertex to roll on at any radius, so it ends there as it
+  ends alone: on the ridge's face on its side, carried on behind the wall. The plan is the
+  kernel's (`blend/pinched_wall.rs`); ops rounds the two sides in turns, in either order.
+  Where neither order builds, a side refused alone as too large gives that refusal (of the
+  two sides', the one naming the smaller size), else a side refused alone for want of room
+  gives that one, which names no place; only where neither side is refused so is the corner
+  refused as unsupported, naming the vertex. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
@@ -862,6 +873,20 @@ end faces: the rail ends where the edge it rolls on ends on the end face, at the
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
+
+A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
+that hangs from the face, is built as if the face went on: the face is continued along its plane
+under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a
+flat at the face's height, a shelf. This holds too where the rail leaves the face past an end of the
+chamfered edge, at an end where the face's side edge is concave: a window whose inner corners are
+filled, so that its ceiling stops short of its sides (#27668). The end there is left open and cut by
+the plane of the face that ends the chamfer. A round is refused there, naming the radius at which its
+rail reaches the hanging wall: its face would meet the shelf tangentially. Within about a thousandth
+of a millimetre past that size the shelf is smaller than the tolerance it is sewn to, and the chamfer
+is refused naming the same size. A chamfer whose rail leaves the face past its far edge, out of the
+body, at such an end is refused naming a size that stays on the face. Tests: `tangent_rollover.rs`
+`a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
+`a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
