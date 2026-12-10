@@ -494,6 +494,10 @@ pub struct MemberRecord {
     /// the live body still shares this shape; old caches are evaluated again.
     #[serde(skip)]
     pub(crate) built: Option<solidcraft_kernel::Body>,
+    /// Which ends (start, end) a Frame Trim moved: the others' planes in `ends` are where the trim found them (a
+    /// coped or fitted end's square bound at the body's tip), not cuts.
+    #[serde(skip)]
+    pub trimmed: [bool; 2],
 }
 
 impl MemberRecord {

@@ -78,8 +78,7 @@ fn cut_list(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let before = s.model.state_before(f.id);
         let segments = frame::member_segments(&s.doc, &before, f);
-        // A piece of a split line (`L>X`) lies on its line `L`.
-        let lines: Vec<&str> = ends.iter().map(|e| e.member.split('>').next().unwrap_or(&e.member)).collect();
+        let lines: Vec<&str> = ends.iter().map(|e| segments.as_ref().ok().and_then(|sg| member_line(&e.member, sg)).unwrap_or(&e.member)).collect();
         let sections = end_cap::member_sections(&s.doc, &before, f, &lines);
         let stock =
             stock(s, &state, profile).unwrap_or_else(|| Stock { name: f.name.clone(), key: format!("feature {}", f.id), lean: Lean::Unknown });
@@ -87,7 +86,8 @@ fn cut_list(s: &mut Session, p: &Value) -> Result<Value> {
             let piece = match &segments {
                 Ok(segments) => {
                     let section = sections.get(i).map(|r| r.as_ref().map(|p| <[f64; 3]>::from(p.x)).map_err(ToString::to_string));
-                    piece(&state, segments, section.unwrap_or_else(|| Err("no answer".into())), e, &stock)
+                    let line = lines.get(i).copied().unwrap_or(&e.member);
+                    piece(&state, segments, line, section.unwrap_or_else(|| Err("no answer".into())), e, &stock)
                 }
                 Err(err) => Err(format!("its member's line could not be found: {err}")),
             };
@@ -116,7 +116,7 @@ fn cut_list(s: &mut Session, p: &Value) -> Result<Value> {
 fn stock(s: &Session, state: &ModelState, profile: &MemberProfile) -> Option<Stock> {
     match profile {
         MemberProfile::Library { profile } => {
-            let resolved = profile.resolve(|_, e, kind| s.doc.eval(e.as_str(), kind)).ok()?;
+            let resolved = end_cap::member_profile(&s.doc, profile).ok()?;
             let name = profile.size.clone().unwrap_or_else(|| resolved.description());
             let key = serde_json::to_string(&resolved).ok()?;
             let lean = match resolved {
@@ -137,11 +137,12 @@ fn stock(s: &Session, state: &ModelState, profile: &MemberProfile) -> Option<Sto
 }
 
 /// One frame member body's row, unnumbered and with no count yet, and the key pieces cut alike share; or why it is
-/// left out. `segments`: its Frame Member's lines, as [`frame::member_segments`] finds them; `profile_x`: its
-/// profile's x as laid on its line.
+/// left out. `segments`: its Frame Member's lines, as [`frame::member_segments`] finds them; `line`: its own among
+/// them ([`member_line`]); `profile_x`: its profile's x as laid on its line.
 fn piece(
     state: &ModelState,
     segments: &[(String, solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)],
+    line: &str,
     profile_x: std::result::Result<[f64; 3], String>,
     e: &MemberEnds,
     stock: &Stock,
@@ -149,15 +150,14 @@ fn piece(
     let body = state.body(&e.body).ok_or("its body is gone")?;
     let record = state.frame_member(&e.body).filter(|r| r.is_unchanged(&body.body)).ok_or("a later feature changed its body")?;
     // An end a Frame Trim moved is cut in the plane it moved to (its normal out of the member), not as the
-    // member's corner left it.
+    // member's corner left it; the trim's planes at the ends it did not move are no cuts.
     let mut ends = e.ends;
-    for (end, moved) in ends.iter_mut().zip(record.ends) {
-        if let Some(plane) = moved {
+    for ((end, plane), trimmed) in ends.iter_mut().zip(record.ends).zip(record.trimmed) {
+        if let (Some(plane), true) = (plane, trimmed) {
             *end = EndCut::Plane { origin: plane.origin, normal: -plane.normal() };
         }
     }
-    let line = e.member.split('>').next().unwrap_or(&e.member);
-    let (_, a, b) = segments.iter().find(|(id, ..)| *id == e.member || id == line).ok_or("its member's line could not be found")?;
+    let (_, a, b) = segments.iter().find(|(id, ..)| id == line).ok_or("its member's line could not be found")?;
     // The line from start to end: where the move from `a` to `b` takes the origin.
     let along = affine::translation_between((*a).into(), (*b).into()).map(|m| affine::apply_point(&m, [0.0; 3])).ok();
     let axis = along.and_then(affine::directed_unit).ok_or("its member's line has no length")?;
@@ -170,6 +170,13 @@ fn piece(
         key = format!("{key}|{}", e.body);
     }
     Ok((key, CutRow { item: 0, profile: stock.name.clone(), length, ends, twist, hand, count: 0, bodies: Vec::new() }))
+}
+
+/// The id among `segments` of member `member`: its own, else the line it is a piece of (`L>X` lies on `L`), the
+/// longest such, since a line's own id may hold `>`.
+fn member_line<'a>(member: &'a str, segments: &[(String, solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)]) -> Option<&'a str> {
+    let known = |id: &str| segments.iter().any(|(s, ..)| s == id);
+    std::iter::once(member).chain(member.rmatch_indices('>').map(|(i, _)| &member[..i])).find(|id| known(id))
 }
 
 /// How far `body` reaches along the unit vector `axis`: the height of the exact box of the body turned so that

@@ -171,3 +171,52 @@ fn a_cut_across_another_face_of_the_profile_is_another_row() {
     leans.sort_by(|a, b| a.0.total_cmp(&b.0));
     assert_eq!(leans, [(0.0, &json!(1025.0)), (90.0, &json!(1025.0))], "{r}");
 }
+
+/// A sketch id may hold `>`: an L of 40 square tube, lines `p` (0, 0)…(600, 0) and `p>q` (600, 0)…(600, 400), mitred.
+/// `p>q` is a line of its own, not a piece of `p`: by hand 600 + 20 = 620 and 400 + 20 = 420, both listed.
+#[test]
+fn a_line_whose_id_holds_a_greater_than_sign_is_listed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    for (id, points) in [("p", [[0, 0], [600, 0]]), ("p>q", [[600, 0], [600, 400]])] {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let shs = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": shs, "corner": "mitre"}));
+    let r = run(&mut s, "frame.cut_list", json!({}));
+    let lengths: Vec<f64> = r["rows"].as_array().unwrap().iter().map(|row| row["length"].as_f64().unwrap()).collect();
+    assert_eq!((lengths, &r["left_out"]), (vec![620.0, 420.0], &json!([])), "{r}");
+}
+
+/// In an inch design with w = 1 in, a bar `w + 2` wide reads the 2 in inches, as the member is built: 3 in = 76.2
+/// across and 27.4 mm high, not 27.4 square. Beside a 27.4 square bar of the same length: two stocks, two rows.
+#[test]
+fn a_profile_size_reads_its_bare_numbers_in_the_design_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1 in"}));
+    for (name, width, y) in [("Wide", "w + 2", 0.0), ("Square", "27.4 mm", 10.0)] {
+        member(&mut s, name, &[[0.0, y, 0.0], [20.0, y, 0.0]], json!({"profile": {"kind": "bar", "width": width, "height": "27.4 mm"}}));
+    }
+    let r = run(&mut s, "frame.cut_list", json!({}));
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{r}");
+    assert!(rows.iter().all(|row| row["count"] == 1) && rows[0]["profile"] != rows[1]["profile"], "{r}");
+}
+
+/// An L of Ø 60 × 4 pipe, butted and coped at the corner, each free end then trimmed square: the trim moves only the
+/// free end, so the coped piece keeps its coped end.
+#[test]
+fn a_trim_at_one_end_keeps_the_cope_at_the_other() {
+    let mut s = Session::default();
+    let pipe = json!({"kind": "round_tube", "diameter": 60, "wall": 4});
+    member(&mut s, "Ell", &[[0.0, 600.0, 0.0], [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]], json!({"profile": pipe, "corner": "butt", "coped": true}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    run(&mut s, "frame.trim", json!({"members": [names[0]], "to": {"plane": {"origin": [0, 500, 0], "normal": [0, 1, 0]}}, "end": "start"}));
+    run(&mut s, "frame.trim", json!({"members": [names[1]], "to": {"plane": {"origin": [900, 0, 0], "normal": [1, 0, 0]}}, "end": "end"}));
+    let r = run(&mut s, "frame.cut_list", json!({}));
+    let coped = r["rows"].as_array().unwrap().iter().filter(|row| row["ends"].as_array().unwrap().iter().any(|e| e["cut"] == "coped")).count();
+    assert_eq!((coped, &r["left_out"]), (1, &json!([])), "{r}");
+}

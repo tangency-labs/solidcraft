@@ -77,6 +77,13 @@ pub fn member_sections(doc: &Document, st: &ModelState, source: &crate::Feature,
     crate::eval::frame_member::member_section_planes(doc, &vals, source, st, lines)
 }
 
+/// A library profile's sizes as the Frame Member that uses it builds it: a length with a bare number in it (`w + 2`)
+/// reads that number in the design's units.
+pub fn member_profile(doc: &Document, profile: &crate::frame::ProfileSpec) -> Result<crate::frame::Profile> {
+    let vals = doc.evaluation_values();
+    profile.resolve(|_, e, kind| crate::eval::val(&vals, e, kind))
+}
+
 /// The point `member` turns about, halfway along its line (the centre of its profile's bounding
 /// box), in its component's frame as [`member_axis`] is.
 pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<cad_values::Vec3> {

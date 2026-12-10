@@ -187,7 +187,7 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
 
 /// The record of a member just built.
 pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>; 2], built: &Body) -> MemberRecord {
-    MemberRecord { feature, line: line.to_string(), body: body.to_string(), ends, built: Some(built.clone()) }
+    MemberRecord { feature, line: line.to_string(), body: body.to_string(), ends, built: Some(built.clone()), trimmed: [false; 2] }
 }
 
 /// Each end of the member `rec`, laid as `laid`, as a trim starts from it (normals out of the member):
@@ -526,6 +526,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         if !runs.is_empty() {
             made.built = None;
         }
+        made.trimmed = [rec.trimmed[0] || moved[0], rec.trimmed[1] || moved[1]];
         // Its faces keep the names the member feature gave them, so what later features picked
         // on it stays picked.
         let mut rebuilt = ModelBody::traced_new(mb.name.clone(), body, mb.feature);
