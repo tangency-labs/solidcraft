@@ -66,6 +66,46 @@ fn concentric_centres_a_circle_or_arc_on_a_point_in_either_order() {
     }
 }
 
+/// #29416: Perpendicular between a line and a circle or arc, in either order, holds the line
+/// normal to the curve: its line runs through the centre, one undo step. Two circles still need a
+/// line.
+#[test]
+fn perpendicular_holds_a_line_normal_to_a_circle_or_arc_in_either_order() {
+    for arc in [false, true] {
+        for reverse in [false, true] {
+            let mut s = new_sketch();
+            let made = if arc {
+                run(&mut s, "sketch.arc.center_point", json!({"center": [20, 10], "start": [28, 10], "end": [20, 18]}))
+            } else {
+                run(&mut s, "sketch.circle.center", json!({"center": [20, 10], "radius": 8}))
+            };
+            let curve = ids(&made["curves"])[0].clone();
+            run(&mut s, "sketch.line", json!({"points": [[27, 14], [40, 30]], "ids": ["spoke"]}));
+            let before = s.doc.to_json();
+            let undo = s.undo.len();
+            let params = if reverse { json!({"a": "spoke", "b": curve}) } else { json!({"a": curve, "b": "spoke"}) };
+            let result = run(&mut s, "sketch.constraint.perpendicular", params);
+            let sk = sketch(&s);
+            let centre = sk.center(sk.curve_index(&curve).unwrap()).unwrap();
+            let (a, b) = line_ends(&sk, "spoke");
+            let off = (b - a).cross(centre - a) / (b - a).len();
+            assert!(off.abs() < 1e-6, "arc={arc}, reverse={reverse}: the line misses the centre by {off}");
+            assert!(matches!(
+                sk.constraints.iter().find(|c| c.id == result["constraint"].as_str().unwrap()).unwrap().kind,
+                ConstraintKind::Perpendicular { .. }
+            ));
+            assert_eq!(s.undo.len(), undo + 1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 5}))["curves"])[0].clone();
+    let e = s.execute("sketch.constraint.perpendicular", &json!({"a": a, "b": b})).unwrap_err().to_string();
+    assert!(e.contains("needs a line"), "{e}");
+}
+
 #[test]
 fn concentric_rejects_invalid_point_pairs_without_changing_the_sketch() {
     let mut s = new_sketch();

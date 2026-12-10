@@ -1766,11 +1766,8 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     if !face::is_face(p) {
         super::component::to_active_frame(s, &mut kind);
     }
-    let id = s.doc_mut().add_feature(kind, name)?;
     let comp = s.active_component;
-    if let Some(f) = s.doc_mut().feature_mut(id) {
-        f.component = comp;
-    }
+    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     s.sketching_view = Some(sketching_view);
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
@@ -5357,7 +5354,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     let linked = |c: usize| sk.curves.get(c).is_some_and(|c| c.link.is_some());
                     let axis = |c: usize| {
                         sk.curves.get(c).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l)).is_some_and(|l| {
-                            matches!(l.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })
+                            matches!(
+                                l.source,
+                                solidcraft_sketch::LinkSource::Axis { .. }
+                                    | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                                    | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                            )
                         })
                     };
                     // A centerline comes first, then an axis, whichever was picked first.

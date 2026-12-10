@@ -992,7 +992,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
             let mode = if two_sided(*direction) { 1 } else { usize::from(*direction == 2) * 2 };
             let mut new_mode = mode;
-            let old_extent = if to_object_on(&d.inputs) { 1 } else { usize::from(*all) * 2 };
+            let to_next = d.extra.get("to_next").and_then(Value::as_bool).unwrap_or(false);
+            let old_extent = if to_object_on(&d.inputs) {
+                1
+            } else if to_next {
+                3
+            } else {
+                usize::from(*all) * 2
+            };
             let mut extent = old_extent;
             let mut picked_extent = false;
             enter |= render(
@@ -1000,7 +1007,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
-                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent)
+                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
                         .reveals(&[TO_OBJECT]),
                 ],
             );
@@ -1019,6 +1026,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 *auto_op = false;
             }
             *all = extent == 2;
+            // To Next: each part of the profile runs on to the first face of a body in its way.
+            if extent == 3 {
+                d.extra.insert("to_next".into(), json!(true));
+            } else {
+                d.extra.remove("to_next");
+            }
             d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
             if picked_extent
                 && extent == 1

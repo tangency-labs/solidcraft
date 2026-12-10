@@ -1201,15 +1201,21 @@ impl JsonSchema for DirectionParam {
     }
 }
 
-/// The `extent` keyword: only `through_all` (ignoring case) is meaningful.
+/// The `extent` keyword: `through_all` or `to_next` (ignoring case).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ExtentKeyword;
+pub enum ExtentKeyword {
+    /// The same as `through_all: true`.
+    ThroughAll,
+    /// The same as `to_next: true`.
+    ToNext,
+}
 
 impl<'de> Deserialize<'de> for ExtentKeyword {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword),
-            _ => Err(D::Error::custom("must be through_all")),
+            Value::String(s) if s.eq_ignore_ascii_case("through_all") => Ok(ExtentKeyword::ThroughAll),
+            Value::String(s) if s.eq_ignore_ascii_case("to_next") => Ok(ExtentKeyword::ToNext),
+            _ => Err(D::Error::custom("must be through_all or to_next")),
         }
     }
 }
@@ -1219,7 +1225,7 @@ impl JsonSchema for ExtentKeyword {
         "ExtentKeyword".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        enum_schema(&["through_all"], "\"through_all\" (any case) is the same as through_all: true.")
+        enum_schema(&["through_all", "to_next"], "\"through_all\" (any case) is the same as through_all: true, \"to_next\" as to_next: true.")
     }
 }
 

@@ -140,8 +140,16 @@ Manufacturing data, all optional and saved only when set: `position` (ISO 6947
 main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 `ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`
 (`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
-most 100, plus a `note`), `tail_text` and `filler` (designation). Texts are one
-plain line (WPS 64, filler 128, tail text and NDT note 256 bytes).
+most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
+(`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
+`low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
+pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
+bytes).
+
+A design can carry an execution class to EN 1090-2 for its welds as one
+weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
+`clear: true` removes it, and without either it is read. Only the class name is
+saved; the app derives no requirements from it.
 
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
@@ -186,3 +194,21 @@ joints along their common line, the inside and the outside corner, each once. Wi
 than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
 the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
 goes through a third part.
+
+`weld.import_points` reads resistance spot-weld points from a CSV file (`path`) or CSV text
+(`text`) and saves one spot weld (process 21) a row. The file has a header row; columns are
+found by name, in any order: `x_mm`, `y_mm`, `z_mm`, `diameter_mm`, and optionally
+`external_id`, `top_sheet` and `sheets` (names separated by `;`). Numbers are plain
+millimetres in the design's coordinates. `coordinates` is required and is `top_face`: each
+point lies on the outer face of its top sheet, within the builder's placement tolerance.
+Nothing is assumed, moved, merged or skipped: a missing diameter, a point on no face or on
+several, a point on two bodies with no `top_sheet`, and a named sheet the spot's line does not
+meet are errors that name the row. Every sheet under the spot, named or found, is saved in
+`area`, so the builder builds that whole stack or refuses the row. A row at the place of
+another row or of a spot the design has (within `duplicate_distance`, 0.05 mm unless given, on
+the same sheets) is refused, and so is an `external_id` that is in the file twice or already on
+a point of the design. The id is saved on the spot's point as its `source`, with the `system`
+the command is given; the same id may be there once per system. Every row is built once before
+anything is saved: one failing row imports nothing and the error lists every failing row;
+with `"partial": true` the rows that fit are imported and the reply lists the others. Either
+way the import is one undo step.

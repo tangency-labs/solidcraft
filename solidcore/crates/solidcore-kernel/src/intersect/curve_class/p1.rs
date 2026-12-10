@@ -1281,6 +1281,14 @@ impl<O: ClassObject> CurveClassification<O> {
         self.is_curve_current = true;
     }
 
+    /// Replaces the curve handle with an identical snapshot copy without invalidating
+    /// retained native-material/support metadata (#28719).
+    pub(crate) fn replace_curve_snapshot(&mut self, curve: O) {
+        self.curve = Some(curve);
+        self.is_curve_owned = false;
+        self.is_curve_current = true;
+    }
+
     /// Sets the surf/surf intersection data (`SetIntersectData`; upstream defaults
     /// `bIsCurveCurrent = TRUE`, `cpTI = NULL`).
     pub fn set_intersect_data(

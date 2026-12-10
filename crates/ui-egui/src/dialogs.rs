@@ -8000,7 +8000,8 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
             s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
         }
-        GeoRef::ConstructPoint { name } => Some(Sel::ConstructionPoint { name: name.to_string(), feature: None }),
+        // A point that is gone stays the reference until another is picked (#28953).
+        GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point),
         _ => None,
     }
 }
@@ -9223,7 +9224,12 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
     match d.editing {
         None => {
             if suggested.as_deref() != Some(name.as_str()) {
-                if !extrude && app.session.doc.features.iter().any(|f| solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
+                // A name belongs to the component that holds the feature (#11258): a new feature
+                // goes into the active component.
+                let component = app.session.active_component;
+                if !extrude
+                    && app.session.doc.features.iter().any(|f| f.component == component && solidcraft_engine::doc::same_feature_name(&f.name, &name))
+                {
                     return Err(format!("another feature is called `{name}`"));
                 }
                 d.extra.insert("name".into(), json!(name));
@@ -9235,7 +9241,13 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
             if feature.name == name {
                 return Ok(None);
             }
-            if app.session.doc.features.iter().any(|f| f.id != id && solidcraft_engine::doc::same_feature_name(&f.name, &name)) {
+            if app
+                .session
+                .doc
+                .features
+                .iter()
+                .any(|f| f.id != id && f.component == feature.component && solidcraft_engine::doc::same_feature_name(&f.name, &name))
+            {
                 return Err(format!("another feature is called `{name}`"));
             }
             Ok(Some(name))
@@ -12111,7 +12123,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             use solidcraft_engine::doc::construct::GeoRef;
             let reference = serde_json::from_value::<GeoRef>(other.clone()).ok()?;
             match &reference {
-                GeoRef::Axis { name } => Some(Sel::Axis { name: name.to_string(), feature: None }),
+                GeoRef::Axis { feature } => construction_pick(&app.session, feature.0, gone_axis),
                 GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone(), feature: None }),
                 _ => model_axis_sel(&app.session, &reference),
             }
@@ -12131,11 +12143,28 @@ fn point_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Opti
         GeoRef::SketchPoint { sketch, point } => Some(Sel::SketchPoint { id: format!("{sketch}:{point}") }),
         // Shown where it was picked; the dialog keeps the saved reference (`extra.through`).
         GeoRef::Snap { at, .. } => Some(Sel::Vertex { body: String::new(), point: *at }),
-        GeoRef::ConstructPoint { name } => Some(Sel::ConstructionPoint { name: name.to_string(), feature: None }),
+        GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point),
         GeoRef::Origin => Some(Sel::Vertex { body: String::new(), point: Vec3::ZERO }),
         GeoRef::Point { p } => Some(Sel::Vertex { body: String::new(), point: *p }),
         _ => None,
     }
+}
+
+/// A saved construction reference back into a dialog pick: the feature by its id, under the name
+/// it has now (#28953). A feature that is gone is the pick `gone` makes, by the name it had and
+/// its id: the reference stays until another pick replaces it, and the command refuses it.
+fn construction_pick(s: &Session, feature: u64, gone: fn(String, Option<u64>) -> Sel) -> Option<Sel> {
+    Some(s.doc.feature(feature).map_or_else(|| gone(s.doc.feature_label(feature), Some(feature)), solidcraft_engine::browser_find::construction_sel))
+}
+
+/// [`construction_pick`]'s pick for an axis that is gone.
+fn gone_axis(name: String, feature: Option<u64>) -> Sel {
+    Sel::Axis { name, feature }
+}
+
+/// [`construction_pick`]'s pick for a construction point that is gone.
+fn gone_point(name: String, feature: Option<u64>) -> Sel {
+    Sel::ConstructionPoint { name, feature }
 }
 
 /// A feature's axis on an edge or round face of the model back into a dialog pick: the edge or
@@ -12158,7 +12187,7 @@ pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: O
         AxisRef::SketchLine { curve, sketch } => Some(crate::selection::curve_pick(curve, sketch.or(profile_sketch)?, s.active_sketch)),
         AxisRef::Model { geo: solidcraft_engine::doc::construct::GeoRef::Datum { datum } } => Some(Sel::Axis { name: datum.key(), feature: None }),
         AxisRef::Model { geo } => model_axis_sel(s, geo),
-        AxisRef::Construction { name } => Some(Sel::Axis { name: name.to_string(), feature: None }),
+        AxisRef::Construction { feature } => construction_pick(s, feature.0, gone_axis),
         AxisRef::Line { .. } => None,
     }
 }
@@ -12169,8 +12198,8 @@ fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef
     use solidcraft_engine::doc::construct::GeoRef;
     Some(match reference {
         GeoRef::World { axis } => Sel::Axis { name: axis.clone(), feature: None },
-        GeoRef::Axis { name } => Sel::Axis { name: name.to_string(), feature: None },
-        GeoRef::ConstructPoint { name } => Sel::ConstructionPoint { name: name.to_string(), feature: None },
+        GeoRef::Axis { feature } => construction_pick(s, feature.0, gone_axis)?,
+        GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point)?,
         GeoRef::SketchPoint { sketch, point } => Sel::SketchPoint { id: format!("{sketch}:{point}") },
         GeoRef::SketchCurve { sketch, curve } => Sel::SketchCurve { id: curve.clone(), sketch: Some(*sketch) },
         GeoRef::Vertex { at, .. } => Sel::Vertex { body: String::new(), point: *at },
@@ -12437,6 +12466,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {
                 d.extra.insert("extend_to_face".into(), json!(true));
+            }
+            if extent.to_next {
+                d.extra.insert("to_next".into(), json!(true));
             }
             // Extent references belong to the extrude's authoring frame, including free
             // points. They are not body-local picks (a reference may be on another body).
@@ -12794,6 +12826,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // Not a dialog option, and dropped by the edit: the edited hole's modelled thread is
             // made at the thread's size.
             face_as_drawn: _,
+            // Not a dialog option; the edit keeps it (`timeline.redefine`).
+            half_turn_flanks: _,
             old_surface_start: _,
             mirror_outward: _,
             measure_from: _,
@@ -13418,7 +13452,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
                     let pick = match (axis_ref, axis_feature) {
                         (Some(g), _) => model_axis_sel(s, g),
-                        (None, Some(name)) => Some(Sel::Axis { name: name.to_string(), feature: None }),
+                        (None, Some(feature)) => construction_pick(s, feature.0, gone_axis),
                         (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
                     };
                     match (pick, axis_ref) {
