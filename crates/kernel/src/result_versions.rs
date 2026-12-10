@@ -82,6 +82,8 @@ impl Family {
             | OpKind::Runtime
             | OpKind::Profiles
             | OpKind::ControlNets
+            | OpKind::Datum
+            | OpKind::Measure
             | OpKind::MeshFit => None,
         }
     }
@@ -102,7 +104,7 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] =
-    [(Family::Make, 2), (Family::Boolean, 3), (Family::Blend, 2), (Family::Offset, 2), (Family::Split, 2), (Family::Exchange, 2)];
+    [(Family::Make, 7), (Family::Boolean, 15), (Family::Blend, 18), (Family::Offset, 13), (Family::Split, 3), (Family::Exchange, 4)];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
 /// `(family, file name, why)`, by file name (listed by `build.rs`, which refuses a file that names
@@ -276,6 +278,9 @@ mod tests {
         assert_eq!(from_tag(saved.iter().copied()), Some(used));
         assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
         assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
+        // The exact plane/cone rim result changed for both families.
+        assert_eq!(from_tag([("boolean", 2)]), None);
+        assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
     }
 }

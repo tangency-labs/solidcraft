@@ -2,6 +2,7 @@
 //! expected value is derived by hand from the fixture's geometry. (Thin walls need faces whose
 //! trims the query can decide on; the engine's tests cover them on real bodies.)
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::api::record::brep::{
     Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface, Vertex,
@@ -116,7 +117,7 @@ fn corner(inside: bool) -> Brep {
 /// edge along (sin, cos) of the angle in the xy plane (+x at 90°), its normal pointing into the
 /// void.
 fn wedge(inside: bool, degrees: f64) -> Brep {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     let wall = |u: [f64; 3], v: [f64; 3], runs_up: bool| {
         face(Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: u, v_axis: v }, [[0.0, 10.0], [0.0, 5.0]], vec![used(0, runs_up)])
     };
@@ -376,7 +377,7 @@ fn tilted(n: Vec3, delta: f64, rng: &mut Rng) -> Vec3 {
         return n;
     };
     let about = if rng.below(2) == 0 { u } else { v };
-    (n * delta.cos() + about * delta.sin()).normalized().unwrap_or(n)
+    (n * delta.det_cos() + about * delta.det_sin()).normalized().unwrap_or(n)
 }
 
 fn random_soup(rng: &mut Rng) -> Soup {
@@ -468,7 +469,7 @@ fn normals_a_tolerance_from_opposite_are_judged_as_before() {
     // stays inside the 1e-6 a point may be off a face.
     for delta in [0.0_f64, 1e-5, 4.0e-5, 4.4e-5, 4.47e-5, 4.48e-5, 4.5e-5, 5.0e-5, 1e-4, 1e-3] {
         for lean in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalized().unwrap_or(Vec3::X)] {
-            let m = -(Vec3::Z * delta.cos() + lean * delta.sin());
+            let m = -(Vec3::Z * delta.det_cos() + lean * delta.det_sin());
             let mut soup = Soup::default();
             soup.plate(Vec3::Z, 1.0, -0.005, -0.005, 0.01, 0.01);
             soup.plate(m, 0.0, -0.005, -0.005, 0.01, 0.01);

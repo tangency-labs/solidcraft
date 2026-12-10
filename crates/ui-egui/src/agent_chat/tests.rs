@@ -10840,7 +10840,7 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
         }
     }
 
-    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 2, saw_parallel: AtomicBool::new(false) });
+    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 3, saw_parallel: AtomicBool::new(false) });
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.preferences.agent_shared_session = false;
     app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
@@ -10850,6 +10850,16 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
     crate::documents::open_tab(&mut app, sess_b).unwrap();
     app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
     app.agent_chat.state = Some(State::Ready);
+
+    // An agent asked for its models ends with the rest.
+    app.agent_chat.active_model_probe = Some(ModelProbe {
+        agent_id: String::new(),
+        is_acp: true,
+        backend: Box::new(ParallelBackend { state: Arc::clone(&state) }),
+        started: Instant::now(),
+        models_cached_at: None,
+        configs_cached: false,
+    });
 
     shutdown(&mut app);
 

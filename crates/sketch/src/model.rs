@@ -1,3 +1,5 @@
+use cad_geom::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
@@ -93,10 +95,31 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::add_line`].
+    pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.sketch.add_line_with(p0, p1, a, b, id, Some(&mut self.taken))
+    }
+
     /// [`Sketch::fresh`]: the same id, asked of the ids the batch keeps. As there, the sketch
     /// does not hold the id until the entity that takes it is added.
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
         self.sketch.next_id(prefix, Some(&self.taken))
+    }
+
+    /// [`SketchBatch::add_point`] for a point of link `link`: fixed, and held by the link.
+    pub(crate) fn add_link_point(&mut self, p: Vec2, link: &str) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        if let Some(sp) = self.sketch.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(link.to_string());
+        }
+        Ok(i)
+    }
+
+    /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
+    pub(crate) fn push_curve(&mut self, curve: Curve) {
+        self.taken.insert(curve.id.clone());
+        self.sketch.curves.push(curve);
     }
 
     /// The sketch as the batch has left it so far.
@@ -412,7 +435,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }
@@ -430,6 +453,13 @@ pub enum TwoCircles {
     /// One inside the other: the narrowest gap between the inner one and the outer one,
     /// `|ra − rb| − distance`.
     Nested,
+    /// From the far edge of `a` to the far edge of `b`: the overall extent of the two,
+    /// `distance + ra + rb` (#26202).
+    Overall,
+    /// From the far edge of `a` to the near edge of `b`: `distance + ra − rb` (#26202).
+    FarA,
+    /// From the near edge of `a` to the far edge of `b`: `distance − ra + rb` (#26202).
+    FarB,
 }
 
 impl TwoCircles {
@@ -454,6 +484,20 @@ impl TwoCircles {
             TwoCircles::Apart => distance - ra - rb,
             TwoCircles::Crossing => ra + rb - distance,
             TwoCircles::Nested => (ra - rb).abs() - distance,
+            TwoCircles::Overall => distance + ra + rb,
+            TwoCircles::FarA => distance + ra - rb,
+            TwoCircles::FarB => distance - ra + rb,
+        }
+    }
+    /// What a dimension with these edges reads as the circles lie: the distance between its two
+    /// edge points. As [`Self::gap`], except that a far edge and a near one stay a distance apart
+    /// when the circles have since moved one inside the other, where the signed gap turns
+    /// negative (radii 1 and 10, centres 2 apart: the far edge of the small one is 7 from the
+    /// near edge of the large one, not -7).
+    pub fn measured(self, distance: f64, ra: f64, rb: f64) -> f64 {
+        match self {
+            TwoCircles::FarA | TwoCircles::FarB => self.gap(distance, ra, rb).abs(),
+            _ => self.gap(distance, ra, rb),
         }
     }
     /// How far apart the centres are when the gap is `value` (the inverse of [`Self::gap`]).
@@ -462,7 +506,29 @@ impl TwoCircles {
             TwoCircles::Apart => ra + rb + value,
             TwoCircles::Crossing => ra + rb - value,
             TwoCircles::Nested => (ra - rb).abs() - value,
+            TwoCircles::Overall => value - ra - rb,
+            TwoCircles::FarA => value - ra + rb,
+            TwoCircles::FarB => value + ra - rb,
         }
+    }
+    /// Which edges a dimension between circles of radii `ra` and `rb` with centres `distance`
+    /// apart measures: the near edges as the circles lie ([`Self::of`]), or the far edge of
+    /// each circle `far_a` / `far_b` says, the edge that faces away from the other circle.
+    pub fn picked(distance: f64, ra: f64, rb: f64, far_a: bool, far_b: bool) -> TwoCircles {
+        match (far_a, far_b) {
+            (true, true) => TwoCircles::Overall,
+            (true, false) => TwoCircles::FarA,
+            (false, true) => TwoCircles::FarB,
+            (false, false) => TwoCircles::of(distance, ra, rb),
+        }
+    }
+    /// Whether the edge of circle `a` measured from goes to its far side.
+    pub fn far_a(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarA)
+    }
+    /// Whether the edge of circle `b` measured to goes to its far side.
+    pub fn far_b(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarB)
     }
 }
 
@@ -601,13 +667,17 @@ pub enum ConstraintKind {
     /// Distance from line `l` to the edge of circle or arc `c`, along the line's normal: the
     /// gap `|distance from the centre to the line| − radius` while the line misses the circle,
     /// or, `inside`, how far the edge reaches past the line, `radius − |distance|`, while the
-    /// line cuts it. Zero is tangency either way. An arc is measured to its whole circle.
+    /// line cuts it. Zero is tangency either way. With `far`, the distance from the line to the
+    /// far edge of the circle, the side that faces away from the line: `|distance| + radius`
+    /// (#26202). An arc is measured to its whole circle.
     LineCircleDistance {
         l: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
     },
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
@@ -623,7 +693,8 @@ pub enum ConstraintKind {
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
-    /// case. Arcs are measured to their whole circles.
+    /// case. `circles` can also take either circle to its far edge, up to the overall extent of
+    /// the two. Arcs are measured to their whole circles.
     CircleCircleDistance {
         a: usize,
         b: usize,
@@ -1399,9 +1470,10 @@ impl Sketch {
 
     /// The id of a curve about to be added, refused once the sketch holds the most curves it
     /// may ([`crate::limits::max_curves`]; past the ceiling a design file is not opened).
-    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str) -> Result<String> {
+    /// `taken`: as [`Sketch::new_id`].
+    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         self.curve_room()?;
-        self.new_id(id, prefix, None)
+        self.new_id(id, prefix, taken)
     }
 
     /// Room for one more curve under the limit in force.
@@ -1423,21 +1495,32 @@ impl Sketch {
         }
     }
 
-    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`.
-    fn own_point(&mut self, curve: &str, role: &str, p: Vec2) -> Result<usize> {
+    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`. `taken`, when
+    /// given, holds every id the sketch has (a [`SketchBatch`]'s) and gets the new point's.
+    fn own_point(&mut self, curve: &str, role: &str, p: Vec2, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         let id = format!("{curve}.{role}");
-        if self.id_taken(&id) {
-            return self.add_point(p, None);
+        let free = !taken.as_deref().map_or_else(|| self.id_taken(&id), |t| t.contains(&id));
+        let i = self.add_point_with(p, free.then_some(id.as_str()), taken.as_deref())?;
+        if let (Some(t), Some(p)) = (taken, self.points.get(i)) {
+            t.insert(p.id.clone());
         }
-        self.add_point(p, Some(&id))
+        Ok(i)
     }
 
     /// Line between existing points `a` and `b`.
     pub fn add_line_pts(&mut self, a: usize, b: usize, id: Option<&str>) -> Result<usize> {
+        self.add_line_pts_with(a, b, id, None)
+    }
+
+    /// [`Sketch::add_line_pts`]; `taken` as in [`Sketch::own_point`].
+    fn add_line_pts_with(&mut self, a: usize, b: usize, id: Option<&str>, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         if a >= self.points.len() || b >= self.points.len() || a == b {
             return Err(SketchError::Invalid("line needs two distinct points".into()));
         }
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
+        if let Some(t) = taken {
+            t.insert(id.clone());
+        }
         self.curves.push(Curve {
             id,
             kind: CurveKind::Line { a, b },
@@ -1456,28 +1539,42 @@ impl Sketch {
 
     /// Line from `p0` to `p1`, reusing given point indices when provided.
     pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.add_line_with(p0, p1, a, b, id, None)
+    }
+
+    /// [`Sketch::add_line`]; `taken` as in [`Sketch::own_point`], kept up to date with each id
+    /// made here as its entity joins the sketch.
+    fn add_line_with(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        a: Option<usize>,
+        b: Option<usize>,
+        id: Option<&str>,
+        mut taken: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         Self::check_pos(p0)?;
         Self::check_pos(p1)?;
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
         let a = match a {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, taken.as_deref_mut())?,
         };
         let b = match b {
             Some(i) if i < self.points.len() && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, taken.as_deref_mut())?,
         };
-        self.add_line_pts(a, b, Some(&id))
+        self.add_line_pts_with(a, b, Some(&id), taken)
     }
 
     pub fn add_circle(&mut self, center: Vec2, r: f64, c: Option<usize>, id: Option<&str>) -> Result<usize> {
         if !radius_in_range(r) {
             return Err(SketchError::Invalid(format!("radius {r}")));
         }
-        let id = self.curve_id(id, "c")?;
+        let id = self.curve_id(id, "c", None)?;
         let c = match c {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1503,19 +1600,19 @@ impl Sketch {
             return Err(SketchError::Invalid("degenerate arc".into()));
         }
         let p1 = center + (p1 - center).normalized().ok_or_else(|| SketchError::Invalid("degenerate arc".into()))? * r;
-        let id = self.curve_id(id, "a")?;
+        let id = self.curve_id(id, "a", None)?;
         let n = self.points.len();
         let c = match pts[0] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         let a = match pts[1] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, None)?,
         };
         let b = match pts[2] {
             Some(i) if i < n && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1697,6 +1794,8 @@ impl Sketch {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
+            // A line perpendicular to a circle or arc is normal to it: through its centre (#29416).
+            Perpendicular { a, b } if is_line(a) && is_round(b) || is_round(a) && is_line(b) => {}
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;

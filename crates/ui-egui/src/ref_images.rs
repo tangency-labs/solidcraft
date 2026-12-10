@@ -44,10 +44,10 @@ thread_local! {
 /// The part of a canvas on a face that the face shows, in image coordinates (`None`: all of it).
 type Cover = Option<Arc<Vec<[[f32; 2]; 3]>>>;
 
-/// A canvas's [`Cover`] with what it was worked out from: the model (kept, so its allocation is
-/// not reused for another) and the canvas's placement.
+/// A canvas's [`Cover`] with what it was worked out from: the model (held weakly: its allocation is
+/// not reused for another, and a closed design's is freed) and the canvas's placement.
 struct CachedCover {
-    state: Arc<solidcraft_engine::doc::ModelState>,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     placed: Canvas,
     cover: Cover,
 }
@@ -110,7 +110,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
     let placed = Canvas { data: Default::default(), ..c.clone() };
     COVER.with(|m| {
         if let Some(cached) = m.borrow().get(&c.id)
-            && Arc::ptr_eq(&cached.state, state)
+            && std::ptr::eq(cached.state.as_ptr(), Arc::as_ptr(state))
             && cached.placed == placed
         {
             return cached.cover.clone();
@@ -119,7 +119,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
         let (vals, _) = doc.param_values();
         let cover =
             doc.canvas_face_cover(&vals, c, state).map(|tris| Arc::new(tris.into_iter().map(|t| t.map(|p| p.map(|x| x as f32))).collect::<Vec<_>>()));
-        m.borrow_mut().insert(c.id, CachedCover { state: state.clone(), placed, cover: cover.clone() });
+        m.borrow_mut().insert(c.id, CachedCover { state: Arc::downgrade(state), placed, cover: cover.clone() });
         cover
     })
 }
