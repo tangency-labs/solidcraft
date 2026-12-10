@@ -2944,6 +2944,27 @@ mod tests {
         assert_eq!(inspected["place"], serde_json::json!({"at":[310.0,180.0]}));
     }
 
+    /// The sheet settings' "Title block reads the design": a new drawing's sheet reads it, unticking
+    /// stops the sheet documenting the design, ticking it again starts.
+    #[test]
+    fn title_block_reads_the_design_ticks_on_and_off() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let documents = |h: &Harness| h.app.session.drawing("test").unwrap().sheets[0].documents;
+        assert!(documents(&h).is_some(), "a new drawing's sheet reads the design");
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "{:?}", h.app.status);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_some(), "{:?}", h.app.status);
+    }
+
     #[test]
     fn blank_sheet_starts_a_drawing_from_the_workspace() {
         let mut h = Harness::new();

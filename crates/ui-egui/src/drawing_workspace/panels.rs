@@ -1209,6 +1209,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
+            title_block_design_field(app, ui, &drawing, sheet);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1217,6 +1218,26 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.separator();
         settings_note(ui, "ui.drawing_settings.immediate");
     });
+}
+
+/// Whether the sheet's title block reads the design (`documents`): its part number, material, mass
+/// and Design Properties. A new drawing's sheets do; ticking it on a sheet made before sets it to
+/// the drawing's design, unticking it leaves the block to its own text (`drawing.sheet.set`).
+fn title_block_design_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
+    next_sheet_section(ui, "ui.drawing_panel.title_block");
+    let design = drawing.own_source().or_else(|| drawing.sources.first().map(|source| source.id));
+    let mut reads = sheet.documents.is_some();
+    let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads);
+    crate::scenario::publish_target("drawing:settings:title_reads_design", check.rect);
+    let toggled = check.changed();
+    settings_note(ui, "ui.drawing_panel.title_reads_design_help");
+    if toggled {
+        let documents = match (reads, design) {
+            (true, Some(source)) => json!({"source": ids::encode(source), "component": 0}),
+            _ => Value::Null,
+        };
+        change_sheet(app, sheet.id, "documents", documents);
+    }
 }
 
 fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
