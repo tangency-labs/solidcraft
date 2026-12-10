@@ -3236,6 +3236,45 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
+    /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
+    /// add pick of another face ([`Dialog::add_thread_face`]). The face already in is regrouped
+    /// as a grouped pick takes it, with the other pieces of its surface.
+    fn group_thread_faces(&mut self, s: &Session) {
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) {
+            return;
+        }
+        let Some(inp) = self.inputs.first_mut() else { return };
+        if inp.multi {
+            return;
+        }
+        inp.multi = true;
+        let mut items: Vec<Sel> = Vec::new();
+        for item in std::mem::take(&mut inp.items) {
+            for piece in crate::viewport::picked_selection(s, &item) {
+                if !items.iter().any(|x| selection::same_item(x, &piece)) {
+                    items.push(piece);
+                }
+            }
+        }
+        inp.items = items;
+    }
+
+    /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
+    /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
+    /// replaces the face; so does an add pick of the first face or of the face already in, which
+    /// keeps a single-face thread, and a pick the input refuses changes nothing.
+    pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
+        let Some(inp) = self.inputs.first() else { return };
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
+            return;
+        }
+        let picked = crate::viewport::picked_selection(s, sel);
+        if inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p))) {
+            return;
+        }
+        self.group_thread_faces(s);
+    }
+
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
@@ -3280,11 +3319,10 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        let Some(inp) = self.inputs.get_mut(self.active) else { return };
-        // Only an explicit add opts into grouped Thread selection; a replacement keeps one face.
-        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && add {
-            inp.multi = true;
+        if add {
+            self.group_thread_faces(s);
         }
+        let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
             // A replacing marquee starts the chains afresh: each item it takes is a new pick,
@@ -10232,6 +10270,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     need(0, "a plane")?;
                     match sels(d, 0).first() {
                         Some(Sel::Plane { name, feature }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))),
+                        // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
+                        Some(face @ Sel::Face { .. }) if offset_plane_fixed(d) => {
+                            let mut base = plane_arg(app, Some(face))?;
+                            base["fixed"] = json!(true);
+                            base
+                        }
                         pick => plane_arg(app, pick)?,
                     }
                 }
@@ -11287,7 +11331,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
-            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && (k == "keep_origin" || k == OFFSET_FIXED_FACE) {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -12358,6 +12402,60 @@ fn plane_arg(app: &SolveApp, sel: Option<&Sel>) -> Result<Value, String> {
 pub(crate) fn offset_base_sketch(s: &Session, sel: &Sel) -> Option<u64> {
     let Sel::Feature { id } = sel else { return None };
     s.doc.feature(*id).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id)
+}
+
+/// The face an Offset Plane dialog was told to use as a fixed plane ("Use fixed plane"), kept in
+/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
+pub(crate) const OFFSET_FIXED_FACE: &str = "fixed_face";
+
+/// What the command says when a face can't keep an attachment and a fixed plane would do: the
+/// refusal that "Use fixed plane" answers.
+const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
+
+/// The Offset Plane's Plane pick when it is a face, as `extra` keeps it.
+fn offset_plane_face(d: &Dialog) -> Option<Value> {
+    sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
+}
+
+/// Whether the Offset Plane's picked face goes to the command as a fixed plane.
+pub(crate) fn offset_plane_fixed(d: &Dialog) -> bool {
+    offset_plane_face(d).is_some_and(|face| d.extra.get(OFFSET_FIXED_FACE) == Some(&face))
+}
+
+/// Offset Plane on a face whose history can't name it: OK is refused with a fixed plane named as
+/// the way out, and the panel offers it as Create Sketch does ("Use fixed plane"). Once chosen, the
+/// refusal is cleared, OK offsets the plane from the face's plane as it is now, and the panel says
+/// so (#29494).
+pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    // An edited plane keeps the base it was made from (`extra.base`): no face pick to fix.
+    if !matches!(d.kind, Kind::OffsetPlane { .. }) || d.extra.contains_key("base") {
+        return;
+    }
+    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.offset_plane_use_fixed_plane_explained"));
+    if offset_plane_fixed(d) {
+        render(host, [explained()]);
+        return;
+    }
+    // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
+    d.extra.remove(OFFSET_FIXED_FACE);
+    let Some(face) = offset_plane_face(d) else { return };
+    // Offset Plane has no live preview: the refusal comes on OK, and stays while the picks do.
+    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
+        return;
+    }
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [explained()]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    if use_fixed {
+        d.extra.insert(OFFSET_FIXED_FACE.into(), face);
+        d.error = None;
+    }
 }
 
 /// The point an Offset Plane dialog puts its plane through, when one is picked.

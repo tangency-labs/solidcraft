@@ -1169,6 +1169,65 @@ fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
     }
 }
 
+/// tangency-labs/solidcraft#30000: two equal cylinders 12 r long crossing at their middles,
+/// one along x and one along `axis` in the xy plane, their seams where SolidCraft puts a
+/// cylinder's (0.6131 rad from the frame's x axis, the frame's x being z × the axis). Where
+/// the intersection crosses a seam the intersector solves the vertex onto it to its
+/// rounding at the vertex's size, and at r 2000 the vertex lies 3.65e-9 across the seam:
+/// read as an edge near the seam, a near miss of 1e-9, the check refused what they share
+/// (`SmFace` test 36). It is the Steinmetz solid, 16 r³ / (3 sin) for the axes' sine, at
+/// every size: r 1500 built and r 2000, 3000 and 5000 were refused at a sine of 0.8, and
+/// at 0.6 and 12/13; at right angles and at 45° they built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle) and checks, not ops computing geometry
+fn two_large_crossing_cylinders_keep_what_they_share() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = |axis: [f64; 3], r: f64| {
+        let x = [-axis[1], axis[0], 0.0];
+        let seam = [c * x[0], c * x[1], s];
+        let base = [-6.0 * r * axis[0], -6.0 * r * axis[1], 0.0];
+        let circle = [Curve::Arc {
+            center: base,
+            axis,
+            reference: seam,
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        let body = extrude(&circle, axis, 12.0 * r, 0.0, DraftCorner::Curvature, true).unwrap();
+        round_tripped(&body)
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let rows = [
+        (1500.0, [0.6, 0.8, 0.0]),
+        (2000.0, [0.6, 0.8, 0.0]),
+        (3000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.8, 0.6, 0.0]),
+        (5000.0, [5.0 / 13.0, 12.0 / 13.0, 0.0]),
+        (5000.0, [0.0, 1.0, 0.0]),
+        (5000.0, [half, half, 0.0]),
+    ];
+    for (r, axis) in rows {
+        let out = boolean(
+            cylinder([1.0, 0.0, 0.0], r),
+            cylinder(axis, r),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{r} {axis:?}: {e}"))
+        .unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r} {axis:?}: {}", report.text);
+        let hand = 16.0 * r * r * r / (3.0 * axis[1]);
+        let got = out.volume(1e-12).unwrap();
+        assert!(
+            (got - hand).abs() <= 1e-9 * hand,
+            "{r} {axis:?}: {got} against {hand}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact

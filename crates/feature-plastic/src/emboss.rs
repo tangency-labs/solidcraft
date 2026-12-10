@@ -2527,13 +2527,16 @@ fn split_single(l: &NumberedLoop) -> NumberedLoop {
     }
 }
 
-/// The unit normal of a planar ring of points, along its turning (right-hand rule).
+/// The unit normal of a planar ring of points, along its turning (right-hand rule). The sum runs
+/// about the ring's first point, not the origin: far from the origin, products of whole
+/// coordinates would round away a small wall's area and tilt its normal.
 fn newell(ring: &[Vec3]) -> Option<Vec3> {
     let n = ring.len();
+    let o = *ring.first()?;
     let mut s = Vec3::ZERO;
     for i in 0..n {
         let (a, b) = (*ring.get(i)?, *ring.get((i + 1) % n)?);
-        s += a.cross(b);
+        s += (a - o).cross(b - o);
     }
     s.normalized()
 }
@@ -3140,6 +3143,34 @@ mod tests {
             for s in [-1.5, 0., 1.5] {
                 let radial = -Vec3::X * (s / 10.0_f64).det_sin() + Vec3::Y * (s / 10.0_f64).det_cos();
                 assert_eq!(mesh.contains(radial * (if depth > 0. { 10.5 } else { 9.5 }) + Vec3::Z * 7.5), depth > 0.);
+            }
+        }
+    }
+
+    /// A small wrapped rectangle on a cylinder far from the origin builds as it does at the
+    /// origin: its side walls stay square to the axis or along it, and it adds the same volume.
+    #[test]
+    fn a_small_wrap_far_from_the_origin_builds_as_at_the_origin() {
+        let small =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(-0.1, 7.), Vec2::new(0.1, 7.), Vec2::new(0.1, 7.3), Vec2::new(-0.1, 7.3)]), holes: vec![] };
+        let change = |d: f64, depth: f64| {
+            let o = Vec3::new(d, d, d);
+            let body = solidcraft_kernel::cylinder(o, Vec3::Z, 10., 20.).unwrap();
+            let plane = Plane::new(o + Vec3::Y * 10., -Vec3::X, Vec3::Z).unwrap();
+            let result = emboss_cylinder(&body, &plane, std::slice::from_ref(&small), depth).unwrap_or_else(|e| panic!("{d:e}, depth {depth}: {e}"));
+            assert!(result.validity().is_empty(), "{d:e}, depth {depth}");
+            for f in 0..result.face_count() {
+                if let Some(Surf::Plane { n, .. }) = face_surf(&result, f) {
+                    assert!(n.z.abs() < 1e-12 || n.z.abs() > 1. - 1e-12, "{d:e}, depth {depth}: wall normal {n:?}");
+                }
+            }
+            volume(&result) - volume(&body)
+        };
+        for depth in [0.1, -0.1] {
+            let near = change(0., depth);
+            for d in [1e5, 1e6, 1e7] {
+                let far = change(d, depth);
+                assert!((far - near).abs() < 1e-6 * near.abs(), "{d:e}, depth {depth}: {far} vs {near}");
             }
         }
     }
