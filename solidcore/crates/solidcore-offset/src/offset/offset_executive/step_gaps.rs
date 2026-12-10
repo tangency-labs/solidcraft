@@ -1593,9 +1593,10 @@ impl OffsetExecutive {
     /// sketch solver's rounding) above or below a kept edge's end, where it would have
     /// closed a wall exactly, cuts the wall's side edges there and leaves them that short.
     /// The edge closed to a point as at the exact closure, where the gap's vertex reaches
-    /// the edge's other end (`close_loop_gap`): it is squeezed out (`squeeze_closed_edge`)
-    /// and `close_loop_gaps` checks that a face closed to nothing with it, refusing it
-    /// otherwise. Returns whether it squeezed.
+    /// the edge's other end (`close_loop_gap`): it is squeezed out (`squeeze_closed_edge`),
+    /// but only where the offset of one of the input edge's faces already closes to nothing
+    /// (`IsDegenerate`, as `close_loop_gaps` checks once every gap is closed); an edge whose
+    /// faces all stay is left as it is, as before. Returns whether it squeezed.
     ///
     /// # Errors
     ///
@@ -1647,6 +1648,30 @@ impl OffsetExecutive {
         let trimmed = edge::create_trimmed_nurbs_curve(kernel, b, e)?
             .ok_or_else(|| null("edge without NURBS curve"))?;
         if !squeezes_to_its_vertex(&trimmed, tol)? {
+            return Ok(false);
+        }
+        // (#26541 review) squeezed only where an offset face of one of the input edge's
+        // faces closes to nothing (`IsDegenerate`, the test `closed_faces` makes once the
+        // gaps are closed, where such an edge is taken only on a face that closed or across
+        // from one): the rib wall, whose side edges are that short and whose edges along
+        // the tops coincide, and the side faces' edges along it. Elsewhere the edge is left
+        // as it is, as before (#26099: a notch's short edge beside a moved wall, whose faces
+        // all stay, would be refused as an edge closed with no face closed).
+        let faces0 = edge::faces(original, e0, None)?;
+        let mut closes_a_face = false;
+        for g in bp1::faces(b, None)? {
+            let mut of_e0 = false;
+            for fu in self.faceuse_to_faces.firsts(g) {
+                if eu::faceuse_face(original, fu)?.is_some_and(|o| faces0.contains(&o)) {
+                    of_e0 = true;
+                }
+            }
+            if of_e0 && face3::is_degenerate(kernel, b, g, false, None)? {
+                closes_a_face = true;
+                break;
+            }
+        }
+        if !closes_a_face {
             return Ok(false);
         }
         self.squeeze_closed_edge(

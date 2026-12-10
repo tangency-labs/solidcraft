@@ -1,0 +1,1 @@
+offset: a wall a draft closes to within tolerance of nothing is taken out instead of refused (#25963)
