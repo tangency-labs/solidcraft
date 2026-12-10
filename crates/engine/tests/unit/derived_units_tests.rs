@@ -5,6 +5,7 @@
 //! number is read in the design's units of the moment, so switching a millimetre design to
 //! inches made such a sphere 25.4 times larger.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -107,7 +108,7 @@ fn bare_diameters_typed_in_an_inch_design_mean_inches() {
     // The base is a point: its bare numbers are millimetres.
     run(&mut s, "solid.cylinder", json!({"diameter": 1, "height": 2, "base": [100, 0, 0], "body_name": "Can"}));
     let ball = shape(&mut s, "Ball");
-    assert!(rel(ball.volume, 4.0 / 3.0 * PI * 25.4f64.powi(3)) < 1e-3, "{ball:?}");
+    assert!(rel(ball.volume, 4.0 / 3.0 * PI * 25.4f64.det_powi(3)) < 1e-3, "{ball:?}");
     assert!((ball.size(0) - 50.8).abs() < 1e-3, "{ball:?}");
     let can = shape(&mut s, "Can");
     assert!(rel(can.volume, PI * 12.7 * 12.7 * 50.8) < 1e-3, "{can:?}");
@@ -150,7 +151,7 @@ fn coil_pitch_and_revolutions_keep_their_size_when_the_units_change() {
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "solid.coil", json!({"diameter": 2, "revolutions": 2, "height": 0.8, "section_size": 0.2, "body_name": "A"}));
     let a = shape(&mut s, "A");
-    assert!(rel(a.volume, PI * 2.54f64.powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
+    assert!(rel(a.volume, PI * 2.54f64.det_powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
     let before = extent(&s, "A");
     run(&mut s, "document.units", json!({"units": "mm"}));
     assert!(rel(extent(&s, "A"), before) < 1e-9, "{before} became {}", extent(&s, "A"));

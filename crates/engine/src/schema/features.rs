@@ -20,8 +20,8 @@ use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
     NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
-    feature_common, present,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam,
+    TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -52,6 +52,10 @@ pub struct BoxParams {
     /// How the box combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -126,7 +130,8 @@ pub struct ExtrudeParams {
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
     /// Which of the sketch's profiles to extrude. Default: all of them.
-    /// Must be omitted when `face` is given. Not allowed with `thin`.
+    /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
+    /// with `curves`).
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -189,11 +194,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub through_all2: Option<bool>,
     /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
-    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
-    /// not supported yet and is refused.
+    /// sketch (To Object for the second side), or up to a plane parallel to the sketch or a
+    /// construction point, followed when it moves, instead of `distance2`. A curved or slanted
+    /// face or plane is not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "ToPoint")]
-    pub to2: Option<ToPoint>,
+    #[schemars(with = "ToObject2")]
+    pub to2: Option<ToObject2>,
     /// How far past `to2` to go.
     #[serde(default)]
     pub to_offset2: Option<LengthExpr>,
@@ -258,6 +264,10 @@ pub struct ExtrudeParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// The bodies taking part; overrides the default scope.
     #[serde(default)]
     pub participants: Option<StringList>,
@@ -270,12 +280,14 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
-    /// A thin wall along sketch curves instead of solid profiles.
+    /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
+    /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
+    /// with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.
@@ -386,6 +398,10 @@ pub struct RevolveParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -448,6 +464,10 @@ pub struct CylinderParams {
     /// How the cylinder combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -486,6 +506,10 @@ pub struct SphereParams {
     /// How the sphere combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -537,6 +561,10 @@ pub struct WedgeParams {
     /// How the wedge combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -576,6 +604,10 @@ pub struct TorusParams {
     /// How the torus combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -640,6 +672,10 @@ pub struct ConeParams {
     /// How the cone combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -689,6 +725,10 @@ pub struct PipeParams {
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -785,6 +825,10 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
     /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
     /// saved before it keep.

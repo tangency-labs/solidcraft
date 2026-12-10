@@ -1,6 +1,7 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -84,7 +85,7 @@ fn select_geometry_curved_picks_round_trip_and_add_without_duplicates() {
         run(&mut s, "select.set", json!({"items":[{"type":kind,"body":"Round","index":index}]}));
         let complete = serde_json::to_value(&s.selection[0]).unwrap();
         let pick: cad_values::Vec3 = serde_json::from_value(complete["point"].clone()).unwrap();
-        assert!((pick.x.hypot(pick.y) - 5.0).abs() < 1e-6, "the inferred point lies on the cylinder: {complete}");
+        assert!((pick.x.det_hypot(pick.y) - 5.0).abs() < 1e-6, "the inferred point lies on the cylinder: {complete}");
         let mut partial = complete.clone();
         partial.as_object_mut().unwrap().remove("index");
         run(&mut s, "select.set", json!({"items":[partial, complete],"add":true}));
@@ -350,7 +351,7 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     };
     // The curvature section at its equal-area thumbweight removes (1 - pi/4) r² at the square
     // corner, first moment 0.0474559669443 r³ (Green's theorem on the section).
-    let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.powi(2) + 0.0474559669443 * r.powi(3);
+    let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
     let actual = volume(&s);
     assert!((actual - expected(5.0)).abs() < 0.05, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
@@ -2921,7 +2922,7 @@ fn faces_edges_and_bodies_are_resolved() {
     // The top front edge: y = 0, z = 20, along X.
     let line = edge_pick(&s, |p| p.y.abs() < 1e-9 && (p.z - 20.0).abs() < 1e-9);
     // The hole's rim on the top face.
-    let rim = edge_pick(&s, |p| (p.z - 20.0).abs() < 1e-9 && ((p.x - 20.0).hypot(p.y - 15.0) - 5.0).abs() < 1e-6);
+    let rim = edge_pick(&s, |p| (p.z - 20.0).abs() < 1e-9 && ((p.x - 20.0).det_hypot(p.y - 15.0) - 5.0).abs() < 1e-6);
     let items = json!([top, hole, line, rim, {"type": "body", "name": body}]);
     run(&mut s, "select.set", json!({ "items": items }));
     let revision = s.revision;
@@ -4034,7 +4035,7 @@ fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
 
     let updated = s.doc.feature(import_id).unwrap();
     assert_eq!(updated.component, comp_id);
-    assert!(updated.inserted);
+    assert_eq!(updated.made_component, Some(comp_id));
     let solidcraft_doc::FeatureKind::Import { step, records, .. } = &updated.kind else {
         panic!("expected Import feature");
     };
@@ -5137,5 +5138,57 @@ mod select_set_index {
         assert_eq!(new.bodies_visited, 2 * (400 + 400), "the names indexed once per call, one lookup per item");
         assert!(new.items_compared <= 400 + 8, "one listed item per item added again: {}", new.items_compared);
         assert!(old.bodies_visited >= 50 * new.bodies_visited && old.items_compared >= 50 * new.items_compared);
+    }
+}
+
+/// A plane at `offset` above XY, named `name`: the id of the feature it made.
+fn offset_plane(s: &mut Session, offset: u32, name: &str) -> u64 {
+    let made = run(s, "construct.plane.offset", json!({"base": "XY", "offset": offset, "name": name}));
+    made["feature"].as_u64().unwrap_or_else(|| panic!("no feature id in {made}"))
+}
+
+/// After an undo, the next feature takes an id the design never gave, not the undone one's
+/// (#28014): a program that follows the design by feature id would take one for the other.
+#[test]
+fn a_feature_made_after_an_undo_never_takes_the_undone_features_id() {
+    let mut s = Session::default();
+    let a = offset_plane(&mut s, 10, "A");
+    let b = offset_plane(&mut s, 20, "B");
+    run(&mut s, "edit.undo", json!({}));
+    let c = offset_plane(&mut s, 30, "C");
+    assert_ne!(c, b, "C took the id of B, which was undone");
+    assert!(a < b && b < c, "ids {a}, {b}, {c}");
+}
+
+/// Redo brings an undone feature back with the id it had, and a feature made after the redo
+/// still takes a new one (#28014).
+#[test]
+fn redo_brings_an_undone_feature_back_with_its_id() {
+    let mut s = Session::default();
+    let a = offset_plane(&mut s, 10, "A");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.feature(a).is_none());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.find_feature("A").map(|f| f.id), Some(a));
+    let b = offset_plane(&mut s, 20, "B");
+    assert!(b > a, "ids {a}, {b}");
+}
+
+/// Going back to a checkpoint puts back the design as it was, but not its id counter: a feature
+/// or component made after it takes an id nothing in the session had before (#28014).
+#[test]
+fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
+    let mut s = Session::default();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    let plane = offset_plane(&mut s, 10, "A");
+    run(&mut s, "component.create", json!({"name": "K", "parent": 0}));
+    let component = s.doc.find_component("K").unwrap();
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.doc.feature(plane).is_none() && s.doc.find_component("K").is_none());
+    let later = offset_plane(&mut s, 20, "B");
+    run(&mut s, "component.create", json!({"name": "L", "parent": 0}));
+    let later_component = s.doc.find_component("L").unwrap();
+    for id in [later, later_component] {
+        assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
 }

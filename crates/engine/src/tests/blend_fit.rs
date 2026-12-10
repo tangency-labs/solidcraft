@@ -2,6 +2,7 @@
 //! as if the faces went on and cut by the opening (the blend-overflow decision, 237f0ae74), so it
 //! never bridges it; one that stops short builds as it always did.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::path::Path;
 
@@ -248,7 +249,7 @@ fn shallow_ellipse_boss_round_builds_at_and_below_its_height() {
         // The ellipse perimeter is 16 E(sqrt(3)/2). At height z above the base, the fillet
         // adds a parallel band of width w = r - sqrt(r² - (r - z)²) and area Lw + πw².
         let perimeter = 19.376_896_441_095_35;
-        let added = perimeter * radius.powi(2) * (1.0 - PI / 4.0) + PI * radius.powi(3) * (5.0 / 3.0 - PI / 2.0);
+        let added = perimeter * radius.det_powi(2) * (1.0 - PI / 4.0) + PI * radius.det_powi(3) * (5.0 / 3.0 - PI / 2.0);
         let expected = 800.0 + 0.3 * PI * 4.0 * 2.0 + added;
         assert!((measured.volume - expected).abs() < 2e-3, "{radius} mm: {} vs {expected}", measured.volume);
     }
@@ -323,7 +324,7 @@ fn rib_on_plate(h: f64) -> Session {
 /// r c - (c (r - h) + r^2 theta) / 2 of the issue's figures.
 fn edge_contact_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
+    r * c - (c * (r - h) + r * r * (c / r).det_asin()) / 2.0
 }
 
 /// What the ordinary round adds (the wall's plane carried on, the top face grown to meet it) per
@@ -451,7 +452,7 @@ fn edge_contact_round_under_a_curved_top_face() {
     run(&mut s, "sketch.line", json!({"points": [[-1.0, h], [-1.0, 0.0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "join"}));
-    let segment = rc * rc * ((rc - sag) / rc).acos() - (rc - sag) * 1.0;
+    let segment = rc * rc * ((rc - sag) / rc).det_acos() - (rc - sag) * 1.0;
     let rib = (2.0 * h + segment) * 20.0;
     let joined = volume(&mut s);
     assert!((joined - (800.0 + rib)).abs() < 1e-6, "{joined} vs {}", 800.0 + rib);
@@ -474,7 +475,7 @@ fn edge_contact_round_between_curved_ends() {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 13}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new", "direction": "negative", "body_name": "Main"}));
-    let (c4, s4) = (0.4_f64.cos(), 0.4_f64.sin());
+    let (c4, s4) = (0.4_f64.det_cos(), 0.4_f64.det_sin());
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[13.0 * c4, 13.0 * s4], [14.0 * c4, 14.0 * s4]]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [14.0 * c4, -14.0 * s4], "end": [14.0 * c4, 14.0 * s4]}));
@@ -487,7 +488,7 @@ fn edge_contact_round_between_curved_ends() {
     run(&mut s, "solid.fillet", concave_round(json!([at]), r));
     // sum over the round's section of the ring's length at each distance from the wall
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).asin());
+    let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).det_asin());
     let n = 20000;
     let added: f64 = (0..n)
         .map(|i| {
@@ -589,7 +590,7 @@ fn leaning_rib(theta: f64, h: f64) -> Session {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10.0, -10.0], "p1": [10.0, 10.0]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new", "direction": "negative", "body_name": "Main"}));
-    let d = h / theta.to_radians().tan();
+    let d = h / theta.to_radians().det_tan();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
     run(&mut s, "sketch.line", json!({"points": [[-1.5, 0.0], [1.5, 0.0], [1.5 - d, h], [-1.5 + d, h]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -600,7 +601,7 @@ fn leaning_rib(theta: f64, h: f64) -> Session {
 /// What the ordinary round adds per mm where the faces meet at `alpha` (radians, in the air): the
 /// corner's area R^2 (cot(alpha/2) - (pi - alpha)/2).
 fn ordinary_section(r: f64, alpha: f64) -> f64 {
-    r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0)
+    r * r * (1.0 / (alpha / 2.0).det_tan() - (PI - alpha) / 2.0)
 }
 
 /// Where the ordinary round's contact line is on the wall, the round is the ordinary round: the
@@ -612,7 +613,7 @@ fn the_round_is_the_ordinary_round_where_that_fits() {
     let r = 2.0;
     // (angle of the wall to the floor inside the rib, height); the faces' angle in the air is
     // 180 - theta degrees.
-    for (theta, h) in [(45.0_f64, 1.0), (80.0, 1.8), (85.0, 1.9), (80.0, 2.0 * (1.0 + (100.0_f64).to_radians().cos()))] {
+    for (theta, h) in [(45.0_f64, 1.0), (80.0, 1.8), (85.0, 1.9), (80.0, 2.0 * (1.0 + (100.0_f64).to_radians().det_cos()))] {
         let alpha = (180.0 - theta).to_radians();
         let mut base = leaning_rib(theta, h);
         let before = volume(&mut base);
@@ -629,14 +630,14 @@ fn the_round_is_the_ordinary_round_where_that_fits() {
 /// c = sqrt(r^2 - (r - h)^2), and the area between the wall, the floor and the arc: the integral
 /// over z from 0 to h of (arc x at z) minus (wall x at z).
 fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
-    let tx = -h / theta.to_radians().tan();
+    let tx = -h / theta.to_radians().det_tan();
     let c = (r * r - (r - h) * (r - h)).sqrt();
     let n = 400_000;
     (0..n)
         .map(|i| {
             let z = h * (i as f64 + 0.5) / n as f64;
             let arc = tx + c - (r * r - (r - z) * (r - z)).sqrt();
-            arc + z / theta.to_radians().tan()
+            arc + z / theta.to_radians().det_tan()
         })
         .sum::<f64>()
         * h
@@ -909,27 +910,6 @@ fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
     });
 }
 
-/// [T-4812](https://tickets.solidcraft.io/t/4812) certified: the rim's round along the first
-/// round, where the sliver runs down to its lowest, was refused as cutting the part in pieces.
-/// At one of its 32 sections the plane solve had found a ball touching the faces' extensions
-/// about 32 mm from the edge (the band's own section there lies about 6 mm out, as at its
-/// neighbours), and that ball's section lies wholly outside the part. The part is not cut
-/// there: the round with Certify geometry off builds one valid body through the same place.
-/// Certified, the rim is no longer refused as cutting the part.
-#[test]
-fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    let cuts: Vec<String> = s
-        .model
-        .results
-        .iter()
-        .filter_map(|r| r.error.as_ref().filter(|e| e.contains("cut the part in pieces")).map(|e| format!("{}: {e}", r.name)))
-        .collect();
-    assert!(cuts.is_empty(), "{cuts:?}");
-}
-
 /// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
 /// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
 /// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
@@ -937,6 +917,11 @@ fn a_sliver_rim_certified_is_not_refused_as_cutting_the_part() {
 /// line was refused at the order the certificate needs, at every budget, so both rounds failed
 /// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
 /// builds and every body passes the check.
+///
+/// Before that, the rim's round along the first round, where the sliver runs down to its lowest,
+/// was refused as cutting the part in pieces: at one of its 32 sections the plane solve had found
+/// a ball touching the faces' extensions about 32 mm from the edge, whose section lies wholly
+/// outside the part. No feature failing covers that refusal too.
 #[test]
 fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
