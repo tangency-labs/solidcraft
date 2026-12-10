@@ -20,9 +20,9 @@
 //! made, as `new SmRegion`). Its ray fires (`FindAndSetInfiniteRegion`,
 //! `SmShell::RayFire`) read the B-rep's geometry under the caller's names
 //! ([`NotifyEnv::key_of`], the names its geometry owners carry). `IsInnerShell`'s
-//! ignored failure leaves `UNSURE`, which counts as inner. Upstream's face-use
-//! distribution loop reuses its index in the inner re-mark loop, so after each move the
-//! scan resumes past the count of distributed face uses; the port keeps that. A deleted
+//! ignored failure leaves `UNSURE`, which counts as inner. Not upstream (#29713):
+//! face-use distribution scans every original list position and uses the split's
+//! unchanged boundary for containment, before moved pieces add boundaries. A deleted
 //! region (`delete pRegion`, after `SM_NO_DESTRUCTION`) leaves its arena like a deleted
 //! shell; the infinite region moves to the head of the region list.
 //! Not upstream (WR-584, fork tangency-labs/smlib@69c5198): the closure test searches
@@ -2093,8 +2093,8 @@ fn fire_at_inner_shell(
     attempt
 }
 
-// Same as `fire_at_inner_shell`, reusing a prepared `ShellRayTarget` across repeated rays
-// against an unchanged inner shell.
+// Same as `fire_at_inner_shell`, reusing the prepared boundary faces across repeated
+// rays. Distribution changes shell membership without changing these boundary faces.
 fn fire_at_inner_target(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -2129,8 +2129,10 @@ fn edge_zone_tol_3d(brep: &Brep, edge: EdgeId) -> Result<f64> {
     crate::topology::edge::tolerance(brep, edge)
 }
 
-// Distribute the old shell's faceuses joined to the split only by a vertex: a ray
-// fired from a point on each one at the inner shell finds its shell.
+// Distribute the old shell's faceuses joined to the split only by a vertex. Classify
+// against the boundary that closed this split, before adding any of these pieces:
+// adding one side of a cavity makes that face a boundary of the destination shell,
+// but it must not change the containment query for the cavity's other side.
 #[allow(clippy::too_many_arguments)]
 fn distribute_faceuses(
     k: &mut Kernel,
@@ -2146,6 +2148,7 @@ fn distribute_faceuses(
 ) -> Result<()> {
     let mark = lock.mark_type();
     let mut more_replaced = Vec::new();
+    let mut target = shell::ShellRayTarget::new(k, brep, query.identity().brep_id, rays.inner)?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2214,12 +2217,12 @@ fn distribute_faceuses(
             };
 
             // fire a ray from faceuse to the shell known to be an InnerShell
-            let attempt = fire_at_inner_shell(
+            let attempt = fire_at_inner_target(
                 k,
                 brep,
                 query,
                 split,
-                rays,
+                &mut target,
                 (point, ray, edge_zone_tol),
                 state,
             );
@@ -2248,13 +2251,13 @@ fn distribute_faceuses(
         // add MoreReplacedFaceuses to the list of distributed faceuses
         replaced_all.extend_from_slice(&more_replaced);
 
-        // the mark has been incremented - so remark all ReplacedFaceuses so this loop
-        // can continue. Upstream's remark loop reuses this loop's index, so the scan
-        // resumes after index `replaced_all.len()`.
+        // The replacement advances the mark. Restore it for every distributed use,
+        // then continue at the next original list position: a traversal's size does
+        // not identify its last position in that list.
         for &replaced in replaced_all.iter() {
             marks.mark(k, Entity::Faceuse(replaced), mark);
         }
-        ii = replaced_all.len() + 1;
+        ii += 1;
     }
     Ok(())
 }
