@@ -5854,6 +5854,28 @@ fn face_extrude_follows_edits() {
     assert!(rel(added, want) < 1e-4, "{added} vs {want}");
 }
 
+/// A look assigned as an `appearance` with a `color` keeps any name, an empty one or one with a
+/// control character too. Pick Up and Copy give that look back, name and all, and Paste assigns
+/// it to another body; the `name` rule for a label typed in does not refuse it.
+#[test]
+fn a_look_with_any_name_assignment_keeps_can_be_picked_up_copied_and_pasted() {
+    for name in ["", "Red\u{1}Ink", "Tab\tName"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [40, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Other", "operation": "new"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "appearance": name, "color": "#d01c1c", "opacity": 0.5}));
+        let picked = s.execute("appearance.pick_up", &json!({"target": {"body": "Block"}})).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        assert_eq!(picked["look"]["name"], name, "{picked}");
+        assert_eq!((&picked["look"]["color"], &picked["look"]["opacity"]), (&json!("#d01c1c"), &json!(0.5)), "{picked}");
+        let copied = s.execute("appearance.copy", &json!({"target": {"body": "Block"}})).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        assert_eq!(copied["look"], picked["look"]);
+        s.execute("appearance.paste", &json!({"bodies": ["Other"]})).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        let chain = run(&mut s, "appearance.chain", json!({"target": {"body": "Other"}}));
+        let shown = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| !step["look"].is_null()));
+        assert_eq!(shown.map(|step| &step["look"]), Some(&picked["look"]), "{name:?}: {chain}");
+    }
+}
+
 /// Appearances on faces, bodies and components: face > body > component > material.
 /// #22984: the appearance commands take a face by the name `model.faces` lists, as Shell does.
 #[test]
