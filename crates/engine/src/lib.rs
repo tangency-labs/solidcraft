@@ -50,6 +50,7 @@ pub mod params;
 pub mod pick_pieces;
 pub mod plugin;
 pub mod point_cloud_pick;
+pub mod point_cloud_select;
 pub mod product_scene;
 pub mod recovery;
 pub mod render_jobs;

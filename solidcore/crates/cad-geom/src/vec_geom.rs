@@ -251,6 +251,24 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// How deep `point` lies along the ray from `origin` along unit `dir`, when it lies inside the
+/// cone around it: ahead of `origin` (`t >= 0`) and no farther from the ray than `a + b·t` at that
+/// depth (`a`, `b` taken as at least 0). `None` when it lies outside, or a number is not finite.
+/// A screen-space brush is such a cone: `a` its radius in an orthographic view, `b` its widening
+/// with depth in perspective.
+#[must_use]
+pub fn ray_cone_depth(origin: Vec3, dir: Vec3, a: f64, b: f64, point: Vec3) -> Option<f64> {
+    let rel = point - origin;
+    let t = rel.dot(dir);
+    if !(t >= 0.0 && t.is_finite()) {
+        return None;
+    }
+    let reach = a.max(0.0) + b.max(0.0) * t;
+    let off = rel - dir * t;
+    let off2 = off.dot(off);
+    (off2.is_finite() && off2 <= reach * reach).then_some(t)
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -288,6 +306,37 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A brush's cone: a point within reach at its depth is in, one beyond it, behind the
+    /// origin or not finite is out; the reach widens with depth by `b`.
+    #[test]
+    fn a_point_is_in_a_ray_cone_within_its_reach_at_its_depth() {
+        let (o, d) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(0.5, 0.5, 0.0)),
+            Some(10.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(1.5, 0.0, 0.0)),
+            None
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.1, Vec3::new(1.5, 0.0, 0.0)),
+            Some(10.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(0.0, 0.0, 11.0)),
+            None
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, -1.0, 0.0, Vec3::new(0.0, 0.0, 5.0)),
+            Some(5.0)
+        );
+        assert_eq!(
+            ray_cone_depth(o, d, 1.0, 0.0, Vec3::new(f64::NAN, 0.0, 0.0)),
+            None
+        );
+    }
 
     /// A point 3 off the z axis is 3 from it whatever the direction's length, and a direction of
     /// no length leaves the start as the foot.
