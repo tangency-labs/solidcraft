@@ -41,7 +41,8 @@
 # `ci` job still runs and reports the commit's real result (see the `ci` job): the merge queue
 # reads `ci` from the newest run of a commit, so a run without it would block a PR that passed.
 # SolidCore checks run SolidCore's own required checks (its fmt, Clippy, panic-site inventory, tests,
-# kernel rig, goldens and wasm compile, as solidcore/.github/workflows/ci.yml defines them) from
+# kernel rig and wasm compile, as solidcore/.github/workflows/ci.yml defines them; the goldens run
+# nightly, solidcore-nightly.yml) from
 # solidcore/, on a pull request (once approved), merge group or push to main that changes
 # solidcore/** (main saves their caches), with SolidCore's cargo-deny (licences, bans, sources,
 # advisories): solidcore/ is outside the workspace, so the workspace's cargo-deny never sees it.
@@ -692,6 +693,8 @@ jobs:
           cargo test -p xtask skills --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
+      - name: Kernel result pending changes
+        run: bash scripts/test-result-versions-pending.sh
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
@@ -914,7 +917,7 @@ jobs:
           # Pull requests archive only the affected packages (scripts/ci/affected.py).
           scope=(--workspace)
           if [ "$FULL" != true ]; then scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done; fi
-          cargo nextest archive "${scope[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
+          cargo nextest archive "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -1026,7 +1029,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1079,7 +1082,10 @@ jobs:
           # that passes. nextest's exit code 100 is "tests failed"; any other is its own error
           # (a build error, a bad filter) and fails the step at once.
           status=0
-          cargo nextest run "${scope[@]}" --cargo-profile ci --locked --profile ci --no-tests=pass \
+          # Test targets only (--lib --bins --tests): no example has tests, and building the
+          # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
+          # Clippy (--all-targets) still checks that every example compiles.
+          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile ci --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
@@ -1403,7 +1409,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: doc-tests
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1472,7 +1483,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: oracle
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1533,12 +1549,16 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       # One test at a time: WARP's shader JIT crashes now and then (a null read in
       # d3d10warp.dll's JIT optimizer, about 1 run in 60) when several devices compile compute
       # pipelines at once, which the parallel tests do. Minidumps showed it in WARP itself, not
       # in SolidCraft or FXC; serial runs never hit it.
-      - run: cargo test -p solidcraft-gpu --profile ci --locked -- --test-threads=1
+      # Test targets only: the crate's 85 examples have no tests (clippy checks they compile).
+      - run: cargo test -p solidcraft-gpu --lib --bins --tests --profile ci --locked -- --test-threads=1
 
   # The Windows app starts D3D12 first and only the backend it uses (a Vulkan driver crashed the
   # app at startup on Intel). Start the real app on the runner (its D3D12 adapter is WARP) with
@@ -1560,14 +1580,23 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       - name: Backend order and probing on Windows
         run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
+      # `test-support`, which only adds test helpers), so this reuses the test step's build instead
+      # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
+      # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
+      # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
+      # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked
+        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
@@ -1619,7 +1648,7 @@ jobs:
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
-      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see
@@ -1909,13 +1938,13 @@ jobs:
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
 
-  # SolidCore's own checks (its required fmt, clippy, test, kernel-rig, goldens and wasm, and its
+  # SolidCore's own checks (its required fmt, clippy, test, kernel-rig and wasm, and its
   # deny and publish-dry-run, in solidcore/.github/workflows/ci.yml, which GitHub does not run from
   # a subfolder), with its commands, its toolchain (solidcore/rust-toolchain.toml) and solidcore/ as
   # the working directory. For a pull request, merge group or push to main that changes
-  # solidcore/** (Select checks' `solidcore`), where `ci` requires it; skipped otherwise. Its build,
-  # kernel-rig and goldens jobs are one entry here, so the rig and goldens binaries are built once
-  # without an artifact between jobs.
+  # solidcore/** (Select checks' `solidcore`), where `ci` requires it; skipped otherwise. Its build
+  # and kernel-rig jobs are one entry here, so the rig binary is built without an artifact between
+  # jobs. The goldens' workloads run nightly instead (solidcore-nightly.yml).
   # solidcore/ exported alone (as the mirror to tangency-labs/solidcore carries it) must still check: the
   # `layers` rule reads the manifests, this builds them without the rest of the repository around.
   solidcore-standalone:
@@ -1959,7 +1988,7 @@ jobs:
           - check: fmt and clippy
             key: lint
             runner: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
-          - check: kernel rig and goldens
+          - check: kernel rig
             key: rig
             runner: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
           - check: wasm
@@ -1993,7 +2022,7 @@ jobs:
       # .github/actions/upstream, run from solidcore/ (a composite action's steps would run from the
       # repository root): usd-brep at the pin in scripts/upstream-pin.env, for upstream/TestFiles.
       - name: Upstream sources (TestFiles)
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         run: |
           while IFS='=' read -r k v; do
             case "$k" in
@@ -2041,11 +2070,12 @@ jobs:
             python3 -I scripts/ci/check_panic_sites.py
           fi
 
-      # build, kernel-rig and goldens: the rig's test binary and the goldens binary (goldens
-      # profile), the rig run from its crate's directory, then every unit against its golden.
-      - name: Build the rig and goldens binaries (goldens profile)
+      # build and kernel-rig: the rig's test binary (goldens profile), run from its crate's
+      # directory. The goldens' workloads are not run here: they run nightly
+      # (solidcore-nightly.yml, crates/goldens/README.md).
+      - name: Build the rig binary (goldens profile)
         id: binaries
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         run: |
           mkdir -p dist
           rig=$(cargo test --profile goldens -p solidcore-ops --test kernel_cases --no-run \
@@ -2054,10 +2084,8 @@ jobs:
                                 and .profile.test) | .executable' | tail -n 1)
           test -x "$rig"
           cp "$rig" dist/kernel_cases
-          cargo build --profile goldens -p goldens
-          cp bin/goldens/goldens dist/goldens
       - name: Kernel rig
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         env:
           KERNEL_CASES_REPORT: ${{ github.workspace }}/solidcore/reports/kernel-rig/table.md
           # each case in a process of its own, one per vCPU of the 16-vCPU, 64 GB runner, with a
@@ -2068,17 +2096,13 @@ jobs:
           cd crates/solidcore-ops
           "$GITHUB_WORKSPACE/solidcore/dist/kernel_cases" --ignored --nocapture
       - name: Upload the kernel rig table
-        if: always() && matrix.check == 'kernel rig and goldens'
+        if: always() && matrix.check == 'kernel rig'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solidcore-kernel-rig
           path: solidcore/reports/kernel-rig/
           if-no-files-found: ignore
           retention-days: 30
-      # Also when the rig failed: SolidCore runs the two as separate jobs.
-      - name: Every unit against its golden
-        if: ${{ !cancelled() && matrix.check == 'kernel rig and goldens' && steps.binaries.outcome == 'success' }}
-        run: dist/goldens --all --goldens --jobs 0 --no-report
 
       - name: Compile solidcore for wasm32
         if: matrix.check == 'wasm'
@@ -2152,7 +2176,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
       - name: Compile the workspace's tests into an archive (goldens profile)
-        run: cargo nextest archive --workspace --cargo-profile goldens --archive-file tests.tar.zst
+        run: cargo nextest archive --workspace --exclude goldens --cargo-profile goldens --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solidcore-nextest-archive
@@ -2250,7 +2274,7 @@ jobs:
           git -C upstream checkout --detach "$UPSTREAM_COMMIT"
 
       - name: Doctests (goldens profile)
-        run: cargo test --workspace --profile goldens --doc
+        run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
       - name: Solids report (primitives example)
         run: |

@@ -8,10 +8,12 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 
+use crate::expr::without_formula_marker;
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 
 /// Column-major 4×4 affine transform (`m[col][row]`).
@@ -332,7 +334,7 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
 /// A rigid transform: rotation by `angle` about `axis` through `origin`, then a translation.
 pub fn rigid(translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Mat {
     let k = axis.normalized().unwrap_or(Vec3::Z);
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     let r = [
         [t * k.x * k.x + c, t * k.x * k.y + s * k.z, t * k.x * k.z - s * k.y],
@@ -606,7 +608,8 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             }
         }
         // Named origin planes, construction planes and placement datums are the component's own.
-        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } => {}
+        // A sketch's plane is found where the sketch is.
+        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
         PlaneRef::Tangent { face, at, reference, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
@@ -664,8 +667,8 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
                 Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
                 Some(_) => {}
                 None if c.abs() < 1e-12 => {}
-                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({e})")),
-                None => terms.push(format!("{c} * ({e})")),
+                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({})", without_formula_marker(e))),
+                None => terms.push(format!("{c} * ({})", without_formula_marker(e))),
             }
         }
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
@@ -752,7 +755,7 @@ impl FeatureKind {
                         let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
                         *e = match (num(e), num(length)) {
                             (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                            _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                         };
                     }
                 }
@@ -783,12 +786,12 @@ impl FeatureKind {
                     }
                     *e = match (num(e), num(length)) {
                         (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                        _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                     };
                 }
                 let back = |e: &crate::Expr| match (num(length), num(e)) {
                     (Some(l), Some(v)) => crate::Expr::new(format!("{}", l - v)),
-                    _ => crate::Expr::new(format!("({length}) - ({e})")),
+                    _ => crate::Expr::new(format!("({}) - ({})", without_formula_marker(length), without_formula_marker(e))),
                 };
                 let (lo, hi) = (back(top_x_max), back(top_x_min));
                 *top_x_min = lo;

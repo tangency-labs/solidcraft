@@ -88,6 +88,136 @@ impl cad_mesh::DisplayPlan for TessPlan {
     }
 }
 
+impl TessPlan {
+    /// The plan as plain data ([`cad_mesh::TessPlan`]), every value copied as it is.
+    #[must_use]
+    pub fn to_data(&self) -> cad_mesh::TessPlan {
+        cad_mesh::TessPlan {
+            surfaces: data_surfaces(&self.surfaces),
+            faces: self.faces.clone(),
+            edges: self.edges.clone(),
+            edge_faces: self.edge_faces.clone(),
+        }
+    }
+
+    /// [`TessPlan::to_data`], the faces and edges moved rather than copied.
+    #[must_use]
+    pub fn into_data(self) -> cad_mesh::TessPlan {
+        cad_mesh::TessPlan {
+            surfaces: data_surfaces(&self.surfaces),
+            faces: self.faces,
+            edges: self.edges,
+            edge_faces: self.edge_faces,
+        }
+    }
+
+    /// A plan from its plain data ([`TessPlan::to_data`]), every value copied as it is: a
+    /// plan sent through `to_data` and back is equal to itself.
+    #[must_use]
+    pub fn from_data(d: &cad_mesh::TessPlan) -> Self {
+        Self {
+            surfaces: eval_surfaces(&d.surfaces),
+            faces: d.faces.clone(),
+            edges: d.edges.clone(),
+            edge_faces: d.edge_faces.clone(),
+        }
+    }
+}
+
+/// Surfaces in the plan evaluator's form as plain data, every value copied as it is.
+fn data_surfaces(surfaces: &[EvalSurface]) -> Vec<cad_mesh::plan::Surface> {
+    use cad_mesh::plan::{Curve, Surface};
+    use solidcore_convert::record_vec3;
+    surfaces
+        .iter()
+        .map(|s| match s {
+            EvalSurface::Plane { origin, du, dv } => Surface::Plane {
+                origin: record_vec3(*origin),
+                du: record_vec3(*du),
+                dv: record_vec3(*dv),
+            },
+            EvalSurface::Nurbs {
+                degree,
+                knots,
+                count,
+                ctrl,
+                closed,
+            } => Surface::Nurbs {
+                degree: *degree,
+                knots: knots.clone(),
+                count: *count,
+                ctrl: ctrl.clone(),
+                closed: *closed,
+            },
+            EvalSurface::Revolved {
+                profile,
+                origin,
+                axis,
+                transform,
+                swap,
+            } => Surface::Revolved {
+                profile: Curve {
+                    degree: profile.degree,
+                    knots: profile.knots.clone(),
+                    ctrl: profile.ctrl.clone(),
+                },
+                origin: record_vec3(*origin),
+                axis: record_vec3(*axis),
+                transform: *transform,
+                swap: *swap,
+            },
+        })
+        .collect()
+}
+
+/// Plain-data surfaces in the plan evaluator's form ([`data_surfaces`] undone), every value
+/// copied as it is.
+fn eval_surfaces(surfaces: &[cad_mesh::plan::Surface]) -> Vec<EvalSurface> {
+    use cad_mesh::plan::Surface;
+    use solidcore::eval::plan::EvalCurve;
+    use solidcore_convert::vec3;
+    surfaces
+        .iter()
+        .map(|s| match s {
+            Surface::Plane { origin, du, dv } => EvalSurface::Plane {
+                origin: vec3(*origin),
+                du: vec3(*du),
+                dv: vec3(*dv),
+            },
+            Surface::Nurbs {
+                degree,
+                knots,
+                count,
+                ctrl,
+                closed,
+            } => EvalSurface::Nurbs {
+                degree: *degree,
+                knots: knots.clone(),
+                count: *count,
+                ctrl: ctrl.clone(),
+                closed: *closed,
+            },
+            Surface::Revolved {
+                profile,
+                origin,
+                axis,
+                transform,
+                swap,
+            } => EvalSurface::Revolved {
+                profile: EvalCurve {
+                    degree: profile.degree,
+                    knots: profile.knots.clone(),
+                    ctrl: profile.ctrl.clone(),
+                },
+                origin: vec3(*origin),
+                axis: vec3(*axis),
+                transform: *transform,
+                swap: *swap,
+            },
+        })
+        .collect()
+}
+
 /// Minimum total vertices across faces to evaluate faces in parallel (thread wakeup overhead).
 const PARALLEL_EVAL_VERTICES: usize = 2048;
 /// Minimum vertices on curved (non-planar) faces to evaluate in parallel.
@@ -170,12 +300,17 @@ impl TessPlan {
 
     /// Whether evaluating this plan's faces is large enough to pay for waking worker threads.
     pub(crate) fn parallel_eval(&self) -> bool {
-        if self.faces.len() <= 1 {
+        self.parallel_eval_of(&self.faces)
+    }
+
+    /// [`TessPlan::parallel_eval`] for `faces` on this plan's surfaces.
+    fn parallel_eval_of(&self, faces: &[FacePlan]) -> bool {
+        if faces.len() <= 1 {
             return false;
         }
         let mut total = 0usize;
         let mut curved = 0usize;
-        for f in &self.faces {
+        for f in faces {
             let n = f.uv.len();
             total = total.saturating_add(n);
             if total >= PARALLEL_EVAL_VERTICES {
@@ -251,13 +386,42 @@ impl TessPlan {
         self.evaluate_with_parallel(self.parallel_eval())
     }
 
+    /// [`TessPlan::evaluate`] of a plan held as plain data ([`TessPlan::to_data`]): the same
+    /// mesh, with only the surfaces copied into the evaluator's form (the faces and edges, the
+    /// bulk of a plan, are read where they are).
+    #[must_use]
+    pub fn evaluate_data(d: &cad_mesh::TessPlan) -> (Mesh, Vec<crate::RefusedFace>) {
+        let on = TessPlan {
+            surfaces: eval_surfaces(&d.surfaces),
+            ..TessPlan::default()
+        };
+        on.evaluate_parts(
+            &d.faces,
+            &d.edges,
+            &d.edge_faces,
+            on.parallel_eval_of(&d.faces),
+        )
+    }
+
     pub(crate) fn evaluate_with_parallel(&self, parallel: bool) -> (Mesh, Vec<crate::RefusedFace>) {
-        let evaluated = crate::par::map("face evaluation", &self.faces, parallel, |f| {
+        self.evaluate_parts(&self.faces, &self.edges, &self.edge_faces, parallel)
+    }
+
+    /// The mesh of `faces` on this plan's surfaces, with `edges` and `edge_faces` as its
+    /// edges ([`TessPlan::evaluate`]).
+    fn evaluate_parts(
+        &self,
+        faces: &[FacePlan],
+        edges: &[Vec<Vec3>],
+        edge_faces: &[Vec<u32>],
+        parallel: bool,
+    ) -> (Mesh, Vec<crate::RefusedFace>) {
+        let evaluated = crate::par::map("face evaluation", faces, parallel, |f| {
             Ok(self.evaluate_face(f))
         });
         let mut total_verts = 0usize;
         let mut total_tris = 0usize;
-        for (f, res) in self.faces.iter().zip(&evaluated) {
+        for (f, res) in faces.iter().zip(&evaluated) {
             if let Ok(EvaluatedFace::Ok {
                 positions,
                 triangles,
@@ -286,7 +450,7 @@ impl TessPlan {
         let _ = out.triangles.try_reserve_exact(total_tris);
         let _ = out.tri_face.try_reserve_exact(total_tris);
         let mut refused = Vec::new();
-        for (f, res) in self.faces.iter().zip(evaluated) {
+        for (f, res) in faces.iter().zip(evaluated) {
             let (positions, normals, triangles) = match res {
                 Ok(EvaluatedFace::Ok {
                     positions,
@@ -330,23 +494,9 @@ impl TessPlan {
                 }
             }
         }
-        out.edges.clone_from(&self.edges);
-        out.edge_faces.clone_from(&self.edge_faces);
+        out.edges = edges.to_vec();
+        out.edge_faces = edge_faces.to_vec();
         (out, refused)
-    }
-
-    /// Which of the body's `faces` faces have triangles in [`TessPlan::evaluate`]'s mesh,
-    /// without evaluating it.
-    pub fn faces_with_triangles(&self, faces: usize) -> Vec<bool> {
-        let mut has = vec![false; faces];
-        for f in &self.faces {
-            if f.triangles.iter().any(|t| f.has_nodes(t))
-                && let Some(h) = has.get_mut(f.face as usize)
-            {
-                *h = true;
-            }
-        }
-        has
     }
 
     /// Vertices across all faces.
@@ -360,6 +510,39 @@ impl TessPlan {
     /// would turn the triangles inside out; the caller checks).
     #[must_use]
     pub fn transformed(&self, m: &[[f64; 4]; 4]) -> TessPlan {
+        Self::transformed_parts(
+            &self.surfaces,
+            &self.faces,
+            &self.edges,
+            &self.edge_faces,
+            m,
+        )
+    }
+
+    /// [`TessPlan::transformed`] of a plan held as plain data ([`TessPlan::to_data`]), as
+    /// plain data: only the surfaces are copied on the way (the moved faces and edges are
+    /// made once, straight from `d`'s).
+    #[must_use]
+    pub fn transformed_data(d: &cad_mesh::TessPlan, m: &[[f64; 4]; 4]) -> cad_mesh::TessPlan {
+        Self::transformed_parts(
+            &eval_surfaces(&d.surfaces),
+            &d.faces,
+            &d.edges,
+            &d.edge_faces,
+            m,
+        )
+        .into_data()
+    }
+
+    /// The plan of `surfaces`, `faces`, `edges` and `edge_faces` moved by `m`
+    /// ([`TessPlan::transformed`]).
+    fn transformed_parts(
+        surfaces: &[EvalSurface],
+        faces: &[FacePlan],
+        edges: &[Vec<Vec3>],
+        edge_faces: &[Vec<u32>],
+        m: &[[f64; 4]; 4],
+    ) -> TessPlan {
         let vector = |v: Vec3| {
             Vec3::new(
                 m[0][0] * v.x + m[1][0] * v.y + m[2][0] * v.z,
@@ -373,8 +556,7 @@ impl TessPlan {
             |v: K| solidcore_convert::vec3(vector(solidcore_convert::record_vec3(v))),
             |p: K| solidcore_convert::vec3(point(solidcore_convert::record_vec3(p))),
         );
-        let surfaces = self
-            .surfaces
+        let surfaces = surfaces
             .iter()
             .map(|s| match s {
                 EvalSurface::Plane { origin, du, dv } => EvalSurface::Plane {
@@ -437,8 +619,7 @@ impl TessPlan {
                 }
             })
             .collect();
-        let faces = self
-            .faces
+        let faces = faces
             .iter()
             .map(|f| FacePlan {
                 fixed: f.fixed.iter().map(|p| point(*p)).collect(),
@@ -449,12 +630,11 @@ impl TessPlan {
         TessPlan {
             surfaces,
             faces,
-            edges: self
-                .edges
+            edges: edges
                 .iter()
                 .map(|e| e.iter().map(|p| point(*p)).collect())
                 .collect(),
-            edge_faces: self.edge_faces.clone(),
+            edge_faces: edge_faces.to_vec(),
         }
     }
 }
@@ -463,6 +643,7 @@ impl TessPlan {
 mod tests {
     use super::*;
     use crate::vec::VecExt as _;
+    use cad_mesh::DisplayPlan as _;
     use solidcore::eval::plan::EvalCurve;
     use solidcore::math::det;
 

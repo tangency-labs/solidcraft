@@ -1444,9 +1444,27 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             sp.uv_pos(SrfIndex::First) + (10.0 * EFF_ZERO_SQRT) * sp.uv_deriv(SrfIndex::First);
         let delta_1 =
             sp.uv_pos(SrfIndex::Second) + (10.0 * EFF_ZERO_SQRT) * sp.uv_deriv(SrfIndex::Second);
-        if !v.intersector().uv_domains[0].contains_point(delta_0, uv_tol[0])
-            || !v.intersector().uv_domains[1].contains_point(delta_1, uv_tol[1])
-        {
+        let leaves = [
+            !v.intersector().uv_domains[0].contains_point(delta_0, uv_tol[0]),
+            !v.intersector().uv_domains[1].contains_point(delta_1, uv_tol[1]),
+        ];
+        // Not upstream (#27201): a start on a side of one domain is out of bounds when the
+        // tiny step leaves that domain. The other domain's side can lie within the tiny
+        // step (two seams 8e-6 apart, under its 1e-5): leaving it there is the curve's
+        // short span up to that side, which the trace clips, not the wrong direction; taken
+        // for one, the direction was reversed out of the start's own domain, and the span
+        // between the two sides was never traced. A start on no side, or on a side of each,
+        // reads both, as upstream.
+        let on_side = [
+            sp.is_on_domain_side(SrfIndex::First),
+            sp.is_on_domain_side(SrfIndex::Second),
+        ];
+        let out = match on_side {
+            [true, false] => leaves[0],
+            [false, true] => leaves[1],
+            _ => leaves[0] || leaves[1],
+        };
+        if out {
             if sp.is_bounded()
                 && v.intersector()
                     .is_point_on_curve(k, sp.crv_pos(), curves_3d, None)?

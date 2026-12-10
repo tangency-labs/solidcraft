@@ -1,4 +1,4 @@
-//! The solidcore services that stay outside the kernel interface's families (`crate::route`), and
+//! The solidcore services that stay outside the kernel interface's families (the router's), and
 //! the midsurface helpers that are still on their way into one:
 //!
 //! - `constraint`, an exception by decision: the sketch solver's forward-mode dual numbers and the
@@ -31,6 +31,10 @@ pub use solidcore_ops::mid_sheet;
 pub use solidcore_ops::morph;
 pub use solidcore_record::step::p21;
 
+pub use solidcore_ops::ray_spline;
+pub use solidcore_ops::ray_tensor;
+/// Bounded ray proofs against a record's faces (forms picking).
+pub use solidcore_tess::ray;
 /// The record's geometry evaluated: curve and surface evaluation, exact NURBS forms, normal sections.
 pub use solidcraft_kernel_services::brep;
 pub use solidcraft_kernel_services::form_cage;
@@ -41,10 +45,6 @@ pub use solidcraft_kernel_services::form_pipe;
 pub use solidcraft_kernel_services::form_subdivision;
 pub use solidcraft_kernel_services::forms_view_queries;
 pub use solidcraft_kernel_services::ordered_solve;
-/// Bounded ray proofs against a record's faces (forms picking).
-pub use solidcraft_kernel_services::ray;
-pub use solidcraft_kernel_services::ray_spline;
-pub use solidcraft_kernel_services::ray_tensor;
 
 pub use crate::placement::Rigid;
 
@@ -60,4 +60,7 @@ pub mod tess {
     pub use solidcore_tess::mesh;
     pub use solidcore_tess::plan;
     pub use solidcore_tess::simplify;
+    /// The plan evaluator's glue in SolidCraft's values: a plan's mesh ([`EvaluateMesh`]), and the
+    /// evaluator's vectors and partials as `cad_values`' (the kernel services' `plan_glue`).
+    pub use solidcraft_kernel_services::plan_glue::{EvaluateMesh, from_kernel, from_kernel3, partials, to_kernel};
 }

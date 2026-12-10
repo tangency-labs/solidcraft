@@ -404,7 +404,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(h.app.dialog.is_some());
-        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         *h.app.session.model.cache.lock().unwrap() = Default::default();
         let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         solidcraft_engine::doc::progress::watch(window.clone(), || crate::dialogs::cancel(&mut h.app));
@@ -413,7 +413,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
         assert_eq!(h.app.session.model.state().bodies.len(), bodies);
         assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap(), &changed);
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
-        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into() }]);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
     }
 }
 
@@ -524,7 +524,7 @@ fn switching_from_a_sketch_to_a_feature_preserves_the_marker_through_cancel_and_
                 crate::dialogs::cancel(&mut h.app);
             }
             _ => {
-                let other = solidcraft_engine::Session::new(Default::default());
+                let other = solidcraft_engine_app::session_new(Default::default());
                 crate::documents::open_tab(&mut h.app, other).unwrap();
                 if next == "tab" {
                     h.frames(10);
@@ -1587,7 +1587,7 @@ fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn design_notifications_coalesce_a_burst_and_preserve_the_latest_token() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let mut events = crate::plugin_events::State::default();
     let initial = session.design_token();
     events.observe(Some(initial), 0.0);
@@ -1634,7 +1634,7 @@ fn linked_file_notifications_retry_and_deliver_without_a_design_edit() {
         },
     );
     let source = root.join("part.sc");
-    let mut part = solidcraft_engine::Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
     part.execute("file.save", &json!({"path":source})).unwrap();
     let inserted = h.app.session.execute("component.insert_design", &json!({"path":source,"name":"Bracket"})).unwrap();
@@ -1814,7 +1814,7 @@ fn design_notifications_observe_undo_redo_document_switch_and_close() {
         events.observe(Some(app.session.design_token()), time);
         assert_eq!(events.take_due(time + 0.11), Some(Some(app.session.design_token())), "{command}");
     }
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     events.observe(Some(app.session.design_token()), 4.0);
     assert_eq!(events.take_due(4.11), Some(Some(app.session.design_token())));
     let active = app.docs.active;
@@ -2195,7 +2195,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         assert_eq!(h.app.control_answering.len(), 1);
         h.app.apply_gate = None;
         let newer_root = if context == "tab" {
-            crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+            crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
             None
         } else {
             let newer_root = plugin_package_for_worker_test(&format!("inspect-new-{context}"));
@@ -2283,7 +2283,7 @@ fn stopping_a_plugin_at_the_window_warns_about_possible_file_writes() {
 
 #[test]
 fn cancelled_plugin_display_warmup_leaves_parallel_body_meshes_cold() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     for i in 0..17 {
         session.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*3,0,0]})).unwrap();
     }
@@ -2320,20 +2320,27 @@ fn accepted_plugin_sketch_exits_clear_the_window_tool() {
             "(func $open i32.const 2048 i32.const 11 i32.const 3072 i32.const {} i32.const 0 call $run)\n    (func $execute",
             open_args.len()
         );
-        let wat = include_str!("../../engine/src/plugin/fixture.wat")
-            .replace("__PACKAGE__", package)
-            .replace("__VERSION__", version)
-            .replace("call $box\n      call $box", "call $open\n      call $box")
-            .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
-            .replace("file.export", "sketch.edit")
-            .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
-            .replace(
-                "i32.const 9\n      i32.const 1024\n      i32.const 33",
-                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
-            )
-            .replace("solid.box", command)
-            .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
-        std::fs::write(path.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+        let fixture = include_str!("../../engine/src/plugin/fixture.wat").replace("\r\n", "\n");
+        let component = |source: &str| {
+            let wat = source
+                .replace("\r\n", "\n")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("call $box\n      call $box", "call $open\n      call $box")
+                .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
+                .replace("file.export", "sketch.edit")
+                .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
+                .replace(
+                    "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                    &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+                )
+                .replace("solid.box", command)
+                .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
+            wat::parse_str(wat).unwrap()
+        };
+        let wasm = component(&fixture);
+        assert_eq!(component(&fixture.replace('\n', "\r\n")), wasm, "fixture line endings must not change the invoked command");
+        std::fs::write(path.join("plugin.wasm"), wasm).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("plugin.json")).unwrap()).unwrap();
         manifest["runtime"]["commands"] = json!(["sketch.edit", command]);
         std::fs::write(path.join("plugin.json"), manifest.to_string()).unwrap();
@@ -2532,7 +2539,7 @@ fn form_cad_control_waiting_preparation_refuses_changed_sources_documents_and_pr
                 h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
             }
             1 => {
-                h.app.session = solidcraft_engine::Session::default();
+                h.app.session = solidcraft_engine_app::session();
                 h.app
                     .session
                     .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0}))

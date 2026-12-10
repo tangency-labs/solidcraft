@@ -13,6 +13,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Material { .. } => Some("material.assign"),
         Kind::Appearance(_) => Some("appearance.assign"),
         Kind::Motion(k) => Some(match k {
+            crate::dialogs_motion::Mo::ContactSet { edit: true, .. } => "contact.edit",
             crate::dialogs_motion::Mo::ContactSet { .. } => "contact.create",
             crate::dialogs_motion::Mo::MotionStudy { .. } => "motion.study",
             crate::dialogs_motion::Mo::Explode { .. } => "explode.create",
@@ -22,6 +23,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
+        Kind::SdfExport(_) => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -896,11 +898,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
     match &mut d.kind {
-        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &mut d.inputs, &mut d.mode_drafts),
+        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
+        Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
@@ -990,7 +993,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
             let mode = if two_sided(*direction) { 1 } else { usize::from(*direction == 2) * 2 };
             let mut new_mode = mode;
-            let old_extent = if to_object_on(&d.inputs) { 1 } else { usize::from(*all) * 2 };
+            let to_next = d.extra.get("to_next").and_then(Value::as_bool).unwrap_or(false);
+            let old_extent = if to_object_on(&d.inputs) {
+                1
+            } else if to_next {
+                3
+            } else {
+                usize::from(*all) * 2
+            };
             let mut extent = old_extent;
             let mut picked_extent = false;
             enter |= render(
@@ -998,7 +1008,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
-                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent)
+                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
                         .reveals(&[TO_OBJECT]),
                 ],
             );
@@ -1017,6 +1027,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 *auto_op = false;
             }
             *all = extent == 2;
+            // To Next: each part of the profile runs on to the first face of a body in its way.
+            if extent == 3 {
+                d.extra.insert("to_next".into(), json!(true));
+            } else {
+                d.extra.remove("to_next");
+            }
             d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
             if picked_extent
                 && extent == 1
@@ -1273,7 +1289,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::PatternCirc { count, angle } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            enter |= render(host, [Field::expr("total_angle", "Total angle", angle, "")]);
+            enter |= render(
+                host,
+                [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
+            );
             solid_pattern_alignment_row(host, &mut d.extra, 0);
             pattern_join_option(host, d);
             pattern_skip_group(app, d, host);
@@ -1426,6 +1445,10 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
+        return false;
+    }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
@@ -1765,7 +1788,32 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
+                    host,
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
+                );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
@@ -2021,7 +2069,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 let picked_axis = d.inputs.get(1).is_some_and(|input| !input.items.is_empty());
                 let placed_axis = d.inputs.first().and_then(|input| input.items.first()).and_then(|sel| match sel {
-                    Sel::Plane { name } => crate::dialogs::plane_by_name(&app.session, name).map(|plane| plane.normal()),
+                    Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature).map(|plane| plane.normal()),
                     _ => None,
                 });
                 enter |= coil_rows(host, &mut d.extra, placed_axis.or(at.and_then(|(_, normal)| normal)), picked_axis, unresolved_axis, from_sketch);
@@ -2152,7 +2200,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
-            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
+            if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
             // A slice has its own thickness (0: the cut).
@@ -2493,6 +2541,7 @@ pub(crate) fn edge_on_origin_planes(cam: &solidcraft_viewport::Camera) -> Vec<&'
 mod tests {
     use super::*;
     use crate::scenario::{self, Harness};
+    use cad_geom::det::DetMath;
 
     #[test]
     fn switching_pattern_method_restores_its_angles_and_options() {
@@ -3079,7 +3128,7 @@ mod tests {
         assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
-            assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
+            assert!(((mid.x - 5.0).det_hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
         // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
@@ -3090,7 +3139,7 @@ mod tests {
     fn a_face_pick_keeps_a_one_degree_crease() {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
-        let rise = 10.0 * 1f64.to_radians().tan();
+        let rise = 10.0 * 1f64.to_radians().det_tan();
         h.app.run("sketch.create", json!({"plane":"XY","name":"Crease"})).unwrap();
         let outline = [[0.0, 0.0], [20.0, 0.0], [20.0, 5.0 + rise], [10.0, 5.0], [0.0, 5.0]];
         for (i, a) in outline.iter().enumerate() {
@@ -3660,6 +3709,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

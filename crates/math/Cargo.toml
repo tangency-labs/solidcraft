@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
-# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
+# Kernel-neutral maths shared with kernels: the placement value types (the unit vector, the box)
+# this crate re-exports, and a sketch segment's ends, points and polyline and its plane's map into
+# space, one implementation (solidcore/docs/layers.md).
 cad-geom = { workspace = true }
 serde = { workspace = true, features = ["alloc"] }
 

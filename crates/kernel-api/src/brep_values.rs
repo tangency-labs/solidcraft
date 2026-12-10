@@ -1,8 +1,9 @@
 //! Plain reads and builds of record values that need no kernel: the record curve a sketch
-//! segment is on its plane, and the edges a face uses. Every kernel's adapter and the features
+//! segment is on its plane, the edges a face uses, and the analytic surface a face lies on with
+//! its outward side ([`Surf`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
-use solidcore_record::brep::{self, Brep, Loop};
+use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
 use solidcore_record::{Plane, Vec3};
 
 /// A sketch segment on `plane` as the record curve that is it, on its interval, running the
@@ -12,7 +13,7 @@ use solidcore_record::{Plane, Vec3};
 pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<(brep::Curve, [f64; 2])> {
     use solidcore_record::Seg2;
     let w = |p: solidcore_record::Vec2| {
-        let q = plane.origin + plane.x * p.x + plane.y * p.y;
+        let q = cad_geom::sketch::plane_to_world(plane, p);
         [q.x, q.y, q.z]
     };
     let d = |v: Vec3| [v.x, v.y, v.z];
@@ -24,17 +25,14 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<
     let out = match *s {
         Seg2::Line { a, b } => (brep::Curve::Line { start: w(a), end: w(b) }, [0.0, 1.0]),
         Seg2::Arc { center, radius, start, sweep } => {
-            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (plane.y * -1.0, -start) };
+            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (cad_geom::sketch::plane_turned_over(plane).y, -start) };
             let frame = brep::Frame { origin: w(center), x_axis: d(plane.x), y_axis: d(y) };
             (brep::Curve::Circle { frame, radius }, [t0, t0 + sweep.abs()])
         }
         Seg2::Cubic { p0, p1, p2, p3 } => bezier(&[p0, p1, p2, p3])?,
         Seg2::Bezier { n, p } => bezier(p.get(..=usize::from(n))?)?,
         Seg2::Conic { a, apex, b, w: wt } => {
-            let h = |p: solidcore_record::Vec2, k: f64| {
-                let q = w(p);
-                [q[0] * k, q[1] * k, q[2] * k, k]
-            };
+            let h = |p: solidcore_record::Vec2, k: f64| cad_geom::sketch::plane_to_world_weighted(plane, p, k);
             (
                 brep::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous: vec![h(a, 1.0), h(apex, wt), h(b, 1.0)] },
                 [0.0, 1.0],
@@ -67,6 +65,44 @@ pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The analytic surface a face lies on, with its outward side: `cad-geom`'s ([`surf_from`]).
+pub use cad_geom::surf::Surf;
+
+/// A record frame as `cad-geom`'s axes: its origin, x and y axes.
+fn axes(f: &Frame) -> cad_geom::forms::Axes {
+    [f.origin, f.x_axis, f.y_axis]
+}
+
+/// What surface `surface` is, for a face whose normal out of the material is the surface's own
+/// normal when `out` (`None` for a free-form surface). The record's analytic surfaces have their
+/// natural normals away from their axis or centre, so a face is convex when its shell uses its
+/// natural side. Reads the record's surface and forwards to [`Surf`]'s builders.
+pub fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
+    match surface {
+        Surface::Plane { origin, u_axis, v_axis } => Surf::plane(*origin, *u_axis, *v_axis, out),
+        Surface::PlaneThrough { origin, u_point, v_point } => Surf::plane_through(*origin, *u_point, *v_point, out),
+        Surface::Cylinder { frame, radius } => Surf::cylinder(axes(frame), *radius, out),
+        Surface::Sphere { frame, radius } => Some(Surf::sphere(frame.origin, *radius, out)),
+        Surface::BallPatch { center, radius } => Some(Surf::sphere(*center, *radius, out)),
+        Surface::Cone { frame, radius_at_origin, half_angle } => Surf::cone(axes(frame), *radius_at_origin, *half_angle, out),
+        Surface::Torus { frame, major_radius, minor_radius, .. } => Surf::torus(axes(frame), *major_radius, *minor_radius, out),
+        Surface::Spline { .. }
+        | Surface::RationalSpline { .. }
+        | Surface::PlacedRevolution { .. }
+        | Surface::Blend { .. }
+        | Surface::Sweep { .. } => None,
+    }
+}
+
+/// Whether the face `face` of `b` has its natural normal out of the material: its use's
+/// `forward` in the first shell that holds it.
+pub fn natural_out(b: &Brep, face: usize) -> Option<bool> {
+    b.shells.iter().find_map(|s| match s {
+        Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

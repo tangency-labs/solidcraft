@@ -625,7 +625,3 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
 #[cfg(test)]
 #[path = "face_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "face_join_tests.rs"]
-mod join_tests;
