@@ -516,12 +516,7 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
         x.push_str("   <mesh>\n    <vertices>\n");
         let (verts, tris) = indexed(o);
         for v in &verts {
-            // Shortest round-trip form: f64 comes back exactly, f32 as written before.
-            if o.tagged() {
-                let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0], v[1], v[2]);
-            } else {
-                let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
-            }
+            let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0], v[1], v[2]);
         }
         x.push_str("    </vertices>\n    <triangles>\n");
         for t in &tris {

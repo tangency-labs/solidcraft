@@ -201,6 +201,10 @@ impl ModelBody {
         self.body.same_shape(shape).then_some(mesh)
     }
 
+    pub(crate) fn carry_lattice_certificate(&mut self, source: &Self) {
+        self.lattice = source.lattice_certificate().map(|mesh| Arc::new((self.body.clone(), mesh.clone())));
+    }
+
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
@@ -28943,7 +28947,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
-    moved.lattice = b.lattice_certificate().map(|mesh| Arc::new((moved.body.clone(), mesh.clone())));
+    moved.carry_lattice_certificate(b);
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
@@ -29121,7 +29125,7 @@ fn world_state_placed(
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
             placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
-            placed.lattice = b.lattice_certificate().map(|mesh| Arc::new((placed.body.clone(), mesh.clone())));
+            placed.carry_lattice_certificate(b);
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();

@@ -31,7 +31,7 @@ pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
 
 /// Map between two placements using the already computed inverse of the destination.
 pub fn relative_placement(from: &Mat, to: &Mat, to_inverse: &Mat) -> Mat {
-    if from[..3] == to[..3] && is_placement(from) && is_placement(to) {
+    if from[..3] == to[..3] && is_placement_basis(from) && is_placement_basis(to) {
         let origin = |m: &Mat| Vec3::new(m[3][0], m[3][1], m[3][2]);
         let t = apply_vector(to_inverse, origin(from) - origin(to));
         let mut result = IDENTITY;
@@ -148,10 +148,12 @@ const ROTATION_EXACT: f64 = 1e-13;
 /// `0, 0, 0, 1`. Every placement is checked against this where it enters the document (a design
 /// file, a command, an import).
 pub fn is_placement(m: &Mat) -> bool {
+    m[3][..3].iter().all(|v| v.abs() <= 1e9) && is_placement_basis(m)
+}
+
+fn is_placement_basis(m: &Mat) -> bool {
     let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    m.iter().flatten().all(|v| v.is_finite())
-        && m[3][..3].iter().all(|v| v.abs() <= 1e9)
-        && rotation_deviation(m) < ROTATION_TOLERANCE
+    rotation_deviation(m) < ROTATION_TOLERANCE
         && axis(0).cross(axis(1)).dot(axis(2)) > 0.0
         && [m[0][3], m[1][3], m[2][3]].iter().all(|v| v.abs() < 1e-9)
         && (m[3][3] - 1.0).abs() < 1e-9

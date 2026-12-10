@@ -7592,3 +7592,15 @@ fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
     assert_eq!(groove.base_name_id(), "feature_name.Groove");
     assert_eq!(groove.default_name_kind().fallback_ui_id(), None);
 }
+
+#[test]
+fn parallel_placement_delta_has_no_per_occurrence_translation_limit() {
+    let shift = rigid(Vec3::new(600_000_000.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let ancestor = mat_mul(&shift, &shift);
+    let frame = |height| mat_mul(&ancestor, &rigid(Vec3::new(0.0, 0.0, height), Vec3::ZERO, Vec3::Z, 8.0_f64.to_radians()));
+    let (from, to) = (frame(0.0), frame(20.0));
+    assert!(!is_placement(&from) && !is_placement(&to));
+    let relative = relative_placement(&from, &to, &mat_inverse(&to).unwrap());
+    assert_eq!(relative[..3], IDENTITY[..3]);
+    assert!(apply_point(&relative, Vec3::new(1.0, 2.0, 3.0)).dist(Vec3::new(1.0, 2.0, -17.0)) < 1e-9);
+}

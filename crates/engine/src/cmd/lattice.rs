@@ -44,14 +44,14 @@ fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fill = match cell {
         Some(cell) => {
-            if params.level.is_some() {
+            if p.get("level").is_some() {
                 return Err(bad(cmd, "`level` is for a gyroid; struts take `radius`"));
             }
             let radius = params.radius.ok_or_else(|| bad(cmd, "struts need a `radius`"))?;
             Fill::Struts { cell, size: params.size, radius: grade(radius) }
         }
         None => {
-            if params.radius.is_some() {
+            if p.get("radius").is_some() {
                 return Err(bad(cmd, "`radius` is for struts; a gyroid takes `level`"));
             }
             Fill::Gyroid { period: params.size, level: grade(params.level.unwrap_or(0.0)) }

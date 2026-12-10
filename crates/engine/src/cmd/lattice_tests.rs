@@ -225,27 +225,49 @@ fn float_mesh_exports_refuse_to_flatten_a_thin_lattice() {
     let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
     run(&mut s, json!({"fill": "cubic", "size": 4, "radius": 0.5, "min": [0, 0, 0], "max": [0.001, 0.125, 0.125], "tolerance": 0.237}));
     s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [524288, 0, 0], "move_grounded": true})).unwrap();
-    let state = s.world_state().unwrap();
-    for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
-        let e = solidcraft_io::export(&state, &[], format, "Thin").unwrap_err();
-        assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
+    for transfer in [false, true] {
+        if transfer {
+            s.execute("component.move_bodies", &json!({"component": 0, "bodies": ["Lattice"]})).unwrap();
+        }
+        let state = s.world_state().unwrap();
+        for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+            let e = solidcraft_io::export(&state, &[], format, "Thin").unwrap_err();
+            assert!(matches!(e, solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" } if name == "Lattice"));
+        }
+        assert!(matches!(
+            solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()),
+            Err(solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" }) if name == "Lattice"
+        ));
+        assert!(matches!(
+            solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Thin"),
+            Err(solidcraft_io::IoError::LatticeMeshDeviation { body, format: "3MF" }) if body == "Lattice"
+        ));
+        let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMfTagged, "Thin").unwrap();
+        let imported = solidcraft_io::mesh_import_feature(&bytes, "thin.3mf").unwrap();
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.kind else { panic!("expected a 3MF mesh") };
+        let mesh = &meshes[0];
+        let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
+        assert_eq!(mesh.triangles.len(), 3 * source.indices().len());
+        let x = || mesh.positions.iter().step_by(3).copied();
+        assert!(x().fold(f64::NEG_INFINITY, f64::max) > x().fold(f64::INFINITY, f64::min));
     }
-    assert!(matches!(
-        solidcraft_io::export_stl_face_solids(&state, &[], solidcraft_io::MeshQuality::default()),
-        Err(solidcraft_io::IoError::LatticeMeshDeviation { body: name, format: "STL" }) if name == "Lattice"
-    ));
-    assert!(matches!(
-        solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Thin"),
-        Err(solidcraft_io::IoError::LatticeMeshDeviation { body, format: "3MF" }) if body == "Lattice"
-    ));
-    let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMfTagged, "Thin").unwrap();
-    let imported = solidcraft_io::mesh_import_feature(&bytes, "thin.3mf").unwrap();
+}
+
+#[test]
+fn ordinary_3mf_round_trips_certified_float_coordinates() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    run(&mut s, json!({"fill": "cubic", "size": 128, "radius": 16, "min": [0, 0, 0], "max": [128, 128, 128], "tolerance": 8}));
+    let shift = 524_288.0625;
+    s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [shift, 0, 0], "move_grounded": true})).unwrap();
+    let state = s.world_state().unwrap();
+    let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::ThreeMf, "Cell").unwrap();
+    let imported = solidcraft_io::mesh_import_feature(&bytes, "cell.3mf").unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.kind else { panic!("expected a 3MF mesh") };
-    let mesh = &meshes[0];
     let source = state.body("Lattice").unwrap().lattice_certificate().unwrap();
-    assert_eq!(mesh.triangles.len(), 3 * source.indices().len());
-    let x = || mesh.positions.iter().step_by(3).copied();
-    assert!(x().fold(f64::NEG_INFINITY, f64::max) > x().fold(f64::INFINITY, f64::min));
+    let expected: Vec<_> = source.points().into_iter().flat_map(|p| [p.x + shift, p.y, p.z].map(|v| f64::from(v as f32))).collect();
+    assert_eq!(meshes[0].positions, expected);
+    assert_eq!(meshes[0].triangles.len(), 3 * source.indices().len());
 }
 
 #[test]

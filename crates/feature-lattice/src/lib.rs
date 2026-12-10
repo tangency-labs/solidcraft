@@ -264,16 +264,7 @@ impl LatticeSpec {
 /// # Errors
 ///
 /// A refused parameter, a build past `limits`, a region too far out for the grid, a gyroid grid
-/// point that cannot be decided, or a box that holds no material ([`LatticeError`]).
-pub fn build(spec: &LatticeSpec, limits: &Limits) -> Result<LatticeMesh, LatticeError> {
-    build_with_cancel(spec, limits, || false)
-}
-
-/// Builds a lattice, stopping with [`LatticeError::Cancelled`] when the caller cancels.
-///
-/// # Errors
-///
-/// As [`build`], or cancellation.
+/// point that cannot be decided, a box that holds no material, or caller cancellation.
 pub fn build_with_cancel(spec: &LatticeSpec, limits: &Limits, cancelled: impl Fn() -> bool) -> Result<LatticeMesh, LatticeError> {
     check_cancel(&cancelled)?;
     spec.validate()?;

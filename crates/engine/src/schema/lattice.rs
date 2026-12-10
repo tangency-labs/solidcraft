@@ -37,12 +37,11 @@ fn lattice_modes(schema: &mut Schema) {
     schema.insert(
         "anyOf".into(),
         json!([
-            {"properties": {"fill": {"enum": ["gyroid"]}, "radius": {"type": "null"}}},
+            {"properties": {"fill": {"enum": ["gyroid"]}}, "not": {"required": ["radius"]}},
             {"required": ["radius"], "properties": {
                 "fill": {"enum": ["cubic", "body_centred", "face_centred", "octet"]},
-                "radius": {"type": "number"},
-                "level": {"type": "null"}
-            }}
+                "radius": {"type": "number"}
+            }, "not": {"required": ["level"]}}
         ]),
     );
 }

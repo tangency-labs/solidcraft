@@ -25,7 +25,9 @@ fn the_input_schema_takes_what_the_command_takes() {
         (json!({"fill": "cubic", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": null}), false),
         (json!({"fill": "cubic", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5, "level": 0.3}), false),
         (json!({"fill": "gyroid", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5}), false),
-        (json!({"fill": "gyroid", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": null}), true),
+        (json!({"fill": "gyroid", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": null}), false),
+        (json!({"fill": "cubic", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5, "level": null}), false),
+        (json!({"fill": "gyroid", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1]}), true),
         (json!({"fill": "octet", "radius": 0.5, "min": [0, 0, 0], "max": [1, 1, 1]}), false),
         (json!({"fill": "octet", "size": 5, "min": [0, 0], "max": [1, 1, 1]}), false),
         (json!({"fill": "octet", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "colour": "red"}), false),
@@ -71,6 +73,14 @@ fn every_parameter_mode_rejects_extra_keys() {
             assert!(!conforms(schema, schema, &p), "{p}");
             let error = s.execute("solid.lattice", &p).unwrap_err().to_string();
             assert!(error.contains(key), "{error}");
+        }
+        for (fill, inactive) in [("cubic", "level"), ("gyroid", "radius")] {
+            let mut p = params();
+            p["fill"] = json!(fill);
+            p[inactive] = serde_json::Value::Null;
+            assert!(!conforms(schema, schema, &p), "{p}");
+            let error = s.execute("solid.lattice", &p).unwrap_err().to_string();
+            assert!(error.contains(inactive), "{error}");
         }
         let mut p = params();
         p["grade"] = json!({"from": [0, 0, 0], "to": [0, 0, 4], "start": 0.7, "end": 0.6});
