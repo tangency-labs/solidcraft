@@ -2,6 +2,7 @@
 //! inputs (geometry picked in the viewport, never typed), then runs its command; it never
 //! changes the design itself. Things selected before the command starts become its input.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 
@@ -115,19 +116,60 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
     Some(OPS.get(operation).copied().unwrap_or("new") == "new")
 }
 
+/// The primitives whose cut can keep the material it removes (#29393): every one with an
+/// operation.
+pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 7] =
+    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"];
+
+/// Whether the window's feature cuts with an operation that can keep the material it removes
+/// (#29393): an Extrude, Revolve, Loft, Sweep, Pipe, Thicken or solid primitive set to Cut.
+pub(crate) fn keep_removed_offered(kind: &Kind) -> bool {
+    match kind {
+        Kind::Extrude { operation, .. }
+        | Kind::Revolve { operation, .. }
+        | Kind::Loft { operation, .. }
+        | Kind::Sweep { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => OPS.get(*operation) == Some(&"cut"),
+        Kind::Primitive { cmd, operation, .. } => KEEP_REMOVED_PRIMITIVES.contains(cmd) && OPS.get(*operation) == Some(&"cut"),
+        _ => false,
+    }
+}
+
+/// Whether the window's cut keeps the material it removes as a new body: Keep Removed Material
+/// is ticked, and the operation is still Cut.
+pub(crate) fn keeps_removed(d: &Dialog) -> bool {
+    keep_removed_offered(&d.kind) && d.extra.get("keep_removed").and_then(Value::as_bool) == Some(true)
+}
+
 /// The body name typed in a dialog's Body Name row: what a New Body feature names its body. Empty
 /// is no name, so the command names the body as it always has.
 pub(crate) fn typed_body_name(d: &Dialog) -> Option<&str> {
     d.extra.get("body_name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty())
 }
 
-/// Send the typed body name as `body_name` when the operation is New Body, and no stale one
-/// (from a feature opened for editing, then switched to Join or Cut) otherwise. Every command the
-/// dialog made loses any copied name, and only the first, the one that makes the body, gets the
-/// typed one. An edit's `timeline.redefine` holds the feature's parameters under `params`.
+/// Keep Removed Material is sent only with Cut (#29393): a window switched to another operation
+/// drops it. An edit's `timeline.redefine` holds the feature's parameters under `params`.
+fn apply_keep_removed(d: &Dialog, cmds: &mut [(String, Value)]) {
+    if keep_removed_offered(&d.kind) {
+        return;
+    }
+    for (cmd, params) in cmds.iter_mut() {
+        let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
+        if let Some(map) = target.and_then(Value::as_object_mut) {
+            map.remove("keep_removed");
+        }
+    }
+}
+
+/// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
+/// the material it removes (#29393), and no stale one (from a feature opened for editing, then
+/// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
+/// only the first, the one that makes the body, gets the typed one. An edit's
+/// `timeline.redefine` holds the feature's parameters under `params`.
 fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
-    let name = typed_body_name(d).filter(|_| new_body);
+    let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
@@ -990,9 +1032,6 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
-    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
-    /// only that gesture moves its value or applies it on release.
-    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1381,7 +1420,6 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
-            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
@@ -6807,7 +6845,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ChatContext => true,
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
-        Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
+        Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
@@ -8395,7 +8433,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
     if b.dot(cam.up_dir()).abs() > 0.999 {
         // Looking straight up or down: yaw alone turns the image about the view.
         let framed = cam.to_frame(x);
-        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).atan2(framed.x) } else { framed.y.atan2(framed.x) };
+        let yaw = if b.dot(cam.up_dir()) > 0.0 { (-framed.y).det_atan2(framed.x) } else { framed.y.det_atan2(framed.x) };
         if yaw.is_finite() {
             cam.yaw = yaw;
             cam.roll = 0.0;
@@ -8403,7 +8441,7 @@ pub(crate) fn square_sketch_axes(mut cam: solidcraft_viewport::Camera, sketch_x:
         return cam;
     }
     let (right, up, _) = cam.basis();
-    let roll = x.dot(up).atan2(x.dot(right));
+    let roll = x.dot(up).det_atan2(x.dot(right));
     if roll.is_finite() {
         cam.roll = roll;
     }
@@ -9126,6 +9164,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     }
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands(app, &normalized)?;
+    apply_keep_removed(d, &mut cmds);
     apply_body_name(d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
@@ -14115,6 +14154,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     {
         d.extra.insert("body_name".into(), json!(name));
     }
+    // A cut that keeps the material it removes shows Keep Removed Material ticked (#29393).
+    if f.keep_removed {
+        d.extra.insert("keep_removed".into(), json!(true));
+    }
     // Every feature with an edit dialog can be named there (#16088). Extrude's
     // existing Name row also works when creating the feature.
     let key = if matches!(f.kind, FeatureKind::Extrude { .. }) { "name" } else { "feature_edit_name" };
@@ -14163,6 +14206,7 @@ mod param_refusal_tests {
 #[cfg(test)]
 mod refused_ok_tests {
     //! A refused OK's error lasts only as long as the inputs it was about (#641).
+    use cad_geom::det::DetMath;
 
     use super::*;
     use crate::scenario::Harness;
@@ -15476,7 +15520,7 @@ mod refused_ok_tests {
         assert_eq!(shown(&mut h), None);
         steps(&mut h, &[json!({"key": "Enter"})]);
         assert!(h.app.dialog.is_none());
-        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.powi(2);
+        let cut = 3.0 * std::f64::consts::PI * 2.0_f64.det_powi(2);
         let vol = h.app.session.execute("inspect.measure", &json!({})).unwrap();
         let volume = vol["total"]["volume_mm3"].as_f64().expect("volume");
         assert!((volume - (12_000.0 - cut)).abs() < 1e-3, "bore cuts 3 mm into the plate: {volume}");
@@ -16228,11 +16272,12 @@ mod section_plane_tests {
 mod fillet_chain_pick_tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {
-        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.tan() - std::f64::consts::FRAC_PI_8.sin());
-        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.cos() - 1.0);
+        let y_mid = 25.0 + 2.0 * (std::f64::consts::FRAC_PI_8.det_tan() - std::f64::consts::FRAC_PI_8.det_sin());
+        let z_mid = 2.0 * (std::f64::consts::FRAC_PI_8.det_cos() - 1.0);
         let want_arc_mid = Vec3::new(15.0, y_mid, z_mid);
 
         for (command, expect_chamfer) in [("solid.fillet", false), ("solid.chamfer", true)] {

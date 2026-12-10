@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "sketch.tangent_handles_needed": "لثني المنحنى الشريحي `{spline}` ذي النقطتين، حدّده واسحب أحد مقابض المماس، أو نفّذ الأمر `sketch.spline.handles`. ثم طبّق «مماس» مرة أخرى."
+  },
+  "de": {
+    "sketch.tangent_handles_needed": "Um den Spline `{spline}` mit zwei Fitpunkten zu biegen, wählen Sie ihn aus und ziehen Sie an einem Tangentengriff oder führen Sie `sketch.spline.handles` aus. Wenden Sie danach „Tangential“ erneut an."
+  },
+  "he": {
+    "sketch.tangent_handles_needed": "כדי לכופף את הספליין `{spline}` בעל שתי נקודות ההתאמה, יש לבחור אותו ולגרור ידית משיק, או להפעיל את הפקודה `sketch.spline.handles`. לאחר מכן יש להחיל שוב את „משיק”."
+  },
+  "ja": {
+    "sketch.tangent_handles_needed": "2 つの通過点を持つスプライン `{spline}` を曲げるには、スプラインを選択して接線ハンドルをドラッグするか、`sketch.spline.handles` を実行します。その後、もう一度「正接」を適用してください。"
+  },
+  "ko": {
+    "sketch.tangent_handles_needed": "두 맞춤점으로 만든 스플라인 `{spline}`을 구부리려면 스플라인을 선택하고 접선 핸들을 드래그하거나 `sketch.spline.handles`를 실행하세요. 그런 다음 ‘접선’을 다시 적용하세요."
+  },
+  "vi": {
+    "sketch.tangent_handles_needed": "Để uốn đường spline `{spline}` có hai điểm, hãy chọn đường spline rồi kéo một tay nắm tiếp tuyến, hoặc chạy `sketch.spline.handles`. Sau đó, áp dụng lại “Tiếp tuyến”."
+  },
+  "zh": {
+    "sketch.tangent_handles_needed": "要弯曲由两个拟合点确定的样条曲线 `{spline}`，请选择该曲线并拖动一个切线控制柄，或运行 `sketch.spline.handles`。然后重新应用“相切”。"
+  }
+}

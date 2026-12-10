@@ -2,6 +2,7 @@
 //! view and the navigation bar.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
@@ -345,6 +346,9 @@ pub struct ViewportState {
     /// None before the host's early confirmation paint; Some(NOTHING) means
     /// no visible pair this pass. Late controls retain the already drawn rect.
     pub(crate) host_confirm: Option<Rect>,
+    /// Where the axis navigator is drawn while it glides to `layout.axis_view`.
+    /// What lays out around it keeps using the settled place.
+    pub(crate) axis_glide: Option<Rect>,
     /// Snapshot of this host pass's shared persistent Window paint. None is a
     /// bounded-ledger failure; the usable seam then refuses placement/framing.
     pub(crate) host_windows: Option<Vec<Rect>>,
@@ -636,8 +640,6 @@ pub struct ViewportState {
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
-    /// Fillet by pulling an edge (Creative Mode).
-    pub(crate) drag_fillet: crate::drag_fillet::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
@@ -902,7 +904,7 @@ pub(crate) fn orbit_directions() -> impl Iterator<Item = Vec3> {
     (0..90).flat_map(|i| {
         (0..45).map(move |j| {
             let (yaw, pitch) = (f64::from(i) * 4.0f64.to_radians() + 0.003, f64::from(j) * 4.0f64.to_radians() - 1.5);
-            Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin())
+            Vec3::new(pitch.det_cos() * yaw.det_cos(), pitch.det_cos() * yaw.det_sin(), pitch.det_sin())
         })
     })
 }
@@ -1612,7 +1614,7 @@ fn coarse_view_key(proj: &Proj, ppp: f32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     [proj.rect.width(), proj.rect.height(), ppp].map(f32::to_bits).hash(&mut h);
     proj.cam.fov.to_bits().hash(&mut h);
-    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).log2()).round();
+    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).det_log2()).round();
     (zoom as i64).hash(&mut h);
     h.finish()
 }
@@ -5265,7 +5267,7 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
         if !(rx > 0.0 && ry > 0.0) {
             continue;
         }
-        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.cos(), c.y + ry * r * a.sin(), z)).to_f32();
+        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)).to_f32();
         shadow_ellipse(sc, dark, at);
     }
     if app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected
@@ -7607,7 +7609,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     if bounds.is_empty() {
         return None;
     }
-    let half_sin = (ang.abs() * 0.5).sin();
+    let half_sin = (ang.abs() * 0.5).det_sin();
     if half_sin <= 1e-12 {
         return Some(t_len > tol);
     }
@@ -7616,7 +7618,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     // `p_axis = origin + 0.5 * t_perp + 0.5 * cot(ang / 2) * (u x t_perp)`.
     let t_perp = Vec3::new(t.x - u.x * t_along, t.y - u.y * t_along, t.z - u.z * t_along);
     let u_cross_t = Vec3::new(u.y * t_perp.z - u.z * t_perp.y, u.z * t_perp.x - u.x * t_perp.z, u.x * t_perp.y - u.y * t_perp.x);
-    let half_cot = (ang * 0.5).cos() / (ang * 0.5).sin();
+    let half_cot = (ang * 0.5).det_cos() / (ang * 0.5).det_sin();
     let p_axis = Vec3::new(
         origin.x + 0.5 * t_perp.x + 0.5 * half_cot * u_cross_t.x,
         origin.y + 0.5 * t_perp.y + 0.5 * half_cot * u_cross_t.y,
@@ -11668,11 +11670,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::pencil::finish_sketch_stroke(app);
     }
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
-    // crossed nothing was a click that moved on the way (#2448): the release clicks.
+    // crossed nothing was a click that moved on the way (#2448): the release clicks. A move that
+    // arrives with the release (a quick flick) joins the path before it ends, however short its
+    // last step; a move after the release in the same frame does not. A release outside the view
+    // ends the path where it last was in the view; only a frame without a release event (the
+    // button went up unseen) takes the pointer's latest position.
     if app.viewport.trim_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let at = match released {
+                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                None => at,
+            };
+            if let Some(p) = at {
+                crate::sketch_tools::trim_drag_release_at(app, &proj, p);
+            }
             if !crate::sketch_tools::trim_drag_end(app)
                 && let Some(p) = at
                 && app.tool.is_some()
@@ -12090,9 +12109,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .collect();
             let _ = app.run("select.set", json!({ "items": items, "add": add }));
         }
-        // Double-click a face: edit a linked component in place, activate another component, in
-        // Creative Mode move the body, or else open the editor of the feature that made the face
-        // (as the Browser's row does).
+        // Double-click a face: edit a linked component in place, activate another component, or
+        // else open the editor of the feature that made the face (as the Browser's row does).
         if resp.double_clicked()
             && !pen_select
             && !held
@@ -12104,10 +12122,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
             && !crate::edit_in_place::double_click_face(app, &body)
         {
-            // In Creative Mode a double-click picks the body up to move it instead.
-            if !crate::creative_mode::move_body(app, &body) {
-                app.edit_feature_of_face(&body, index, point);
-            }
+            app.edit_feature_of_face(&body, index, point);
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
@@ -12481,7 +12496,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.session.assembling()
         {
             crate::drag_extrude::press(app, &proj, a);
-            crate::drag_fillet::press(app, &proj, a);
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -12532,13 +12546,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
     if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
-        crate::drag_fillet::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
-        // Where it was let go: the release frame's movement counts before the gesture ends.
-        let release = hover.filter(|_| resp.drag_stopped()).map(|p| (&proj, p));
-        crate::drag_extrude::end(app, release);
-        crate::drag_fillet::end(app, release);
+        crate::drag_extrude::end(app);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -12566,7 +12576,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::occurrence_drag::active(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
-        && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
@@ -14898,6 +14907,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
 }
 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
+    app.viewport.axis_glide = None;
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
             let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
@@ -14936,6 +14946,9 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 )
             };
             app.viewport.layout = Some(layout.beneath(&full));
+            if !crate::view_tiles::shown(app) {
+                ease_axis_view(app, ctx);
+            }
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -14948,6 +14961,93 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             crate::view_confirm::size(app),
             navigation,
         ));
+    }
+}
+
+/// Every place the axis navigator takes with no panel in the way, with its
+/// clearance: where it sits alone and where it sits below the OK and Cancel pair
+/// a dialog or sketch shows, both clear of the navigation bar. Side columns start
+/// below all of it, so neither docking a panel nor opening a dialog pushes the
+/// navigator aside or moves the column. `None` when the view shows no navigator.
+pub(crate) fn axis_home(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    domain: Rect,
+    chrome: &[solidcraft_engine::panels::LogicalRect],
+) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
+    // The render workspace keeps its approved fixed layout: the stage's inspector
+    // stays level with its browser.
+    if !compass_enabled(app)
+        || !crate::navigation_bar_view::canvas_caps(app).orbit
+        || crate::view_tiles::shown(app)
+        || crate::render_workspace::active(app)
+    {
+        return None;
+    }
+    let usable = crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(domain), chrome).ok()?;
+    let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, domain).rect } else { Rect::NOTHING };
+    let style = crate::view_gizmo::style(app);
+    let corners = [Some(egui::Vec2::ZERO), app.preferences.view_confirm_corner.then(crate::view_confirm::shown_size)];
+    let places: Vec<_> = corners
+        .into_iter()
+        .flatten()
+        .map(|corner| crate::viewport_layout::Layout::host_with_axis(domain, &usable, style, corner, navigation, true).axis_view)
+        .filter(|place| place.is_positive() && place.is_finite())
+        .collect();
+    let alone = *places.first()?;
+    let union = places.iter().fold(alone, |all, place| all.union(*place));
+    Some((crate::panel_runtime::logical_rect(union.expand(solidcraft_theme::Tokens::get().space_4)), crate::panel_runtime::logical_rect(alone)))
+}
+
+/// The axis navigator glides to a new place when a panel moves it, instead of
+/// jumping on the release. A resized view or reduced motion places it at once.
+fn ease_axis_view(app: &mut SolveApp, ctx: &egui::Context) {
+    #[derive(Clone, Copy)]
+    struct Glide {
+        viewport: Rect,
+        from: Rect,
+        to: Rect,
+        started: f64,
+        revision: Option<u64>,
+        revised: f64,
+    }
+    let id = egui::Id::unique("viewport.axis_view.glide");
+    let revision = app.panel_runtime().map(|runtime| solidcraft_engine::panels::ActionSink::inspect(runtime.layout()).revision);
+    app.viewport.axis_glide = None;
+    let reduced = app.panel_runtime().is_some_and(|runtime| runtime.environment().motion == crate::panel_runtime::Motion::Reduced);
+    let Some(layout) = app.viewport.layout.as_ref() else { return };
+    let (viewport, target) = (layout.viewport, layout.axis_view);
+    if !viewport.is_finite() || !target.is_finite() || !target.is_positive() {
+        ctx.data_mut(|data| data.remove::<Glide>(id));
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let duration = solidcraft_theme::panel_motion_duration(ctx, reduced);
+    let at = |glide: &Glide| {
+        let time = if duration > 0.0 { ((now - glide.started) as f32 / duration).clamp(0.0, 1.0) } else { 1.0 };
+        let progress = solidcraft_theme::panel_motion_ease(time);
+        (Rect::from_min_max(glide.from.min.lerp(glide.to.min, progress), glide.from.max.lerp(glide.to.max, progress)), time < 1.0)
+    };
+    let glide = match ctx.data(|data| data.get_temp::<Glide>(id)) {
+        // Only a panel move glides it (the place follows the layout a frame or two
+        // later); a dialog or a resize places it at once.
+        Some(glide) if glide.viewport == viewport && duration > 0.0 && !crate::render_workspace::active(app) => {
+            let revised = if glide.revision != revision { now } else { glide.revised };
+            if glide.to == target {
+                Glide { revision, revised, ..glide }
+            } else if now - revised <= 0.3 {
+                Glide { viewport, from: at(&glide).0, to: target, started: now, revision, revised }
+            } else {
+                Glide { viewport, from: target, to: target, started: now, revision, revised }
+            }
+        }
+        _ => Glide { viewport, from: target, to: target, started: now, revision, revised: f64::NEG_INFINITY },
+    };
+    ctx.data_mut(|data| data.insert_temp(id, glide));
+    let (shown, moving) = at(&glide);
+    if moving {
+        app.viewport.axis_glide = Some(shown);
+        ctx.request_repaint();
     }
 }
 
@@ -15014,7 +15114,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .layout
         .as_ref()
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
-        .map(|layout| layout.axis_view)
+        .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
             let size = axis_view_size(crate::view_gizmo::style(app));
             Rect::from_min_size(pos2(rect.right() - size, rect.top()), vec2(size, size))
@@ -15221,6 +15321,7 @@ pub fn look_at_selection(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn native_picture_slots_keep_ground_and_hidden_views_but_forget_foreign_ownership() {
         let mut viewport = super::ViewportState::default();
@@ -17027,7 +17128,7 @@ mod tests {
         let gap = Vec3::new(0.0, 0.0, 0.0);
         for g in &groups {
             let ((rx, ry), c) = (shadow_radii(g), g.center());
-            let r = (((gap.x - c.x) / rx).powi(2) + ((gap.y - c.y) / ry).powi(2)).sqrt();
+            let r = (((gap.x - c.x) / rx).det_powi(2) + ((gap.y - c.y) / ry).det_powi(2)).sqrt();
             assert!(r > 0.85, "the gap's middle is in a shadow's faint rim at most, not its dark middle: {r}");
         }
         // Touching, and a third body reaching both through a merged box: one shadow.
@@ -20311,7 +20412,7 @@ mod tests {
         mesh.edges[edges[0]] = (0..=16)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k % 16) / 16.0;
-                centre + Vec3::new(a.cos(), a.sin(), 0.0) * (tiny / 2.0)
+                centre + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * (tiny / 2.0)
             })
             .collect();
         let shown = |i: usize| mesh.edge_visible(i) && mesh.shaded_edge_visible(i);
@@ -20331,9 +20432,12 @@ mod tests {
         let n = 160u32;
         let at = |i: u32, j: u32| {
             let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
-            let (st, sp, cp) =
-                (if i == 0 || i == n { 0.0 } else { t.sin() }, if j == 2 * n { 0.0 } else { p.sin() }, if j == 2 * n { 1.0 } else { p.cos() });
-            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.cos()]
+            let (st, sp, cp) = (
+                if i == 0 || i == n { 0.0 } else { t.det_sin() },
+                if j == 2 * n { 0.0 } else { p.det_sin() },
+                if j == 2 * n { 1.0 } else { p.det_cos() },
+            );
+            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.det_cos()]
         };
         let corners: Vec<[f64; 3]> = (0..n)
             .flat_map(|i| (0..2 * n).flat_map(move |j| [at(i, j), at(i + 1, j + 1), at(i, j + 1), at(i, j), at(i + 1, j), at(i + 1, j + 1)]))
@@ -21444,7 +21548,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.distance - before.distance * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.distance - before.distance * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, before.target);
         assert!(h.app.preferences.trackpad_pan);
         let after = h.app.cam;
@@ -22878,13 +22982,13 @@ mod tests {
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         // A circle r10 as eight G2 cubic splines: the wall's eight seams are smooth edges.
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -23059,13 +23163,13 @@ mod tests {
         // A circle r10 drawn as eight cubic sketch splines, each the same eighth-arc turned by 45
         // degrees, so every two neighbours meet with one tangent and one curvature (G2).
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -23140,18 +23244,18 @@ mod tests {
         let mut s = solidcraft_engine_app::session();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let a = i as f64 * step;
             let b = (i + 1) as f64 * step;
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let mut p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let mut p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let mut p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let mut p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             if i == 0 {
                 p1[0] += k * 1e-6;
-                p2[0] += k * 1e-6 * b.cos();
-                p2[1] += k * 1e-6 * b.sin();
+                p2[0] += k * 1e-6 * b.det_cos();
+                p2[1] += k * 1e-6 * b.det_sin();
             }
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
@@ -23204,7 +23308,7 @@ mod tests {
         let st = app.session.world_state().unwrap();
         let body = st.bodies.first().unwrap();
         let mesh = body.mesh();
-        let r = |p: &Vec3| p.x.hypot(p.y);
+        let r = |p: &Vec3| p.x.det_hypot(p.y);
         // Whole circles (or arcs of one) at one height and one radius, above the thread, outside
         // the bore: the round's boundary on the top face and on the outer wall.
         let boundaries: Vec<usize> = (0..mesh.edges.len())
@@ -23558,7 +23662,7 @@ mod tests {
         assert_eq!(m.circular_rim(top), vec![top]);
         let rim = &m.edges[top];
         assert!(rim.first().zip(rim.last()).is_some_and(|(a, b)| a.dist(*b) < 1e-9));
-        assert!(rim.iter().all(|p| (p.x.hypot(p.y) - 10.0).abs() < 1e-6));
+        assert!(rim.iter().all(|p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6));
         let line_count = rim.len() - 1;
         let mid = polyline_mid(rim);
         app.viewport.hover = Some(Hit::Edge { body: b.name.clone(), index: top, mid, point: mid });
@@ -23838,7 +23942,7 @@ mod tests {
         let st = app.session.world_state().unwrap();
         let b = st.body("Ball").unwrap();
         let m = b.mesh();
-        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
+        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).det_hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
         let edge = |index: usize| Sel::Edge { body: b.name.clone(), index, point: polyline_mid(&m.edges[index]) };
         let length = |i: usize| m.edges[i].windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
         let whole = edge_indices(&grouped_selection(&app.session, &edge(top_rim[0])));
@@ -23958,7 +24062,7 @@ mod tests {
         // The wall's triangles nearest the seam on either side of it, by their centres' turn
         // from the seam round the axis.
         let at = m.edges[seam][0];
-        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).atan2(at.x * p.x + at.y * p.y);
+        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).det_atan2(at.x * p.x + at.y * p.y);
         let centres: Vec<Vec3> = m
             .triangles
             .iter()
@@ -24020,7 +24124,7 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             });
             h.frame();
-            let expected = height * (-f64::from(points) * 0.0015).exp();
+            let expected = height * (-f64::from(points) * 0.0015).det_exp();
             assert!((h.app.cam.half_height() - expected).abs() < 1e-6);
             let after = h.app.cam;
             h.frames(30);
@@ -24030,7 +24134,7 @@ mod tests {
         h.app.preferences.zoom_reverse = true;
         let height = h.app.cam.half_height();
         h.call("ui.scroll", json!({"x":800,"y":500,"delta":120}));
-        assert!((h.app.cam.half_height() - height * 0.18_f64.exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - height * 0.18_f64.det_exp()).abs() < 1e-6);
     }
 
     #[test]
@@ -24067,7 +24171,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).det_exp()).abs() < 1e-6);
         let after = h.app.cam;
         h.frames(90);
         assert_eq!(h.app.cam, after);
@@ -24118,7 +24222,7 @@ mod tests {
                         };
                         let (mut h, before) = run(chosen);
                         if zooms {
-                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).exp();
+                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).det_exp();
                             assert!((h.app.cam.half_height() - expected).abs() < 1e-6, "{preset}, {chosen:?}, {held:?}");
                             assert_eq!(h.app.cam.target, before.target);
                             assert_eq!(h.app.cam.back(), before.back());
@@ -24251,7 +24355,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // …and horizontal pans without zooming (thumb wheel).
         let zoomed = h.app.cam;
         h.app.synthetic.push(egui::Event::MouseWheel {
@@ -24274,7 +24378,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // Legacy mode also zooms bracketed input instead of panning it.
         let legacy = h.app.cam.half_height();
         let legacy_target = h.app.cam.target;
@@ -24288,7 +24392,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, legacy_target);
         // The thumb wheel pans sideways even with panning off: it is a mouse.
         let h0 = h.app.cam.half_height();
@@ -24635,7 +24739,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - height * (-0.18_f64).exp()).abs() < 1e-6, "the legacy scroll must zoom");
+        assert!((h.app.cam.half_height() - height * (-0.18_f64).det_exp()).abs() < 1e-6, "the legacy scroll must zoom");
     }
 
     #[test]
@@ -25603,7 +25707,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         for k in 1..4 {
             let a = (10.0 * k as f64).to_radians();
-            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.cos(), a.sin()) }];
+            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.det_cos(), a.det_sin()) }];
             build_scene(&app);
             assert_eq!(indexes(&app), first, "tilted {k}");
         }
@@ -26612,6 +26716,7 @@ mod nav_mode_tests;
 #[cfg(test)]
 mod grid_plane_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::{StandardView, UpAxis};
 
     fn plane(view: StandardView, up: UpAxis) -> (Vec3, Vec3) {
@@ -26811,7 +26916,7 @@ mod grid_plane_tests {
                 for extent in [120.0, 600.0] {
                     let centre = |step: i32| {
                         let pitch = f64::from(step) * 0.0001;
-                        grid_centre(target, Vec3::X * pitch.cos() + normal * pitch.sin(), normal, extent)
+                        grid_centre(target, Vec3::X * pitch.det_cos() + normal * pitch.det_sin(), normal, extent)
                     };
                     for step in -20..20 {
                         let (a, b) = (centre(step), centre(step + 1));
@@ -26835,7 +26940,7 @@ mod grid_plane_tests {
                 let target = Vec3::X * 2.1333385556362745 + normal * height;
                 let under = target - normal * height;
                 for pitch in [-0.125_f64, -0.08, -0.02, 0.0, 0.02, 0.08, 0.125] {
-                    let back = Vec3::X * pitch.cos() + normal * pitch.sin();
+                    let back = Vec3::X * pitch.det_cos() + normal * pitch.det_sin();
                     let slant = back.dot(normal);
                     let ext = grid_ext(half_height, major, slant);
                     let centre = grid_centre(target, back, normal, ext);

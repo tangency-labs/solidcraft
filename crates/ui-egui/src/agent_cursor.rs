@@ -672,6 +672,7 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
 
     fn app() -> SolveApp {
         let mut s = solidcraft_engine_app::session();
@@ -713,7 +714,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }

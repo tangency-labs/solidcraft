@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -179,10 +180,10 @@ fn click_near_a_tangent_point(command: &str, align_points: bool) -> (cad_values:
     use cad_values::Vec2;
     let (o, r, first) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
     let to_first = first - o;
-    let turn = (r / to_first.length()).acos();
-    let along = to_first.y.atan2(to_first.x) + turn;
-    let tangent = o + Vec2::new(along.cos(), along.sin()) * r;
-    let pointer = o + Vec2::new((along + 0.053).cos(), (along + 0.053).sin()) * r;
+    let turn = (r / to_first.length()).det_acos();
+    let along = to_first.y.det_atan2(to_first.x) + turn;
+    let tangent = o + Vec2::new(along.det_cos(), along.det_sin()) * r;
+    let pointer = o + Vec2::new((along + 0.053).det_cos(), (along + 0.053).det_sin()) * r;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.preferences.sketch_align_points = align_points;
