@@ -220,6 +220,34 @@ fn a_move_after_the_release_in_the_same_frame_trims_nothing_more() {
     assert!(!gone(10.0, -2.5), "the vertical line's lower piece, crossed after the release, stays");
 }
 
+/// The button goes up outside the view, and in the same frame the pointer comes back in across
+/// the vertical line's lower piece: the path ends where it was last in the view, so only the
+/// piece crossed before the release goes.
+#[test]
+fn a_release_outside_the_view_adds_nothing_after_it() {
+    let (mut h, _) = ladder();
+    let undo = h.app.session.undo.len();
+    let a = screen(&mut h, 5.0, 3.0);
+    let b = screen(&mut h, 5.0, -3.0);
+    let back_in = screen(&mut h, 15.0, -3.0);
+    let mut path = vec![a];
+    path.extend(steps(a, b, 8));
+    press_and_move(&mut h, &path);
+    assert!(h.app.viewport.trim_drag);
+    let rect = h.app.viewport.rect.unwrap();
+    let outside = egui::pos2(rect.center().x, rect.top() - 30.0);
+    assert!(!rect.contains(outside));
+    let button = egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(outside), button, egui::Event::PointerMoved(back_in)]);
+    h.frames(3);
+    assert!(!h.app.viewport.trim_drag);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one trim");
+    let sk = sketch(&h);
+    let gone = |x: f64, y: f64| (0..sk.curves.len()).all(|ci| sk.shape(ci).is_some_and(|s| s.dist(Vec2::new(x, y)) > 1e-3));
+    assert!(gone(5.0, 0.0), "the lower line's left half, crossed before the release, goes");
+    assert!(!gone(10.0, -2.5), "the vertical line's lower piece, crossed after the release, stays");
+}
+
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
     match h.app.run(id, p.clone()) {
         Ok(v) => v,
