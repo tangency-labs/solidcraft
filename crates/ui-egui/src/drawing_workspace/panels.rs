@@ -124,15 +124,6 @@ fn caption(ui: &mut egui::Ui, id: &'static str) {
     ui_kit::text(ui, tr(id), ui_kit::Text::Note(id));
 }
 
-/// A text field with its `unit` written at its right end, inside it: true on Enter.
-pub(super) fn unit_field(ui: &mut egui::Ui, value: &mut String, hint: &str, unit: &str) -> (bool, egui::Response) {
-    let t = Tokens::get();
-    let (enter, response) = ui_kit::text_field_reserving(ui, value, hint, t.space_24);
-    let at = response.rect.right_center() - egui::vec2(t.space_8, 0.0);
-    ui.painter().text(at, egui::Align2::RIGHT_CENTER, unit, egui::FontId::monospace(t.font_small), t.form_dim);
-    (enter, response)
-}
-
 pub(super) fn finish_placement(ui: &mut egui::Ui) -> bool {
     ui.separator();
     ui.horizontal(|ui| {
@@ -1283,7 +1274,18 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let dpi_id = ui.make_persistent_id(("sheet_settings_dpi", app.session.uid, sheet.id));
     let mut dpi = context.data(|data| data.get_temp::<String>(dpi_id)).unwrap_or_else(|| sheet.dpi.to_string());
     let picture = tr!("ui.drawing_settings.picture");
-    let (enter, response) = ui_kit::row(ui, picture, |ui| unit_field(ui, &mut dpi, "", "dpi"));
+    let (enter, response) = ui_kit::row(ui, picture, |ui| {
+        let t = Tokens::get();
+        let (enter, response) = ui_kit::text_field_reserving(ui, &mut dpi, "", t.space_24);
+        ui.painter().text(
+            response.rect.right_center() - egui::vec2(t.space_8, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            "dpi",
+            egui::FontId::monospace(t.font_small),
+            t.form_dim,
+        );
+        (enter, response)
+    });
     ui_kit::below_row_control(ui, picture, ui.available_width(), |ui| {
         settings_note(ui, "ui.drawing_settings.picture_help");
     });
