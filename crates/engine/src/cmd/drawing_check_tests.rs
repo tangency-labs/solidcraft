@@ -363,7 +363,7 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
     assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
     assert!(export.get("outside_sheet").is_none(), "{export}");
-    let printed = crate::cmd::drawing_export::print_pdf(&mut s, Default::default()).unwrap();
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
     assert!(printed.bytes.starts_with(b"%PDF-"));
     assert!(printed.outside_sheet.is_empty(), "{:?}", printed.outside_sheet);
 
@@ -376,7 +376,7 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
     assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
     assert_eq!(export["outside_sheet"], outside, "{export}");
-    let printed = crate::cmd::drawing_export::print_pdf(&mut s, Default::default()).unwrap();
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
     assert!(printed.bytes.starts_with(b"%PDF-"));
     assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
 }

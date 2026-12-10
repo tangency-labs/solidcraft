@@ -23,7 +23,7 @@ use crate::drawing_pictures::SheetPictures;
 use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, sheet_id};
 use crate::params::bad;
 use crate::schema::drawing_check::Finding;
-use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, LineColours, PrintParams};
+use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -173,11 +173,9 @@ pub struct PrintedPdf {
 
 /// The open drawing's PDF for printing, every sheet a page, as `drawing.print` writes it: its bytes,
 /// for the app to hand to a viewer, and what lies outside its sheets, as the command's reply says.
-/// Each kind of line is in the colour `chosen` for it, else SolidCraft's.
-pub fn print_pdf(s: &mut Session, chosen: LineColours) -> Result<PrintedPdf> {
+pub fn print_pdf(s: &mut Session) -> Result<PrintedPdf> {
     let mut bytes = Vec::new();
-    let params = serde_json::json!({"format": "pdf", "line_colours": chosen});
-    let outside_sheet = export_reply(s, &params, Some(&mut bytes), true)?.outside_sheet;
+    let outside_sheet = export_reply(s, &serde_json::json!({"format": "pdf"}), Some(&mut bytes), true)?.outside_sheet;
     Ok(PrintedPdf { bytes, outside_sheet })
 }
 

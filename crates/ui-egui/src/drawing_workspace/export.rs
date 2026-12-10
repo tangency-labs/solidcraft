@@ -1,6 +1,6 @@
 //! The drawing's Export panel (Drawing Review › Output › Export). The file worker writes the sheet
 //! shown, a PDF of every sheet, or separate SVG or PNG files for the sheets selected here. A PDF or
-//! SVG keeps each kind of line in its colour, or every line black; the selected sheets get the same
+//! SVG has every line black, or each kind of line in its colour; the selected sheets get the same
 //! choice as one file does.
 
 use std::collections::HashSet;
@@ -31,8 +31,8 @@ pub(crate) struct ExportForm {
     pub(crate) format: usize,
     /// A PDF of every sheet rather than the sheet shown.
     pub(crate) all_sheets: bool,
-    /// A PDF or SVG with every line black, not each kind of line in its colour.
-    pub(crate) black_lines: bool,
+    /// A PDF or SVG with each kind of line in its colour (yours where you chose one), not all black.
+    pub(crate) line_kinds: bool,
     /// A PDF whose text is glyph outlines, not real text.
     pub(crate) text_outlines: bool,
     /// The provenance stamp, when chosen; none uses the format's default.
@@ -67,8 +67,8 @@ fn params(form: &ExportForm, sheet: Option<u64>) -> Value {
         ("pdf", true, _) | (_, _, None) => json!({"format": format}),
         (_, _, Some(sheet)) => json!({"format": format, "sheet": ids::encode(sheet)}),
     };
-    if form.black_lines && shows_line_colours(format) {
-        params["lines"] = json!("black");
+    if form.line_kinds && shows_line_colours(format) {
+        params["lines"] = json!("kinds");
     }
     if format == "pdf" && form.text_outlines {
         params["text"] = json!("outlines");
@@ -80,11 +80,11 @@ fn params(form: &ExportForm, sheet: Option<u64>) -> Value {
     params
 }
 
-/// `params` for `drawing.export` or `drawing.print` with the line colours you chose, when you chose
-/// any: the file draws each kind of line in yours, and the rest in SolidCraft's.
+/// `params` for `drawing.export` with the line colours you chose, when the file draws each kind of
+/// line in its colour and you chose any: yours, and SolidCraft's for the rest. A black file has none.
 pub(crate) fn add_line_colours(app: &SolveApp, params: &mut Value) {
     let chosen = crate::drawing_sheet_page::chosen_line_colours(&app.preferences);
-    if chosen != LineColours::default() {
+    if params["lines"] == "kinds" && chosen != LineColours::default() {
         params["line_colours"] = json!(chosen);
     }
 }
@@ -297,11 +297,11 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             }
         }
         if shows_line_colours(FORMATS[form.format.min(FORMATS.len() - 1)].1) {
-            let mut lines = usize::from(form.black_lines);
-            let options = [tr!("ui.drawing_export.lines_kinds"), tr!("ui.drawing_export.lines_black")];
+            let mut lines = usize::from(form.line_kinds);
+            let options = [tr!("ui.drawing_export.lines_black"), tr!("ui.drawing_export.lines_kinds")];
             let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.lines"), "drawing:export:lines", &mut lines, &options);
             crate::scenario::publish_handle("drawing:export:lines", r.rect.center());
-            form.black_lines = lines == 1;
+            form.line_kinds = lines == 1;
         }
         if FORMATS[form.format.min(FORMATS.len() - 1)].1 != "dxf" {
             let shown = usize::from(form.stamped());
@@ -517,16 +517,20 @@ pub(super) mod tests {
         assert_eq!(outside_count(&json!([])), 0);
     }
 
-    /// The line colours you chose (Preferences › Design › Drawings) go to the export and to Print, only
-    /// the kinds you chose; none chosen leaves the parameters as they were (#18991).
+    /// The line colours you chose (Preferences › Design › Drawings) go to an export by kind of line,
+    /// only the kinds you chose; none chosen, or a black file, leaves the parameters as they were (#18991).
     #[test]
     fn your_line_colours_go_into_the_export() {
         let mut h = Harness::new();
-        let mut p = params(&ExportForm { format: 1, ..Default::default() }, Some(7));
+        let mut p = params(&ExportForm { format: 1, line_kinds: true, ..Default::default() }, Some(7));
         let before = p.clone();
         add_line_colours(&h.app, &mut p);
         assert_eq!(p, before, "none chosen");
         h.call("ui.prefs", json!({"drawing_dimension_text_colour": [0x12, 0x34, 0x56]}));
+        let mut black = params(&ExportForm { format: 1, ..Default::default() }, Some(7));
+        let unchanged = black.clone();
+        add_line_colours(&h.app, &mut black);
+        assert_eq!(black, unchanged, "a black file takes no colours");
         add_line_colours(&h.app, &mut p);
         assert_eq!(p["line_colours"], json!({"text": [0x12, 0x34, 0x56]}));
         let bad = h.call("ui.prefs", json!({"drawing_hidden_line_colour": [256, 0, 0]}));
@@ -554,11 +558,12 @@ pub(super) mod tests {
         let outlines = ExportForm { all_sheets: true, text_outlines: true, ..Default::default() };
         assert_eq!(params(&outlines, sheet), json!({"format": "pdf", "text": "outlines"}), "the old outline text, asked for");
         assert_eq!(params(&ExportForm { format: 1, ..outlines }, sheet), json!({"format": "svg", "sheet": id}), "text is for pdf");
-        // Black lines for the files that show the lines' colours; the PNG and DXF pass it over.
-        let black = |format| params(&ExportForm { format, all_sheets: true, black_lines: true, ..Default::default() }, sheet);
-        assert_eq!(black(0), json!({"format": "pdf", "lines": "black"}));
-        assert_eq!(black(1), json!({"format": "svg", "sheet": id, "lines": "black"}));
-        assert_eq!((black(2), black(3)), (json!({"format": "png", "sheet": id}), json!({"format": "dxf", "sheet": id})));
+        // Lines by kind for the files that show the lines' colours; the PNG and DXF pass it over.
+        // Not chosen, the command's own default draws every line black.
+        let kinds = |format| params(&ExportForm { format, all_sheets: true, line_kinds: true, ..Default::default() }, sheet);
+        assert_eq!(kinds(0), json!({"format": "pdf", "lines": "kinds"}));
+        assert_eq!(kinds(1), json!({"format": "svg", "sheet": id, "lines": "kinds"}));
+        assert_eq!((kinds(2), kinds(3)), (json!({"format": "png", "sheet": id}), json!({"format": "dxf", "sheet": id})));
         // Preserve the main panel's provenance defaults and explicit choices.
         assert!(ExportForm::default().stamped());
         assert!(!ExportForm { format: 1, ..Default::default() }.stamped());
@@ -634,8 +639,8 @@ pub(super) mod tests {
                 }));
                 let calls = Arc::new(AtomicUsize::new(0));
                 let seen = calls.clone();
-                // Black lines go to each SVG as to one file; a PNG passes them over.
-                let lines = if extension == "svg" { json!("black") } else { Value::Null };
+                // Lines by kind go to each SVG as to one file; a PNG passes them over.
+                let lines = if extension == "svg" { json!("kinds") } else { Value::Null };
                 h.app.session.set_command_check(Some(Arc::new(move |id, params, _| {
                     if id == "drawing.export" {
                         if params["stamp"] != json!(stamp) {
@@ -653,7 +658,7 @@ pub(super) mod tests {
                 form.format = format;
                 form.selected = Some(selected.clone());
                 form.stamp = Some(stamp);
-                form.black_lines = true;
+                form.line_kinds = true;
                 h.frames(4);
                 h.step(&json!({"click": {"handle": "drawing:export:go"}})).unwrap();
                 wait_for_export(&mut h);

@@ -384,7 +384,7 @@ fn each_kind_of_line_is_stroked_in_its_colour() {
         ops.into_iter().filter(|(op, _)| ["RG", "rg", "G", "g"].contains(&op.as_str())).collect::<Vec<_>>()
     };
     let rgb = |c: [u8; 3]| c.map(|v| f64::from(v) / 255.0);
-    let got = colours(Lines::default());
+    let got = colours(Lines::Kinds(SheetLines::LIGHT));
     let want = [("RG", rgb(SheetLines::LIGHT.hidden)), ("RG", [0.0; 3]), ("RG", rgb(SheetLines::LIGHT.line))];
     assert_eq!(got.len(), want.len(), "{got:?}");
     for ((op, n), (want_op, want_n)) in got.iter().zip(want) {
@@ -405,7 +405,7 @@ fn real_text_is_filled_in_the_text_colour() {
         ..Scene::new(p(210.0, 297.0), vec![Group { object: 1, kind: ObjectKind::Note, items: runs.into_iter().map(Item::Text).collect() }])
     };
     let painted = |lines| ops(&content(&paper_pdf_pages_with(&[sheet.prepare().unwrap()], &PdfOptions::default(), lines, None).unwrap().0));
-    let kinds = painted(Lines::default());
+    let kinds = painted(Lines::Kinds(SheetLines::LIGHT));
     let first_text = kinds.iter().position(|(op, _)| op == "Tj").expect("real text");
     let fill = kinds[..first_text].iter().rev().find(|(op, _)| op == "rg").expect("a fill colour before the text");
     let want = SheetLines::LIGHT.text.map(|v| f64::from(v) / 255.0);

@@ -45,8 +45,9 @@ pub struct ExportParams {
     /// PNG is rgb.
     #[serde(default)]
     pub paper: ExportPaper,
-    /// How the lines are coloured on white paper (each kind in its own colour when not given). A
-    /// blue paper, a grey or black and white PNG and a DXF are one ink either way.
+    /// How the lines are coloured on white paper (all black when not given; `kinds` for each kind
+    /// in its own colour). A blue paper, a grey or black and white PNG and a DXF are one ink either
+    /// way.
     #[serde(default)]
     pub lines: ExportLines,
     /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
@@ -75,7 +76,8 @@ pub struct PrintParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
-    /// How the lines are coloured (each kind in its own colour when not given).
+    /// How the lines are coloured (all black when not given; `kinds` for each kind in its own
+    /// colour).
     #[serde(default)]
     pub lines: ExportLines,
     /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
@@ -204,9 +206,9 @@ impl From<ExportPaper> for Option<solidcraft_io::paper::PaperColour> {
 #[serde(rename_all = "snake_case")]
 pub enum ExportLines {
     /// Hidden lines, centre lines, dimension lines and annotation text each in their own colour.
-    #[default]
     Kinds,
-    /// Every line in black.
+    /// Every line in black: the default, as a drawing is printed.
+    #[default]
     Black,
 }
 

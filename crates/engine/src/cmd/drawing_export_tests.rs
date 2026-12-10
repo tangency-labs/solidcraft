@@ -235,21 +235,31 @@ fn a_view_with_hidden_lines_exports_dashed() {
     // round caps (`Dashes::under_round_caps`).
     assert_eq!(svg.matches("stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
-    // Each hidden line in the hidden lines' colour (#18989); `lines: black` keeps the one black ink.
+    // A file's lines are black unless asked for by kind (#18991): `lines: kinds` draws each hidden
+    // line in the hidden lines' colour (#18989), with the same dashes. A print is black too.
     let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
     let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
-    assert_eq!(svg.matches(&hidden).count(), 7, "{svg}");
-    let black = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str().unwrap().to_string();
+    assert_eq!(svg.matches(&hidden).count(), 0, "black when not asked: {svg}");
+    let kinds = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
     let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
-    assert_eq!((black.matches(&hidden).count(), black.matches(dashed).count()), (0, 7), "black keeps the same dashes: {black}");
-    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str(), Some(svg));
+    assert_eq!((kinds.matches(&hidden).count(), kinds.matches(dashed).count()), (7, 7), "kinds keeps the same dashes: {kinds}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str(), Some(svg));
+    let print: crate::schema::drawing_export::PrintParams = serde_json::from_value(json!({"path": "Drawing.pdf"})).unwrap();
+    assert_eq!(print.lines, crate::schema::drawing_export::ExportLines::Black, "a print's lines are black when not asked");
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
-    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours; none with black.
-    let mine = json!({"sheet": ids::encode(sheet), "line_colours": {"hidden": [0x12, 0x34, 0x56]}});
-    let chosen = run(&mut s, CMD, mine.clone())["svg"].as_str().unwrap().to_string();
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours, by kind of line;
+    // none in black, chosen or by default.
+    let colours = json!({"hidden": [0x12, 0x34, 0x56]});
+    let mine = json!({"sheet": ids::encode(sheet), "lines": "kinds", "line_colours": colours.clone()});
+    let chosen = run(&mut s, CMD, mine)["svg"].as_str().unwrap().to_string();
     assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
-    let black = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black", "line_colours": mine["line_colours"]}));
-    assert!(!black["svg"].as_str().unwrap().contains("#123456"));
+    for lines in [json!("black"), Value::Null] {
+        let mut params = json!({"sheet": ids::encode(sheet), "line_colours": colours.clone()});
+        if !lines.is_null() {
+            params["lines"] = lines;
+        }
+        assert!(!run(&mut s, CMD, params)["svg"].as_str().unwrap().contains("#123456"));
+    }
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
@@ -2284,7 +2294,7 @@ fn print_is_the_whole_drawings_pdf() {
     assert!(!String::from_utf8_lossy(&export).contains("PrintScaling"), "an export leaves printing to the viewer");
     assert_eq!(printed["pages"], json!([ids::encode(first), second]), "{printed}");
     assert!(String::from_utf8_lossy(&bytes).contains("/PrintScaling /None"));
-    assert_eq!(super::print_pdf(&mut s, Default::default()).unwrap().bytes, bytes, "the app's print: the same bytes");
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
     assert!(s.execute("drawing.print", &json!({})).unwrap_err().to_string().contains("give `path`"));
     for (p, why) in [(json!({"path": folder.path("Drawing.svg")}), "path must be a .pdf file"), (json!({"sheet": "Sheet 1"}), "sheet")] {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
@@ -2362,7 +2372,7 @@ fn a_pdf_of_every_sheet_and_a_print_name_what_is_off_each_sheet() {
     let folder = Folder::new("drawing-print-outside");
     let printed = run(&mut s, "drawing.print", json!({"path": folder.path("Drawing.pdf")}));
     assert_eq!(printed["outside_sheet"], checked, "{printed}");
-    let own = super::print_pdf(&mut s, Default::default()).unwrap();
+    let own = super::print_pdf(&mut s).unwrap();
     assert_eq!(serde_json::to_value(&own.outside_sheet).unwrap(), checked, "the app's print: the same findings");
 }
 

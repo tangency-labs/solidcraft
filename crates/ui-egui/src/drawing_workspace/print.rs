@@ -66,9 +66,7 @@ pub(crate) fn start(app: &mut SolveApp) {
         };
         let path = folder.join(name).to_string_lossy().into_owned();
         let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportSheet);
-        let mut options = json!({"path": path});
-        super::export::add_line_colours(app, &mut options);
-        request.options = options.as_object().cloned().unwrap_or_default();
+        request.options = json!({"path": path}).as_object().cloned().unwrap_or_default();
         request.print = true;
         if let Err(error) = crate::file_load::begin_request(app, request) {
             app.set_status(error, true);
@@ -76,8 +74,7 @@ pub(crate) fn start(app: &mut SolveApp) {
         return;
     }
     // In a browser: made at once, its bytes as they are, then shown in a new tab.
-    let chosen = crate::drawing_sheet_page::chosen_line_colours(&app.preferences);
-    let printed = solidcraft_engine::print_pdf(&mut app.session, chosen).map_err(|e| format!("{}: {e}", tr!("ui.drawing_print.failed")));
+    let printed = solidcraft_engine::print_pdf(&mut app.session).map_err(|e| format!("{}: {e}", tr!("ui.drawing_print.failed")));
     match (printed, &app.services.open_bytes) {
         (Ok(printed), Some(open)) => match open(&name, "application/pdf", &printed.bytes) {
             Ok(()) => {

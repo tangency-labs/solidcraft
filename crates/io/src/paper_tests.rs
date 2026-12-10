@@ -202,12 +202,13 @@ fn upper([r, g, b]: [u8; 3]) -> String {
 }
 
 /// On white paper each kind of line is drawn in its colour (#18989), and the words of a
-/// dimension in theirs; `Lines::Black` is the one black ink of before, with no other colour.
+/// dimension in theirs, when asked for; `Lines::Black`, a writer's default, is the one black ink
+/// of before, with no other colour (#18991).
 #[test]
 fn a_white_svg_draws_each_kind_of_line_in_its_colour() {
     let scene = kinds();
     let on = |lines| String::from_utf8(paper_svg_on(&scene.prepare().unwrap(), None, lines, &Provider::default(), 254.0).unwrap().0).unwrap();
-    let kinds = on(Lines::default());
+    let kinds = on(Lines::Kinds(SheetLines::LIGHT));
     let c = SheetLines::LIGHT;
     let paths: Vec<&str> = kinds.lines().filter(|l| l.starts_with("<path")).collect();
     assert_eq!(paths.len(), 6, "{kinds}");
@@ -218,6 +219,7 @@ fn a_white_svg_draws_each_kind_of_line_in_its_colour() {
     assert!(paths[4].contains(&format!("fill=\"{}\"", upper(c.line))), "the arrowhead: {}", paths[4]);
     assert!(paths[5].contains(&format!("fill=\"{}\"", upper(c.text))), "the words: {}", paths[5]);
     let black = on(Lines::Black);
+    assert_eq!(on(Lines::default()), black, "a writer's lines are black unless kinds are asked for");
     for colour in c.all() {
         assert!(!black.contains(&upper(colour)), "{black}");
     }
@@ -244,14 +246,14 @@ fn a_blue_export_is_one_ink_whatever_the_lines() {
     let scene = kinds();
     for paper in BLUES {
         let on = |lines| paper_svg_on(&scene.prepare().unwrap(), Some(paper), lines, &Provider::default(), 254.0).unwrap().0;
-        assert_eq!(on(Lines::default()), on(Lines::Black));
+        assert_eq!(on(Lines::Kinds(SheetLines::LIGHT)), on(Lines::Black));
         let png = |lines| {
             let mut out = Vec::new();
             paper_png_with(&scene.prepare().unwrap(), PngOptions { dpi: 254.0, colour: PngColour::On(paper) }, lines, &Provider::default(), &mut out)
                 .unwrap();
             out
         };
-        assert_eq!(png(Lines::default()), png(Lines::Black));
+        assert_eq!(png(Lines::Kinds(SheetLines::LIGHT)), png(Lines::Black));
     }
 }
 
@@ -266,9 +268,9 @@ fn a_png_colours_its_lines_only_when_it_holds_colour() {
         out
     };
     for colour in [PngColour::Grey, PngColour::BlackWhite] {
-        assert_eq!(write(colour, Lines::default()), write(colour, Lines::Black), "{colour:?}");
+        assert_eq!(write(colour, Lines::Kinds(SheetLines::LIGHT)), write(colour, Lines::Black), "{colour:?}");
     }
-    let (kinds, black) = (read(&write(PngColour::Rgb, Lines::default())), read(&write(PngColour::Rgb, Lines::Black)));
+    let (kinds, black) = (read(&write(PngColour::Rgb, Lines::Kinds(SheetLines::LIGHT))), read(&write(PngColour::Rgb, Lines::Black)));
     // The first dash of the hidden line at y = 8 mm (row 20), x = 2.5 mm (column 25).
     assert_eq!(kinds.at(25, 20), SheetLines::LIGHT.hidden);
     assert_eq!(black.at(25, 20), [0, 0, 0]);

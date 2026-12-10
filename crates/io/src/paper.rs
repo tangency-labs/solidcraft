@@ -162,9 +162,10 @@ pub enum Lines {
     Black,
 }
 
+/// One ink: a file's lines are black unless its kinds of line are asked for (#18991).
 impl Default for Lines {
     fn default() -> Self {
-        Lines::Kinds(SheetLines::LIGHT)
+        Lines::Black
     }
 }
 
