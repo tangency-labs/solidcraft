@@ -754,7 +754,7 @@ fn mapped(
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
                 let mut carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
                 let mut points = points.clone();
-                solidcore::eval::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
+                solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
                 if carried_along_edge(&build(&carried, &points)) {
                     return Ok((carried, points));
                 }
@@ -784,7 +784,7 @@ fn mapped(
         }
         // The end spans left without length, and any the map's rounding closed inside.
         let mut points = points;
-        solidcore::eval::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
+        solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
         Ok((k, points))
     }
     Ok(match trim {

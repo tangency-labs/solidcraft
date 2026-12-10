@@ -13,7 +13,7 @@ use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
 
-pub use solidcore::eval::pcurve::{Error, SURFACE_GAP_MARGIN};
+pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
 
 type Result<T> = std::result::Result<T, Error>;
 
