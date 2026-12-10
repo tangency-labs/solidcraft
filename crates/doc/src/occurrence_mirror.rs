@@ -58,13 +58,17 @@ pub fn is_reflection(m: &Mat) -> bool {
 
 /// The mirror plane of `m` in world coordinates.
 pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64) -> Result<Plane> {
+    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame))
+}
+
+/// [`world_plane`], given where component `frame` is placed in the world (`f`).
+fn world_plane_in(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64, f: &Mat) -> Result<Plane> {
     let (vals, _) = doc.param_values();
     let pl = match (plane, st) {
         (PlaneRef::Face { anchor: Some(anchor), plane: saved, .. }, Some(st)) => doc.resolve_face_anchor_saved(anchor, frame, st, Some(saved))?.0,
         _ => doc.resolve_plane_in(&vals, plane, 0, frame, st)?,
     };
-    let f = doc.component_transform(frame);
-    Plane::new(crate::apply_point(&f, pl.origin), crate::apply_vector(&f, pl.x), crate::apply_vector(&f, pl.y))
+    Plane::new(crate::apply_point(f, pl.origin), crate::apply_vector(f, pl.x), crate::apply_vector(f, pl.y))
         .ok_or_else(|| DocError::Invalid("the mirror plane is degenerate".into()))
 }
 
@@ -151,7 +155,7 @@ fn placed_by(lookup: &mut Lookup, st: Option<&ModelState>, m: &OccurrenceMirror)
     if !is_reflection(&m.local) {
         return Err(DocError::Invalid("a mirror's own reflection is not a reflection".into()));
     }
-    let s = reflection(&world_plane(doc, st, &m.plane, m.frame)?);
+    let s = reflection(&world_plane_in(doc, st, &m.plane, m.frame, &lookup.component(m.frame))?);
     let source = lookup.world(m.source);
     // Another placement of the same part reflects in the mid-plane the part has now: it moves
     // when the part changes size. (An opposite hand is its own part, whose Mirror feature holds
