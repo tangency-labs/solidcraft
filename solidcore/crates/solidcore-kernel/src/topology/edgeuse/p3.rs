@@ -6261,7 +6261,8 @@ mod tests {
     /// trims before the move are the same data bit for bit in every copy; only the move's
     /// rounding (`room`) and `‖A‖` differ. Both moves here round by far less than a
     /// [`TRIM_BOUND_FLOOR`] of `T`, so the proof before the move is asked at the same cutoff,
-    /// and the second copy's move reads it back and bisects no piece. The answer read back
+    /// and the second copy's move reads it back and bisects no piece (since #24801 neither
+    /// move bisects: the composed bound settles each trim). The answer read back
     /// from the first move leaves the second copy the tolerances its own move gives on a
     /// kernel with no memo at all.
     #[test]
@@ -6289,9 +6290,12 @@ mod tests {
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut first, &first_move, None, false).unwrap();
         let first_pieces = k.work_counters.move_trim_bisection_pieces();
-        assert!(
-            first_pieces > 0,
-            "the first move bisected no trim: nothing to prove once"
+        // (#24801: the sphere's edge curves and trims are Bézier chains on different
+        // breakpoints, which the composed bound now settles before the move at once, so no
+        // move bisects; the second copy's tolerances must still be the memo-free move's)
+        assert_eq!(
+            first_pieces, 0,
+            "the first move bisected {first_pieces} pieces"
         );
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut second, &second_move, None, false)

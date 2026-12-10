@@ -3815,7 +3815,7 @@ pub(crate) fn plane_gap_bound(cn: &NurbsCurve, net: &Nurbs, [lo, hi]: [f64; 2]) 
 ///   segment as `u(s)` is of the row's (continuous and increasing, its ends fixed), and each
 ///   segment's points are the same Bernstein combination of their control points.
 /// - **A trim that is its curve taken back through the net** (#22930): the curve and the
-///   trim chains of rational Bézier segments on the same breakpoints, on a net of rational
+///   trim chains of rational Bézier segments over the same range, on a net of rational
 ///   Bézier patches; the net's patch composed with each segment of the trim is a rational
 ///   polynomial, and its difference with the curve's segment is bounded by its Bernstein
 ///   coefficients ([`composed_trim_gap_bound`]). `ψ` is the identity, so the bound is also
@@ -5025,13 +5025,16 @@ const COMPOSED_MAX_DEGREE: usize = 32;
 
 /// Not upstream (#22930): the third case of [`structured_trim_gap_bound_as`], a bound at equal
 /// parameters, `max |C(s) - S(W(s))|` over `range` (with `ψ` the identity, also one of the
-/// trim image gap), for a curve and a trim that are chains of rational Bézier segments on the
-/// same breakpoints ([`bezier_chain`]), on a net that is a chain of rational Bézier patches in
+/// trim image gap), for a curve and a trim that are chains of rational Bézier segments over
+/// the same range ([`bezier_chain`]), on a net that is a chain of rational Bézier patches in
 /// both directions, every weight positive. A screw sweep's path on its cylinder piece is one:
 /// its trim is the path taken back through the cylinder's net exactly, some 1e-13 from it,
 /// where the bisection bounds it under 1e-5 only after some 3000 pieces.
 ///
-/// On the segment `[t_j, t_j+1]` of the curve and the trim (`s` its fraction), let the trim be
+/// The bound is taken span by span over the union of the curve's and the trim's breakpoints
+/// (#24801: a boolean's trim on a bore's cylinder has 110 segments against its edge curve's
+/// 39), each span's part of the curve's segment and of the trim's cut out over it
+/// ([`bezier_part`]). On the span `[t_j, t_j+1]` (`s` its fraction), let the trim be
 /// `W = (U, V) / Ω` and the patch it lies in `[u_a, u_b] x [v_a, v_b]`, of degrees `p` and
 /// `q`, with control points `P_ik` and weights `w_ik`. With `A = U - u_a Ω`, `B = u_b Ω - U`,
 /// `E = V - v_a Ω` and `F = v_b Ω - V` (polynomials of the trim's degree `r`), the patch's
@@ -5076,22 +5079,26 @@ fn composed_trim_gap_bound(
     net: &Nurbs,
     range: [f64; 2],
 ) -> Result<Option<f64>> {
-    let Some((breaks, knots)) = composed_inputs(cn, wn, net, range) else {
+    let Some((chains, knots)) = composed_inputs(cn, wn, net, range) else {
         return Ok(None);
     };
+    let [curve, trim] = &chains;
+    let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
     let [lo, hi] = range;
     let mut worst = 0.0_f64;
     let mut any = false;
-    for (j, ends) in breaks.windows(2).enumerate() {
+    for ends in breaks.windows(2) {
         let &[a, b] = ends else {
             return Ok(None);
         };
-        // (only the segments that meet `range`)
+        // (only the spans that meet `range`)
         if !(a < hi && lo < b) {
             continue;
         }
         k.check_cancelled(OP)?;
-        let Some(bound) = composed_segment_bound(cn, wn, net, &knots, j) else {
+        let Some(bound) = composed_segment_bound(cn, wn, net, &knots, &chains, [a, b]) else {
             return Ok(None);
         };
         worst = worst.max(bound);
@@ -5101,13 +5108,14 @@ fn composed_trim_gap_bound(
 }
 
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
-/// the net's distinct knots in `u` and `v`, or `None` where it does not apply.
+/// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
+/// where it does not apply.
 fn composed_inputs(
     cn: &NurbsCurve,
     wn: &NurbsCurve,
     net: &Nurbs,
     [lo, hi]: [f64; 2],
-) -> Option<(Vec<f64>, [Vec<f64>; 2])> {
+) -> Option<([Vec<f64>; 2], [Vec<f64>; 2])> {
     let degree =
         wn.p.checked_mul(net.p.checked_add(net.q)?)?
             .checked_add(cn.p)?;
@@ -5127,8 +5135,8 @@ fn composed_inputs(
     {
         return None;
     }
-    let breaks = distinct_knots(&cn.u);
-    if breaks != distinct_knots(&wn.u) {
+    let (curve, trim) = (distinct_knots(&cn.u), distinct_knots(&wn.u));
+    if curve.first() != trim.first() || curve.last() != trim.last() {
         return None;
     }
     let positive = |pw: &[f64]| {
@@ -5138,7 +5146,10 @@ fn composed_inputs(
     if !(positive(&cn.pw) && positive(&wn.pw) && positive(&net.pw)) {
         return None;
     }
-    Some((breaks, [distinct_knots(&net.u), distinct_knots(&net.v)]))
+    Some((
+        [curve, trim],
+        [distinct_knots(&net.u), distinct_knots(&net.v)],
+    ))
 }
 
 /// The distinct values of the (non-decreasing) knots `k`.
@@ -5152,8 +5163,9 @@ fn distinct_knots(k: &[f64]) -> Vec<f64> {
     out
 }
 
-/// [`composed_trim_gap_bound`] on the `j`-th segment of the curve and the trim, `knots` the
-/// net's distinct knots in `u` and `v`.
+/// [`composed_trim_gap_bound`] on the span `[a, b]` of the union of the curve's and the trim's
+/// breakpoints `chains`, `knots` the net's distinct knots in `u` and `v`: the parts of the
+/// curve's segment and of the trim's over it ([`bezier_part`]).
 ///
 /// A trim segment that crosses a knot line of the net (a trim running round a cylinder
 /// crosses its quarter lines) is first cut where it crosses, and the curve's segment at the
@@ -5168,28 +5180,65 @@ fn composed_segment_bound(
     wn: &NurbsCurve,
     net: &Nurbs,
     knots: &[Vec<f64>; 2],
-    j: usize,
+    [curve, trim]: &[Vec<f64>; 2],
+    [a, b]: [f64; 2],
 ) -> Option<f64> {
     let (d, r) = (cn.p, wn.p);
     let homogeneous = |pw: &[f64], i: usize| -> Option<[f64; 4]> {
         let s = pw.get(4 * i..4 * i + 4)?;
         Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])
     };
+    // (the segment of a chain on the breakpoints `breaks` that holds the span: the last one
+    // that starts at or below `a`, the union holding every breakpoint of both)
+    let segment = |breaks: &[f64]| -> Option<(usize, [f64; 2])> {
+        let j = breaks.partition_point(|&x| x <= a).checked_sub(1)?;
+        Some((j, [*breaks.get(j)?, *breaks.get(j + 1)?]))
+    };
+    let ((jc, c_span), (jw, w_span)) = (segment(curve)?, segment(trim)?);
     // (the curve's segment, homogeneous, and the trim's, `(U, V, Ω)`)
     let mut cw: Vec<[Ivl; 4]> = Vec::with_capacity(d + 1);
     for i in 0..=d {
-        cw.push(homogeneous(&cn.pw, j.checked_mul(d)?.checked_add(i)?)?.map(Ivl::from));
+        cw.push(homogeneous(&cn.pw, jc.checked_mul(d)?.checked_add(i)?)?.map(Ivl::from));
     }
     let mut tw: Vec<[Ivl; 3]> = Vec::with_capacity(r + 1);
     for i in 0..=r {
-        let [x, y, _, w] = homogeneous(&wn.pw, j.checked_mul(r)?.checked_add(i)?)?;
+        let [x, y, _, w] = homogeneous(&wn.pw, jw.checked_mul(r)?.checked_add(i)?)?;
         tw.push([Ivl::from(x), Ivl::from(y), Ivl::from(w)]);
     }
     // (the reference point: the curve segment's first point, for every piece of it)
-    let [rx, ry, rz, rw] = homogeneous(&cn.pw, j.checked_mul(d)?)?;
+    let [rx, ry, rz, rw] = homogeneous(&cn.pw, jc.checked_mul(d)?)?;
     let reference = [rx / rw, ry / rw, rz / rw].map(Ivl::from);
+    let cw = bezier_part(&cw, c_span, [a, b])?;
+    let tw = bezier_part(&tw, w_span, [a, b])?;
     let mut cuts = COMPOSED_MAX_CUTS;
     composed_piece_bound(&cw, tw, net, knots, reference, &mut cuts)
+}
+
+/// Not upstream (#24801): for [`composed_segment_bound`], the part over the parameters
+/// `[a, b]` of the Bézier segment `pts` (homogeneous, enclosed) over `[t0, t1]`, as
+/// enclosures of the exact points of that part over `[0, 1]`: cut at `b`'s fraction of
+/// `[t0, t1]`, then at `a`'s fraction of `[t0, b]` ([`split_bezier`]). The fractions are
+/// enclosed, not rounded: one breakpoint has different fractions on the curve's segment and
+/// on the trim's, so parts cut at rounded fractions would not run over the same parameters.
+/// `None` unless `t0 <= a < b <= t1`.
+fn bezier_part<const N: usize>(
+    pts: &[[Ivl; N]],
+    [t0, t1]: [f64; 2],
+    [a, b]: [f64; 2],
+) -> Option<Vec<[Ivl; N]>> {
+    if !(t0 <= a && a < b && b <= t1) {
+        return None;
+    }
+    let fraction =
+        |x: f64, end: f64| (Ivl::from(x) - Ivl::from(t0)) / (Ivl::from(end) - Ivl::from(t0));
+    let mut part = pts.to_vec();
+    if b < t1 {
+        part = split_bezier(&part, fraction(b, t1)).0;
+    }
+    if t0 < a {
+        part = split_bezier(&part, fraction(a, b)).1;
+    }
+    Some(part)
 }
 
 /// Not upstream: the most cuts [`composed_segment_bound`] makes in one segment.
@@ -5432,11 +5481,16 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 
 /// Not upstream: the Bézier points `pts` (homogeneous, enclosed) cut at `s` in `(0, 1)` by de
 /// Casteljau, as enclosures of the exact points of the two parts, each over `[0, 1]`: the part
-/// over `[0, s]`, then the part over `[s, 1]`. Each new coordinate `x0 + s (x1 - x0)` is a
-/// convex combination of the two it comes from, so its enclosure is cut to their hull: a
-/// coordinate the points share stays exact (a trim along its net's end row stays on it).
-fn split_bezier<const N: usize>(pts: &[[Ivl; N]], s: f64) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
-    let t = Ivl::from(s);
+/// over `[0, s]`, then the part over `[s, 1]`. `s` is an enclosure of the exact cut parameter
+/// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate
+/// `x0 + s (x1 - x0)` is a convex combination of the two it comes from, so its enclosure is
+/// cut to their hull: a coordinate the points share stays exact (a trim along its net's end
+/// row stays on it).
+fn split_bezier<const N: usize>(
+    pts: &[[Ivl; N]],
+    s: impl Into<Ivl>,
+) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
+    let t = s.into();
     let mut work: Vec<[Ivl; N]> = pts.to_vec();
     let n = work.len();
     let mut left = Vec::new();
@@ -12521,11 +12575,15 @@ mod tests {
             let seen = sampled_data_gap(c, w, &net, range, 1000);
             assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
         }
-        // (other structures are left to the other cases or the bisection: a trim on other
-        // breakpoints, a weight that is not positive, a trim past the net's end)
+        // (#24801: a trim on other breakpoints, its points the same, runs along the side at
+        // other speeds: bounded on the union of the breakpoints, at least its gap)
         let mut other = wn.clone();
         other.u = vec![0.0, 0.0, 0.3, 0.5, 0.75, 1.0, 1.0];
-        assert_eq!(composed(&cn, &other), None);
+        let h = composed(&cn, &other).unwrap();
+        let seen = sampled_data_gap(&cn, &other, &net, range, 1000);
+        assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
+        // (other structures are left to the other cases or the bisection: a weight that is
+        // not positive, a trim past the net's end)
         let mut weightless = wn.clone();
         weightless.pw[7] = 0.0;
         assert_eq!(composed(&cn, &weightless), None);
@@ -12773,7 +12831,10 @@ mod tests {
         let (mut at, mut pts) = (Vec::new(), Vec::new());
         for j in 0..breaks.len() - 1 {
             at.extend([breaks[j], 0.5 * (breaks[j] + breaks[j + 1])]);
-            pts.extend([[us[j], v1, 0.0, 1.0], [0.5 * (us[j] + us[j + 1]), v1, 0.0, 1.0]]);
+            pts.extend([
+                [us[j], v1, 0.0, 1.0],
+                [0.5 * (us[j] + us[j + 1]), v1, 0.0, 1.0],
+            ]);
         }
         at.push(breaks[breaks.len() - 1]);
         pts.push([us[us.len() - 1], v1, 0.0, 1.0]);
@@ -12824,7 +12885,10 @@ mod tests {
             .unwrap();
         assert!(g <= 1e-9, "{g:e}");
         assert!(g >= sampled_data_gap(&curve, &trim, &plane, range, 1000));
-        let bent = chain(&ts, &ts.map(|t| trim_at(t, if t == 0.25 { 0.1 } else { 0.0 })));
+        let bent = chain(
+            &ts,
+            &ts.map(|t| trim_at(t, if t == 0.25 { 0.1 } else { 0.0 })),
+        );
         let g = composed_trim_gap_bound(&k, &curve, &bent, &plane, range)
             .unwrap()
             .unwrap();
@@ -12979,7 +13043,9 @@ mod tests {
         let g = structured_trim_gap_bound(&cn, &short, &probed, [0.0, 1.0]).unwrap();
         assert_trim_answered(&k, &s, &curve, &trim, [0.0, 1.0], g);
         // (a trim that stops halfway along the side: its gap, across the circle at the end,
-        // is still seen; one with a weight not 1 is left to the bisection)
+        // is still seen; one with a weight not 1, every homogeneous coordinate doubled, is the
+        // same trim, not the iso case but the composition's on the union of its breakpoints
+        // and the row's (#24801): at least its gap, under `1e-9`)
         let (_, half, _) = trim_data(&k, &s, &curve, &iso_trim(u0, 0.5 * u1, v1), [0.0, 1.0]);
         let g = structured_trim_gap_bound(&cn, &half, &probed, [0.0, 1.0]).unwrap();
         assert!(g >= 25.0, "{g:e}");
@@ -12987,17 +13053,16 @@ mod tests {
         for x in &mut heavy.pw {
             *x *= 2.0;
         }
-        assert_eq!(
-            structured_trim_gap_bound(&cn, &heavy, &probed, [0.0, 1.0]),
-            None
-        );
-        // (a curve with the row's knots but not its weights)
+        let h = structured_trim_gap_bound(&cn, &heavy, &probed, [0.0, 1.0]).unwrap();
+        let seen = sampled_data_gap(&cn, &heavy, &probed, [0.0, 1.0], 1000);
+        assert!(h <= 1e-9 && h >= seen, "{h:e} against {seen:e}");
+        // (a curve with the row's knots but not its weights: off the row, its gap still seen
+        // by the composition (#24801))
         let mut off_weight = cn.clone();
         off_weight.pw[7] *= 0.5;
-        assert_eq!(
-            structured_trim_gap_bound(&off_weight, &wn, &probed, [0.0, 1.0]),
-            None
-        );
+        let h = structured_trim_gap_bound(&off_weight, &wn, &probed, [0.0, 1.0]).unwrap();
+        let seen = sampled_data_gap(&off_weight, &wn, &probed, [0.0, 1.0], 1000);
+        assert!(seen > 1e-5 && h >= seen, "{h:e} against {seen:e}");
     }
 
     /// The net digest a trim pair keys its bound by ([`TrimPair::net_digest`]) is made once
@@ -13764,8 +13829,8 @@ mod tests {
     /// #20373: the same side with `u` and `v` swapped (as the stitch's orientation leaves an
     /// extrude's side: degree 1 in `u`, the circle along `v`), with the trim's coordinates
     /// swapped, is the same surface under the same trim, and its iso trim gets the same bound
-    /// bit for bit, whole and halfway; a trim that is not along the swapped side is left to
-    /// the bisection.
+    /// bit for bit, whole and halfway; a trim that is not along the swapped side still shows
+    /// its gap where it lies in the swapped net.
     #[test]
     fn a_circles_iso_trim_on_its_swapped_cylinder_gets_the_same_bound() {
         let (k, s, net, row) = side_row();
@@ -13780,11 +13845,19 @@ mod tests {
             assert_eq!((swapped.p, swapped.q), (probed.q, probed.p));
             let h = structured_trim_gap_bound(&cn, &sw, &swapped, [0.0, 1.0]).unwrap();
             assert_eq!(g.to_bits(), h.to_bits());
-            // (the unswapped trim on the swapped net runs across its circle, not along it)
-            assert_eq!(
-                structured_trim_gap_bound(&cn, &wn, &swapped, [0.0, 1.0]),
-                None
-            );
+            // (the unswapped trim on the swapped net runs across its circle, not along it:
+            // where it lies in the swapped net, the composition bounds it on the union of its
+            // breakpoints and the row's (#24801), at least its gap; past the net's end it is
+            // left to the bisection)
+            let x = structured_trim_gap_bound(&cn, &wn, &swapped, [0.0, 1.0]);
+            let within = |x: f64, k: &[f64]| k[0] <= x && x <= k[k.len() - 1];
+            if within(u0, &swapped.u) && within(end, &swapped.u) && within(v1, &swapped.v) {
+                let x = x.unwrap();
+                let seen = sampled_data_gap(&cn, &wn, &swapped, [0.0, 1.0], 1000);
+                assert!(seen > 1e-5 && x >= seen, "{x:e} against {seen:e}");
+            } else {
+                assert_eq!(x, None);
+            }
         }
     }
 
