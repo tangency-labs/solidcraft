@@ -120,8 +120,6 @@ pub struct Tile<'a, A> {
     /// Drawn as the page's main action.
     pub primary: bool,
     pub chosen: A,
-    /// When not empty, a click opens these entries and the one picked is chosen instead.
-    pub menu: Vec<(crate::Item, A)>,
 }
 
 pub struct Banner<'a, A> {
@@ -352,6 +350,12 @@ fn more_row<A>(ui: &mut egui::Ui, id: &str, more: More<'_, A>, chosen: &mut Opti
     let used = natural.map_or(height + gap, |_| shown);
     ui.allocate_space(egui::vec2(width, used));
     let row = egui::Rect::from_min_size(top + egui::vec2(0.0, gap), egui::vec2(width, (used - gap).max(0.0)));
+    // In a small window the row opens below what is in view: the page follows it while it opens,
+    // and stays where the user scrolls it after that. A row taller than the view shows its top.
+    if more.open && reveal < 1.0 {
+        let full = egui::Rect::from_min_size(row.min, egui::vec2(width, height));
+        ui.scroll_to_rect(full, (height > ui.clip_rect().height()).then_some(egui::Align::Min));
+    }
     Some(Fade { reveal, row, dismiss })
 }
 
@@ -415,23 +419,11 @@ fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, reveal: Option<f32>, cho
         if tile.primary {
             primary = Some(response.rect);
         }
-        if tile.menu.is_empty() {
-            if response.clicked() {
-                *chosen = Some(tile.chosen);
-            }
-        } else if let Some(action) = picked(tile.menu, |items| crate::Menu::button_items(&response, items)) {
-            *chosen = Some(action);
+        if response.clicked() {
+            *chosen = Some(tile.chosen);
         }
     });
     primary
-}
-
-/// Show a menu's entries with `show` and give the action of the one picked.
-fn picked<A>(menu: Vec<(crate::Item, A)>, show: impl FnOnce(&[crate::Item]) -> Option<crate::Item>) -> Option<A> {
-    let (items, mut actions): (Vec<_>, Vec<_>) = menu.into_iter().map(|(item, action)| (item, Some(action))).unzip();
-    let picked = show(&items)?;
-    let index = items.iter().position(|item| item.id == picked.id)?;
-    actions.get_mut(index).and_then(Option::take)
 }
 
 /// `gap` is the space between sections.
@@ -510,10 +502,15 @@ fn start_sections<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, gap: f32,
                     },
                 );
                 publish(&row_id, &response);
-                if crate::Menu::context_active(&response)
-                    && let Some(action) = picked(row.menu, |items| crate::Menu::context_items(&response, items))
-                {
-                    *chosen = Some(action);
+                if crate::Menu::context_active(&response) {
+                    let mut menu = row.menu.into_iter().map(Some).collect::<Vec<_>>();
+                    let entries = menu.iter().filter_map(|entry| entry.as_ref().map(|(item, _)| item.clone())).collect::<Vec<_>>();
+                    if let Some(picked) = crate::Menu::context_items(&response, &entries)
+                        && let Some(index) = menu.iter().position(|entry| entry.as_ref().is_some_and(|(item, _)| item.id == picked.id))
+                        && let Some((_, action)) = menu.get_mut(index).and_then(Option::take)
+                    {
+                        *chosen = Some(action);
+                    }
                 }
                 if response.clicked() {
                     *chosen = Some(row.chosen);
@@ -595,7 +592,6 @@ mod tests {
             hint: "a hint".into(),
             primary,
             chosen: Picked::Tile(id),
-            menu: Vec::new(),
         };
         let entry = |id: &'static str, selected, enabled| RailEntry {
             id: id.into(),
@@ -739,36 +735,6 @@ mod tests {
         assert_eq!(click(wide, "start:about", 2), [Picked::Rail("start:about")]);
         assert_eq!(click(wide, "start:recent:1", 2), [Picked::Recent(1)]);
         assert_eq!(click(wide, "start:sample:2", 2), [Picked::Sample(2)]);
-    }
-
-    #[test]
-    fn start_page_tile_with_a_menu_returns_the_entry_picked_from_it() {
-        let ctx = crate::test_support::context();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
-        let mut chosen = Vec::new();
-        let mut frame = |events: Vec<egui::Event>| {
-            solidcraft_ui_registry::clear_handles();
-            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
-            crate::test_support::raw_frame(&ctx, input, |ui| {
-                let mut page = page(0, true);
-                if let Body::Start(start) = &mut page.body
-                    && let Some(tile) = start.actions.tiles.first_mut()
-                {
-                    tile.menu = vec![(crate::Item::action("part", "A part", "box"), Picked::Rail("part"))];
-                }
-                chosen.extend(show(ui, page));
-            });
-        };
-        frame(Vec::new());
-        for name in ["start:first", "menu:A part"] {
-            let pos = Drive::at(name);
-            for pressed in [true, false] {
-                let button = egui::PointerButton::Primary;
-                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
-            }
-            frame(Vec::new());
-        }
-        assert_eq!(chosen, [Picked::Rail("part")], "the tile opens its menu rather than being chosen");
     }
 
     #[test]

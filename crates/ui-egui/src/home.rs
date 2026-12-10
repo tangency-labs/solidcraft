@@ -86,8 +86,8 @@ pub struct HomeState {
     stop: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
     /// A sample picked before its design was ready.
     wanted: Option<usize>,
-    /// The question or the sample list open over the page.
-    pub(crate) popup: Option<Popup>,
+    /// The list of samples is open over the page.
+    pub(crate) samples_open: bool,
     /// The second row of the New design tile (the kinds of design) is open.
     pub(crate) new_row: bool,
     /// Whether each recent file is there, found off the window thread (a stat of a slow or
@@ -142,7 +142,7 @@ impl HomeState {
         self.section = Section::Start;
         // Returning from another document cancels an earlier, unfinished sample selection.
         self.wanted = None;
-        self.popup = None;
+        self.samples_open = false;
         self.new_row = false;
     }
 
@@ -643,7 +643,7 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         if session.is_none() && img.is_none() && key.starts_with("sample:") && app.home.wanted.is_some_and(|w| key == format!("sample:{w}")) {
             app.home.wanted = None;
             // The error shows on the page, which the sample list would cover.
-            app.home.popup = None;
+            app.home.samples_open = false;
             app.set_status(format!("the sample could not be built ({key})"), true);
         }
         // A failed sample build keeps its shipped preview, so never overwrite a sample that
@@ -686,7 +686,7 @@ pub fn open_sample(app: &mut SolveApp, i: usize) {
             copy.mark_saved();
             crate::documents::adopt(app, copy);
             app.home.open = false;
-            app.home.popup = None;
+            app.home.samples_open = false;
         }
         None if i < solidcraft_engine::sample::samples().len() => {
             app.home.open = true;
@@ -771,38 +771,16 @@ enum Section {
     Export,
 }
 
-/// What the New design menu makes after asking for its units.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum NewKind {
-    Unified,
-    Part,
-    Assembly,
-}
-
-/// A window of the start page's own.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Popup {
-    /// Which units the new design is in: `choice` indexes [`NEW_UNITS`].
-    Units {
-        kind: NewKind,
-        choice: usize,
-    },
-    Samples,
-}
-
-/// The units the New design menu offers.
-const NEW_UNITS: [&str; 2] = ["mm", "in"];
-
 enum FileAction {
     Back,
     Section(Section),
-    New(&'static str),
-    /// Ask for the units of a new design of this kind.
-    AskUnits(NewKind),
-    /// Choose what to make, in a window over the page.
+    /// A Unified design: everything in one `.sc`.
+    New,
+    /// Open or close the second row of tiles, the kinds of design.
     NewKinds,
-    /// A Linked design's drawing file (`new_linked`), after MisterMakerNL's #26746. It takes the
-    /// units of what it draws, so nothing is asked.
+    /// A Linked design's part, assembly or drawing file (`new_linked`), after MisterMakerNL's #26746.
+    NewPart,
+    NewAssembly,
     NewDrawingFile,
     Samples,
     Open,
@@ -847,7 +825,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Escape puts the second row of tiles away first, then leaves the page.
     if interactive
         && app.home.new_row
-        && app.home.popup.is_none()
+        && !app.home.samples_open
         && !had_help_window
         && !app.prefs_window.shell.open
         && !app.help.about
@@ -873,7 +851,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.mesh_units.is_none()
         && app.import_options.is_none()
         // As does the page's own window.
-        && app.home.popup.is_none()
+        && !app.home.samples_open
         && !app.home.new_row
         // The recovery banner's Discard all asks on this page too: Escape cancels that question.
         && !app.recovery_discard_all
@@ -962,8 +940,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(action) = start_page::show(ui, page) {
         dispatch(app, ui.ctx(), action);
     }
-    if app.home.open && interactive {
-        popup(app, ui.ctx());
+    if app.home.open && interactive && app.home.samples_open {
+        samples_window(app, ui.ctx());
     }
     // The first start usually opens on Home: the usage statistics notice shows here as in the view.
     #[cfg(feature = "usage-stats")]
@@ -987,7 +965,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     let export = design || (crate::drawing_workspace::active(app) && app.session.open_drawing.is_some());
     let nav: [(&str, start_page::Label<'_>, String, Option<Section>, bool, FileAction); 12] = [
         ("home:start", app.tr_label("Start").into(), String::new(), Some(Section::Start), true, FileAction::Section(Section::Start)),
-        ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New("preferred")),
+        ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New),
         ("home:open", tr!(app, "ui.open").into(), format!("{primary}O"), None, true, FileAction::Open),
         ("home:recover", recover, String::new(), Some(Section::Recovery), true, FileAction::Section(Section::Recovery)),
         ("home:save", tr!(app, "ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
@@ -1061,21 +1039,20 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         hint: hint.to_string().into(),
         primary: false,
         chosen,
-        menu: Vec::new(),
     };
     let tiles = vec![
-        // The kinds of design are chosen in a window over the page.
+        // Opens the second row, the kinds of design.
         start_page::Tile { primary: true, ..tile("home:new_design", "new", tr!(app, "home.new_design"), "", FileAction::NewKinds) },
         tile("home:open_tile", "open", tr!(app, "home.open"), &open_hint, FileAction::Open),
         tile("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint"), FileAction::Import),
         tile("home:samples", "open", tr!(app, "home.open_sample"), tr!(app, "home.open_sample_hint"), FileAction::Samples),
     ];
-    // The kinds of design are a second row under the tiles, opened by the New design tile.
+    // The kinds of design are a second row under the tiles, opened by the New design tile. Each
+    // is made right away, in the preferred units.
     let kinds = vec![
-        tile("home:new:unified", "new", tr!(app, "home.menu_unified"), "", FileAction::AskUnits(NewKind::Unified)),
-        tile("home:new:part", "box", tr!(app, "ui.new_part"), "", FileAction::AskUnits(NewKind::Part)),
-        tile("home:new:assembly", "component", tr!(app, "ui.new_assembly"), "", FileAction::AskUnits(NewKind::Assembly)),
-        // A drawing takes the units of what it draws, so nothing is asked.
+        tile("home:new:unified", "new", tr!(app, "home.menu_unified"), "", FileAction::New),
+        tile("home:new:part", "box", tr!(app, "ui.new_part"), "", FileAction::NewPart),
+        tile("home:new:assembly", "component", tr!(app, "ui.new_assembly"), "", FileAction::NewAssembly),
         tile("home:new:drawing", "drawing_base_view", tr!(app, "ui.new_drawing"), "", FileAction::NewDrawingFile),
     ];
     let recent = app.home.recent.iter().enumerate().map(|(index, path)| recent_entry(app, index, path)).collect();
@@ -1097,52 +1074,8 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     }
 }
 
-/// The start page's own window: the units of a new design, or the samples to open.
-fn popup(app: &mut SolveApp, ctx: &egui::Context) {
-    match app.home.popup {
-        Some(Popup::Units { kind, choice }) => units_popup(app, ctx, kind, choice),
-        Some(Popup::Samples) => samples_popup(app, ctx),
-        None => {}
-    }
-}
-
-fn units_popup(app: &mut SolveApp, ctx: &egui::Context, kind: NewKind, mut choice: usize) {
-    let title = match kind {
-        NewKind::Unified => tr!(app, "home.menu_unified"),
-        NewKind::Part => tr!(app, "ui.new_part"),
-        NewKind::Assembly => tr!(app, "ui.new_assembly"),
-    }
-    .to_string();
-    let cancel = app.tr_label("Cancel").to_string();
-    let (closed, action) = crate::ui_kit::Window::new(egui::Id::unique("sc_new_units"), "new", &title)
-        .actions("OK", &cancel, None)
-        .backdrop(0.6)
-        .show_modal(ctx, true, |ui| {
-            crate::ui_kit::choice_row(ui, tr!("ui.units"), "new_units", &mut choice, &NEW_UNITS);
-        });
-    match action {
-        crate::ui_kit::Action::Ok => {
-            app.home.popup = None;
-            new_with_units(app, kind, NEW_UNITS.get(choice).copied().unwrap_or("mm"));
-        }
-        crate::ui_kit::Action::Cancel => app.home.popup = None,
-        _ if closed => app.home.popup = None,
-        _ => app.home.popup = Some(Popup::Units { kind, choice }),
-    }
-}
-
-fn new_with_units(app: &mut SolveApp, kind: NewKind, units: &str) {
-    match kind {
-        NewKind::Unified => crate::documents::new_design(app),
-        NewKind::Part => crate::new_linked::new_part(app),
-        NewKind::Assembly => crate::new_linked::new_assembly(app),
-    }
-    if !app.home.open && crate::documents::active_is_blank(app) {
-        crate::prefs::apply_new_design_units(app, units);
-    }
-}
-
-fn samples_popup(app: &mut SolveApp, ctx: &egui::Context) {
+/// The samples to open, in a window over the page (the Open sample tile).
+fn samples_window(app: &mut SolveApp, ctx: &egui::Context) {
     let title = tr!(app, "home.samples").to_string();
     let close = app.tr_label("Close").to_string();
     let mut picked = None;
@@ -1176,7 +1109,7 @@ fn samples_popup(app: &mut SolveApp, ctx: &egui::Context) {
     };
     if closed || action == crate::ui_kit::Action::Cancel {
         // Closing the list gives up a sample still being built.
-        app.home.popup = None;
+        app.home.samples_open = false;
         app.home.wanted = None;
     } else if let Some(index) = picked {
         open_sample(app, index);
@@ -1360,7 +1293,6 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
             hint: hint.map_or(format, |key| app.tr_by_id(key)).into(),
             primary: false,
             chosen,
-            menu: Vec::new(),
         })
         .collect();
     if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
@@ -1373,7 +1305,6 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
                 hint: "PDF, SVG, PNG, DXF".into(),
                 primary: false,
                 chosen: FileAction::DrawingExport,
-                menu: Vec::new(),
             },
         );
     }
@@ -1381,10 +1312,9 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
 }
 
 fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
-    // Choosing something on the page gives up the question or list open over it.
-    app.home.popup = None;
-    // The row of kinds stays while the units are asked, and goes with any other choice.
-    if !matches!(action, FileAction::NewKinds | FileAction::AskUnits(_)) {
+    // Choosing something on the page closes the list of samples and the row of kinds.
+    app.home.samples_open = false;
+    if !matches!(action, FileAction::NewKinds) {
         app.home.new_row = false;
     }
     match action {
@@ -1398,19 +1328,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 }
             }
         }
-        FileAction::New(units) => {
-            crate::documents::new_design(app);
-            if units != "preferred" && !app.home.open && crate::documents::active_is_blank(app) {
-                crate::prefs::apply_new_design_units(app, units);
-            }
-        }
-        FileAction::AskUnits(kind) => {
-            // The preferred unit is chosen to start with, when it is one of the two.
-            let choice = NEW_UNITS.iter().position(|units| *units == app.preferences.default_units).unwrap_or(0);
-            app.home.popup = Some(Popup::Units { kind, choice });
-        }
+        FileAction::New => crate::documents::new_design(app),
+        FileAction::NewPart => crate::new_linked::new_part(app),
+        FileAction::NewAssembly => crate::new_linked::new_assembly(app),
         FileAction::NewKinds => app.home.new_row = !app.home.new_row,
-        FileAction::Samples => app.home.popup = Some(Popup::Samples),
+        FileAction::Samples => app.home.samples_open = true,
         FileAction::NewDrawingFile => crate::new_linked::new_drawing_file(app),
         FileAction::Open => app.pick_open(|app, path| {
             if let Some(path) = path {
@@ -2208,37 +2130,27 @@ mod tests {
         h.frames(3);
     }
 
-    /// Pick `entry` from the New design tile's menu.
-    fn pick_new(h: &mut crate::scenario::Harness, entry: &str) {
+    /// Open the New design tile's row and pick a kind: `unified`, `part`, `assembly` or `drawing`.
+    fn pick_new(h: &mut crate::scenario::Harness, kind: &str) {
         click_file(h, "home:new_design");
-        let kind = match entry {
-            "Unified Design" => "unified",
-            "New Part" => "part",
-            "New Assembly" => "assembly",
-            _ => "drawing",
-        };
+        assert!(h.app.home.open && h.app.home.new_row, "{kind}: the tile only opens the row");
         click_file(h, &format!("home:new:{kind}"));
     }
 
     #[test]
-    fn file_view_new_menu_asks_units_without_changing_preferences_or_other_tabs() {
-        for (entry, extension) in [("Unified Design", None), ("New Part", Some("scprt")), ("New Assembly", Some("scasm"))] {
-            for (choice, units) in NEW_UNITS.iter().enumerate() {
+    fn file_view_new_row_makes_each_kind_in_the_preferred_units_without_touching_other_tabs() {
+        for (kind, extension) in [("unified", None), ("part", Some("scprt")), ("assembly", Some("scasm"))] {
+            for units in ["mm", "in", "ft"] {
                 let mut h = crate::scenario::Harness::new();
                 h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
                 let original = h.app.session.doc.to_json();
-                h.app.preferences.default_units = "ft".into();
+                h.app.preferences.default_units = units.into();
                 h.app.home.show(0);
-                pick_new(&mut h, entry);
-                assert!(h.app.home.open && h.app.docs.count() == 1, "{entry}: nothing is made before the units are chosen");
-                let Some(Popup::Units { kind, choice: first }) = h.app.home.popup else { panic!("{entry}: units were not asked") };
-                assert_eq!(first, 0, "a preferred unit the window does not offer starts at millimetres");
-                h.app.home.popup = Some(Popup::Units { kind, choice });
-                click_file(&mut h, "dialog:ok");
-                assert!(!h.app.home.open && h.app.home.popup.is_none());
-                assert_eq!(h.app.session.doc.units, *units, "{entry}");
-                assert_eq!(h.app.session.save_extension, extension, "{entry}");
-                assert_eq!(h.app.preferences.default_units, "ft");
+                pick_new(&mut h, kind);
+                assert!(!h.app.home.open && !h.app.home.new_row, "{kind}: made right away");
+                assert_eq!(h.app.session.doc.units, units, "{kind}");
+                assert_eq!(h.app.session.save_extension, extension, "{kind}");
+                assert_eq!(h.app.preferences.default_units, units);
                 assert_eq!(h.app.docs.count(), 2);
                 assert!(!h.app.session.is_dirty(), "a new empty design is initially clean");
                 crate::documents::switch(&mut h.app, 0);
@@ -2248,29 +2160,36 @@ mod tests {
     }
 
     #[test]
-    fn file_view_windows_close_on_cancel_and_escape_and_keep_the_page() {
-        for open in ["units", "samples"] {
-            for escape in [false, true] {
-                let mut h = crate::scenario::Harness::new();
-                h.app.preferences.default_units = "in".into();
-                h.app.home.show(0);
-                if open == "units" {
-                    pick_new(&mut h, "Unified Design");
-                    assert_eq!(h.app.home.popup, Some(Popup::Units { kind: NewKind::Unified, choice: 1 }), "the preferred unit");
-                } else {
-                    click_file(&mut h, "home:samples");
-                    assert_eq!(h.app.home.popup, Some(Popup::Samples));
-                }
-                if escape {
-                    h.step(&serde_json::json!({"key":"Escape"})).unwrap();
-                    h.frames(3);
-                } else {
-                    click_file(&mut h, "dialog:cancel");
-                }
-                assert!(h.app.home.popup.is_none(), "{open} {escape}");
-                assert!(h.app.home.open, "{open} {escape}: only the window closes");
-                assert_eq!(h.app.docs.count(), 1);
+    fn file_view_escape_closes_the_new_row_before_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.show(0);
+        click_file(&mut h, "home:new_design");
+        assert!(h.app.home.new_row);
+        h.step(&serde_json::json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!(h.app.home.open && !h.app.home.new_row, "only the row closes");
+        assert_eq!(h.app.docs.count(), 1);
+        h.step(&serde_json::json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!(!h.app.home.open, "the next Escape leaves the page");
+    }
+
+    #[test]
+    fn file_view_sample_window_closes_on_cancel_and_escape_and_keeps_the_page() {
+        for escape in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.show(0);
+            click_file(&mut h, "home:samples");
+            assert!(h.app.home.samples_open);
+            if escape {
+                h.step(&serde_json::json!({"key":"Escape"})).unwrap();
+                h.frames(3);
+            } else {
+                click_file(&mut h, "dialog:cancel");
             }
+            assert!(!h.app.home.samples_open, "{escape}");
+            assert!(h.app.home.open, "{escape}: only the window closes");
+            assert_eq!(h.app.docs.count(), 1);
         }
     }
 
@@ -2286,7 +2205,7 @@ mod tests {
             h.frames(1);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!h.app.home.open && h.app.home.popup.is_none());
+        assert!(!h.app.home.open && !h.app.home.samples_open);
         assert_eq!(h.app.session.doc.name, "Sample Plate");
     }
 
@@ -2495,6 +2414,21 @@ mod tests {
     }
 
     #[test]
+    fn file_view_small_window_scrolls_to_the_new_row_when_it_opens() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width":640,"height":480}));
+        h.app.home.show(0);
+        click_file(&mut h, "home:new_design");
+        assert!(h.app.home.new_row);
+        h.frames(90);
+        let page = crate::scenario::rect_of("home:page").unwrap();
+        let first = crate::scenario::rect_of("home:new:unified").unwrap();
+        assert!(page.contains_rect(first), "the first kind of design is out of view: {first:?} in {page:?}");
+        click_file(&mut h, "home:new:unified");
+        assert!(!h.app.home.open, "the tile scrolled into view can be clicked");
+    }
+
+    #[test]
     fn file_view_desktop_cards_align_in_rows_and_remain_visible() {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.resize", serde_json::json!({"width":1400,"height":900}));
@@ -2556,8 +2490,7 @@ mod tests {
         assert_eq!(h.app.docs.count(), 1);
         assert_eq!(h.app.session.doc.to_json(), original);
         h.app.preferences.default_units = "in".into();
-        pick_new(&mut h, "Unified Design");
-        click_file(&mut h, "dialog:ok");
+        pick_new(&mut h, "unified");
         assert_eq!(h.app.docs.count(), 2);
         assert_eq!(h.app.session.doc.units, "in");
     }

@@ -231,7 +231,7 @@ fn home_page_renders_in_the_active_language() {
         let rev = h.app.session.revision;
         h.app.home.show(rev);
         // The samples are in their own window, over the page.
-        h.app.home.popup = Some(crate::home::Popup::Samples);
+        h.app.home.samples_open = true;
         h.frames(2);
         // The recent file counts as there until the background check says it is not.
         h.app.home.wait_for_existence_checks();
