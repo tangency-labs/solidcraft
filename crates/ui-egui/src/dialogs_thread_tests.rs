@@ -45,7 +45,7 @@ fn click(h: &mut Harness, handles: &[&str]) {
     h.frames(2);
 }
 
-fn choose(h: &mut Harness, row: &str, choice: &str) {
+pub(crate) fn choose(h: &mut Harness, row: &str, choice: &str) {
     click(h, &[&format!("dialog:{row}"), &format!("dialog:{row}:{choice}")]);
 }
 

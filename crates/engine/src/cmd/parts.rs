@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
          head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -73,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          tapped hole's floor less two thread pitches (bottoming clearance), or, with no thread, with through_bolt?: bool, clears a nut and two pitches; washer_thickness_mm? (default 0) is the thickness of a washer not placed in the model, added under the head (ignored, with a warning, when the pick is on a placed washer); \
          when nothing fits the default length stays and warnings says why) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), \
          joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, length_mm?, warnings? (non-blocking)",
+         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, grade?, length_mm?, warnings? (non-blocking)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -144,6 +144,24 @@ const PROPERTY_CLASSES: &[&str] = &["4.6", "4.8", "5.6", "5.8", "6.8", "8.8", "9
 
 /// The property classes at which a washer under 300 HV is too soft for the screw's clamp load.
 const HIGH_PROPERTY_CLASSES: &[&str] = &["10.9", "12.9"];
+
+/// The materials a threaded part or a washer is made in, softest steel first: an ISO 898-1
+/// property class for a screw, bolt or nut, an ISO 3506 stainless grade, or aluminium. The first
+/// is the default.
+const MATERIALS: &[&str] = &["8.8", "10.9", "12.9", "A2", "A4", "Aluminium"];
+
+/// A pin is drawn stock with no property class of its own: plain steel or a stainless grade.
+const PIN_MATERIALS: &[&str] = &["Steel", "A1", "A4"];
+
+/// The materials a family's parts are made in, the first its default. A bearing is a bought unit
+/// of hardened races and has none.
+fn materials(family: &str) -> &'static [&'static str] {
+    match family {
+        "dowel_pin" | "dowel_pin_gost" => PIN_MATERIALS,
+        "bearing" => &[],
+        _ => MATERIALS,
+    }
+}
 
 /// The key of a standard part's own properties in its component's metadata: an object under a
 /// reverse-DNS key, kept by the metadata as it is (no change to the design format).
@@ -2028,7 +2046,8 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
         }
         let system = if is_inch(id) { "inch" } else { "metric" };
         let threads = threaded(id).then(|| [ThreadMode::Cosmetic, ThreadMode::Modeled].map(|m| m.id().to_string()).to_vec());
-        PartFamily { family: id.into(), name: name.into(), standard: standard.into(), system: system.into(), sizes, lengths, threads }
+        let materials = (!materials(id).is_empty()).then(|| materials(id).iter().map(|m| (*m).to_string()).collect());
+        PartFamily { family: id.into(), name: name.into(), standard: standard.into(), system: system.into(), sizes, lengths, threads, materials }
     };
     match str_(p, "family") {
         Some(f) if FAMILIES.iter().any(|x| x.0 == canonical_family(f)) => {
@@ -2181,6 +2200,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sh = shape(&family, &size, explicit).map_err(|e| bad(cmd, e))?;
     let hardness = hardness_param(p, cmd, &family)?;
     let property_class = property_class_param(p, cmd, &family, &sh)?;
+    let grade = grade_param(p, cmd, &family)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
     let auto = stack::Opts::parse(p, cmd)?;
@@ -2237,7 +2257,11 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| part_name(&family, &size, &sh));
+    // The material is part of what the part is called, so a design's tree says what it is made of.
+    let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| match grade {
+        Some(grade) => format!("{} {grade}", part_name(&family, &size, &sh)),
+        None => part_name(&family, &size, &sh),
+    });
     let active = s.active_component;
     // Hardware is fitted to other parts: it starts free even as the design's first part (#2804).
     let c = run(s, "component.create", json!({"name": name, "grounded": false}))?;
@@ -2257,7 +2281,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
     set_identity(s, comp, identity(&family, &size, &sh, mode), None);
-    set_part_properties(s, comp, hardness, property_class);
+    set_part_properties(s, comp, hardness, property_class, grade);
     run(s, "component.activate", json!({"component": active}))?;
     let mut out = InsertedPart {
         component: comp,
@@ -2270,6 +2294,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         directions: Vec::new(),
         hardness_class: hardness.map(str::to_string),
         property_class: property_class.map(str::to_string),
+        grade: grade.map(str::to_string),
         length_mm: auto_length,
         warnings,
         param_warnings: Vec::new(),
@@ -2359,6 +2384,24 @@ fn hardness_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static 
     Ok(Some(class))
 }
 
+/// `grade` as a call gives it: the material the part is made in, out of its family's own list.
+fn grade_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static str>> {
+    let given = match p.get("grade") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) => v,
+        Some(_) => return Err(bad(cmd, format!("`grade` must be one of {}", materials(family).join(", ")))),
+    };
+    let list = materials(family);
+    if list.is_empty() {
+        return Err(bad(cmd, format!("`grade` is for a part made of one material at a time: a {family} is bought as a unit")));
+    }
+    let key = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    match list.iter().copied().find(|m| key(m) == key(given)) {
+        Some(material) => Ok(Some(material)),
+        None => Err(bad(cmd, format!("`grade` must be one of {}, not `{}`", list.join(", "), super::features::brief(given)))),
+    }
+}
+
 /// `property_class` as a call gives it: a class of ISO 898-1, for a screw or a bolt.
 fn property_class_param(p: &Value, cmd: &str, family: &str, sh: &Shape) -> Result<Option<&'static str>> {
     let given = match p.get("property_class") {
@@ -2383,10 +2426,10 @@ fn property_class_param(p: &Value, cmd: &str, family: &str, sh: &Shape) -> Resul
 
 /// Save a standard part's hardness class and property class as its part properties: an object
 /// under [`PART_PROPERTIES`] in its component's metadata. Nothing is saved when neither is given.
-fn set_part_properties(s: &mut Session, comp: u64, hardness: Option<&str>, property_class: Option<&str>) {
+fn set_part_properties(s: &mut Session, comp: u64, hardness: Option<&str>, property_class: Option<&str>, grade: Option<&str>) {
     use solidcraft_doc::metadata::Owner;
     let mut props = serde_json::Map::new();
-    for (key, value) in [("hardness_class", hardness), ("property_class", property_class)] {
+    for (key, value) in [("hardness_class", hardness), ("property_class", property_class), ("grade", grade)] {
         if let Some(v) = value {
             props.insert(key.to_string(), Value::String(v.to_string()));
         }
@@ -3002,7 +3045,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     // and give the new producer that name before evaluating the rest of the timeline.
     // The component's name before the resize: it follows the size only while it is still the library default (#24143).
     let old_name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
-    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| part_name(&part.family, &part.size, &old));
+    // A graded part carries its grade in its name, so the default it is compared with does too.
+    let grade = part_property(s, comp, "grade");
+    let named = |size: &str, sh: &Shape| match &grade {
+        Some(g) => format!("{} {g}", part_name(&part.family, size, sh)),
+        None => part_name(&part.family, size, sh),
+    };
+    let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
     let follows = old_name.is_some() && old_name == old_default;
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
@@ -3036,7 +3085,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let active = if marker > position || before_marker == count { added } else { before_marker.min(added) };
         marker.saturating_add(active)
     });
-    let default_name = part_name(&part.family, &size, &sh);
+    let default_name = named(&size, &sh);
     let was = shape(&part.family, &part.size, part.length).ok().map(|old| identity(&part.family, &part.size, &old, ThreadMode::of(&part)));
     set_identity(s, comp, identity(&part.family, &size, &sh, mode), was);
     s.doc_mut()
@@ -4587,6 +4636,62 @@ mod tests {
         assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
     }
 
+    /// The material a part is made in is part of the name the insert gives it and is saved beside
+    /// its class; a family bought as a unit has none, and a material it does not come in is
+    /// refused (#24215).
+    #[test]
+    fn the_material_is_named_with_the_part() {
+        let mut s = Session::default();
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8, "grade": "A2"}));
+        assert_eq!(r["name"], "SHCS M3x8 A2", "{r}");
+        assert_eq!(r["grade"], "A2", "{r}");
+        let comp = r["component"].as_u64().unwrap();
+        assert_eq!(super::part_property(&s, comp, "grade").as_deref(), Some("A2"));
+        // A pin comes in its own list, spelt however it is asked for, and a resize keeps it.
+        let r = run(&mut s, "parts.insert", json!({"family": "dowel_pin", "size": "4", "grade": "a1"}));
+        assert_eq!(r["grade"], "A1", "{r}");
+        assert!(r["name"].as_str().is_some_and(|n| n.starts_with("Dowel Pin 4x") && n.ends_with(" A1")), "{r}");
+        let pin = r["component"].as_u64().unwrap();
+        run(&mut s, "parts.resize", json!({"component": pin, "size": "6"}));
+        assert_eq!(super::part_property(&s, pin, "grade").as_deref(), Some("A1"));
+        // Left out: the name keeps to the size, and nothing is saved.
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M3", "length": 8}));
+        assert_eq!(r["name"], "SHCS M3x8", "{r}");
+        assert!(r.get("grade").is_none(), "{r}");
+        // Refused: a material the family does not come in, and one for a bearing.
+        let made = s.doc.components.len();
+        for p in [
+            json!({"family": "socket_head_cap_screw", "size": "M3", "grade": "Titanium"}),
+            json!({"family": "dowel_pin", "size": "4", "grade": "8.8"}),
+            json!({"family": "bearing", "size": "608", "grade": "A2"}),
+            json!({"family": "hex_nut", "size": "M6", "grade": 8.8}),
+        ] {
+            assert!(s.execute("parts.insert", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.doc.components.len(), made, "nothing is made for a refused call");
+    }
+
+    /// `parts.library` says which materials a family comes in, and leaves it out for one that has
+    /// none.
+    #[test]
+    fn the_library_lists_a_family_s_materials() {
+        let mut s = Session::default();
+        let lib = run(&mut s, "parts.library", json!({}));
+        let materials = |family: &str| -> Option<Vec<String>> {
+            lib["families"]
+                .as_array()?
+                .iter()
+                .find(|f| f["family"] == family)?
+                .get("materials")?
+                .as_array()
+                .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+        };
+        assert_eq!(materials("socket_head_cap_screw").unwrap().first().map(String::as_str), Some("8.8"));
+        assert_eq!(materials("washer").unwrap().len(), super::MATERIALS.len());
+        assert_eq!(materials("dowel_pin").unwrap(), vec!["Steel", "A1", "A4"]);
+        assert!(lib["families"].as_array().is_some_and(|f| f.iter().any(|f| f["family"] == "bearing" && f.get("materials").is_none())));
+    }
+
     /// #24109: `property_class` takes every ISO 898-1 class on a metric screw and is refused on an
     /// inch part, with the reason.
     #[test]
@@ -4666,6 +4771,24 @@ mod tests {
         let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20});
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         run(s, "parts.insert", p)["component"].as_u64().unwrap()
+    }
+
+    /// A graded part is named with its grade (`SHCS M6x20 A2`), and that name follows the size the
+    /// same way an ungraded one does: the grade is part of the default name, not of what the person
+    /// chose.
+    #[test]
+    fn resize_renames_a_graded_part_too() {
+        let mut s = Session::default();
+        let comp = screw(&mut s, json!({"grade": "A2"}));
+        run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [40, 0, 0]}));
+        let (old, before) = names_of(&s, comp);
+        assert!(old.ends_with("A2"), "the inserted name carries the grade: {old}");
+        assert_eq!(before, vec![format!("{old}:1"), format!("{old}:2")]);
+        let r = run(&mut s, "parts.resize", json!({"component": comp, "size": "M8"}));
+        let new = r["name"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        assert!(new.ends_with("A2") && new.contains("M8"), "the resized name keeps the grade: {new}");
+        assert_eq!(names_of(&s, comp), (new.clone(), vec![format!("{new}:1"), format!("{new}:2")]));
     }
 
     /// #24143: a name the user chose survives Change Part Size, and the placements keep following it.

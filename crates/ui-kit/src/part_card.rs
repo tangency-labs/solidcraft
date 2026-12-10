@@ -59,9 +59,10 @@ impl PartCardSize {
 /// What a card shows.
 #[derive(Clone, Copy)]
 pub enum PartFace<'a> {
-    /// A part: its picture once drawn (`None` while it is drawn), and its kind where it is not a
-    /// SolidCraft design (a STEP or mesh file).
-    Part { picture: Option<crate::PreviewArt>, badge: Option<&'a str> },
+    /// A part: its picture once drawn (`None` while it is drawn), its kind where it is not a
+    /// SolidCraft design (a STEP or mesh file), and the sizes it comes in, as the one card covers
+    /// a family of them (`M2 – M12`).
+    Part { picture: Option<crate::PreviewArt>, badge: Option<&'a str>, sizes: Option<&'a str> },
     /// A folder, with "N parts".
     Folder { count: &'a str },
     /// A card at its final size while the folder is read, so nothing jumps.
@@ -111,6 +112,12 @@ pub fn part_card(ui: &mut Ui, card: PartCard<'_>) -> Response {
     }
     painter.rect_stroke(picture, t.radius_md, edge, egui::StrokeKind::Inside);
     match card.face {
+        PartFace::Part { sizes: Some(sizes), .. } => {
+            // The sizes it comes in, along the picture's bottom edge, so the cards of a family read
+            // as one family and the picture keeps its room.
+            let line = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - t.font_caption), egui::pos2(inner.right(), inner.bottom()));
+            painter.text(line.center(), egui::Align2::CENTER_CENTER, sizes, egui::FontId::proportional(t.font_caption), t.text_dim);
+        }
         PartFace::Part { .. } => {}
         PartFace::Placeholder => {
             painter.hline(inner.shrink(t.space_8).x_range(), inner.center().y, t.control_border_stroke(t.control_border));

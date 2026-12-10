@@ -79,6 +79,13 @@ pub struct PartsInsertParams {
     #[serde(default)]
     #[schemars(schema_with = "property_class_schema")]
     pub property_class: Option<String>,
+    /// The material it is made in, one of the family's own (`materials` in `parts.library`: `8.8`,
+    /// `10.9`, `12.9`, `A2`, `A4`, `Aluminium` for a threaded part and a washer, `Steel`, `A1`,
+    /// `A4` for a pin), saved as a part property and added to the name the insert gives it
+    /// (`Socket Head Cap Screw M3x20 A2`). Left out: the name keeps to the size.
+    #[serde(default)]
+    #[schemars(schema_with = "grade_schema")]
+    pub grade: Option<String>,
     /// A screw's length from the stack of its hole (default false; `length` wins when given):
     /// with `at`, the coaxial bores under each picked rim are measured (clamped plates with
     /// clearance holes, then a tapped hole) and the shortest standard length that engages the
@@ -113,6 +120,13 @@ fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
         "description": "For an ISO plain washer (washer, washer_narrow): its hardness class, saved as a part property (default: none recorded). The spelling is one of the listed values; the command also reads `300hv`.",
         "type": ["string", "null"],
         "enum": ["200 HV", "300 HV", "380 HV", null]
+    })
+}
+
+fn grade_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The material the part is made in: one of the family's own, as `parts.library` lists them under `materials` (8.8, 10.9, 12.9, A2, A4, Aluminium for a screw, bolt, nut or washer; Steel, A1, A4 for a pin; none for a bearing). Saved as a part property and added to the generated name.",
+        "type": ["string", "null"]
     })
 }
 
@@ -337,6 +351,10 @@ pub struct PartFamily {
     /// (`cosmetic`, `modeled`); left out for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<String>>,
+    /// The materials its parts are made in, the first its default, as `grade` takes them; left out
+    /// for a family with none, such as a bearing, which is bought as a unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub materials: Option<Vec<String>>,
 }
 
 fn sizes_schema(_: &mut SchemaGenerator) -> Schema {
@@ -374,6 +392,9 @@ pub struct InsertedPart {
     /// The screw's property class, when one was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub property_class: Option<String>,
+    /// The material it was made in, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
     /// Non-blocking notes on what was placed: a washer under 300 HV with a screw of property
     /// class 10.9 or 12.9. Left out when there are none.
     /// With `auto_length`: the length it chose, in mm (left out when none was).
