@@ -567,27 +567,13 @@ impl<'w> GeomWriter<'w> {
                     .iter()
                     .map(|a| match a {
                         Associated::Pcurve(pc) => {
-                            let surf = self.surface(&pc.surface);
-                            let c2 = self.curve_in(&pc.curve, 2);
-                            let ctx = self.pcurve_context();
-                            let rep = self.w.add("DEFINITIONAL_REPRESENTATION", &[s(), list(vec![r(c2)]), r(ctx)]);
-                            r(self.w.add("PCURVE", &[s(), r(surf), r(rep)]))
+                            let surface = self.surface(&pc.surface);
+                            r(self.pcurve(surface, &pc.curve))
                         }
                         Associated::Surface(sf) => r(self.surface(sf)),
                     })
                     .collect();
-                let name = match kind {
-                    SurfaceCurveKind::Surface => "SURFACE_CURVE",
-                    SurfaceCurveKind::Seam => "SEAM_CURVE",
-                    SurfaceCurveKind::Intersection => "INTERSECTION_CURVE",
-                    SurfaceCurveKind::BoundedSurface => "BOUNDED_SURFACE_CURVE",
-                };
-                let m = e(match master {
-                    PreferredRep::Curve3d => "CURVE_3D",
-                    PreferredRep::PcurveS1 => "PCURVE_S1",
-                    PreferredRep::PcurveS2 => "PCURVE_S2",
-                });
-                self.w.add(name, &[s(), r(c3), list(items), m])
+                self.surface_curve(*kind, c3, items, *master)
             }
             Curve::Replica { parent, transform } => {
                 let c = self.curve_in(parent, 3);
@@ -602,6 +588,31 @@ impl<'w> GeomWriter<'w> {
                 self.w.add("OFFSET_CURVE_3D", &[s(), r(b), f(*distance), logical(*self_intersect), r(d)])
             }
         }
+    }
+
+    /// `curve`, in the (u, v) of `surface`, an entity written already.
+    fn pcurve(&mut self, surface: u64, curve: &Curve) -> u64 {
+        let c2 = self.curve_in(curve, 2);
+        let ctx = self.pcurve_context();
+        let rep = self.w.add("DEFINITIONAL_REPRESENTATION", &[s(), list(vec![r(c2)]), r(ctx)]);
+        self.w.add("PCURVE", &[s(), r(surface), r(rep)])
+    }
+
+    /// The curve on surfaces made of entities written already: the 3D curve and what is
+    /// associated with it.
+    fn surface_curve(&mut self, kind: SurfaceCurveKind, curve_3d: u64, associated: Vec<Param>, master: PreferredRep) -> u64 {
+        let name = match kind {
+            SurfaceCurveKind::Surface => "SURFACE_CURVE",
+            SurfaceCurveKind::Seam => "SEAM_CURVE",
+            SurfaceCurveKind::Intersection => "INTERSECTION_CURVE",
+            SurfaceCurveKind::BoundedSurface => "BOUNDED_SURFACE_CURVE",
+        };
+        let m = e(match master {
+            PreferredRep::Curve3d => "CURVE_3D",
+            PreferredRep::PcurveS1 => "PCURVE_S1",
+            PreferredRep::PcurveS2 => "PCURVE_S2",
+        });
+        self.w.add(name, &[s(), r(curve_3d), list(associated), m])
     }
 
     fn pcurve_context(&mut self) -> u64 {
@@ -653,6 +664,8 @@ impl<'w> GeomWriter<'w> {
 
     /// A surface.
     pub fn surface(&mut self, sf: &Surface) -> u64 {
+        #[cfg(test)]
+        SURFACES_WRITTEN.with(|n| n.set(n.get() + 1));
         match sf {
             Surface::Plane { position } => {
                 let p = self.placement(position);
@@ -730,6 +743,12 @@ impl<'w> GeomWriter<'w> {
             ]),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many surfaces [`GeomWriter::surface`] has written on this thread, found again or not.
+    pub(crate) static SURFACES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -692,6 +692,17 @@ mod tests {
         assert_eq!(solidcore_bodies(&[], &Header::default()), Err(ExportError::Nothing));
     }
 
+    /// A face's surface is written once, for the face and for the curves of all its edges: a
+    /// box's six planes, not again for each of the 24 uses of its edges.
+    #[test]
+    fn a_faces_surface_is_written_once() {
+        let bx = solidcore_ops::make_box([0.0; 3], [10.0, 20.0, 5.0]).unwrap();
+        let before = crate::write::SURFACES_WRITTEN.with(std::cell::Cell::get);
+        let text = solidcore_bodies(&[("Block", &bx)], &Header::default()).unwrap();
+        assert_eq!(text.matches("=PCURVE(").count(), 24, "{text}");
+        assert_eq!(crate::write::SURFACES_WRITTEN.with(std::cell::Cell::get) - before, 6);
+    }
+
     /// An assembly placing a part (a box) once by `m` in an empty root.
     fn placed(m: [[f64; 4]; 4]) -> Result<String> {
         let bx = solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
