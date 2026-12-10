@@ -1,1 +1,0 @@
-boolean: cuts a cylinder whose flat end grazes a target cylindrical face (#27975)

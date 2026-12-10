@@ -1,6 +1,9 @@
 //! #2421: shelling a circular-meridian barrel must retain its curved wall through the rim.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcraft_geom::prelude::*;
@@ -15,8 +18,8 @@ const CENTRE: f64 = -10.0;
 const HALF_HEIGHT: f64 = 13.4;
 
 fn barrel() -> Body {
-    let angle = (HALF_HEIGHT / RADIUS).asin();
-    let end_radius = CENTRE + RADIUS * angle.cos();
+    let angle = (HALF_HEIGHT / RADIUS).det_asin();
+    let end_radius = CENTRE + RADIUS * angle.det_cos();
     let region = Region2 {
         outer: Loop2 {
             segs: vec![
@@ -35,7 +38,7 @@ fn barrel() -> Body {
 // Integral of pi * (CENTRE + sqrt(r^2 - (z-HALF_HEIGHT)^2))^2.
 fn integral(r: f64, z: f64) -> f64 {
     let u = z - HALF_HEIGHT;
-    PI * ((CENTRE * CENTRE + r * r) * u - u.powi(3) / 3.0 + CENTRE * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()))
+    PI * ((CENTRE * CENTRE + r * r) * u - u.det_powi(3) / 3.0 + CENTRE * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()))
 }
 
 fn check_volume(body: &Body, lo: f64, hi: f64) {
@@ -57,7 +60,7 @@ fn shell_of_a_revolved_barrel() {
     let volume = measure(&barrel).unwrap().volume;
     assert!((volume - full).abs() < full * 1e-3, "{volume} vs {full}");
     for turn in [0.0, 1.0, 2.5, 4.0] {
-        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let (c, s) = (det::cos(turn), det::sin(turn));
         assert!(
             barrel.classify_point(Vec3::new(13.8 * c, 13.8 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Inside
                 && barrel.classify_point(Vec3::new(14.2 * c, 14.2 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Outside

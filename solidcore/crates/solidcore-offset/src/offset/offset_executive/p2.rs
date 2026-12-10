@@ -2108,6 +2108,45 @@ impl OffsetExecutive {
                 }
             }
 
+            // Not upstream: the intersections of the mates this loop is about to make worked
+            // out ahead on the kept workers, each taken by its mate only where its inputs
+            // read as they did here (`edgeuse::work_out_mates_ahead`). The pairs are the
+            // loop's own, found by the same reads of the input with the marks it will set;
+            // a pair that is not mated, or is mated otherwise, is only work done for
+            // nothing. Nothing here writes to the B-reps, and a failed read only leaves
+            // the mates to work their intersections out themselves.
+            if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
+                let mut will_mark = marked.clone();
+                let mut pairs = Vec::new();
+                for &edgeuse in &mapped {
+                    let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
+                    if self.radial_collapsed_face(original, radial)?.is_some() {
+                        continue;
+                    }
+                    will_mark.insert(edgeuse);
+                    if will_mark.contains(&radial) {
+                        continue;
+                    }
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    // (a lamina edge is extended, not mated)
+                    if eu::edge_is_lamina(original, edge)? {
+                        continue;
+                    }
+                    if let Some(radial) = select_radial(original, radial, &mapped, &will_mark)? {
+                        pairs.push((edgeuse, radial));
+                    }
+                }
+                Ok(pairs)
+            })() {
+                let _ = super::edgeuse::work_out_mates_ahead(
+                    kernel,
+                    self,
+                    original,
+                    &pairs,
+                    notifications.result_key_of,
+                );
+            }
+
             let mut deferred_shell_tangents = Vec::new();
             let open_lenses = self.open_lens_candidates(original)?;
             let mut after_open_lenses = Vec::new();
@@ -2198,6 +2237,8 @@ impl OffsetExecutive {
                 notifications,
                 OP_EXTENDED,
             )?;
+            // (those no mate took)
+            self.mate_ssis_ahead.clear();
 
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;

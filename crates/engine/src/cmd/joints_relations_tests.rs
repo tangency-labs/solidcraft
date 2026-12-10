@@ -2,6 +2,7 @@
 //! ties only part of a placement, several between two parts add up, they start from where the
 //! parts are, and they keep holding as the parts change size.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -153,7 +154,7 @@ fn an_angle_relation_holds_its_tilt_and_follows_an_edit() {
     relation(&mut s, "point_on_plane", "Top", "Corner", json!({}));
     let tilt = |s: &Session| {
         let n = place(s, "Bracket", Vec3::new(10.0, 505.0, 0.0)) - place(s, "Bracket", Vec3::new(10.0, 505.0, 1.0));
-        n.normalized().map_or(f64::NAN, |n| n.dot(Vec3::Z).acos().to_degrees())
+        n.normalized().map_or(f64::NAN, |n| n.dot(Vec3::Z).det_acos().to_degrees())
     };
     // 0 deg is mated: the bracket's bottom against the top, its outward normal straight down.
     let r = relation(&mut s, "angle", "Top", "Bottom", json!({"angle": "30 deg"}));
@@ -261,6 +262,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             };
@@ -310,7 +312,7 @@ fn hinged_leaf() -> Session {
 /// How far the leaf is turned on the hinge, in degrees: its side's normal about x.
 fn leaf_turn(s: &Session) -> f64 {
     let n = place(s, "Leaf", Vec3::new(50.0, 56.0, 40.0)) - place(s, "Leaf", Vec3::new(50.0, 55.0, 40.0));
-    n.z.atan2(n.y).to_degrees()
+    n.z.det_atan2(n.y).to_degrees()
 }
 
 /// An angle relation on a hinged part: as its angle changes the part keeps to its side of the
