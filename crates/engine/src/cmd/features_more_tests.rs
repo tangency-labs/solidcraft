@@ -762,6 +762,58 @@ fn a_rib_along_the_sketch_normal_follows_its_spline_exactly() {
     assert_eq!(faces(&cold), faces(&exact));
 }
 
+/// Two 40 x 10 x 20 blocks 10 apart (y = -15..-5 and 5..15) and a 20 mm line along X between them
+/// on the mid plane (#22902). A rib grows to one side of its curves by default (to the nearer block,
+/// the other left alone); `symmetric` grows it to both sides, so it fills the 10 mm gap, 4 thick,
+/// and joins the blocks. Both directions: across the plane, and along the sketch normal.
+#[test]
+fn rib_symmetric_grows_to_both_sides_of_its_curves() {
+    for (direction, plane) in [
+        ("in_plane", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]})),
+        ("normal", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})),
+    ] {
+        let build = |symmetric: Option<bool>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 20, "corner": [-20, 5, -10], "body_name": "A"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 20, "corner": [-20, -15, -10], "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": plane.clone(), "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": direction});
+            if let Some(v) = symmetric {
+                p["symmetric"] = json!(v);
+            }
+            run(&mut s, "solid.rib", p);
+            s
+        };
+        // As before: one block only.
+        for default in [None, Some(false)] {
+            let mut s = build(default);
+            assert_eq!(measure(&mut s)["body_count"], 2, "{direction}: one side by default");
+        }
+        let mut s = build(Some(true));
+        assert_eq!(measure(&mut s)["body_count"], 1, "{direction}: both blocks joined");
+        // Blocks 16000 + the 20 x 10 x 4 wall in the gap.
+        assert!(rel(volume(&mut s), 16800.0) < 1e-3, "{direction}: {}", volume(&mut s));
+        let inside = |s: &Session, p: [f64; 3]| {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .any(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        };
+        for p in [[0.0, 2.5, 0.0], [0.0, -2.5, 0.0], [9.0, 0.0, 1.5]] {
+            assert!(inside(&s, p), "{direction}: wall missing at {p:?}");
+        }
+        for p in [[0.0, 2.5, 3.0], [11.0, 0.0, 0.0]] {
+            assert!(!inside(&s, p), "{direction}: material outside the wall at {p:?}");
+        }
+        // The option is saved and reloaded.
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(again.model.state().bodies.len(), 1, "{direction}: reload");
+    }
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
