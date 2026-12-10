@@ -590,7 +590,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
             let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let Some((net, bound, _)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {

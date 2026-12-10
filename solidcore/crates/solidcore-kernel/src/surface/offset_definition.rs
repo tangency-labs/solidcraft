@@ -808,7 +808,11 @@ fn binomial(n: usize, k: usize) -> f64 {
 ///
 /// `InvalidInput` for missing partials; `Degenerate` where `N` vanishes (or is not a
 /// number).
-fn offset_partials(s: &[Vec<Vec3>], d: f64, (pu, pv): (usize, usize)) -> Result<Vec<Vec3>> {
+pub(crate) fn offset_partials(
+    s: &[Vec<Vec3>],
+    d: f64,
+    (pu, pv): (usize, usize),
+) -> Result<Vec<Vec3>> {
     let short = || SolidError::invalid_input(OP, "the base gave too few partials");
     let sd = |i: usize, j: usize| s.get(i).and_then(|r| r.get(j)).copied().ok_or_else(short);
     let at = |v: &[Vec3], p: usize, q: usize| v.get(p * (pv + 1) + q).copied().ok_or_else(short);
@@ -1193,18 +1197,22 @@ mod tests {
         )
     }
 
-    /// A net with a weight other than one is refused by the certificate for its own reason, passed
-    /// on typed, not reported as a bound it misses.
+    /// #28775: a rational net is certified as one (the offset of a surface of revolution is
+    /// built as its base's circles turned). A net stored with every weight 2 and its homogeneous
+    /// points doubled is the same surface: its patches' points are the polynomial net's again
+    /// (a uniform weight divides out exactly), so it is certified with the bound it was written
+    /// with and reads back with its definition.
     #[test]
-    fn a_net_with_a_weight_other_than_one_is_refused_for_its_reason() {
+    fn a_net_with_a_uniform_weight_is_certified_as_the_surface_it_is() {
         let k = Kernel::new(&KernelOptions::default());
-        let (s, _) = sheet(&k);
+        let (s, bound) = sheet(&k);
         let (rec, net) = weighted(&k, &s, 2.0);
-        let error = definition_surface(&k, &rec, &net).unwrap_err().to_string();
-        assert!(
-            error.contains("a net is a polynomial spline, not rational"),
-            "{error}"
-        );
+        let read = definition_surface(&k, &rec, &net)
+            .unwrap()
+            .unwrap_or_else(|proved| panic!("proved {proved} past {bound}"));
+        assert_eq!(read.certified_bound(), bound);
+        let definition = read.offset_definition().expect("the definition is kept");
+        assert_eq!(definition.distance, 2.0);
     }
 
     /// A net stored with every weight exactly one is the polynomial net: it is certified, and

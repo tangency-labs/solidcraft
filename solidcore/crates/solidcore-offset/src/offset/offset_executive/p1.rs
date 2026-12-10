@@ -1452,7 +1452,7 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, bound) =
+            let (approximation, bound, _) =
                 offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
@@ -3964,6 +3964,22 @@ pub fn certified_offset_surface(
     offset: &OffsetSurface,
     tolerance: f64,
 ) -> Result<(Surface, f64)> {
+    offset_sheet_surface(kernel, offset, tolerance, false).map(|(net, bound, _)| (net, bound))
+}
+
+/// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
+/// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
+/// `C0` in its parameter, is one of the base's circles, across which its normal turns exactly as
+/// the base's does. A general net's normal can turn there within its bound.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+pub fn certified_offset_surface_with_joints(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64, bool)> {
     offset_sheet_surface(kernel, offset, tolerance, false)
 }
 
@@ -3981,7 +3997,7 @@ fn offset_sheet_surface(
     offset: &OffsetSurface,
     tolerance: f64,
     sampled: bool,
-) -> Result<(Surface, f64)> {
+) -> Result<(Surface, f64, bool)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -4021,6 +4037,7 @@ fn offset_sheet_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    let circle_joints = made.circle_joints;
     if unproved {
         // the bound sampled, stated as it is: nothing proved to remember
         let sheet = crate::surface::offset_definition::sampled_sheet_surface(
@@ -4029,7 +4046,7 @@ fn offset_sheet_surface(
             distance,
             made.bound,
         )?;
-        return Ok((sheet, made.bound));
+        return Ok((sheet, made.bound, made.circle_joints));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet. On: the bound the sheet's record states and its reader
@@ -4062,7 +4079,7 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    Ok((sheet, bound))
+    Ok((sheet, bound, circle_joints))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
