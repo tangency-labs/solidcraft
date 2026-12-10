@@ -428,7 +428,9 @@ pub struct BreakParams {
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
     /// Positions to break at, 1 to 1000, in mm, projected onto the curve; duplicates are
-    /// merged. When this key is there, `at` is not used.
+    /// merged. A position on a point already held there, such as a Divide Curve point or a
+    /// center rectangle's centre, ends both pieces on that point. When this key is there, `at`
+    /// is not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Point2>", length(max = 1000))]
     pub points: Option<Vec<Vec2>>,
