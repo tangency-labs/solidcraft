@@ -191,7 +191,7 @@ fn revolve_to_a_plane_or_planar_face_ends_on_its_support() {
         // The profile starts at +X. Turning toward +Y about Z first reaches y = 2
         // at theta = asin(2/r) for each radius r. Integrate r asin(2/r) from 5 to 8
         // and multiply by the profile height of 4.
-        let primitive = |r: f64| 2.0 * (r * r * (2.0 / r).asin() + 2.0 * (r * r - 4.0).sqrt());
+        let primitive = |r: f64| 2.0 * (r * r * (2.0 / r).det_asin() + 2.0 * (r * r - 4.0).sqrt());
         let want = primitive(8.0) - primitive(5.0);
         let check_swept_body = |session: &Session, stage: &str| {
             let state = session.model.state();
@@ -306,7 +306,7 @@ fn revolve_to_offset_planes_matches_the_first_crossing_volume() {
         // At radius r the first crossing is asin(5/r) for y = 5 (tangent at r = 5),
         // or π + asin(2/r) for y = −2. Integrate 4rθ from 5 to 8.
         let h = offset.abs();
-        let primitive = |r: f64| 2.0 * (r * r * (half_turn + (h / r).asin()) + h * (r * r - h * h).sqrt());
+        let primitive = |r: f64| 2.0 * (r * r * (half_turn + (h / r).det_asin()) + h * (r * r - h * h).sqrt());
         check_revolve_stop(&s, &format!("y = {offset}"), 0.0, 1.0, 0.0, offset, primitive(8.0) - primitive(5.0));
     }
 }
@@ -324,7 +324,7 @@ fn revolve_to_a_tilted_plane_matches_the_first_crossing_volume() {
 
     // The plane is y = h = 2 + z/4. Integrate r asin(h/r) over r = 5..8 and h = 1..2
     // with dz = 4 dh. This is the antiderivative in both r and h.
-    let primitive = |r: f64, h: f64| h * r * r / 2.0 * (h / r).asin() + (2.0 * r * r + h * h) / 6.0 * (r * r - h * h).sqrt();
+    let primitive = |r: f64, h: f64| h * r * r / 2.0 * (h / r).det_asin() + (2.0 * r * r + h * h) / 6.0 * (r * r - h * h).sqrt();
     let want = 4.0 * (primitive(8.0, 2.0) - primitive(5.0, 2.0) - primitive(8.0, 1.0) + primitive(5.0, 1.0));
     // Unit normal of (0, 1, −1/4): length √(1 + 1/16) = √(17/16).
     let len = (1.0_f64 + 0.0625).sqrt();
@@ -386,7 +386,7 @@ fn revolve_to_plane_offset_range_reports_large_expression() {
 fn revolve_to_plane_offset_range_allows_reachable_offsets() {
     // At each radius r the profile first crosses y = 2 at asin(2/r). Integrate
     // 4r asin(2/r) from 5 to 8 for the volume of the swept rectangle.
-    let primitive = |r: f64| 2.0 * (r * r * (2.0 / r).asin() + 2.0 * (r * r - 4.0).sqrt());
+    let primitive = |r: f64| 2.0 * (r * r * (2.0 / r).det_asin() + 2.0 * (r * r - 4.0).sqrt());
     let want = primitive(8.0) - primitive(5.0);
     for offset in [json!(2), json!("2 mm")] {
         let mut s = Session::default();
@@ -400,7 +400,7 @@ fn revolve_to_plane_offset_range_allows_reachable_offsets() {
 /// Volume of the rectangle [r0, r1] x height 4 revolved about Z until it reaches y = d: at radius r
 /// it first meets the plane at asin(d/r), so the volume is 4 * integral of r asin(d/r) dr.
 fn revolve_to_offset_plane_volume(d: f64, r0: f64, r1: f64) -> f64 {
-    let primitive = |r: f64| 2.0 * (r * r * (d / r).asin() + d * (r * r - d * d).sqrt());
+    let primitive = |r: f64| 2.0 * (r * r * (d / r).det_asin() + d * (r * r - d * d).sqrt());
     primitive(r1) - primitive(r0)
 }
 
@@ -471,7 +471,7 @@ fn revolve_through_axis_at(a: f64) {
     run(
         &mut s,
         "construct.plane.three_points",
-        json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 1]}, "c": {"point": [a.cos(), a.sin(), 0]}, "name": "P"}),
+        json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 1]}, "c": {"point": [a.det_cos(), a.det_sin(), 0]}, "name": "P"}),
     );
     revolve_stop_profile(&mut s);
     let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
@@ -537,7 +537,7 @@ fn revolve_to_a_plane_one_degree_off_stops_at_one_degree() {
         revolve_stop_profile(&mut s);
         run(&mut s, "solid.revolve", revolve_stop_params(json!("Turn")));
         let phi = f64::from(angle) * PI / 180.0;
-        check_revolve_stop(&s, &format!("{angle}°"), -phi.sin(), phi.cos(), 0.0, 0.0, want);
+        check_revolve_stop(&s, &format!("{angle}°"), -phi.det_sin(), phi.det_cos(), 0.0, 0.0, want);
     }
 }
 
@@ -551,7 +551,7 @@ fn revolve_to_yz_from_either_quarter_stops_at_a_quarter_turn() {
         revolve_stop_profile(&mut s);
         run(&mut s, "solid.revolve", revolve_stop_params(json!("Turn")));
         let phi = f64::from(angle) * PI / 180.0;
-        check_revolve_stop(&s, &format!("{angle}°"), -phi.sin(), phi.cos(), 0.0, 0.0, want);
+        check_revolve_stop(&s, &format!("{angle}°"), -phi.det_sin(), phi.det_cos(), 0.0, 0.0, want);
     }
 }
 
@@ -669,7 +669,7 @@ fn revolve_about_a_sketch_line_to_an_axis_point_plane_keeps_volume() {
     let mut worst_at = (0.0, 0.0);
     for alpha_deg in [30.0, 37.0, 53.13, 61.3] {
         let alpha = alpha_deg * PI / 180.0;
-        let (cos_a, sin_a) = (alpha.cos(), alpha.sin());
+        let (cos_a, sin_a) = (alpha.det_cos(), alpha.det_sin());
         let d = (cos_a, sin_a, 0.0);
         let n = (sin_a, -cos_a, 0.0);
         for i in 0..15 {
