@@ -103,7 +103,13 @@ impl PlaneGeom for Plane {
 /// `None` when the normals are not opposite to within `facing` (the largest `1 + cos` of the angle
 /// between them still taken as facing), when the two outlines do not overlap seen along the fixed
 /// face's normal, or when either face is degenerate (no outline, a zero or non-finite normal).
-pub fn flush_gap(moving_normal: Vec3, moving: &[Vec3], fixed_normal: Vec3, fixed: &[Vec3], facing: f64) -> Option<(f64, Vec3)> {
+pub fn flush_gap(
+    moving_normal: Vec3,
+    moving: &[Vec3],
+    fixed_normal: Vec3,
+    fixed: &[Vec3],
+    facing: f64,
+) -> Option<(f64, Vec3)> {
     let plane = Plane::from_normal(*fixed.first()?, fixed_normal)?;
     let n = plane.normal();
     let own = moving_normal.normalized()?;
@@ -130,7 +136,9 @@ mod flush_tests {
 
     /// The square 0..10 × 0..10 at height `z`, by its corners, shifted by `(dx, dy)`.
     fn square(z: f64, dx: f64, dy: f64) -> Vec<Vec3> {
-        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec3::new(x + dx, y + dy, z)).to_vec()
+        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .map(|(x, y)| Vec3::new(x + dx, y + dy, z))
+            .to_vec()
     }
 
     const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
@@ -138,10 +146,27 @@ mod flush_tests {
     /// A bottom face 1.5 above a top face it overlaps: the gap is 1.5 along the top face's normal.
     #[test]
     fn a_facing_overlapping_face_is_its_height_above_the_plane() {
-        let (gap, n) = flush_gap(DOWN, &square(11.5, 3.0, 0.0), Vec3::Z, &square(10.0, 0.0, 0.0), 2e-4).expect("facing");
+        let (gap, n) = flush_gap(
+            DOWN,
+            &square(11.5, 3.0, 0.0),
+            Vec3::Z,
+            &square(10.0, 0.0, 0.0),
+            2e-4,
+        )
+        .expect("facing");
         assert_eq!((gap, n), (1.5, Vec3::Z));
         // Below the plane the gap is negative: the move goes up.
-        assert_eq!(flush_gap(DOWN, &square(9.0, 0.0, 0.0), Vec3::Z, &square(10.0, 0.0, 0.0), 2e-4).map(|f| f.0), Some(-1.0));
+        assert_eq!(
+            flush_gap(
+                DOWN,
+                &square(9.0, 0.0, 0.0),
+                Vec3::Z,
+                &square(10.0, 0.0, 0.0),
+                2e-4
+            )
+            .map(|f| f.0),
+            Some(-1.0)
+        );
     }
 
     /// Facing the same way, tilted past the tolerance, side by side with no overlap, or with no
@@ -150,7 +175,8 @@ mod flush_tests {
     fn faces_that_do_not_face_or_overlap_do_not_snap() {
         let top = square(10.0, 0.0, 0.0);
         assert!(flush_gap(Vec3::Z, &square(12.0, 0.0, 0.0), Vec3::Z, &top, 2e-4).is_none());
-        assert!(flush_gap(Vec3::new(0.1, 0.0, -1.0), &square(12.0, 0.0, 0.0), Vec3::Z, &top, 2e-4).is_none());
+        let tilted = Vec3::new(0.1, 0.0, -1.0);
+        assert!(flush_gap(tilted, &square(12.0, 0.0, 0.0), Vec3::Z, &top, 2e-4).is_none());
         assert!(flush_gap(DOWN, &square(12.0, 20.0, 0.0), Vec3::Z, &top, 2e-4).is_none());
         assert!(flush_gap(DOWN, &[], Vec3::Z, &top, 2e-4).is_none());
         assert!(flush_gap(Vec3::ZERO, &square(12.0, 0.0, 0.0), Vec3::Z, &top, 2e-4).is_none());
