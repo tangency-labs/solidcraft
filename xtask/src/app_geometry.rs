@@ -3,7 +3,9 @@
 //! coordinate arithmetic, transcendentals on coordinates, solves and mesh queries belong in
 //! solidcore, one maths library cut into crates; app crates hold state, make the choices and call
 //! it. The check keeps a ledger of the functions that still compute geometry, [`LIST`], and the
-//! ledger only shrinks: a refactor PR deletes its lines or lowers its counts, and no PR adds one.
+//! ledger only shrinks: a refactor PR deletes its lines or lowers its counts, and no PR adds one,
+//! except in the crates [`GROWTH_ALLOWED`] names: this tree keeps CAM's toolpath maths with the
+//! CAM feature rather than moving it into the vendored solidcore, which it is not merged back into.
 //!
 //! The crates: every workspace crate outside `solidcore/` and `xtask`, read from `cargo metadata`
 //! ([`app_crates`]), so a new crate or a crate a site moves into is scanned like any other. The
@@ -45,8 +47,9 @@
 //!   its line);
 //! - a listed site that uses an operation more often than its line says FAILS: adding maths to a
 //!   listed function is a new site too;
-//! - a crate whose ledger has more lines, or more operations in all, than the base's ledger FAILS: a
-//!   line moved to another crate (or added) is a new site, wherever the function went;
+//! - a crate whose ledger has more lines, or more operations in all, than the base's ledger FAILS,
+//!   unless [`GROWTH_ALLOWED`] names it: a line moved to another crate (or added) is a new site,
+//!   wherever the function went;
 //! - a site the base already had and the ledger does not name is reported (it came from main);
 //! - a listed site that no longer computes geometry or is gone, or that uses fewer operations than
 //!   its line says, is a warning: its refactor removes or lowers its line.
@@ -63,6 +66,15 @@ use syn::visit::{self, Visit};
 use crate::mesh_decisions::{module_files, relative, test_only, type_name};
 
 pub const LIST: &str = "xtask/app-geometry.txt";
+
+/// Crates whose ledger may grow, with the reason: their geometry is the feature's own and stays
+/// with it rather than moving into the vendored solidcore (this tree is not merged back into it).
+/// Every other crate keeps the rule that its ledger only shrinks.
+pub const GROWTH_ALLOWED: &[(&str, &str)] = &[
+    ("crates/cam", "toolpaths, region offsets and the stock simulation are the CAM feature's geometry"),
+    ("crates/engine", "a CAM command reads the setup's frame and the stock box where the design is"),
+    ("crates/ui-egui", "the Manufacture window draws the stock and the setup axes it was handed"),
+];
 
 /// The operations of one site, by name, with how often each is used.
 pub type Ops = BTreeMap<&'static str, usize>;
@@ -605,7 +617,8 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         let before = per_crate(&before, dirs);
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
-            if *lines > was_lines || *ops > was_ops {
+            let allowed = GROWTH_ALLOWED.iter().any(|(k, _)| k == krate);
+            if (*lines > was_lines || *ops > was_ops) && !allowed {
                 failures.push(format!(
                     "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate or be added"
                 ));

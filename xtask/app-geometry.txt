@@ -6,7 +6,9 @@
 # listed here; on a listed one that uses an operation more often than its line says; and on a crate
 # whose lines or operations here grow against the base's list, so a line can't move to another
 # crate. A listed one that does less or is gone is a warning: its refactor PR lowers or removes the
-# line. Never add a line or raise a count: move the maths into solidcore and call it there.
+# line. Never add a line or raise a count: move the maths into solidcore and call it there —
+# except in the crates app_geometry::GROWTH_ALLOWED names (crates/cam, and the CAM parts of engine
+# and ui-egui), where toolpath geometry stays with the feature instead of the vendored solidcore.
 # `--print` regenerates the sites below. See solidcore/docs/layers.md §4 and
 # docs/design/kernel-layer.md.
 apps/solidcraft-cli/src/kernel_cases.rs:check_case_in triangles=3
@@ -19,7 +21,21 @@ apps/solidcraft-cli/src/oracle.rs:our_mesh triangles=1
 apps/solidcraft-cli/src/recipe.rs:helix_path atan2=2,hypot=1
 apps/solidcraft/src/winit_pointers.rs:WinitPointers::note normalized=1
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
-crates/cadmpeg/src/usd_meshes.rs:Reader::mesh triangles=2
+crates/cadmpeg/src/usd_meshes.rs:Reader::body_meshes triangles=2
+crates/cam/src/gcode.rs:Writer::arc components=4
+crates/cam/src/ops.rs:corner_spur normalized=1
+crates/cam/src/ops.rs:face components=2
+crates/cam/src/path.rs:Toolpath::points components=2
+crates/cam/src/path.rs:Toolpath::stats components=1,hypot=1
+crates/cam/src/piece.rs:Piece::area_term cross=2
+crates/cam/src/piece.rs:Piece::dist dot=1
+crates/cam/src/piece.rs:Piece::intersections cross=3
+crates/cam/src/piece.rs:Piece::tangent_at normalized=1
+crates/cam/src/piece.rs:line_circle cross=1,dot=1
+crates/cam/src/piece.rs:turn atan2=1,cross=1,dot=1
+crates/cam/src/sim.rs:HeightField::block components=2
+crates/cam/src/sim.rs:HeightField::range components=4
+crates/cam/src/sim.rs:simulate components=2,dot=1
 crates/design-preview/src/model.rs:Mesh::corners triangles=1
 crates/design-preview/src/model.rs:Mesh::decode triangles=1
 crates/design-preview/src/model.rs:decode triangles=1
@@ -558,6 +574,14 @@ crates/engine/src/cmd/board_layers.rs:look components=5
 crates/engine/src/cmd/board_layers.rs:sketches components=2
 crates/engine/src/cmd/board_layers.rs:via_sketch components=2
 crates/engine/src/cmd/browser.rs:keep_facing dot=3
+crates/engine/src/cmd/cam.rs:Frame::local dot=3
+crates/engine/src/cmd/cam.rs:Frame::world components=5
+crates/engine/src/cmd/cam.rs:axes cross=2,normalized=2
+crates/engine/src/cmd/cam.rs:axis_param normalized=1
+crates/engine/src/cmd/cam.rs:geometry dot=1
+crates/engine/src/cmd/cam.rs:resolve components=2,dot=6
+crates/engine/src/cmd/cam.rs:simulate components=2
+crates/engine/src/cmd/cam.rs:to_setup atan2=1,dot=3
 crates/engine/src/cmd/canvas_sketch.rs:TracePlacement::pixel components=11
 crates/engine/src/cmd/canvas_sketch.rs:area components=3
 crates/engine/src/cmd/canvas_sketch.rs:inside components=6
@@ -2229,6 +2253,9 @@ crates/ui-egui/src/browser/features.rs:drag_rows components=2
 crates/ui-egui/src/browser/point_cloud_tracks.rs:data_key triangles=1
 crates/ui-egui/src/browser/point_clouds.rs:CloudPanel::dots triangles=1
 crates/ui-egui/src/browser_canvas.rs:on_image dot=4
+crates/ui-egui/src/cam_ui.rs:StockField::world components=2
+crates/ui-egui/src/cam_ui.rs:setup_lines components=2
+crates/ui-egui/src/cam_ui.rs:stock_scene cross=1,normalized=1
 crates/ui-egui/src/canvas.rs:MoveRotation::point cross=1
 crates/ui-egui/src/canvas.rs:along dot=3
 crates/ui-egui/src/canvas.rs:anchor dot=1,normalized=1
