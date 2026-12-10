@@ -86,9 +86,52 @@ pub(crate) struct State {
     cursor: f64,
     playing: bool,
     looping: bool,
+    timeline_panel: TimelinePanel,
     pending: Option<(PoseKey, mpsc::Receiver<Result<Pose, String>>)>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TimelinePanel {
+    minimized: bool,
+    height: Option<f32>,
+    floating_origin: Option<egui::Pos2>,
+}
+
+impl TimelinePanel {
+    fn rect(self, bounds: egui::Rect, t: &Tokens) -> egui::Rect {
+        if !bounds.is_positive() {
+            return egui::Rect::from_min_size(bounds.min, egui::Vec2::ZERO);
+        }
+        let header = t.control_height + t.space_4 * 3.0 + t.space_6;
+        let max_height = (bounds.height() * 0.62).max(header).min(bounds.height());
+        let min_height = (header + t.control_height * 2.0).min(max_height);
+        let height =
+            if self.minimized { header.min(max_height) } else { self.height.unwrap_or(t.control_height * 6.0).clamp(min_height, max_height) };
+        let width = if self.floating_origin.is_some() { bounds.width().min(t.form_label_width * 4.5) } else { bounds.width() };
+        let origin = self.floating_origin.unwrap_or(egui::pos2(bounds.left(), bounds.bottom() - height));
+        let extent = bounds.max - egui::vec2(width, height);
+        // Rectangular bounds can be thinner than the header on very small windows.
+        let origin = egui::pos2(origin.x.clamp(bounds.left(), extent.x.max(bounds.left())), origin.y.clamp(bounds.top(), extent.y.max(bounds.top())));
+        egui::Rect::from_min_size(origin, egui::vec2(width, height))
+    }
+}
+
+/// Keep the drag anchored to its initial size/origin, even when a window edge
+/// clamps it or the pointer leaves the grip.
+fn panel_drag(ui: &egui::Ui, response: &egui::Response, initial: egui::Vec2, direction: egui::Vec2) -> Option<egui::Vec2> {
+    let drag = response.id.with("animation_panel_drag");
+    if response.drag_started() {
+        ui.ctx().data_mut(|data| data.insert_temp(drag, initial));
+    }
+    if response.dragged() {
+        let initial = ui.ctx().data(|data| data.get_temp(drag))?;
+        let delta = response.interact_pointer_pos()? - ui.input(|input| input.pointer.press_origin())?;
+        return Some(initial + delta * direction);
+    }
+    ui.ctx().data_mut(|data| data.remove::<egui::Vec2>(drag));
+    None
 }
 
 fn frame_at(cursor: f64, duration_steps: u32) -> (usize, usize) {
@@ -382,9 +425,10 @@ fn timeline_ribbon_bottom(domain: egui::Rect, cards: &[egui::Rect]) -> f32 {
         .min(domain.top() + domain.height() / 2.0)
 }
 
+pub(crate) const TIMELINE_PANEL: &str = "animation:timeline";
+const FLOATING_TIMELINE: &str = "animation:timeline:floating";
+
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    // The full-domain viewport is painted below the app bar before the ribbon.
-    // Extend its lower edge with the timeline rather than floating a separate bar.
     let domain = ui.available_rect_before_wrap();
     let top = timeline_ribbon_bottom(domain, &app.shell.cards);
     if top > domain.top() {
@@ -402,7 +446,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut app.animation_workspace_state);
     if state.owner != Some(owner) {
         // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
-        state = State { owner: Some(owner), pending: state.pending.take(), ..State::default() };
+        state = State { owner: Some(owner), pending: state.pending.take(), timeline_panel: state.timeline_panel, ..State::default() };
     }
     let prior = state.selected;
     let was_back = state.back;
@@ -412,140 +456,224 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rtl = crate::i18n::panel_direction(&app.preferences.language) == Direction::Rtl;
     let row = if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
     let row = row.with_main_wrap(true);
-    let chrome = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome)
-        .edge_frame(t.toolbar)
-        .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
-    let bounds = timeline_bounds(ui.available_rect_before_wrap(), &crate::shell::left_panels(app), t.space_8);
-    let mut controls = ui.new_child(egui::UiBuilder::new().id_salt("animation_timeline").max_rect(bounds));
-    controls.set_clip_rect(controls.clip_rect().intersect(bounds));
+    let chrome = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Chrome);
+    crate::shell::register_panel(app, TIMELINE_PANEL, None);
+    crate::shell::register_panel(app, FLOATING_TIMELINE, None);
+    let bounds = crate::shell::bottom_readout_rect(app, crate::shell::workspace_content(app, ui.available_rect_before_wrap()));
+    let bounds = timeline_bounds(bounds, &crate::shell::left_panels(app), t.space_8);
     let timeline_label = tr!(app, "animation.workspace.timeline");
-    let steps = chrome
-        .show(&mut controls, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(t.space_8, t.space_4);
-            let row_width = ui.available_width().max(0.0);
-            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
-                let heading = ui.add(
-                    egui::Label::new(egui::RichText::new(timeline_label.to_uppercase()).strong().size(t.font_caption).color(t.form_dim)).truncate(),
-                );
-                crate::scenario::publish_rect(&format!("dialog:heading:{timeline_label}"), heading.rect);
-                let selected_text = state
-                    .selected
-                    .and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
-                    .map_or_else(|| tr!(app, "animation.workspace.empty"), |(_, name)| name.as_str());
-                let caption = ui_kit::ellipsize_middle(
-                    ui,
-                    selected_text,
-                    egui::FontId::proportional(t.font_label),
-                    (row_width.min(t.form_label_width * 2.0) - t.space_24 - t.space_16).max(0.0),
-                );
-                ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
-                    let menu = ui_kit::compact_dropdown_menu(ui, id, &caption, |ui| {
-                        for (clip, name) in &clips {
-                            let (kind, numeric_id, group) = match clip {
-                                Clip::Study(id) => ("study", id, tr!(app, "cmd.motion_study")),
-                                Clip::Exploded(id) => ("exploded", id, tr!(app, "cmd.explode_create")),
-                            };
-                            let item =
-                                ui_kit::list_picker(ui, &format!("{kind}:{numeric_id}"), &format!("{group} · {name}"), state.selected == Some(*clip));
-                            crate::scenario::publish_handle(&format!("animation:clip:{name}"), item.rect.center());
-                            if item.clicked() {
-                                state.selected = Some(*clip);
+    let panel = state.timeline_panel;
+    let floating = panel.floating_origin.is_some();
+    let band = panel.rect(bounds, &t);
+    let frame = chrome.edge_frame(t.toolbar).inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8));
+    let shown = chrome
+        .area(id.with("animation_timeline_bottom"))
+        .order(if floating { egui::Order::Foreground } else { egui::Order::Middle })
+        .fixed_pos(band.min)
+        .default_size(band.size())
+        .constrain(false)
+        .movable(false)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(band));
+            chrome
+                .show_frame(ui, frame, band, |ui| {
+                    let inset = 2.0 * (frame.inner_margin.leftf() + frame.stroke.width);
+                    ui.set_width((band.width() - inset).max(0.0));
+                    ui.set_min_height((band.height() - 2.0 * (frame.inner_margin.topf() + frame.stroke.width)).max(0.0));
+                    ui.spacing_mut().item_spacing = egui::vec2(t.space_8, t.space_4);
+                    if !panel.minimized {
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), t.space_6), egui::Sense::click_and_drag());
+                        let response =
+                            response.on_hover_cursor(egui::CursorIcon::ResizeVertical).backing_on_hover_text(tr!(app, "ui.panel_host.resize"));
+                        crate::scenario::publish_target("animation:timeline:resize", rect);
+                        let centre = rect.center();
+                        ui.painter().line_segment(
+                            [centre - egui::vec2(t.space_12, 0.0), centre + egui::vec2(t.space_12, 0.0)],
+                            egui::Stroke::new(t.space_2, t.form_dim),
+                        );
+                        if response.double_clicked() {
+                            state.timeline_panel.height = None;
+                        } else if let Some(size) = panel_drag(ui, &response, egui::vec2(band.bottom(), band.height()), egui::vec2(0.0, -1.0)) {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            state.timeline_panel.height = Some(size.y);
+                            let height = state.timeline_panel.rect(bounds, &t).height();
+                            state.timeline_panel.height = Some(height);
+                            if floating {
+                                state.timeline_panel.floating_origin = Some(egui::pos2(band.left(), size.x - height));
                             }
                         }
-                    })
-                    .backing_on_hover_text(selected_text);
-                    crate::scenario::publish_handle("animation:clips", menu.rect.center());
-                });
-                if matches!(state.selected, Some(Clip::Exploded(_))) {
-                    ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
-                }
-            });
-            if prior != state.selected || was_back != state.back {
-                state.cursor = 0.0;
-                state.playing = false;
-                state.shown = None;
-                state.failed = None;
-            }
-            let steps = match state.selected {
-                Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
-                Some(Clip::Exploded(_)) if state.back => 80,
-                Some(Clip::Exploded(_)) => 40,
-                None => 1,
-            };
-            let last = f64::from(steps);
-            state.cursor = state.cursor.min(last);
-            let mut model_keys = Vec::new();
-            let tracks: Vec<KeyTrack<'_>> = match state.selected {
-                Some(Clip::Study(id)) => {
-                    let study = app.session.doc.assembly.studies.iter().find(|study| study.id == id);
-                    if let Some(study) = study {
-                        model_keys.extend(study.configs.iter().map(|key| (f64::from(key.step), 0.0)));
-                        model_keys.extend(study.params.iter().map(|key| (f64::from(key.step), 0.0)));
-                        model_keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                        model_keys.dedup_by_key(|key| key.0 as u32);
-                        let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
-                        tracks.push(&model_keys);
-                        tracks
-                    } else {
-                        Vec::new()
                     }
-                }
-                Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
-                Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
-                None => Vec::new(),
-            };
-            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
-                let interactive = idle && state.selected.is_some();
-                let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
-                ui.add_enabled_ui(interactive, |ui| {
-                    for control in HistoryTransport::WITH_PLAY {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
-                        if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
-                            continue;
+                    let row_width = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                        let (label, icon) =
+                            if panel.minimized { (tr!(app, "ui.expand"), "panel_dock_bottom") } else { (tr!(app, "ui.collapse"), "chevron") };
+                        let minimize = ui_kit::icon_action(ui, label, icon, true, false);
+                        crate::scenario::publish_target(
+                            if panel.minimized { "animation:timeline:restore" } else { "animation:timeline:minimize" },
+                            minimize.rect,
+                        );
+                        if minimize.clicked() {
+                            state.timeline_panel.minimized = !panel.minimized;
                         }
-                        (state.cursor, state.playing) = match control {
-                            HistoryTransport::Play if !state.playing && state.cursor >= last => (0.0, true),
-                            HistoryTransport::Play => (state.cursor, !state.playing),
-                            HistoryTransport::First => (0.0, false),
-                            HistoryTransport::Back => ((state.cursor.round() - 1.0).max(0.0), false),
-                            HistoryTransport::Forward => ((state.cursor.round() + 1.0).min(last), false),
-                            HistoryTransport::Last => (last, false),
+                        let (label, icon) = if floating {
+                            (tr!(app, "ui.panel_host.move_tab_bottom"), "panel_dock_bottom")
+                        } else {
+                            (tr!(app, "ui.panel_host.move_tab_floating"), "panel_float")
                         };
-                    }
-                    ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
-                });
-                ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
-                for (forward, label, icon, handle) in [
-                    (false, tr!(app, "animation.workspace.previous_key"), "animation_previous_key", "animation:key:previous"),
-                    (true, tr!(app, "animation.workspace.next_key"), "animation_next_key", "animation:key:next"),
-                ] {
-                    let key = adjacent_key(&tracks, state.cursor, last, forward);
-                    let response = clip_action(ui, label, icon, interactive && key.is_some(), row_width);
-                    crate::scenario::publish_target(handle, response.rect);
-                    if response.clicked()
-                        && let Some(key) = key
-                    {
-                        state.cursor = key;
+                        let docking = ui_kit::icon_action(ui, label, icon, true, false);
+                        crate::scenario::publish_target(if floating { "animation:timeline:dock" } else { "animation:timeline:undock" }, docking.rect);
+                        if docking.clicked() {
+                            state.timeline_panel.floating_origin = (!floating).then_some(band.min);
+                        }
+                        let heading = ui.add(
+                            egui::Label::new(egui::RichText::new(timeline_label.to_uppercase()).strong().size(t.font_caption).color(t.form_dim))
+                                .truncate()
+                                .sense(if floating { egui::Sense::drag() } else { egui::Sense::hover() }),
+                        );
+                        crate::scenario::publish_rect(&format!("dialog:heading:{timeline_label}"), heading.rect);
+                        if floating {
+                            crate::scenario::publish_target("animation:timeline:move", heading.rect);
+                            let heading = heading.on_hover_cursor(egui::CursorIcon::Grab);
+                            if let Some(origin) = panel_drag(ui, &heading, band.min.to_vec2(), egui::Vec2::splat(1.0)) {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                state.timeline_panel.floating_origin = Some(egui::pos2(origin.x, origin.y));
+                            }
+                        }
+                        if panel.minimized {
+                            return;
+                        }
+                        let selected_text = state
+                            .selected
+                            .and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+                            .map_or_else(|| tr!(app, "animation.workspace.empty"), |(_, name)| name.as_str());
+                        let caption = ui_kit::ellipsize_middle(
+                            ui,
+                            selected_text,
+                            egui::FontId::proportional(t.font_label),
+                            (row_width.min(t.form_label_width * 2.0) - t.space_24 - t.space_16).max(0.0),
+                        );
+                        ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
+                            let menu = ui_kit::compact_dropdown_menu(ui, id, &caption, |ui| {
+                                for (clip, name) in &clips {
+                                    let (kind, numeric_id, group) = match clip {
+                                        Clip::Study(id) => ("study", id, tr!(app, "cmd.motion_study")),
+                                        Clip::Exploded(id) => ("exploded", id, tr!(app, "cmd.explode_create")),
+                                    };
+                                    let item = ui_kit::list_picker(
+                                        ui,
+                                        &format!("{kind}:{numeric_id}"),
+                                        &format!("{group} · {name}"),
+                                        state.selected == Some(*clip),
+                                    );
+                                    crate::scenario::publish_handle(&format!("animation:clip:{name}"), item.rect.center());
+                                    if item.clicked() {
+                                        state.selected = Some(*clip);
+                                    }
+                                }
+                            })
+                            .backing_on_hover_text(selected_text);
+                            crate::scenario::publish_handle("animation:clips", menu.rect.center());
+                        });
+                        if matches!(state.selected, Some(Clip::Exploded(_))) {
+                            ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
+                        }
+                    });
+                    if prior != state.selected || was_back != state.back {
+                        state.cursor = 0.0;
                         state.playing = false;
+                        state.shown = None;
+                        state.failed = None;
                     }
-                }
-            });
-            if state.selected.is_some() {
-                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label)).inner;
-                if let Some(at) = scrub {
-                    state.cursor = at;
-                    state.playing = false;
-                }
-            }
-            steps
-        })
-        .inner;
-    let band = controls.min_rect();
-    // A light seam separates the two functional rows without a gutter.
-    let edge = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Chrome).edge_frame(t.toolbar);
-    ui.painter().hline(band.x_range(), band.top(), edge.stroke);
+                    let steps = match state.selected {
+                        Some(Clip::Study(id)) => app.session.doc.assembly.studies.iter().find(|s| s.id == id).map_or(1, |s| s.steps).max(1),
+                        Some(Clip::Exploded(_)) if state.back => 80,
+                        Some(Clip::Exploded(_)) => 40,
+                        None => 1,
+                    };
+                    let last = f64::from(steps);
+                    state.cursor = state.cursor.min(last);
+                    if panel.minimized {
+                        return steps;
+                    }
+                    let body_height = (band.bottom() - ui.cursor().top() - frame.inner_margin.bottomf() - frame.stroke.width).max(0.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(id.with("timeline_controls"))
+                        .max_height(body_height)
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut model_keys = Vec::new();
+                            let tracks: Vec<KeyTrack<'_>> = match state.selected {
+                                Some(Clip::Study(id)) => {
+                                    let study = app.session.doc.assembly.studies.iter().find(|study| study.id == id);
+                                    if let Some(study) = study {
+                                        model_keys.extend(study.configs.iter().map(|key| (f64::from(key.step), 0.0)));
+                                        model_keys.extend(study.params.iter().map(|key| (f64::from(key.step), 0.0)));
+                                        model_keys.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                                        model_keys.dedup_by_key(|key| key.0 as u32);
+                                        let mut tracks: Vec<KeyTrack<'_>> = study.keys.iter().map(|track| track.points.as_slice()).collect();
+                                        tracks.push(&model_keys);
+                                        tracks
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                Some(Clip::Exploded(_)) if state.back => vec![EXPLODED_KEYS],
+                                Some(Clip::Exploded(_)) => vec![&EXPLODED_KEYS[..2]],
+                                None => Vec::new(),
+                            };
+                            ui.allocate_ui_with_layout(egui::vec2(row_width, t.control_height), row, |ui| {
+                                let interactive = idle && state.selected.is_some();
+                                let labels = ui_kit::PlayLabels { play: tr!(app, "ui.point_cloud_play"), stop: tr!(app, "ui.point_cloud_pause") };
+                                ui.add_enabled_ui(interactive, |ui| {
+                                    for control in HistoryTransport::WITH_PLAY {
+                                        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                                        if !control.show_as(ui, rect, state.playing, "animation:transport:", labels).clicked() {
+                                            continue;
+                                        }
+                                        (state.cursor, state.playing) = match control {
+                                            HistoryTransport::Play if !state.playing && state.cursor >= last => (0.0, true),
+                                            HistoryTransport::Play => (state.cursor, !state.playing),
+                                            HistoryTransport::First => (0.0, false),
+                                            HistoryTransport::Back => ((state.cursor.round() - 1.0).max(0.0), false),
+                                            HistoryTransport::Forward => ((state.cursor.round() + 1.0).min(last), false),
+                                            HistoryTransport::Last => (last, false),
+                                        };
+                                    }
+                                    ui_kit::checkbox(ui, tr!(app, "animation.workspace.loop"), &mut state.looping);
+                                });
+                                ui.label(format!("{:.2} / {:.2} s", state.cursor / FPS, last / FPS));
+                                for (forward, label, icon, handle) in [
+                                    (false, tr!(app, "animation.workspace.previous_key"), "animation_previous_key", "animation:key:previous"),
+                                    (true, tr!(app, "animation.workspace.next_key"), "animation_next_key", "animation:key:next"),
+                                ] {
+                                    let key = adjacent_key(&tracks, state.cursor, last, forward);
+                                    let response = clip_action(ui, label, icon, interactive && key.is_some(), row_width);
+                                    crate::scenario::publish_target(handle, response.rect);
+                                    if response.clicked()
+                                        && let Some(key) = key
+                                    {
+                                        state.cursor = key;
+                                        state.playing = false;
+                                    }
+                                }
+                            });
+                            if state.selected.is_some() {
+                                let scrub = ui.add_enabled_ui(idle, |ui| key_lane(ui, last, state.cursor, &tracks, timeline_label)).inner;
+                                if let Some(at) = scrub {
+                                    state.cursor = at;
+                                    state.playing = false;
+                                }
+                            }
+                        });
+                    steps
+                })
+                .inner
+        });
+    let steps = shown.inner;
     crate::scenario::publish_rect("animation:timeline:band", band);
-    ui.advance_cursor_after_rect(band);
+    crate::shell::register_panel(app, if floating { FLOATING_TIMELINE } else { TIMELINE_PANEL }, Some(band));
     let target = state.selected.filter(|_| idle && app.dialog.is_none()).map(|clip| {
         let (index, last) = frame_at(state.cursor, steps);
         PoseKey { owner, revision: app.session.revision, clip, back: state.back, index, last }
@@ -585,7 +713,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let rect = ui.available_rect_before_wrap();
     let selected = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id));
-    let export = show_viewport_export(app, ui, id, rect, idle && selected.is_some())
+    let export_rect = crate::shell::bottom_readout_rect(app, rect);
+    let export = show_viewport_export(app, ui, id, export_rect, idle && selected.is_some())
         .then(|| selected.map(|(clip, name)| (clip.selector(state.back), name.clone())))
         .flatten();
     // A read-only scratch pose is visible only while drawing this animation canvas.
@@ -690,5 +819,21 @@ mod tests {
     fn saved_motion_selectors_do_not_confuse_studies_with_explosion() {
         assert_eq!(Clip::Study(3).selector(true), json!({"study":3}));
         assert_eq!(Clip::Exploded(3).selector(true), json!({"view":3,"back":true}));
+    }
+    #[test]
+    fn timeline_panel_recovers_saved_height_and_bounds_when_restored_or_docked() {
+        let t = Tokens::get();
+        for (height, max_y) in [(720.0, 632.0), (560.0, 490.0), (190.0, 102.0)] {
+            let bounds = egui::Rect::from_min_max(egui::pos2(230.0, 88.0), egui::pos2(900.0, max_y));
+            let original = TimelinePanel { height: Some(height / 3.0), ..Default::default() };
+            let docked = original.rect(bounds, &t);
+            let minimized = TimelinePanel { minimized: true, ..original }.rect(bounds, &t);
+            assert_eq!(docked.bottom(), bounds.bottom());
+            assert_eq!(minimized.bottom(), bounds.bottom());
+            assert!(minimized.height() <= docked.height());
+            let floating = TimelinePanel { floating_origin: Some(egui::pos2(4_000.0, -900.0)), ..original };
+            assert!(bounds.contains_rect(floating.rect(bounds, &t)));
+            assert_eq!(TimelinePanel { floating_origin: None, ..floating }.rect(bounds, &t), docked);
+        }
     }
 }

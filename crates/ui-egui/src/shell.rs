@@ -187,6 +187,12 @@ pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
     if let Some(bar) = app.shell.status_bar.filter(|_| crate::status_bar::shown(app)) {
         viewport.max.y = within(bar.top() - gap, viewport.top(), viewport.bottom());
     }
+    if crate::animation_workspace::active(app)
+        && let Some(timeline) = app.shell.workspace_panels.get(crate::animation_workspace::TIMELINE_PANEL)
+        && timeline.intersect(viewport).is_positive()
+    {
+        viewport.max.y = within(timeline.top() - gap, viewport.top(), viewport.bottom());
+    }
     let Some(frame) = app.universal_panel_frame() else { return viewport };
     for section in &frame.layout.sections {
         let bounds = crate::panel_runtime::egui_rect(section.outer);
