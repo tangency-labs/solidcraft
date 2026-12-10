@@ -8,7 +8,7 @@
 //! | `edge` | `SmEdge::AssertValid` |
 //! | `assert_test_edge14` | `sm_AssertTestEdge14` |
 //! | `edgeuse` | `SmEdgeuse::AssertValid` |
-//! | `edge_ends`, `faces_tangent_at` (fork, WR-668) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
+//! | `edge_ends`, `faces_tangent_at` (fork, WR-668); `bounds_plane` (not in the fork, tangency-labs/solidcraft#26442) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
 //! | `tangent_sections::tangent_directions` (not upstream, #18639) | none: test 9's directions past the contact band of tangent planes and cylinders |
 //! | `curve`, `curve_in_walk` | the virtual `SmCurve::AssertValid` (`m_pCurve->AssertValid`, `m_pUVTrimCurve->AssertValid`; the compound and Hermite overrides are in `curves`) |
 //!
@@ -51,7 +51,7 @@ use crate::math::{rad_to_deg, Point3, EFF_ZERO, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{
@@ -260,7 +260,36 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.min()),
             faces_tangent_at(k, b, e, interval.max()),
         ],
+        bounds_plane: bounds_plane(b, e)?,
     })
+}
+
+/// Whether the edge bounds a planar outline, excluding an edge supported entirely
+/// by two or more planes. Distinct intersecting planes constrain their common edge
+/// to a line: coincident poles there are a removable parametrisation defect, not
+/// the intrinsic zero-speed end of a curved glyph. Coplanar supports still use the
+/// existing tangent-face rule. A sheet outline and a cap adjoining a curved wall
+/// retain the planar-boundary exemption.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn bounds_plane(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut planes = BTreeSet::new();
+    let mut has_other_support = false;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(_)) => {
+                planes.insert(f);
+            }
+            Some(_) => has_other_support = true,
+            None => {}
+        }
+    }
+    Ok(!planes.is_empty() && (planes.len() == 1 || has_other_support))
 }
 
 /// Whether the faces of the edge `e`'s uses are tangent at its parameter `edge_end`:
@@ -420,9 +449,13 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
         let xsect_tol = edge_tol + edge_tol;
         let mut max_gap = 0.0;
         let ok = !cx.rep.need(2) || {
-            let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
-            max_gap = gap;
-            passed
+            if k.memoize_curve_caches && sampled_edge13_passes_on_net(k, b, e, &mut cx.net_gaps)? {
+                true
+            } else {
+                let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
+                max_gap = gap;
+                passed
+            }
         };
         rtn &= cx
             .rep
@@ -524,9 +557,12 @@ fn edge_point(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> Result<Point3> {
 
 /// The direction edge use `eu`'s face leaves the edge in at `t` (with its point,
 /// tangent and face normal): its binormal, or with `step_off` (WR-540) the direction to
-/// its point `step_off_dist` into the face, square to the edge (kept as the binormal when
-/// the step or a unitisation fails); with `certified` (#18639) the direction it holds for
-/// `eu`.
+/// its point `step_off_dist` into the face, square to the edge; with `certified` (#18639)
+/// the direction it holds for `eu`. The step's direction is read from the stepped point
+/// itself, which sees where the face really is that far out. Where the step can't be
+/// taken because it leaves the face's parameter range (a narrow face), it is the binormal
+/// turned by the face's exact bend ([`bent_direction`]). It is kept as the binormal when
+/// the step otherwise fails, the face gives no bend, or a unitisation fails.
 fn sector_direction(
     k: &Kernel,
     b: &mut Brep,
@@ -537,7 +573,7 @@ fn sector_direction(
     step_off_dist: f64,
     certified: Option<&[(EdgeuseId, crate::math::Vec3)]>,
 ) -> Result<crate::topology::edgeuse::p2::BinormalEval> {
-    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_or_left_face, StepOffOptions};
     let mut eval = binormals.eval(k, b, eu, t)?;
     if let Some(&(_, dir)) = certified.and_then(|c| c.iter().find(|(u, _)| *u == eu)) {
         eval.binormal = dir;
@@ -546,16 +582,22 @@ fn sector_direction(
     if !step_off {
         return Ok(eval);
     }
-    let Some(stepped) = crate::error::ignored(evaluate_binormal_step_off(
+    let stepped = match crate::error::ignored(evaluate_binormal_step_off_or_left_face(
         k,
         b,
         eu,
         t,
         step_off_dist,
         &StepOffOptions::default(),
-    ))?
-    else {
-        return Ok(eval);
+    ))? {
+        Some(Ok(stepped)) => stepped,
+        Some(Err(_left_face)) => {
+            if let Some(dir) = bent_direction(k, b, eu, &eval, step_off_dist)? {
+                eval.binormal = dir;
+            }
+            return Ok(eval);
+        }
+        None => return Ok(eval),
     };
     let Ok(unit_tan) = eval.tangent.unitize() else {
         return Ok(eval);
@@ -566,6 +608,38 @@ fn sector_direction(
         eval.binormal = away;
     }
     Ok(eval)
+}
+
+/// Not upstream: the direction to edge use `eu`'s face a distance `step` into it, square to
+/// the edge, from its binormal and its exact bend at the edge point
+/// ([`crate::eval::radial::turned`]), for where the point step can't be taken. `None`
+/// without a face surface, or where the bend is not finite or is 0: a face whose second
+/// derivatives vanish on the edge (a spline face tangent along it) bends at a higher order,
+/// which the binormal alone does not show.
+///
+/// # Errors
+///
+/// The surface's second-derivative evaluation's.
+fn bent_direction(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    eval: &crate::topology::edgeuse::p2::BinormalEval,
+    step: f64,
+) -> Result<Option<crate::math::Vec3>> {
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let [_, du, dv, duv, duu, dvv] = surface.evaluate_2nd_derivatives(k, eval.uv, false, false)?;
+    let (ray, tangent) = (eval.binormal, eval.tangent);
+    Ok(
+        crate::eval::radial::bend(du, dv, duu, duv, dvv, ray, tangent)
+            .filter(|&bend| bend != 0.0)
+            .and_then(|bend| crate::eval::radial::turned(ray, tangent, bend, step)),
+    )
 }
 
 /// Not upstream: the radial edge-use walk of [`edge`] alone, where [`edge`] runs it (a
@@ -789,6 +863,61 @@ fn radial_order(
     Ok(rtn)
 }
 
+/// Checks Edge test 13 (`IsOnFaceEdgeForm`) using already-cached gaps and per-sample net
+/// upper bounds for procedural faces (matching the 20-sample gap measurement of
+/// `seams::assert_test_edge13`, not a full-span curve enclosure). Returns `Ok(true)` only
+/// when every incident face of `e` is bounded within `xsect_tol_3d` at all sample
+/// parameters; returns `Ok(false)` otherwise so the caller runs exact `seams::assert_test_edge13`.
+fn sampled_edge13_passes_on_net(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    net_gaps: &mut super::NetGapCache,
+) -> Result<bool> {
+    use crate::geom::tol::{self, SmallTopoType};
+    use crate::topology::face::p2 as face2;
+
+    let faces = tedge::faces(b, e, None)?;
+    let edge_zone = tol::zone_tol3d(k, tedge::tolerance(b, e)?);
+    for f in faces {
+        let Some(eu) = tedge::edgeuse_of_face(b, e, Some(f))? else {
+            continue;
+        };
+        if !eu1::has_edge_face_gap(b, eu)? {
+            continue;
+        }
+        let face = eu1::face(b, eu)?;
+        let face_zone = match face {
+            Some(face) => tol::zone_tol3d(k, face2::tolerance(b, face)?),
+            None => tol::zone_tol_3d(k, SmallTopoType::NormalSize),
+        };
+        let xsect_tol_3d = tol::xsect_tol_3d_from_zones(k, edge_zone, face_zone);
+        let cached = b.edgeuse(eu)?.max_edge_face_gap;
+        if cached.is_init() {
+            if cached.gap_3d > xsect_tol_3d {
+                return Ok(false);
+            }
+            continue;
+        }
+        let mate = eu1::mate(b, eu)?;
+        let passed = super::brep::try_bound_sampled_edge_face_gap_on_net(
+            k,
+            b,
+            f,
+            e,
+            eu,
+            mate,
+            xsect_tol_3d,
+            net_gaps,
+        )?
+        .is_some();
+        if !passed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `sm_AssertTestEdge14`: the edge-use orientations alternate round the edge.
 fn assert_test_edge14(b: &Brep, e: EdgeId) -> Result<bool> {
     let mut rtn = true;
@@ -913,18 +1042,94 @@ fn uv_trim_checks(
     let check = trim.owner() == Some((cx.keys)(this));
     if check && geo {
         let s = super::super::required(surface)?;
-        let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-            k,
-            trim.clone_for_evaluation()?,
-            s.clone_for_evaluation()?,
-            None,
-            0,
-        )?;
-        let length =
-            crate::curve::curve::p2::approximate_length(k, &on_surface, &edge_ivl, 5, false)?.0;
-        // 11: UVTrimCurve cannot have zero length
-        let ok = !need || length >= tol_3d;
-        rtn &= cx.rep.this_value(b, C, this, 11, ok, tol_3d, || length)?;
+        // On a procedural surface with a certified net (|S - N| <= bound), prove the
+        // 5-segment polyline length on S is >= tol_3d directly on N without cloning the
+        // procedural supports or evaluating S.
+        let certified_ok = if k.memoize_curve_caches {
+            if let Some(bound) = crate::heal::gap::certified_net_bound(k, s) {
+                let dom = s.natural_uv_domain_with_nurb(k)?;
+                let mut pts = [Point3::UNDEF; 6];
+                let mut valid = true;
+                for (ii, slot) in pts.iter_mut().enumerate() {
+                    let param = if ii == 0 {
+                        edge_ivl.min()
+                    } else if ii < 5 {
+                        edge_ivl.evaluate(ii as f64 / 5.0)
+                    } else {
+                        edge_ivl.max()
+                    };
+                    let Some(p_uv) = crate::error::ignored(trim.evaluate_point(k, param))? else {
+                        valid = false;
+                        break;
+                    };
+                    let uv_pt = crate::geom::vector2d::Point2::new(p_uv.x, p_uv.y);
+                    if !dom.contains_point(uv_pt, 0.0) {
+                        valid = false;
+                        break;
+                    }
+                    let Some(p) = crate::error::ignored(
+                        crate::surface::procedural_blend::NetScope::with_net(k, || {
+                            s.evaluate_point(k, uv_pt)
+                        }),
+                    )?
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                        valid = false;
+                        break;
+                    }
+                    *slot = p;
+                }
+                if valid {
+                    use crate::geom::certified::{
+                        distance, gamma, next_down, next_up, UNDERFLOW_ROOT,
+                    };
+                    let mut lower = 0.0_f64;
+                    let mut sound = true;
+                    let two_bound = next_up(2.0 * bound);
+                    for pair in pts.windows(2) {
+                        let &[a, b] = pair else {
+                            continue;
+                        };
+                        let d = distance(a, b);
+                        let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
+                        let d_lo = next_down(d.value - d_err);
+                        let seg_lo = next_down(d_lo - two_bound);
+                        if !seg_lo.is_finite() {
+                            sound = false;
+                            break;
+                        }
+                        lower = next_down(lower + seg_lo.max(0.0)).max(0.0);
+                    }
+                    sound && lower.is_finite() && lower >= tol_3d
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if certified_ok {
+            // 11: UVTrimCurve cannot have zero length
+            rtn &= cx.rep.this_value(b, C, this, 11, true, tol_3d, || tol_3d)?;
+        } else {
+            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                k,
+                trim.clone_for_evaluation()?,
+                s.clone_for_evaluation()?,
+                None,
+                0,
+            )?;
+            let length =
+                crate::curve::curve::p2::approximate_length(k, &on_surface, &edge_ivl, 5, false)?.0;
+            // 11: UVTrimCurve cannot have zero length
+            let ok = !need || length >= tol_3d;
+            rtn &= cx.rep.this_value(b, C, this, 11, ok, tol_3d, || length)?;
+        }
     }
 
     // 6
@@ -1189,7 +1394,7 @@ fn edgeuse(
                 c,
                 list,
                 level,
-                geometry_key(20003, eu.index()),
+                super::uv_trim_reporter(eu),
                 geometry_key(20005, eu.index()),
                 trim_surface,
                 ends,
@@ -1328,6 +1533,59 @@ mod tests {
                 check_brep_full(&mut k, &mut b, CheckLevel::Level2, ValidityScope::Body).unwrap();
             assert_eq!(check.lines(), Vec::<String>::new(), "body {i}");
         }
+    }
+
+    /// Where the walk's step into a face round WR-540's tangent edge can't be taken, its
+    /// direction is read from the face's exact bend ([`bent_direction`]). Box
+    /// (20, 5, 5)-(35, 20, 32.5) less a z cylinder about (25, 12.5) of radius r = 5: the box
+    /// faces are planes, which do not bend, so they give no bent direction (bend 0 goes to the
+    /// point step); the cylinder bends 1/r about every line edge on it
+    /// (and not about the circles, along its rulings). Stepping s = 0.1 along a ray tangent to
+    /// the circle and dropping the point radially onto it lands at angle atan(s/r) round the
+    /// axis, so the chord from the edge point turns by atan(s/r)/2 = s/(2r) - (s/r)^3/6 + ...
+    /// from the ray, while the second-order reading turns by s/(2r): they differ by
+    /// (s/r)^3/6 = 1.3e-6 rad, and the test allows 2e-6. Every use reads one of the two, and
+    /// the line edges on the cylinder (the tangency among them) read the turning one, whose
+    /// cross product with the ray has length sin(s/(2r)).
+    #[test]
+    fn wr_540_step_reads_the_exact_bend() {
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(20.0, 5.0, 5.0), 15.0, 15.0, 27.5).unwrap();
+        let pin = create_cylinder(&mut k, Point3::new(25.0, 12.5, 22.5), 5.0, 25.0).unwrap();
+        let mut b = boolean_difference(&mut k, block, pin).unwrap();
+        let (r, s) = (5.0, 0.1);
+        let axis = |p: Point3| Point3::new(25.0, 12.5, p.z);
+        let options = BinormalOptions::default();
+        let mut turning = 0;
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            if !eu1::is_loop_edgeuse(&b, eu).unwrap() {
+                continue;
+            }
+            let e = b.edgeuse(eu).unwrap().edge.unwrap();
+            let t = b.edge(e).unwrap().interval.evaluate(0.456);
+            let eval = evaluate_binormal(&k, &mut b, eu, t, true, &options).unwrap();
+            let Some(dir) = bent_direction(&k, &b, eu, &eval, s).unwrap() else {
+                continue;
+            };
+            let ray = eval.binormal.unitize().unwrap();
+            if (dir - ray).length() <= 1e-15 {
+                continue;
+            }
+            // the cylinder, about a line edge: the stepped point dropped onto it
+            let p = eval.point;
+            let out = p + s * ray - axis(p);
+            let landed = axis(p) + out * (r / out.length());
+            let chord = (landed - p).unitize().unwrap();
+            let off = dir.cross(chord).length();
+            assert!(off <= 2e-6, "use {eu:?}: {off}");
+            let turn = dir.cross(ray).length();
+            assert!(
+                (turn - det::sin(s / (2.0 * r))).abs() <= 1e-12,
+                "use {eu:?}: {turn}"
+            );
+            turning += 1;
+        }
+        assert!(turning >= 2, "{turning}");
     }
 
     /// [`Binormals`] gives back, bit for bit, what `evaluate_binormal` returns on the same

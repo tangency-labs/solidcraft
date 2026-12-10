@@ -1,6 +1,7 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -233,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!(
-            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9)",
+            "a, b: end points of two curves (\"l1.end\", \"a2.start\"), continuity?: g1|g2|g3|g4 (default g1: a tangent spline; g2…g4 match the reference curves' curvature, curvature rate and 4th derivative as well, as one Bézier of degree 5, 7 or 9); construction?",
             created_doc!()
         )),
     CommandSpec::new("sketch.centerline", "Centerline", crate::checked!("sketch.centerline", centerline))
@@ -352,7 +353,8 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
 }
 
 /// What a text's `at` must be.
-pub(crate) const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
+#[doc(hidden)]
+pub const AT_MUST: &str = "`at` must be the baseline start [x, y], each a number or an expression";
 
 /// One number of a text, from a command's parameter `key`. A number is that number (mm, or
 /// degrees for the angle). A string is an expression over the design's parameters: a bare number
@@ -464,7 +466,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
             text_value(doc, v, cmd, "`height`", "`height` must be a length in mm, or an expression", solidcraft_doc::expr::Kind::Length)?;
     }
     if !(height > 1e-6 && height < 1e5) {
-        return Err(bad(cmd, "`height` must be positive"));
+        return Err(bad(cmd, if height >= 1e5 { "`height` must be less than 100000 mm" } else { "`height` must be positive" }));
     }
     if let Some(v) = p.get("angle").filter(|v| !v.is_null()) {
         (angle, exprs.angle) =
@@ -583,7 +585,7 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
 pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
-    let (sin, cos) = rotation.sin_cos();
+    let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
@@ -824,6 +826,7 @@ fn blend(s: &mut Session, p: &Value) -> Result<Value> {
             let sp = sk.add_curve(CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles: Vec::new() }, None)?;
             (sp, Vec::new())
         };
+        mark_construction(sk, &[sp], p);
         solve_new_only(sk, first_new);
         Ok((ids_of(sk, &[sp]), cons))
     })?;
@@ -838,22 +841,13 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let want = crate::params::bool_(p, "value");
     let (n, info) = edit(s, p, cmd, false, |sk, _| {
-        for id in &ids {
-            let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-            if sk.is_control_polygon_segment(c) {
-                return Err(bad(cmd, "control polygon segments stay finite construction lines"));
-            }
-            let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
-            if !matches!(cu.kind, CurveKind::Line { .. }) {
-                return Err(bad(cmd, format!("`{id}` is not a line")));
-            }
+        switch_line_type(sk, &ids, cmd, |cu| {
             cu.centerline = want.unwrap_or(!cu.centerline);
             if cu.centerline {
                 cu.construction = false;
                 cu.infinite = false;
             }
-        }
-        Ok(ids.len())
+        })
     })?;
     reply(LineTypeResult { changed: n, sketch: info, created: None, param_warnings: Vec::new() })
 }
@@ -866,23 +860,37 @@ fn infinite_line(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let want = crate::params::bool_(p, "value");
     let (n, info) = edit(s, p, cmd, false, |sk, _| {
-        for id in &ids {
-            let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-            if sk.is_control_polygon_segment(c) {
-                return Err(bad(cmd, "control polygon segments stay finite construction lines"));
-            }
-            let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
-            if !matches!(cu.kind, CurveKind::Line { .. }) {
-                return Err(bad(cmd, format!("`{id}` is not a line")));
-            }
+        switch_line_type(sk, &ids, cmd, |cu| {
             // Infinite lines are construction geometry (never in a profile); off, a normal line.
             cu.infinite = want.unwrap_or(!cu.infinite);
             cu.construction = cu.infinite;
             cu.centerline = false;
-        }
-        Ok(ids.len())
+        })
     })?;
     reply(LineTypeResult { changed: n, sketch: info, created: None, param_warnings: Vec::new() })
+}
+
+/// Switch each line of `ids` once with `switch` (a line listed twice is switched once), and say
+/// how many of them changed: a line already of the type asked for is not counted.
+fn switch_line_type(sk: &mut Sketch, ids: &[String], cmd: &str, switch: impl Fn(&mut solidcraft_sketch::Curve)) -> Result<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = 0;
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        if sk.is_control_polygon_segment(c) {
+            return Err(bad(cmd, "control polygon segments stay finite construction lines"));
+        }
+        let cu = sk.curves.get_mut(c).ok_or_else(|| bad(cmd, "curve"))?;
+        if !matches!(cu.kind, CurveKind::Line { .. }) {
+            return Err(bad(cmd, format!("`{id}` is not a line")));
+        }
+        let before = (cu.centerline, cu.construction, cu.infinite);
+        switch(cu);
+        if (cu.centerline, cu.construction, cu.infinite) != before {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -904,7 +912,7 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
             // Minor radius so the ellipse passes through q.
             let d = q - c;
             let (x, y) = (d.dot(u), d.cross(u).abs());
-            let k = 1.0 - (x / a).powi(2);
+            let k = 1.0 - (x / a).det_powi(2);
             if k <= 1e-12 {
                 return Err(bad(cmd, "the minor point must lie within the major axis span"));
             }
@@ -1248,7 +1256,7 @@ fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
 fn conic(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.conic";
     let on_sheet = s.sheet_sketching();
-    let rho = num(p, "rho").unwrap_or(0.5);
+    let rho = super::sketch::number_or(p, "rho", 0.5, cmd)?;
     if !(rho > 1e-6 && rho < 1.0 - 1e-6) {
         return Err(bad(cmd, "`rho` must be between 0 and 1"));
     }
@@ -2186,6 +2194,27 @@ mod blend_tests {
         let (ctrl, _, _) = blend_of(&s, &ids(&r["curves"])[0]);
         let start = blend_derivatives(&ctrl, false, 1)[0];
         assert!(start.x.abs() < 1e-9 && start.y != 0.0, "the normal line at the shared end gives the tangent, {start:?}");
+    }
+
+    /// #29333: `construction: true` makes the blend construction geometry, at every continuity
+    /// and whatever the two lines are.
+    #[test]
+    fn blend_curve_with_construction_is_construction_geometry() {
+        for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            for continuity in ["g1", "g2"] {
+                let mut s = new_sketch();
+                let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": first}))["curves"])[0].clone();
+                let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "construction": second}))["curves"])[0].clone();
+                let r = run(
+                    &mut s,
+                    "sketch.blend_curve",
+                    json!({"a": format!("{a}.end"), "b": format!("{b}.start"), "continuity": continuity, "construction": true}),
+                );
+                let sp = ids(&r["curves"])[0].clone();
+                let sk = sketch(&s);
+                assert!(sk.curves[sk.curve_index(&sp).unwrap()].construction, "{first} {second} {continuity}: {r}");
+            }
+        }
     }
 
     #[test]

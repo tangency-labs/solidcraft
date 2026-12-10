@@ -9,6 +9,7 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -80,7 +81,7 @@ impl Grid {
 /// in from the right at its new row (so a new column comes in from the right, and the column
 /// that goes slides back into the first).
 fn slid(from: &Grid, to: &Grid, i: usize, t: f32, room: f32) -> (egui::Vec2, f32) {
-    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).det_powi(3);
     let end = to.at(i);
     if i % from.columns == i % to.columns { (from.at(i) + (end - from.at(i)) * e, 1.0) } else { (egui::vec2(room + (end.x - room) * e, end.y), e) }
 }
@@ -120,11 +121,28 @@ pub struct Entry {
     pub path: PathBuf,
     pub name: String,
     pub kind: Kind,
-    /// A folder's designs and parts (not counting its subfolders).
+    /// A folder's designs and parts, those in its subfolders included.
     pub count: usize,
     /// The file's last modification, for the date sorts (#23334); None when it can't be read.
     pub modified: Option<std::time::SystemTime>,
+    /// The file's length in bytes (0 for a folder or when it can't be read).
+    pub len: u64,
 }
+
+impl Entry {
+    /// What the card's picture is drawn from: the file's modification time and length.
+    fn stamp(&self) -> Stamp {
+        (self.modified, self.len)
+    }
+}
+
+/// A file as the listing found it: its modification time and length. A picture drawn for one
+/// stamp is not the picture of the file written again since.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+/// A drawn picture of a part, with the file's stamp it was asked for.
+#[cfg(not(target_arch = "wasm32"))]
+type Drawn = (String, Stamp, Option<crate::ui_kit::PreviewImage>);
 
 /// What a card carries while it is dragged.
 #[derive(Clone, Debug)]
@@ -148,14 +166,18 @@ pub struct LibraryState {
     #[cfg(not(target_arch = "wasm32"))]
     listing: Option<std::sync::mpsc::Receiver<Listing>>,
     thumbs: HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
+    /// The file's stamp each picture in `thumbs` (or queued for it) was asked for, by path: a
+    /// file listed since with another time or length is drawn again, as one being copied in
+    /// when it was first listed, or saved again from the app.
+    drawn: HashMap<String, Stamp>,
     queued: Vec<String>,
     /// The card grid drawn last frame, and the slide from the grid before it.
     grid: Option<Grid>,
     slide: Option<(Grid, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
-    pictures: Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
+    pictures: Option<std::sync::mpsc::Receiver<Drawn>>,
     #[cfg(not(target_arch = "wasm32"))]
-    slow_pictures: Vec<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
+    slow_pictures: Vec<std::sync::mpsc::Receiver<Drawn>>,
 }
 
 /// Read a folder: its subfolders, then its designs and parts (hidden files left out). The entries
@@ -176,8 +198,10 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         if let Some(kind) = kind {
             let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
-            let modified = item.metadata().ok().and_then(|m| m.modified().ok());
-            out.push(Entry { path, name: shown, kind, count, modified });
+            let meta = item.metadata().ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().filter(|m| m.is_file()).map_or(0, std::fs::Metadata::len);
+            out.push(Entry { path, name: shown, kind, count, modified, len });
         }
         if out.len() >= MAX_ENTRIES {
             break;
@@ -205,11 +229,50 @@ pub fn sorted(mut entries: Vec<Entry>, sort: LibrarySort) -> Vec<Entry> {
     entries
 }
 
-/// How many designs and parts a folder holds directly (0 when it can't be read).
+/// How many folders deep a folder card's count looks, and how many folders it opens in all: a
+/// library on a network drive or with a huge tree does not stall its listing.
+const COUNT_DEPTH: usize = 6;
+const COUNT_FOLDERS: usize = MAX_ENTRIES;
+
+/// How many designs and parts a folder holds, the ones in its subfolders included (0 when it can't
+/// be read). A folder that holds only subfolders says how many parts they hold, so the card is
+/// worth opening (ticket 5546). Entries the listing leaves out (a leading `.` or `~`) are left out
+/// here too, and a folder is told from a part by being a folder first (`assembly.step/` is a
+/// folder, as in [`list`]). A folder is counted once even when links lead to it again, so a link
+/// back up the tree adds nothing. A folder's own parts are counted before any subfolder is read, so
+/// the number never falls below what the folder holds directly; in a tree so large that the limits
+/// of depth and folders opened cut the walk short, the parts beyond them are not counted.
 fn parts_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |read| {
-        read.flatten().take(MAX_ENTRIES).filter(|i| !i.file_name().to_string_lossy().starts_with('.') && Kind::of(&i.path()).is_some()).count()
-    })
+    fn walk(dir: &Path, depth: usize, reads: &mut usize, seen: &mut std::collections::HashSet<PathBuf>) -> usize {
+        // The same folder reached again, through a link: its parts are already counted.
+        if !seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
+            return 0;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+        let (mut count, mut folders) = (0, Vec::new());
+        for item in read.flatten().take(MAX_ENTRIES) {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.starts_with('~') {
+                continue;
+            }
+            let path = item.path();
+            let is_dir = item.file_type().map(|t| if t.is_symlink() { path.is_dir() } else { t.is_dir() }).unwrap_or(false);
+            if is_dir {
+                folders.push(path);
+            } else if Kind::of(&path).is_some() {
+                count += 1;
+            }
+        }
+        for folder in folders {
+            if depth >= COUNT_DEPTH || *reads >= COUNT_FOLDERS {
+                break;
+            }
+            *reads += 1;
+            count += walk(&folder, depth + 1, reads, seen);
+        }
+        count
+    }
+    walk(dir, 0, &mut 0, &mut std::collections::HashSet::new())
 }
 
 fn root(app: &SolveApp) -> Option<PathBuf> {
@@ -355,7 +418,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let mut done = false;
         while let Some(rx) = &app.parts_library.pictures {
             match rx.try_recv() {
-                Ok((key, img)) => crate::home::install_texture(&mut app.parts_library.thumbs, ctx, &key, img),
+                Ok(drawn) => take_picture(&mut app.parts_library.thumbs, &app.parts_library.drawn, ctx, drawn),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     done = true;
@@ -366,11 +429,11 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if done {
             app.parts_library.pictures = None;
         }
-        let thumbs = &mut app.parts_library.thumbs;
+        let (thumbs, stamps) = (&mut app.parts_library.thumbs, &app.parts_library.drawn);
         app.parts_library.slow_pictures.retain(|rx| {
             loop {
                 match rx.try_recv() {
-                    Ok((key, img)) => crate::home::install_texture(thumbs, ctx, &key, img),
+                    Ok(drawn) => take_picture(thumbs, stamps, ctx, drawn),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break true,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
                 }
@@ -394,7 +457,7 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &slow {
             l.thumbs.insert(key.clone(), None);
         }
-        if let Some(rx) = spawn_pictures(slow) {
+        if let Some(rx) = spawn_pictures(l, slow) {
             l.slow_pictures.push(rx);
         }
     }
@@ -402,20 +465,44 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &keys {
             l.thumbs.insert(key.clone(), None);
         }
-        l.pictures = spawn_pictures(keys);
+        l.pictures = spawn_pictures(l, keys);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 const SLOW_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Show a picture that came in, unless its file was listed with another stamp since it was asked
+/// for: that picture is of the file as it was, and the newer file is already queued.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>> {
+fn take_picture(
+    thumbs: &mut HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
+    drawn: &HashMap<String, Stamp>,
+    ctx: &egui::Context,
+    picture: Drawn,
+) {
+    let (key, stamp, img) = picture;
+    if drawn.get(&key) == Some(&stamp) {
+        crate::home::install_texture(thumbs, ctx, &key, img);
+    }
+}
+
+/// Draw the pictures of `keys` on a thread of their own, each sent back with the stamp its file
+/// had when it was asked for.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_pictures(l: &LibraryState, keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<Drawn>> {
+    let keys: Vec<(String, Stamp)> = keys
+        .into_iter()
+        .map(|key| {
+            let stamp = l.drawn.get(&key).copied().unwrap_or_default();
+            (key, stamp)
+        })
+        .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
-        for key in keys {
+        for (key, stamp) in keys {
             let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
-            if tx.send((key, img)).is_err() {
+            if tx.send((key, stamp, img)).is_err() {
                 return;
             }
         }
@@ -423,13 +510,19 @@ fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String
     spawned.is_ok().then_some(rx)
 }
 
-fn thumb(l: &mut LibraryState, key: &str) -> Option<crate::ui_kit::PreviewArt> {
+/// The picture of the part at `key`, whose file the listing found at `stamp`. One not drawn yet,
+/// or drawn for the file as it was before it was written again, is queued to be drawn.
+fn thumb(l: &mut LibraryState, key: &str, stamp: Stamp) -> Option<crate::ui_kit::PreviewArt> {
+    if l.drawn.get(key).is_some_and(|asked| *asked != stamp) {
+        l.thumbs.remove(key);
+    }
     match l.thumbs.get(key) {
         Some(t) => t.as_ref().map(crate::ui_kit::PreviewTextures::art),
         None => {
             if !l.queued.iter().any(|k| k == key) {
                 l.queued.push(key.to_string());
             }
+            l.drawn.insert(key.to_string(), stamp);
             None
         }
     }
@@ -455,6 +548,17 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
+    if Kind::of(path) == Some(Kind::Design) {
+        let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
+        request.allow_hosts = hosts;
+        request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
+        request.options.insert("reuse".into(), json!(true));
+        request.choose_configuration = true;
+        request.tab = Some(app.docs.active_tab());
+        let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+        request.note = Some(tr!(app, "parts_library.inserted", name = &name));
+        return crate::file_load::begin_request(app, request);
+    }
     insert_allowing(app, path, at, &hosts)
 }
 
@@ -490,8 +594,10 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
     if ctx.input(|i| i.pointer.primary_released())
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
+        let deferred = Kind::of(&d.0) == Some(Kind::Design);
         match insert(app, &d.0, at) {
-            Ok(()) => say_inserted(app, &d.0),
+            Ok(()) if !deferred => say_inserted(app, &d.0),
+            Ok(()) => {}
             Err(e) => app.set_status(e, true),
         }
     }
@@ -964,7 +1070,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                             PartFace::Folder { count: &parts }
                         } else {
                             let key = e.path.to_string_lossy().to_string();
-                            PartFace::Part { picture: thumb(&mut app.parts_library, &key), badge }
+                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge }
                         };
                         let dragging = dragging.as_ref() == Some(&e.path);
                         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(&e.path));
@@ -1124,6 +1230,47 @@ mod tests {
         std::fs::write(dir.join(".hidden.step"), "x").unwrap();
     }
 
+    /// A folder card counts the designs and parts in its subfolders too, so a folder that holds only
+    /// subfolders does not say 0 (ticket 5546); hidden files and other files are not counted.
+    #[test]
+    fn a_folder_card_counts_the_parts_in_its_subfolders() {
+        let h = crate::scenario::Harness::new();
+        let deep = h.dir.join("part").join("dir1").join("dir2");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp.step"), "x").unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp2.stl"), "x").unwrap();
+        std::fs::write(deep.join("deep.step"), "x").unwrap();
+        std::fs::write(deep.join("notes.txt"), "x").unwrap();
+        std::fs::write(deep.join(".hidden.step"), "x").unwrap();
+        let entries = list(&h.dir).unwrap();
+        let part = entries.iter().find(|e| e.name == "part").unwrap();
+        assert_eq!(part.count, 3, "the folder holds only a subfolder, which holds three parts in all");
+        let inner = list(&h.dir.join("part")).unwrap();
+        assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
+        let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
+        assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and
+    /// counts a folder once even when a link leads back to it.
+    #[test]
+    fn a_folder_card_count_follows_the_listing_rules() {
+        let h = crate::scenario::Harness::new();
+        let top = h.dir.join("top");
+        std::fs::create_dir_all(top.join("~cache")).unwrap();
+        std::fs::write(top.join("~cache").join("a.step"), "x").unwrap();
+        std::fs::create_dir_all(top.join("assembly.step")).unwrap();
+        std::fs::write(top.join("assembly.step").join("one.step"), "x").unwrap();
+        std::fs::write(top.join("assembly.step").join("two.step"), "x").unwrap();
+        std::fs::write(top.join("own.step"), "x").unwrap();
+        assert_eq!(parts_in(&top), 3, "own, and the two inside the folder named like a part; not the ~cache one");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&top, top.join("back")).unwrap();
+            assert_eq!(parts_in(&top), 3, "a link back to the folder adds nothing");
+        }
+    }
+
     #[test]
     fn a_folder_lists_its_subfolders_then_its_designs_and_parts() {
         let h = crate::scenario::Harness::new();
@@ -1143,7 +1290,8 @@ mod tests {
     #[test]
     fn the_sort_orders_the_cards_by_name_or_date_modified() {
         let at = |days: u64| Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400));
-        let entry = |name: &str, kind: Kind, days: u64| Entry { path: PathBuf::from(name), name: name.into(), kind, count: 0, modified: at(days) };
+        let entry =
+            |name: &str, kind: Kind, days: u64| Entry { path: PathBuf::from(name), name: name.into(), kind, count: 0, modified: at(days), len: 0 };
         let (folder, old, mid, new) = (
             entry("Fasteners", Kind::Folder, 10),
             entry("bracket", Kind::Design, 1),
@@ -1167,6 +1315,37 @@ mod tests {
         no_date.modified = None;
         let entries = sorted(vec![new.clone(), no_date.clone(), old.clone()], LibrarySort::ModifiedDescending);
         assert_eq!(named(&entries), ["Bolt", "bracket", "zebra"], "{entries:?}");
+    }
+
+    /// A card's picture is of its file as the listing found it (modification time and length): a
+    /// part written again, such as one whose picture failed while it was still being copied in, is
+    /// drawn again, and a picture of the file as it was before is not shown in its place.
+    #[test]
+    fn a_part_file_written_again_has_its_picture_drawn_again() {
+        let h = crate::scenario::Harness::new();
+        let path = h.dir.join("adapter.step");
+        std::fs::write(&path, "ISO-10303-21; half").unwrap();
+        let listed = |dir: &Path| list(dir).unwrap().into_iter().find(|e| e.name == "adapter").unwrap();
+        let before = listed(&h.dir);
+        let key = path.to_string_lossy().to_string();
+        let mut l = LibraryState::default();
+        assert!(thumb(&mut l, &key, before.stamp()).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key), "a new card asks for its picture");
+        // The picture was drawn and could not be made: the file was not whole yet.
+        l.queued.clear();
+        l.thumbs.insert(key.clone(), None);
+        assert!(thumb(&mut l, &key, before.stamp()).is_none());
+        assert!(l.queued.is_empty(), "an unchanged file is not drawn again");
+        std::fs::write(&path, "ISO-10303-21; the whole file, written again").unwrap();
+        let after = listed(&h.dir);
+        assert_ne!(after.stamp(), before.stamp(), "the listing sees the file written again");
+        assert!(thumb(&mut l, &key, after.stamp()).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key), "the file written again is drawn again");
+        // A picture of the file as it was, still on its way back, is not shown.
+        take_picture(&mut l.thumbs, &l.drawn, &egui::Context::default(), (key.clone(), before.stamp(), None));
+        assert!(!l.thumbs.contains_key(&key), "the old file's picture is dropped");
+        take_picture(&mut l.thumbs, &l.drawn, &egui::Context::default(), (key.clone(), after.stamp(), None));
+        assert!(l.thumbs.contains_key(&key), "the new file's picture is taken");
     }
 
     /// The header's Sort by button opens the four orders, the current one marked; picking one
@@ -1274,6 +1453,59 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A card's insertion chooses a saved row while keeping its drop position and reused
+    /// definition. The control route inserts the file's saved state directly.
+    #[test]
+    fn insert_design_configuration_library_choice_keeps_placement_and_control_stays_nonmodal() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let path = h.dir.join("family.sc");
+        let mut source = solidcraft_engine::Session::default();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "L", "expression": "25 mm"})),
+            ("solid.box", json!({"length": "L", "width": 10, "height": 10})),
+            ("config.configure", json!({"params": ["L"]})),
+            ("config.row", json!({"name": "Default", "rename": "Short"})),
+            ("config.row", json!({"name": "Long", "values": {"L": "30 mm"}})),
+            ("config.activate", json!({"row": "Short"})),
+            ("file.save", json!({"path": path})),
+        ] {
+            source.execute(command, &params).unwrap();
+        }
+        let long = source.doc.configs.rows.iter().find(|row| row.name == "Long").unwrap().id;
+        let saved = std::fs::read(&path).unwrap();
+        let inserted = tr!(h.app, "parts_library.inserted", name = "family");
+        for x in [50.0, 100.0] {
+            h.app.status = None;
+            insert(&mut h.app, &path, Vec3::new(x, 0.0, 0.0)).unwrap();
+            h.settle();
+            assert!(h.app.insert_design_options.is_some(), "an interactive insertion offers the saved rows");
+            assert!(h.app.status.as_ref().is_none_or(|status| status.0 != inserted), "choosing a row has not inserted anything yet");
+            h.step(&json!({"click": {"handle": "insert_design:configuration"}})).unwrap();
+            h.step(&json!({"widget": "Long"})).unwrap();
+            h.step(&json!({"click": {"handle": "insert_design:ok"}})).unwrap();
+            h.settle();
+            assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(inserted.as_str()), "success is reported after insertion");
+        }
+        assert_eq!(h.app.session.doc.links.len(), 1, "the same row reuses its definition");
+        let link = h.app.session.doc.links.values().next().unwrap();
+        assert_eq!(link.configuration, Some(long));
+        assert_eq!(link.configuration_identity, source.doc.configs.row_identity(long));
+        assert_eq!(h.app.session.doc.occurrences.len(), 2);
+        let bounds = solidcraft_engine::view::bounds(&h.app.session).unwrap();
+        assert!((bounds.min.x - 50.0).abs() < 1e-6 && (bounds.max.x - 130.0).abs() < 1e-6, "each drop keeps its position: {bounds:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.links.is_empty());
+
+        control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        control(&mut h.app, &json!({"insert": "family", "at": [75, 0, 0]})).unwrap();
+        assert!(h.app.insert_design_options.is_none(), "ui.library never opens a question");
+        assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, None);
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "the picker leaves the source untouched");
     }
 
     /// A part dropped on the view says which part went in. A file named like an English engine

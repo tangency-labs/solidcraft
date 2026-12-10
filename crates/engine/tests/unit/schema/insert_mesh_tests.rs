@@ -4,7 +4,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{InsertMeshParams, MeshInserted, StepNamesParam, UpAxis};
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -219,7 +218,7 @@ fn folder(name: &str) -> PathBuf {
 
 /// A cube of side 10 mm, saved as STL, and the same as 3MF.
 fn cube_files(dir: &Path) -> (String, String) {
-    let mut part = Session::default();
+    let mut part = crate::session();
     let (stl, threemf) = (dir.join("cube.stl").to_string_lossy().to_string(), dir.join("cube.3mf").to_string_lossy().to_string());
     for (id, p) in [
         ("solid.box", json!({"length": 10, "width": 10, "height": 10})),

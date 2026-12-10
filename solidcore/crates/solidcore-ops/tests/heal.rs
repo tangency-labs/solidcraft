@@ -3467,10 +3467,13 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
 }
 
 #[test]
-fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
-    // Smooth R = 0.05 quarter-circle cubic parameterized over a tiny interval [0.0, 8e-5].
-    // The tiny parameter span inflates `bounded_scale` above R, triggering both Test #14
-    // (3D) and Test #13 (2D planar UV) even though the curve is physically smooth.
+fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
+    // On [0, 1], each first derivative control has nonnegative components
+    // summing to at least 3*r*k_bez. Both second derivative controls have norm
+    // below 3*r. Thus the radius is at least |P'|^2 / |P''| >= 1.5*r*k_bez^2,
+    // above 0.022 throughout the arc. The box diagonal sqrt(2)*r gives a
+    // radius threshold below 8e-6. Compressing the parameter changes neither
+    // this radius bound nor the plane's exact copy of the curve in UV.
     let t_max = 8.0e-5;
     let r = 0.05;
     let k_bez = 0.552_284_749_8;
@@ -3597,20 +3600,17 @@ fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
     };
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
-    let before_chk = body.check(CheckLevel::All).unwrap();
-    assert!(
-        before_chk.text.contains("Test #14") && before_chk.text.contains("Test #13"),
-        "expected Test #14 and Test #13 before heal, got:\n{}",
-        before_chk.text
+    let check = body.check(CheckLevel::All).unwrap();
+    assert_eq!(
+        check.failures, 0,
+        "compressed curve and trim:\n{}",
+        check.text
     );
-
-    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
-    assert!(report.kept && report.trimmed_edges >= 1, "{report:?}");
-    let healed = healed_opt.unwrap();
-    let after_chk = healed.body.check(CheckLevel::All).unwrap();
-    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
-    let (after_rec, _) = healed.body.to_record().unwrap();
-    no_tolerance_grew(&rec, &after_rec, 0.0);
+    let (before, _) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let (after, _) = body.to_record().unwrap();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -4909,4 +4909,110 @@ fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
     );
     assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
     no_tolerance_grew(&rec, &healed.record, 1e-12);
+}
+
+#[test]
+fn heal_tolerance_defects_squeezes_far_origin_arc_edges_on_cylinder_and_plane() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::{brep::p1, brep::p5, edge, vertex};
+    use solidcore_ops::heal::heal_tolerance_defects;
+
+    // Far-from-origin cylinder cut with a 45-degree notch that leaves two tiny (~3.2e-4 mm)
+    // circular-arc edges where the full-turn cylinder meets vertical and cap planes, while all
+    // adjacent edges stay long (>= 3 mm) and diverge cleanly.
+    let (mut rec, vol_before) = {
+        let mut k = solidcore::Kernel::default();
+        let cyl = create_cylinder(&mut k, Point3::new(120.0, 110.0, 125.0), 25.0, 7.0).unwrap();
+        let half_cut =
+            create_box(&mut k, Point3::new(120.0, 80.0, 124.0), 30.0, 60.0, 9.0).unwrap();
+        let half = boolean_difference(&mut k, cyl, half_cut).unwrap();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut step_cut =
+            create_box(&mut k, Point3::new(-5.0, 0.0, 0.0), 10.0, 10.0, 9.0).unwrap();
+        let placement = Axis2Placement::new(
+            Point3::new(120.0 - 3.2e-4, 135.0, 124.0),
+            Vec3::new(s, s, 0.0),
+            Vec3::new(-s, s, 0.0),
+        );
+        p5::transform(&mut k, &mut step_cut, &placement, None, false).unwrap();
+        let cut = boolean_difference(&mut k, half, step_cut).unwrap();
+        let body = Body::new(cut);
+        let vol = body.mass_properties(1e-6).unwrap().volume;
+        let (rec, _) = body.to_record().unwrap();
+        (rec, vol)
+    };
+
+    // Inflate edge and vertex tolerances to 9e-4 mm so the 3.2e-4 mm circular arcs trigger
+    // SmEdge::Test #7 and SmEdgeuse::Test #11, keeping `rec.tolerance` large enough to wrap them.
+    let defect_tol = 9.0e-4;
+    rec.tolerance = 2.0 * defect_tol;
+    for e in &mut rec.edges {
+        e.tolerance = e.tolerance.max(defect_tol);
+    }
+    for v in &mut rec.vertices {
+        v.tolerance = v.tolerance.max(defect_tol);
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.text.contains("SmEdge::Test #7") && before.text.contains("SmEdgeuse::Test #11"),
+        "expected #7 and #11 before heal:\n{}",
+        before.text
+    );
+
+    let (healed, report) = heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "expected kept=true: {report:?}");
+    assert!(
+        report.squeezed_edges >= 2 && report.refused.is_empty(),
+        "expected >= 2 squeezed edges and no refusals: {report:?}"
+    );
+    let healed = healed.expect("healed body");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 SMLib failures after heal:\n{}",
+        after.text
+    );
+    let closed = {
+        let g = healed.body.lock();
+        p1::edges(&g, None)
+            .unwrap()
+            .into_iter()
+            .all(|e| edge::edgeuses(&g, e, None, None).unwrap().len() >= 2)
+    };
+    assert!(closed, "healed body should remain closed");
+    let vol_after = healed.body.mass_properties(1e-6).unwrap().volume;
+    assert!(
+        (vol_after - vol_before).abs() < 1e-3,
+        "volume drifted: before={vol_before}, after={vol_after}"
+    );
+
+    // Zero tolerance growth check via kernel entity tolerances.
+    let (e_tols_before, v_tols_before) = {
+        let g = body.lock();
+        let es: Vec<f64> = p1::edges(&g, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| edge::tolerance(&g, e).unwrap())
+            .collect();
+        let vs: Vec<f64> = p1::vertices(&g, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| vertex::tolerance(&g, v).unwrap())
+            .collect();
+        (es, vs)
+    };
+    let max_e_before = e_tols_before.into_iter().fold(0.0_f64, f64::max);
+    let max_v_before = v_tols_before.into_iter().fold(0.0_f64, f64::max);
+    let g_after = healed.body.lock();
+    for e in p1::edges(&g_after, None).unwrap() {
+        assert!(edge::tolerance(&g_after, e).unwrap() <= max_e_before);
+    }
+    for v in p1::vertices(&g_after, None).unwrap() {
+        assert!(vertex::tolerance(&g_after, v).unwrap() <= max_v_before);
+    }
 }
