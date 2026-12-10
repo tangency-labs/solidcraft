@@ -1144,9 +1144,13 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
         Some("outside") => "1",
         _ => "0",
     };
+    // How far the section reaches across the diameter, as the Coil builds it: a square's or a
+    // circle's size, a triangle's height (its point toward the axis).
+    let triangle = str_(p, "section").is_some_and(|k| k.eq_ignore_ascii_case("triangle") || k.eq_ignore_ascii_case("triangular"));
+    let depth = if triangle { " * sqrt(3) / 2" } else { "" };
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
-    // The section's centre runs round a circle of diameter `diameter + position * size`.
-    Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}))))^2)").into()))
+    // The section's centre runs round a circle of diameter `diameter + position * depth`.
+    Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end

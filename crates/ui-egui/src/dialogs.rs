@@ -2059,6 +2059,7 @@ impl Dialog {
             }
         }
         Self::take_component_bodies(app, &mut d);
+        crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
         // Sphere and Torus also go to a sketch point (#9403).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
