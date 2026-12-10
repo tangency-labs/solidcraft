@@ -116,6 +116,14 @@ pub enum WeldNotice {
     /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
+    /// A fillet's cap height given as its default (`FACE_HEIGHT`, 1 mm), taken down to `got` because
+    /// the bead the joint allows stands no higher (#29974): `wanted` is the default and `got` the
+    /// height the bead was rebuilt at, at or just under the largest the refusal's own note names.
+    /// A cap height given as `h` is never taken down: a bead too large for it stays refused.
+    CapHeight {
+        wanted: f64,
+        got: f64,
+    },
 }
 
 /// Why a weld does not build: its picks, or its builder's refusal.
@@ -631,7 +639,31 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         level,
     };
     use crate::weld_fillet::FilletRefusal as R;
-    match fillet_weld(&weld) {
+    // The cap height is this weld's default, not the designer's (#29974), and a bead on thin wall
+    // or sheet stands lower than the fixed 1 mm: where the refusal names the largest height that
+    // builds, retry once with the face taken down to it. A refusal still comes back when even
+    // that does not build — a leg too long for its face names a leg, which taking the cap down
+    // does not shorten — and a cap height given as `h` is the designer's and is never taken down.
+    let mut built = fillet_weld(&weld);
+    // floored to the micrometre, so the retry never stands above the fit the note names
+    let fit = match &built {
+        Err(R::Kernel(why)) if !s.size.contains_key("h") => why.largest_fit().map(|fit| (fit * 1e6).floor() / 1e6).filter(|fit| *fit > 0.0),
+        _ => None,
+    };
+    let mut clamped_to = None;
+    if let Some(fit) = fit {
+        let mut smaller = weld.clone();
+        smaller.face = match smaller.face {
+            FilletFace::Convex { height } => FilletFace::Convex { height: height.min(fit) },
+            FilletFace::Concave { depth } => FilletFace::Concave { depth: depth.min(fit) },
+            FilletFace::Flat => FilletFace::Flat,
+        };
+        built = fillet_weld(&smaller);
+        if built.is_ok() {
+            clamped_to = Some(fit);
+        }
+    }
+    match built {
         Ok(f) => {
             // the start chosen, as a face pick on its part, named when the weld follows its parts
             let start = f.start.and_then(|st| {
@@ -647,7 +679,11 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
                     source: None,
                 })
             });
-            Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))
+            let mut notices: Vec<WeldNotice> = f.notices.into_iter().map(WeldNotice::Fillet).collect();
+            if let Some(fit) = clamped_to {
+                notices.push(WeldNotice::CapHeight { wanted: FACE_HEIGHT, got: fit });
+            }
+            Ok((BuiltWeld { bodies: vec![f.body], notices }, start))
         }
         // two parts apart: the fillet across the gap between them along each joint picked (flat
         // faces only for now), the joints' beads one body wrapped round the corners they meet at

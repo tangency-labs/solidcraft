@@ -16,7 +16,31 @@ const WHAT: &str = "a weld bead";
 fn kernel_error(e: solidcore_ops::Error) -> KernelError {
     match e {
         e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument) => KernelError::Invalid(format!("{WHAT}: {e}")),
-        e @ (solidcore_ops::Error::TooLarge { .. } | solidcore_ops::Error::NoRoom) => KernelError::TooLarge(format!("{WHAT}: {e}")),
+        // A size past its faces is rebuilt from the refusal's parts, not from the ops' words:
+        // those name no units, so the size a retry could take back to the bead is unreadable.
+        // The note keeps the kernel's fits-note wording ("the largest <kind> that fits is
+        // <n> mm"), which callers read back with `named_fit`.
+        solidcore_ops::Error::TooLarge { size, kind, at, face, why, builds } => {
+            let mut beside = match at {
+                Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
+                None => String::new(),
+            };
+            if let Some([x, y, z]) = face {
+                beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
+            }
+            if let Some(why) = why {
+                beside = format!("{beside}: {}", why.words_for(kind));
+            }
+            // A size solidcore built at is named as one it builds at; else its estimate of the
+            // largest that fits, or none where that estimate was built at and refused (0).
+            let fits = match kind {
+                _ if !(size > 0.0) => String::new(),
+                kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
+                kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
+            };
+            KernelError::TooLarge(format!("{WHAT}: too large{beside}{fits}"))
+        }
+        e @ solidcore_ops::Error::NoRoom => KernelError::TooLarge(format!("{WHAT}: {e}")),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{WHAT}: {m}")),
         e => KernelError::Failed(format!("{WHAT}: {e}")),
     }
