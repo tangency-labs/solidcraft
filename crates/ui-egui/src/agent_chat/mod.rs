@@ -2128,6 +2128,12 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // A model check still running has an agent of its own.
+    app.agent_chat.pending_model_probes.clear();
+    if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
+        probe.backend.cancel();
+        handles.extend(probe.backend.shutdown_async());
+    }
     // Chats disconnected earlier may still be stopping their helpers: the host waits for those
     // with the rest (#23311).
     handles.extend(process::take_cleanups());
