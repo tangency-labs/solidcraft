@@ -2444,6 +2444,27 @@ fn a_sketch_on_a_flange_face_attaches_to_its_panel() {
     assert_eq!(frozen["attachment"], "fixed");
 }
 
+/// The same sketch on the flange face of the design opened again from a file that keeps its
+/// model: the face's frame is still the flat pattern's, so the hole drawn 7 mm up the face in it
+/// is cut where it is in the design never saved, at x = 30, z = 12.
+#[test]
+fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame() {
+    let ba = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    let path = std::env::temp_dir().join(format!("solidcraft-flange-frame-{}.solidcraft", std::process::id()));
+    std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+    let mut t = Session::default();
+    let opened = t.execute("doc.open", &json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+    let made = circle_sketch(&mut t, "Holes", json!({"face": [50, 2.5, 12]}), [30.0, 5.0 - ba - 7.0], 3.6);
+    assert_eq!(made["attachment"], "exact_face");
+    run(&mut t, "solid.extrude", json!({"sketch": "Holes", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+    assert!(!contains(&t, [30.0, 1.25, 12.0]) && contains(&t, [30.0, 1.25, 14.5]) && contains(&t, [33.0, 1.25, 12.0]));
+}
+
 /// The thickness of a sheet comes from a parameter: the flange's face moves with it, and a
 /// sketch frozen on the old plane cuts a blind pocket in the thicker sheet. The attached
 /// sketch cuts the same hole as one drawn on the thicker sheet in the first place.
