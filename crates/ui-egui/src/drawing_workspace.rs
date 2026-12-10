@@ -21,6 +21,7 @@ mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod note;
 mod panels;
+pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
 mod view_bodies;
@@ -45,6 +46,7 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -115,6 +117,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
+        app.drawing_workspace.parts_list = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
@@ -365,6 +368,10 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_parts_list(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::PartsList(None))
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -432,6 +439,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
     app.drawing_workspace.dimension_edit = None;
+    app.drawing_workspace.parts_list = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
@@ -1350,10 +1358,13 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
-/// Detail View's card, while the tool is in hand or a detail view is being edited.
-pub(crate) fn detail_card(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(Tool::Detail(view)) = app.drawing_workspace.options.filter(|_| active(app)) {
-        detail::card(app, ctx, view);
+/// The card of the tool in hand, for the tools drawn as their own card (`Tool::carded`): Detail View
+/// while it places a detail or edits one, Parts List while it places a list or edits one.
+pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
+    match app.drawing_workspace.options.filter(|_| active(app)) {
+        Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
+        _ => {}
     }
 }
 
@@ -1612,12 +1623,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
-            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
-            if let Err(error) = app.session.execute(command, &params) {
-                app.set_status(error.to_string(), true);
-            }
-        }
+        panels::tool_body(app, ui, tool);
         if panels::footer(ui, tool) {
             close_panel(app);
         }
