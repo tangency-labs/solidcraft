@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 const BOARD: &str = r#"(kicad_pcb
   (version 20250101)
@@ -949,7 +950,7 @@ fn a_slot_on_a_turned_footprint_lies_along_its_pad() {
         (pad "1" thru_hole oval (at 0 0 90) (size 3 1.5) (drill oval 2 0.8) (layers "*.Cu" "*.Mask"))))"#;
     let board = parse_kicad_board(source.as_bytes(), "slot.kicad_pcb").unwrap();
     let [drill] = board.drills.as_slice() else { panic!("one drill: {:?}", board.drills) };
-    assert!((drill.angle.sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
+    assert!((drill.angle.det_sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
     let [outline] = drill_outlines(&board).try_into().unwrap_or_else(|o: Vec<_>| panic!("one outline: {}", o.len()));
     let (xs, ys): (Vec<f64>, Vec<f64>) = outline.iter().map(|p| (p[0], p[1])).unzip();
     let width = xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min);
@@ -1386,7 +1387,7 @@ fn a_trace_ending_on_a_pad_edge_ends_square_clear_of_its_drill() {
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
     for mesh in meshes.iter().filter(|mesh| mesh.name.starts_with("Copper F.Cu")) {
         for p in mesh.positions.as_chunks::<3>().0 {
-            let off = (p[0] - 10.0).hypot(p[1] + 5.0);
+            let off = (p[0] - 10.0).det_hypot(p[1] + 5.0);
             assert!(off > 0.6 - 1e-3, "{}: copper at {p:?}, {off} mm from the drill's centre", mesh.name);
         }
     }
@@ -1404,8 +1405,8 @@ fn via_regions_keep_analytic_circles() {
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
-    assert!(matches!(region.outer.segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
-    assert!(matches!(region.holes[0].segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
+    assert!(matches!(region.outer.segs[0], cad_values::Seg2::Arc { .. }));
+    assert!(matches!(region.holes[0].segs[0], cad_values::Seg2::Arc { .. }));
 }
 
 #[test]
@@ -1629,7 +1630,7 @@ fn a_track_is_round_at_its_ends_and_corners() {
         let along = |a: [f64; 2], b: [f64; 2]| {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-            (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+            (p[0] - a[0] - t * dx).det_hypot(p[1] - a[1] - t * dy)
         };
         along(path[0], path[1]).min(along(path[1], path[2]))
     };
@@ -1865,8 +1866,7 @@ fn base64_wrapped(bytes: &[u8]) -> String {
 
 /// A 10 x 20 x 30 mm box as a STEP file, packed the way KiCad embeds it (one zstd frame).
 fn packed_box_step() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
-        .unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
 }
@@ -2024,7 +2024,7 @@ fn a_fill_s_bridges_to_its_holes_are_taken_out() {
         .filter(|(_, n)| **n == 1)
         .map(|((p, q), _)| {
             let (p, q) = (points[*p as usize], points[*q as usize]);
-            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+            ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt()
         })
         .sum();
     assert!((open - (64.0 + 16.0)).abs() < 1e-6, "open edges {open} mm: the bridge is drawn");
@@ -2380,7 +2380,7 @@ fn a_plated_half_hole_paints_its_wall_and_a_hole_near_the_edge_only_its_own() {
     // In the board's frame Y is KiCad's turned over: the half-hole is about (5, 0), the near hole
     // about (10, -8.999), and the board's side the near hole almost touches is y = -10.
     let (half, near) = (Vec2::new(5.0, 0.0), Vec2::new(10.0, -8.999));
-    let dist = |p: Vec2, q: Vec2| (p.x - q.x).hypot(p.y - q.y);
+    let dist = |p: Vec2, q: Vec2| (p.x - q.x).det_hypot(p.y - q.y);
     let (mut half_walls, mut near_walls) = (0, 0);
     for (face, source) in body.face_sources().expect("an extrusion knows its faces").iter().enumerate() {
         let Some(solidcraft_kernel::FaceSource::ExtrudeSide { segment, .. }) = source else { continue };
@@ -2620,4 +2620,27 @@ fn outline_strokes_charge_the_segment_limit_before_appending() {
         assert_eq!(limited.len(), MAX_OUTLINE_SEGMENTS);
         assert_eq!(&limited[MAX_OUTLINE_SEGMENTS - expected.len()..], expected.as_slice());
     }
+}
+
+/// A board that is a link beside its project, in the other case: the folder's listing holds
+/// regular files only, so the board is found by opening each name, as before the listing.
+#[cfg(unix)]
+#[test]
+fn a_project_finds_its_board_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("real.kicad_pcb"), "(kicad_pcb)").unwrap();
+    std::fs::write(dir.join("demo.kicad_pro"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.kicad_pcb"), dir.join("demo.KICAD_PCB")).unwrap();
+    let found = kicad_board_path(&dir.join("demo.kicad_pro")).unwrap();
+    if dir.join("DEMO.KICAD_PRO").exists() {
+        // A disk that ignores case (macOS) opens the link under either name, so the name in the
+        // project's own case, tried first, finds it: the same board.
+        assert_eq!(found, dir.join("demo.kicad_pcb"));
+        assert_eq!(std::fs::read_to_string(&found).unwrap(), "(kicad_pcb)");
+    } else {
+        assert_eq!(found, dir.join("demo.KICAD_PCB"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

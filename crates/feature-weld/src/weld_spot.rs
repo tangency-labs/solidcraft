@@ -130,6 +130,14 @@ pub enum SpotRefusal {
     /// more than the zone tolerance.
     #[error("sheet {sheet} lies {gap} from the sheet before it along the spot's line")]
     SheetsApart { sheet: usize, gap: f64 },
+    /// On curved sheets, sheet `sheet` lies `gap` past the sheet before it along the weld's line:
+    /// a weld on sheets as found is built on flat sheets only (W24; [`apart_on_curved`]).
+    #[error("on curved sheets, sheet {sheet} lies {gap} from the sheet before it: close the gap, or flatten the face")]
+    CurvedApart { sheet: usize, gap: f64 },
+    /// On curved sheets, sheet `sheet` is pressed `overlap` into the sheet before it along the
+    /// weld's line: a weld on sheets as found is built on flat sheets only ([`apart_on_curved`]).
+    #[error("on curved sheets, sheet {sheet} is pressed {overlap} into the sheet before it: close the gap, or flatten the face")]
+    CurvedOverlap { sheet: usize, overlap: f64 },
     /// Record face `face` of sheet `sheet`, under the spot, is not flat. The fix: a curved spot
     /// (#21144).
     #[error("face {face} of sheet {sheet} under the spot is not flat: place a curved spot there")]
@@ -365,9 +373,10 @@ impl SpotLook {
 
 /// The spot diameter a weld tool proposes: `5 √t`, `t` the thinnest sheet in mm.
 ///
-/// A sizing rule, not a shape: TWI's FAQ on interface failures in resistance spot welds gives
-/// `5 √t` as the typical target diameter; the AWS C1.1 guidelines take the thinner sheet's
-/// parameters for sheets of different thickness. The user can always set another diameter.
+/// A sizing rule, not a shape: BS EN 1090-2:2008+A1:2011 7.5.14.2 asks for a spot diameter as
+/// close as practicable to the electrode tip diameter `5 √t`, its `t` the sheet the electrode
+/// touches; the AWS C1.1 guidelines take the thinner sheet's parameters for sheets of different
+/// thickness, and this takes the thinnest sheet. The user can always set another diameter.
 ///
 /// # Errors
 /// [`SpotRefusal::Invalid`] for fewer than two sheets, or a thickness not finite and positive.
@@ -870,6 +879,29 @@ fn flat_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diam
     Ok(SpotFound { site, fit: SpotFit { gaps, upper }, notices })
 }
 
+/// What a weld as found on curved sheets is refused with, where the sheets do not touch along the
+/// picked face's inward normal at `point` (on record face `face` of sheet `picked`):
+/// [`SpotRefusal::CurvedApart`] or [`SpotRefusal::CurvedOverlap`] with the first gap or overlap
+/// measured there past the zone tolerance; `None` where they touch.
+///
+/// # Errors
+/// [`spot_site`]'s input checks for a weld of `diameter`, [`SpotRefusal::PointOffFace`], and the
+/// refusals of a stack not crossed once by each sheet.
+pub fn apart_on_curved(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<Option<SpotRefusal>> {
+    let body = picked_body(sheets, picked, face, point, diameter)?;
+    let tol = profiles::zone_tolerance()?;
+    let Some(n) = body.face_normal_at(face, v3(point))? else {
+        return Err(SpotRefusal::PointOffFace);
+    };
+    let out = [n.x, n.y, n.z];
+    let (_, _, notices) = crossed_sheets(sheets, body, face, point, out.map(|v| -v), out, tol, false)?;
+    Ok(notices.into_iter().find_map(|notice| match notice {
+        SpotNotice::Gap { sheet, gap } => Some(SpotRefusal::CurvedApart { sheet, gap }),
+        SpotNotice::Overlap { sheet, overlap } => Some(SpotRefusal::CurvedOverlap { sheet, overlap }),
+        SpotNotice::Tilted { .. } => None,
+    }))
+}
+
 /// The picked sheet, after the input checks [`spot_site`], [`spot_site_as_found`] and
 /// [`spot_site_curved`] share.
 fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<&'a Body> {
@@ -895,7 +927,7 @@ fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64;
 /// enters and leaves it, in stack order: the point on the picked face first, every sheet crossed
 /// once; and the gap along the line at each faying face. A gap or an overlap beyond the zone
 /// tolerance `tol` between one sheet and the next is refused when `strict`, else a [`SpotNotice`].
-fn crossed_sheets(
+pub(crate) fn crossed_sheets(
     sheets: &[&Body],
     body: &Body,
     face: usize,
@@ -1073,6 +1105,20 @@ fn largest_that(size: f64, mut works: impl FnMut(f64) -> Result<bool>) -> Result
 pub fn reach(b: &Body, d: f64) -> Result<f64> {
     let bb = b.exact_bounds()?;
     Ok((bb.max.x - bb.min.x) + (bb.max.y - bb.min.y) + (bb.max.z - bb.min.z) + d)
+}
+
+/// A length past which the line from any point among `bodies`, both ways, leaves every one of
+/// them, however far apart they lie: the three sides of their joint box, and `d` more.
+pub fn stack_reach(bodies: &[&Body], d: f64) -> Result<f64> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for b in bodies {
+        let bb = b.exact_bounds()?;
+        for (k, (min, max)) in [(bb.min.x, bb.max.x), (bb.min.y, bb.max.y), (bb.min.z, bb.max.z)].into_iter().enumerate() {
+            lo[k] = lo[k].min(min);
+            hi[k] = hi[k].max(max);
+        }
+    }
+    Ok((0..3).map(|k| (hi[k] - lo[k]).max(0.0)).sum::<f64>() + d)
 }
 
 /// The point `s` along `u` from `p` (a frame point, as the spot's placement's).

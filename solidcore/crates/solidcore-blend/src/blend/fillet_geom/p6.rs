@@ -1848,19 +1848,27 @@ impl FilletBrep {
         orig_face: FaceId,
         new_box: &Extent3d,
     ) -> Result<bool> {
-        // `should_swap_faces` classifies a point of the curve only when the edge has an
-        // interval or a curve classification; without either it classifies the fillet
-        // corner's vertex, which the rail's box says nothing about.
+        // `should_swap_faces` evaluates a point of the curve when the edge's interval is a
+        // forward interval, or, without one, of its curve classification; without either it
+        // takes the fillet corner's vertex, which the rail's box says nothing about.
         let interval = self.brep().edge(e)?.interval;
-        if !(interval.is_init() || interval.has_negative_length())
-            && self.fillet_edge(e)?.curve_class().is_none()
-        {
+        let fe = self.fillet_edge(e)?;
+        let evaluated = if !(interval.is_init() || interval.has_negative_length()) {
+            interval
+        } else if let Some(cc) = fe.curve_class() {
+            cc.interval()
+        } else {
             return Ok(false);
-        }
+        };
         let Some(curve) = self.brep().edge(e)?.curve.as_ref() else {
             return Ok(false);
         };
-        let rail_box = match curve.certified_bounding_box(k, &curve.natural_interval()) {
+        // the box must cover every parameter the classifier evaluates
+        let natural = curve.natural_interval();
+        if !evaluated.is_contained_by(&natural, 0.0) {
+            return Ok(false);
+        }
+        let rail_box = match curve.certified_bounding_box(k, &natural) {
             Ok(Some(b)) => b,
             Err(error) if error.is_unported_or_cancelled() => return Err(error),
             Ok(None) | Err(_) => return Ok(false),

@@ -23,6 +23,16 @@ pub struct RouteCreateParams {
     /// The cable's outside diameter, in mm (above 0). Default: none.
     #[serde(default)]
     pub od: Option<f64>,
+    /// The cable's length on each span, in mm: one a span, each at least its anchors'
+    /// distance. With it, `route.check` solves the shape the cable takes. Give this or
+    /// `cut_length`, not both. Default: none (the route is a path).
+    #[serde(default)]
+    pub lengths: Option<Vec<f64>>,
+    /// The length the cable is cut to, in mm: shared out over the spans as laid at the pose
+    /// shown (each its anchors' distance, and the spare in proportion to those distances), and
+    /// saved as `lengths`. Give this or `lengths`, not both.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
 }
 
 /// Change a saved route: its name, its outside diameter, or its whole list of anchors. One
@@ -45,6 +55,15 @@ pub struct RouteEditParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub od: Option<Option<f64>>,
+    /// The cable's new length on each span, in mm, as `route.create` takes it. `null` clears
+    /// the lengths (the route becomes a path); omit to keep them.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub lengths: Option<Option<Vec<f64>>>,
+    /// A new cut length, shared out over the spans as laid at the pose shown, as
+    /// `route.create` takes it. Not with `lengths`.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
 }
 
 /// List the saved routes. Takes an empty object.
@@ -59,6 +78,21 @@ pub struct RouteDeleteParams {
     #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "route_schema")]
     pub route: Option<Value>,
+}
+
+/// Add the cable's body for a saved route to the timeline: a Cable feature that sweeps the
+/// route's outside diameter along the cable where the parts are placed, rebuilt whenever a joint
+/// or an edit moves a part the route is tied to, and seen by interference checks and exports.
+/// A route with lengths lays the cable as the shape `route.check` solves (solved afresh at each
+/// rebuild); one without, along its anchors with its rounded corners. Only in the top assembly.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteBodyParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    #[serde(flatten, deserialize_with = "super::types::feature_common")]
+    pub common: super::types::FeatureCommon,
 }
 
 fn route_required(schema: &mut schemars::Schema) {
@@ -120,6 +154,11 @@ pub enum RouteAnchorShown {
         radius: Option<f64>,
         /// Whether the cable may round past this corner instead of passing through it.
         round: bool,
+        /// The cable's direction at the anchor, as a world direction at the shown placement,
+        /// or `null`: none was given. Pass this as `direction`.
+        direction: Option<[f64; 3]>,
+        /// Whether the cable slides through the anchor instead of being tied there.
+        slides: bool,
     },
     /// The anchor is broken: its part was deleted, suppressed, reparented or replaced, or the
     /// linked source under it was re-read. The route keeps it until it is re-attached.
@@ -158,6 +197,48 @@ pub struct RouteShown {
     pub od: Option<f64>,
     /// The route's anchors, in order, each with where it sits or why it cannot be read.
     pub anchors: Vec<RouteAnchorShown>,
+    /// The cable's length on each span, in mm, or `null`: the route is a path.
+    pub lengths: Option<Vec<f64>>,
+    /// The installation the user accepted, or `null`: none was (the solve starts cold).
+    pub accepted: Option<RouteAcceptedListed>,
+}
+
+/// An accepted installation, as `route.list` reads it back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteAcceptedListed {
+    /// How many spans its centreline lists.
+    pub spans: usize,
+    /// Its whole length, in mm.
+    pub length_mm: f64,
+}
+
+/// Accept a route's installation: solve the cable's shape where the parts are placed now and
+/// save it on the route, with the anchor placements it was accepted at. Route Check's pose
+/// chain and the Cable body's rebuild are seeded from it, so a cable with two mirror shapes
+/// follows the side the user installed instead of whichever side a cold solve lands on. One
+/// undo step. Editing the route's anchors or lengths clears it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteAcceptParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+}
+
+/// What `route.accept` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteAccepted {
+    /// The route's id, unchanged by the acceptance.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// How many spans the accepted installation's centreline lists.
+    pub spans: usize,
+    /// The accepted installation's whole length, in mm.
+    pub length_mm: f64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// What `route.list` returns.
@@ -169,7 +250,3 @@ pub struct RouteListed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "routes_tests.rs"]
-mod tests;

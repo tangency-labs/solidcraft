@@ -62,14 +62,15 @@ impl IconSource {
     }
 }
 
-/// What a mesh can be sent to. `Slicer` is the only kind there is. It is the extension point for a
-/// later Send to App: a new kind would name programs that are not slicers (a viewer, a CAM tool, a
-/// converter), each with its own accepted formats and way of taking a file, and would send through
-/// the same pipeline as `file.send_to_slicer` (write the file, find the target, start it and wait if
-/// it needs that, hand the file over, report).
+/// What a file can be sent to. `Slicer` is the table below and what `file.slicers` lists. `App` is
+/// Send to App (RFC 0018): a program the user added that is not a slicer (a viewer, a CAM tool, a
+/// converter), with its own accepted formats and argument template (see [`crate::apps`], which
+/// resolves and starts it). Both send through the same pipeline (write the file, find the target,
+/// start it, report).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetKind {
     Slicer,
+    App,
 }
 
 /// How a target takes the file it is sent.
@@ -1101,10 +1102,17 @@ fn bus_list(program: &str, limit: std::time::Duration) -> Bus {
         // blocked reader behind until that process lets go.
         let Some(mut stdout) = child.stdout.take() else { return Bus::Unknown };
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = start_reader(move || {
             let mut text = String::new();
             let _ = tx.send(stdout.read_to_string(&mut text).ok().map(|_| text));
         });
+        // A system out of threads gives no reader, and reading here could wait forever on a pipe a
+        // left-over process holds open: the list can't be had, so `busctl` is ended (#26214).
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Bus::Unknown;
+        }
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -1124,6 +1132,23 @@ fn bus_list(program: &str, limit: std::time::Duration) -> Bus {
             _ => Bus::Unknown,
         }
     }
+}
+
+/// Start the thread that reads `busctl`'s list. An error when the system gives no thread (its
+/// thread limit is reached), which tests can have it do.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn start_reader(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_THREADS.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    std::thread::Builder::new().name("busctl reader".into()).spawn(work).map(drop)
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Tests: [`start_reader`] on this thread is refused while set.
+    static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The first column of each line: the bus names.
@@ -1727,6 +1752,30 @@ mod tests {
         assert_eq!(bus_list(&lingers, std::time::Duration::from_millis(200)), Bus::Slow);
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
         assert_eq!(bus_list(&root.join("missing").to_string_lossy(), std::time::Duration::from_secs(1)), Bus::Unknown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// At the system's thread limit there is no thread to read the list on: the bus can't be told,
+    /// and the app goes on instead of ending (#26214). `busctl` is ended, not left running.
+    #[cfg(unix)]
+    #[test]
+    fn a_busctl_whose_reader_thread_is_refused_is_unknown_and_ended() {
+        let root = scratch("busctl-refused");
+        let answers = fake_program(&root, "answers", "echo ':1.5 1 x'");
+        let hang = fake_program(&root, "hang", "exec sleep 30");
+        let refused = |program: &str| {
+            REFUSE_THREADS.with(|r| r.set(true));
+            let started = std::time::Instant::now();
+            let listed = bus_list(program, std::time::Duration::from_secs(10));
+            REFUSE_THREADS.with(|r| r.set(false));
+            (listed, started.elapsed())
+        };
+        assert_eq!(refused(&answers).0, Bus::Unknown);
+        let (listed, took) = refused(&hang);
+        assert_eq!(listed, Bus::Unknown);
+        assert!(took < std::time::Duration::from_secs(5), "ended at once, not waited for: {took:?}");
+        // With a thread the list is read as before.
+        assert!(matches!(bus_list(&answers, std::time::Duration::from_secs(5)), Bus::Names(_)));
         std::fs::remove_dir_all(root).unwrap();
     }
 

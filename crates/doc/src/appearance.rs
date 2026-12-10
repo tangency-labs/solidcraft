@@ -6,10 +6,11 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 use crate::Document;
+use crate::document::BodyCreators;
 
 /// A look: a name (a library entry's, or "Custom"), sRGB colour and opacity (1 = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -260,6 +261,26 @@ impl AppearanceChain {
     }
 }
 
+/// Where a look a body shows comes from, when no one assigned it in this design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookSource {
+    /// The body's physical material.
+    Material,
+    /// The file the body was imported from.
+    Imported,
+}
+
+/// A look shown on a body, or on one face of it (`face`, a B-rep face index), that no one
+/// assigned in this design: [`Document::shown_unassigned_looks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLook {
+    pub look: Look,
+    pub source: LookSource,
+    /// The body's definition name (the name appearances are assigned by).
+    pub body: String,
+    pub face: Option<usize>,
+}
+
 /// The built-in appearance library: (name, colour, opacity).
 #[path = "../embedded/assets/appearances/library.rs"]
 mod defaults;
@@ -299,7 +320,7 @@ impl Document {
         match target {
             AppearanceTarget::Body(name) | AppearanceTarget::Face { body: name, .. } => {
                 let body = state.body(name).ok_or_else(|| crate::DocError::Invalid(format!("no body `{name}`")))?;
-                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body));
+                let mut chain = self.body_appearance_chain(body.definition_name(), self.model_body_component(body), &BodyCreators::search(self));
                 if let AppearanceTarget::Face { face, .. } = target {
                     if face >= body.body.face_count() {
                         return Err(crate::DocError::Invalid("unknown face index".into()));
@@ -327,23 +348,26 @@ impl Document {
                         self.body_components.get(&b.name).copied().or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
                     }
                 };
+                let creators = BodyCreators::indexed(self);
                 let mut materials = state
                     .bodies
                     .iter()
                     .filter(|b| owner(b) == id)
-                    .map(|b| self.resolved_body_material(b.definition_name()).and_then(|m| self.material_look(m)));
+                    .map(|b| self.resolved_body_material_with(b.definition_name(), &creators).and_then(|m| self.material_look(m)));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
         }
     }
 
-    fn body_appearance_chain(&self, name: &str, component: u64) -> AppearanceChain {
+    /// `creators` finds the features that made the body and its seeds, for its material
+    /// ([`BodyCreators::indexed`] when building the chains of many bodies).
+    fn body_appearance_chain<'a>(&'a self, name: &str, component: u64, creators: &BodyCreators<'a>) -> AppearanceChain {
         AppearanceChain {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.resolved_body_material(name).and_then(|material| self.material_look(material)),
+            material: self.resolved_body_material_with(name, creators).and_then(|material| self.material_look(material)),
         }
     }
 
@@ -386,14 +410,62 @@ impl Document {
         looks
     }
 
-    /// Shared definition appearance for a computed occurrence body whose owning component is already known.
-    pub(crate) fn model_body_look_in(&self, body: &crate::ModelBody, component: u64) -> Option<Look> {
-        self.body_appearance_chain(body.definition_name(), component).resolved().cloned()
+    /// The looks bodies show that no one assigned in this design (#14856): imported face colours
+    /// that no face look of the design covers, and on a body with no body or component look, its
+    /// physical material's look, else the colour it was imported with. A body look counts only
+    /// where some face has no look of its own. A body is listed by its definition name, once
+    /// however often it is placed; a body with no colour of its own gives nothing.
+    pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
+        let owners = self.model_body_components(state);
+        let overrides = self.face_overrides_by_body();
+        let creators = BodyCreators::indexed(self);
+        let mut faces_done = std::collections::HashSet::new();
+        let mut body_done = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (b, owner) in state.bodies.iter().zip(owners) {
+            let name = b.definition_name();
+            if body_done.contains(name) {
+                continue;
+            }
+            // Face looks belong to the definition; a placement's component can only change
+            // whether the body look shows.
+            let mut covered = BTreeSet::new();
+            let mut authored = Vec::new();
+            if let Some(list) = overrides.get(name) {
+                self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
+            }
+            covered.extend(authored.iter().map(|(face, _)| *face));
+            for (face, look) in self.imported_face_colors(b) {
+                if covered.insert(face) && !faces_done.contains(name) {
+                    out.push(ShownLook { look, source: LookSource::Imported, body: name.to_string(), face: Some(face) });
+                }
+            }
+            faces_done.insert(name.to_string());
+            let chain = self.body_appearance_chain(name, owner, &creators);
+            if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
+                continue;
+            }
+            body_done.insert(name.to_string());
+            let shown = match chain.material {
+                Some(look) => Some((look, LookSource::Material)),
+                None => Self::display_look_with_look(b, None).map(|look| (look, LookSource::Imported)),
+            };
+            if let Some((look, source)) = shown {
+                out.push(ShownLook { look, source, body: name.to_string(), face: None });
+            }
+        }
+        out
+    }
+
+    /// Shared definition appearance for a computed occurrence body whose owning component is
+    /// already known, its material found through `creators` (see [`Self::body_appearance_chain`]).
+    pub(crate) fn model_body_look_in<'a>(&'a self, body: &crate::ModelBody, component: u64, creators: &BodyCreators<'a>) -> Option<Look> {
+        self.body_appearance_chain(body.definition_name(), component, creators).resolved().cloned()
     }
 
     /// Shared definition appearance for a computed occurrence body.
     pub fn model_body_look(&self, body: &crate::ModelBody) -> Option<Look> {
-        self.model_body_look_in(body, self.model_body_component(body))
+        self.model_body_look_in(body, self.model_body_component(body), &BodyCreators::search(self))
     }
 
     /// Effective body opacity given an already-resolved [`Self::model_body_look`].
@@ -411,7 +483,7 @@ impl Document {
     /// A body's look (without face appearances): its own, else its component's, else its
     /// material's.
     pub fn body_look(&self, name: &str, feature: u64) -> Option<Look> {
-        self.body_appearance_chain(name, self.body_component(name, feature)).resolved().cloned()
+        self.body_appearance_chain(name, self.body_component(name, feature), &BodyCreators::search(self)).resolved().cloned()
     }
 
     /// Face appearances on a body: (point on the face, look).
@@ -632,8 +704,13 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
 
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
-    let edges = &b.body.record().edges;
-    let touch = |x: usize, y: usize| edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == x) && e.uses.iter().any(|u| u.face as usize == y));
+    let topology = b.body.topology();
+    let touch = |x: usize, y: usize| {
+        (0..topology.edge_count()).any(|e| {
+            let faces = topology.edge_faces(e);
+            faces.contains(&x) && faces.contains(&y)
+        })
+    };
     while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
         group.push(h);
     }
@@ -712,6 +789,7 @@ pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// Only an appearance change is appearance-only: with any other field changed too, or with
     /// nothing changed, the model must be evaluated as usual.
@@ -1035,7 +1113,7 @@ mod tests {
         let pts: Vec<Vec2> = (0..sides)
             .map(|i| {
                 let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
-                Vec2::new(radius * angle.cos(), radius * angle.sin())
+                Vec2::new(radius * angle.det_cos(), radius * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
@@ -1370,6 +1448,7 @@ mod tests {
     mod starter_pack {
         use crate::appearance::Look;
         use crate::appearance_pack::*;
+        use cad_geom::det::DetMath;
         use std::collections::BTreeSet;
 
         #[test]
@@ -1431,7 +1510,7 @@ mod tests {
                 assert_eq!(preset.requirements, &[Requirement::Refraction, Requirement::CertifiedThinOrClosed]);
                 // Compatibility of illustrative values only: the real optics adapter must
                 // derive and admit these absorption values after geometry certification.
-                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.ln() / recipe.reference_path_mm) <= 100.0));
+                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.det_ln() / recipe.reference_path_mm) <= 100.0));
                 for channel in [0.0, -1.0, 1.01, f64::NAN, f64::INFINITY] {
                     let mut bad = recipe;
                     bad.transmission_linear_rgb[0] = channel;
