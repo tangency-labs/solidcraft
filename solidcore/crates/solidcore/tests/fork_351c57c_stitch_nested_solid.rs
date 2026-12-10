@@ -20,7 +20,7 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::heal::stitch::p2::stitch_into_solid;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::{Point2, Point3, PI};
+use solidcore::math::{det, Point2, Point3, PI};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::face::p1::calculate_shell_bounding_box;
 use solidcore::surface::plane::Plane;
@@ -189,7 +189,7 @@ fn a_rim_blend_beside_a_notch_touching_the_hollow_keeps_its_volume() {
                 let (s, t) = edge::start_end_vertices(&b, e).unwrap();
                 [s, t].iter().all(|v| {
                     let p = vertex::point(&b, v.unwrap()).unwrap();
-                    (p.z - z).abs() < 1e-9 && (p.x.hypot(p.y) - 20.0).abs() < 1e-9
+                    (p.z - z).abs() < 1e-9 && (det::hypot(p.x, p.y) - 20.0).abs() < 1e-9
                 })
             })
             .collect();
