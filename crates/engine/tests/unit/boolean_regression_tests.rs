@@ -4993,3 +4993,68 @@ fn joining_almost_overlapping_cylindrical_bosses_builds() {
     let got = volume(&s, "Base");
     assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }
+
+// Refs #500: disc volume 2π40² minus the tool overlap π20² × 1.
+#[test]
+fn revolved_cut_removes_only_the_overlapping_half_of_a_disc() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.cylinder", json!({"radius": 40, "height": 2, "base": [-1, 0, 0], "axis": "X", "body_name": "Disc"})),
+        ("sketch.create", json!({"plane": "XZ", "name": "R"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "R", "axis": "X", "operation": "cut", "targets": ["Disc"]})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 2800.0 * std::f64::consts::PI;
+    let actual = volume(&s, "Disc");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #559: 70×50×30 − 66×46×28 = 19992; subtract the Ø1 × 30 bore.
+#[test]
+fn rim_hole_removes_a_full_height_cylinder_from_the_shell() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-35, -25, 0], "length": 70, "width": 50, "height": 30})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 2})),
+        ("solid.hole", json!({"position": [0, 24, 30], "diameter": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 19992.0 - 30.0 * std::f64::consts::PI * 0.5_f64.powi(2);
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #562: four R3 corners remove 9(4−π) from each section; height becomes 11.
+#[test]
+fn pulling_a_rounded_floor_preserves_its_analytic_section() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10})),
+        ("solid.fillet", json!({"edges": [[30, 20, 5], [-30, 20, 5], [-30, -20, 5], [30, -20, 5]], "radius": 3})),
+        ("solid.press_pull", json!({"face": [0, 0, 0], "distance": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 11.0 * (60.0 * 40.0 - 9.0 * (4.0 - std::f64::consts::PI));
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
