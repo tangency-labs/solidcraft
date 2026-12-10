@@ -321,6 +321,8 @@ pub struct JointForm {
     pub hover: Hover,
     /// Temporary hover mode in this dialog's Options section.
     preview_alignment_on_hover: bool,
+    /// A new joint that moves a part captures the move at once (#26617): `joint.create`'s `capture`.
+    pub capture_position: bool,
     /// Saved secondary references while editing; picked replacements live in the inputs.
     pub alignment: [Option<Value>; 2],
     pub reverse_alignment: [bool; 2],
@@ -376,6 +378,7 @@ impl JointForm {
             phase: 0.0,
             hover: None,
             preview_alignment_on_hover: true,
+            capture_position: true,
             alignment: [None, None],
             reverse_alignment: [false; 2],
             alignment_order: [0, 1],
@@ -841,7 +844,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 _ => None,
             }?;
             if matches!(plane.as_ref(), solidcraft_engine::doc::PlaneRef::Datum { .. }) {
-                return Some(Sel::Plane { name });
+                return Some(Sel::Plane { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -849,20 +852,20 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Plane { name });
+            return Some(Sel::Plane { name, feature: None });
         }
         Snap::Axis { axis, .. } => {
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { name }) => {
-                    Some(name.clone())
+                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
+                    s.doc.feature(feature.0).map(|f| f.name.clone())
                 }
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
                 _ => None,
             }?;
             if matches!(axis.as_ref(), solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { .. })) {
-                return Some(Sel::Axis { name });
+                return Some(Sel::Axis { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -870,7 +873,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Axis { name });
+            return Some(Sel::Axis { name, feature: None });
         }
         Snap::SketchPoint { sketch, point, .. } => {
             let path = origin_placement(s, o)?;
@@ -1455,7 +1458,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
     let (body, mut snap) = match sel {
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             // A datum side round-trips through its key: the pick stands for that placement's datum.
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
@@ -1512,7 +1515,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_normal).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": plane_name}) })
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
                 let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
@@ -1567,7 +1570,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_dir).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": axis_name}) })
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             let c = model_st.construct.iter().find(|c| c.name == *name)?;
             let p = match &c.geom {
                 solidcraft_engine::doc::construct::ConstructGeom::Point(p) => *p,
@@ -2122,6 +2125,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
+                } else {
+                    options.push(Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position));
                 }
                 options.extend([
                     Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
@@ -3311,8 +3316,15 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
             Ok(value)
         }
         Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
-        Sel::Axis { name } | Sel::Plane { name } => {
+        Sel::Axis { name, feature } | Sel::Plane { name, feature } => {
             let axis = matches!(sel, Sel::Axis { .. });
+            let construction_ref = |id: u64| feature_ref(id, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":id}));
+            // A pick with an id is the construction it names (#28984), whatever its name: an older
+            // design may hold a construction plane called `XY`.
+            if let Some(id) = feature {
+                let construction = model.construct.iter().find(|c| c.feature == *id).ok_or("alignment construction no longer exists")?;
+                return construction_ref(construction.feature);
+            }
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let [occurrence] = datum.path.as_slice() else {
                     return Err("secondary alignment on nested occurrence paths is not supported yet".into());
@@ -3334,12 +3346,13 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                 let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
                 return Ok(json!({"reference":reference,"occurrence":0}));
             }
+            // A pick without an id: the construction of that name, when it is the only one.
             let mut found = model.construct.iter().filter(|c| c.name == *name);
             let construction = found.next().ok_or("alignment construction no longer exists")?;
             if found.next().is_some() {
                 return Err("alignment construction name is ambiguous".into());
             }
-            feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
+            construction_ref(construction.feature)
         }
         _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),
     }
@@ -3767,6 +3780,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
+            p["capture"] = json!(f.capture_position);
             for (i, key) in ["a_alignment", "b_alignment"].into_iter().enumerate() {
                 if let Some(value) = &alignment[i] {
                     p[key] = value.clone();

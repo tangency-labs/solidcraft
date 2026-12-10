@@ -5304,6 +5304,18 @@ mod tests {
         }
     }
 
+    /// The Encryption note wraps inside the window instead of running past its edge (#29070).
+    #[test]
+    fn the_encryption_note_stays_inside_the_preferences_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        super::control(&mut h.app, &serde_json::json!({"open": "Security"})).unwrap();
+        h.frames(5);
+        let window = crate::scenario::rect_of("prefs:window").unwrap();
+        let note = crate::scenario::rect_of("prefs:security:encryption_note").unwrap();
+        assert!(note.left() >= window.left() && note.right() <= window.right(), "{note:?} outside {window:?}");
+    }
+
     #[test]
     fn invalid_legacy_panel_preferences_recover_before_shared_host_setup() {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -6579,6 +6591,23 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    /// A long checkbox label on the General page wraps inside the page: it takes more than one
+    /// line and stays within the page's width (#29066).
+    #[test]
+    fn a_long_label_on_the_general_page_wraps_inside_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1000,"height":720}));
+        open_at(&mut h.app, PAGE_GENERAL);
+        h.frames(6);
+        reveal_preference(&mut h, "prefs:cadmpeg_import");
+        let rect = |handle: &str| crate::scenario::rect_of(handle).unwrap();
+        // "Export STEP and IGES with cadmpeg" below it has a label short enough for one line.
+        let (long, short, page) = (rect("prefs:cadmpeg_import"), rect("prefs:cadmpeg_export"), rect("dialog:page_body"));
+        assert!(long.left() >= page.left() && long.right() <= page.right() + 0.5, "the label stays inside the page: {long:?} in {page:?}");
+        assert!(long.height() > short.height() + 1.0, "the label takes a second line: {long:?}, one line is {short:?}");
     }
 
     #[test]
@@ -12734,7 +12763,7 @@ mod tests {
         h.call("ui.start", json!({"command":"construct.plane.offset"}));
         h.step(&json!({"click":{"browser":"Front"}})).unwrap();
         let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone());
-        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }]));
+        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]));
         assert!(painted_texts(&mut h).iter().any(|t| t == "Front"), "the chip shows the plane's name");
         h.step(&json!({"widget":"OK"})).unwrap();
         h.frames(2);
