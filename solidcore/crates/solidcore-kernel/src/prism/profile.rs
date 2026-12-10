@@ -1601,22 +1601,13 @@ pub fn sections_back_to_back(
 #[non_exhaustive]
 pub enum ProfileRefusal {
     /// More than [`MAX_SEGMENTS`] segments. The check stops as soon as the count crosses the limit.
-    SegmentBudget {
-        /// Segments counted up to and including the loop that crossed the limit.
-        counted: usize,
-    },
+    SegmentBudget(ProfileSegmentBudget),
     /// A loop without segments.
-    EmptyLoop {
-        /// One-based loop number across the supplied regions, with each outer loop first.
-        number: usize,
-    },
+    EmptyLoop(ProfileEmptyLoop),
     /// A segment ends too far from the start of the next segment, including the join back to the first.
-    OpenLoop {
-        /// One-based loop number across the supplied regions, with each outer loop first.
-        number: usize,
-        /// One-based number of the segment before the gap.
-        after_segment: usize,
-    },
+    OpenLoop(ProfileOpenLoop),
+    /// The loop closure tolerance is negative or not finite after scaling.
+    ClosureTolerance,
     /// A line or arc not finite or of no length, or an arc of no positive radius or one that
     /// does not build at the zone tolerance given (its whole circle within it, its `|sweep|` past
     /// [`largest_arc_sweep`] or at most [`smallest_arc_sweep`], or within 0.01 degrees short of a
@@ -1626,24 +1617,78 @@ pub enum ProfileRefusal {
     FreeForm,
 }
 
+/// The count that crossed the planar profile segment limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileSegmentBudget {
+    counted: usize,
+}
+
+impl ProfileSegmentBudget {
+    /// Segments counted up to and including the loop that crossed the limit.
+    #[must_use]
+    pub const fn counted(&self) -> usize {
+        self.counted
+    }
+}
+
+/// The location of an empty loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileEmptyLoop {
+    number: usize,
+}
+
+impl ProfileEmptyLoop {
+    /// One-based loop number across the supplied regions, with each outer loop first.
+    #[must_use]
+    pub const fn number(&self) -> usize {
+        self.number
+    }
+}
+
+/// The location of a gap in a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileOpenLoop {
+    number: usize,
+    after_segment: usize,
+}
+
+impl ProfileOpenLoop {
+    /// One-based loop number across the supplied regions, with each outer loop first.
+    #[must_use]
+    pub const fn number(&self) -> usize {
+        self.number
+    }
+
+    /// One-based number of the segment before the gap.
+    #[must_use]
+    pub const fn after_segment(&self) -> usize {
+        self.after_segment
+    }
+}
+
 impl fmt::Display for ProfileRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SegmentBudget { counted } => {
+            Self::SegmentBudget(limit) => {
                 write!(
                     f,
-                    "at least {counted} segments, past the limit of {MAX_SEGMENTS}"
+                    "at least {} segments, past the limit of {MAX_SEGMENTS}. Simplify the profile.",
+                    limit.counted()
                 )
             }
-            Self::EmptyLoop { number } => write!(f, "loop {number} is empty"),
-            Self::OpenLoop {
-                number,
-                after_segment,
-            } => {
+            Self::EmptyLoop(empty) => {
+                write!(f, "loop {} is empty. Remove it or give it a closed boundary.", empty.number())
+            }
+            Self::OpenLoop(open) => {
                 write!(
                     f,
-                    "loop {number} does not close after segment {after_segment}"
+                    "loop {} does not close after segment {}. Join the adjacent ends.",
+                    open.number(),
+                    open.after_segment()
                 )
+            }
+            Self::ClosureTolerance => {
+                f.write_str("the loop closure tolerance must be non-negative and stay finite when multiplied by ten")
             }
             Self::LineOrArc => {
                 f.write_str("lines and circular arcs must be finite and of some length")
@@ -1663,13 +1708,18 @@ impl fmt::Display for ProfileRefusal {
 ///
 /// # Errors
 ///
-/// The [`ProfileRefusal`] that applies first. A `zone_tol` that is not finite and positive
+/// The [`ProfileRefusal`] that applies first. The closure distance `10 * tol` must be finite
+/// and non-negative. A `zone_tol` that is not finite and positive
 /// refuses every arc ([`ProfileRefusal::LineOrArc`]).
 pub fn check_regions<'a>(
     regions: impl Iterator<Item = &'a Region2>,
     tol: f64,
     zone_tol: f64,
 ) -> std::result::Result<(), ProfileRefusal> {
+    let closure_tol = tol * 10.0;
+    if !closure_tol.is_finite() || closure_tol < 0.0 {
+        return Err(ProfileRefusal::ClosureTolerance);
+    }
     let zone_ok = zone_tol.is_finite() && zone_tol > 0.0;
     let mut count = 0usize;
     let finite = |p: Point2| finite2(p) && p.x.abs() < 1e9 && p.y.abs() < 1e9;
@@ -1677,10 +1727,14 @@ pub fn check_regions<'a>(
     for (index, lp) in regions.flat_map(Region2::loops).enumerate() {
         count = count.saturating_add(lp.segs.len());
         if count > MAX_SEGMENTS {
-            return Err(ProfileRefusal::SegmentBudget { counted: count });
+            return Err(ProfileRefusal::SegmentBudget(ProfileSegmentBudget {
+                counted: count,
+            }));
         }
         if lp.segs.is_empty() {
-            return Err(ProfileRefusal::EmptyLoop { number: index + 1 });
+            return Err(ProfileRefusal::EmptyLoop(ProfileEmptyLoop {
+                number: index + 1,
+            }));
         }
         for s in &lp.segs {
             let ok = match *s {
@@ -1721,11 +1775,11 @@ pub fn check_regions<'a>(
                 });
             }
         }
-        if let Some(join) = lp.first_open_join(tol * 10.0) {
-            return Err(ProfileRefusal::OpenLoop {
+        if let Some(join) = lp.first_open_join(closure_tol) {
+            return Err(ProfileRefusal::OpenLoop(ProfileOpenLoop {
                 number: index + 1,
                 after_segment: join + 1,
-            });
+            }));
         }
     }
     Ok(())

@@ -1701,10 +1701,13 @@ fn planar_profile_refusal_counts_segments_across_operands() {
         ]),
         holes: vec![],
     };
-    let error = planar_regions_boolean(&[plate], &[other], BooleanOp::Union, 1e-7).unwrap_err();
+    // The limit check stops at the second rectangle, before counting the third.
+    let later = rectangle(v(0.0, 5.0), v(2.0, 6.0));
+    let error =
+        planar_regions_boolean(&[plate], &[other, later], BooleanOp::Union, 1e-7).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "planar profile refused: at least 8197 segments, past the limit of 8192"
+        "planar profile refused: at least 8197 segments, past the limit of 8192. Simplify the profile."
     );
 }
 
@@ -1713,7 +1716,10 @@ fn planar_profile_refusal_identifies_an_empty_hole() {
     let mut plate = rectangle(Vec2::ZERO, v(12.0, 10.0));
     plate.holes.push(Loop2 { segs: vec![] });
     let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
-    assert_eq!(error.to_string(), "planar profile refused: loop 2 is empty");
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: loop 2 is empty. Remove it or give it a closed boundary."
+    );
 }
 
 #[test]
@@ -1729,7 +1735,7 @@ fn planar_profile_refusal_identifies_the_open_join() {
     let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "planar profile refused: loop 2 does not close after segment 1"
+        "planar profile refused: loop 2 does not close after segment 1. Join the adjacent ends."
     );
 }
 
