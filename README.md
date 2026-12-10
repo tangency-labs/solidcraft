@@ -62,7 +62,8 @@
 ARM64 and 32-bit builds, portable zip, .deb, .rpm, Flatpak and the other packages are on the
 [downloads page](docs/downloads.md). The macOS app is signed with a Developer ID and notarized by
 Apple. The Windows files are unsigned for now ([code signing and privacy](https://docs.solidcraft.io/code-signing-policy.html)),
-so SmartScreen may warn: choose **More info**, then **Run anyway**. On SolidCraft 0.11 to 0.14, download once by hand; see
+so SmartScreen may warn: choose **More info**, then **Run anyway**. Windows 11's Smart App Control
+has no **Run anyway**: if it blocks SolidCraft, use the [web app][web-app]. On SolidCraft 0.11 to 0.14, download once by hand; see
 [updating](https://docs.solidcraft.io/guide/updates.html#updating-from-011-to-014).
 On Windows with SolidCraft 0.53 or earlier, also download the MSI or the portable ZIP once by hand: from
 0.58.0 the standalone x64 EXE is no longer published, so the in-app update can't finish. 0.54 and later

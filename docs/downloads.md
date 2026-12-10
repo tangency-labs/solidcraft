@@ -32,6 +32,10 @@ and the disk image carry the notarization ticket), so they open normally.
 The Windows downloads aren't signed yet. If SmartScreen warns you, choose **More info**, then
 **Run anyway**.
 
+Smart App Control on Windows 11 is different: it can block unsigned apps outright, with no
+**Run anyway** and no exception for a single app. If it blocks SolidCraft, installer or portable
+zip, use the [web app][web-app] until the Windows files are signed.
+
 **On SolidCraft 0.11 to 0.14?** Its **Update now** can't install 0.15.0 or later, because the
 releases moved to a new address. Download the new version once from the links above; after that,
 updating from inside SolidCraft works again ([details](https://docs.solidcraft.io/guide/updates.html#updating-from-011-to-014)).
