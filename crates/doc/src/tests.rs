@@ -3039,6 +3039,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
                 body_name_template: None,
                 body_name_start: None,
             },
