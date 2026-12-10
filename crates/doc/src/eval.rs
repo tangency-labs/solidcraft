@@ -23104,8 +23104,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             continue;
         }
         let seed = match &kind {
-            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, *id)),
-            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, features),
+            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, feature_component, *id)),
+            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
         let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
@@ -23244,8 +23244,8 @@ fn path_pattern_seed(doc: &Document, st: &ModelState, component: u64, bodies: &[
 }
 
 /// The origin of the first seed component referenced (directly or transitively) by a chained
-/// component pattern's `features`.
-fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option<Vec3> {
+/// component pattern's `features`, in the frame of component `own`.
+fn chained_pattern_seed_origin(doc: &Document, own: u64, features: &[FeatureId]) -> Option<Vec3> {
     let mut stack: Vec<(FeatureId, usize)> = features.iter().rev().map(|&id| (id, 0)).collect();
     let mut visited = std::collections::HashSet::new();
     while let Some((id, depth)) = stack.pop() {
@@ -23255,7 +23255,7 @@ fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option
         let Some(f) = doc.feature(id.0) else { continue };
         match &f.kind {
             FeatureKind::Pattern { components, .. } if !components.is_empty() => {
-                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, *cid)) {
+                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, own, *cid)) {
                     return Some(origin);
                 }
             }
@@ -23270,10 +23270,13 @@ fn chained_pattern_seed_origin(doc: &Document, features: &[FeatureId]) -> Option
     None
 }
 
-/// The origin of a component's first occurrence.
-fn occurrence_origin(doc: &Document, component: u64) -> Option<Vec3> {
-    let t = doc.occurrence_of(component)?.transform;
+/// The origin of a component's first occurrence, in the frame of component `own` (the pattern's,
+/// where its path is): the occurrence may sit in a subassembly placed inside it.
+fn occurrence_origin(doc: &Document, own: u64, component: u64) -> Option<Vec3> {
+    let o = doc.occurrence_of(component)?;
+    let t = o.transform;
     let p = Vec3::new(t[3][0], t[3][1], t[3][2]);
+    let p = component_in(doc, own, o.parent).map_or(p, |m| crate::apply_point(&m, p));
     [p.x, p.y, p.z].iter().all(|c| c.is_finite()).then_some(p)
 }
 
@@ -24769,10 +24772,9 @@ fn copy_plan<'a>(
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     match &f.kind {
         FeatureKind::Pattern { pattern, features, bodies, placements, components, .. } => {
-            let seed = components
-                .first()
-                .and_then(|id| occurrence_origin(doc, *id))
-                .or_else(|| (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, features)).flatten());
+            let seed = components.first().and_then(|id| occurrence_origin(doc, f.component, *id)).or_else(|| {
+                (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
+            });
             source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed })
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
