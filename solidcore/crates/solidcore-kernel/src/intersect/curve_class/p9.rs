@@ -941,7 +941,8 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         }
         // A seam the other face's surface provably misses is not met, whatever the curve's
-        // stated tolerance; its material ends keep the tolerant rule.
+        // stated tolerance; its material ends keep the tolerant rule (a seam with no material
+        // ends has none to check, so that part holds vacuously).
         if let (true, Some(ends)) = (ordinary, edge.seam) {
             if let (Some((support, foreign_zone)), Some(source_zone)) = (
                 self.native_foreign_support(),

@@ -4882,7 +4882,7 @@ fn a_notch_beside_a_half_torus_s_seam_within_tolerance_is_cut() {
         s
     };
     let (x, y) = (37.98812311860557, 0.9500010135074068);
-    let (sin, cos) = 40f64.to_radians().sin_cos();
+    let (sin, cos) = 40f64.to_radians().det_sin_cos();
     let turned = volume(&half_torus_notched(x * cos - y * sin, x * sin + y * cos), "Part");
     assert!((turned - 18946.342_086_3).abs() < 1e-6, "{turned}");
     let s = half_torus_notched(x, y);

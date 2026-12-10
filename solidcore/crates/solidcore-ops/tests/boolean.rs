@@ -8658,7 +8658,6 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
 }
 
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn a_notch_whose_wall_passes_a_torus_s_seam_just_past_the_tolerance_is_cut() {
     all_fixes();
     let (ring, tube, r, depth) = (1.8, 0.6, 0.07, 0.3);
@@ -8725,7 +8724,6 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_just_past_the_tolerance_is_cut() {
 /// either side of it. The torus is symmetric about the plane the notch is turned about, so the
 /// same notch turned 40 degrees clear of the seam is the control: the same faces and volume.
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
     all_fixes();
     let (ring, tube, r) = (30.0, 8.0, 0.95);
