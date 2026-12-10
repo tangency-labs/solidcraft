@@ -183,7 +183,9 @@ to the sketch ends the extrusion on it. A plane at a slant cuts the end along it
 face does. A plane the extrusion runs along gives no end, so it can't be picked. A point ends
 the extrusion on the plane through it, parallel to the sketch. Editing the extrusion shows the
 plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target"}` (or just the
-plane's name) and `to: {construct_point: "P1"}`, and the same for `from`.
+plane's name) and `to: {construct_point: "P1"}`, and the same for `from`. With **Two Sides**,
+scripts and MCP give the second side's To Object the same way, as `to2`. The second side ends on
+a level, so it takes a plane parallel to the sketch or a point; a plane at a slant is refused.
 
 **To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
 way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped

@@ -18432,7 +18432,7 @@ pub fn to_object_body(
     // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
     let (p, at) = if second {
         let [to_named, from_named, _] = extent.named_picks();
-        (extent.to2?, usize::from(to_named) + usize::from(from_named))
+        (extent.to2.filter(|_| extent.to2_ref.is_none())?, usize::from(to_named) + usize::from(from_named))
     } else {
         (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
     };
@@ -19019,25 +19019,39 @@ fn feature_tools_with_constructor(
             // (#18691), measured as the first side is, from where the extrude starts.
             let second_end = match (extent.through_all2, extent.to2) {
                 (_, Some(p)) => {
-                    let [to_named, from_named, _] = extent.named_picks();
-                    let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
-                    let face = object_face_at_level(&tst, name, p.0, &ss.plane);
-                    let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
-                    // A Join to it joins that body too, as for the first side.
-                    let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
-                    to_body.extend(second_body.filter(|name| !to_body.contains(name)));
                     let off = match &extent.to_offset2 {
                         Some(e) => val(vals, e, Kind::Length)?,
                         None => 0.0,
                     };
-                    // The second side ends on a level, so only a plane parallel to the sketch fits: the
-                    // first side cuts its tool back to a curved or slanted face, this one does not yet.
-                    if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
-                        return Err(DocError::Invalid(
-                            "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
-                        ));
-                    }
-                    let h = height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0);
+                    let h = match &extent.to2_ref {
+                        // A construction plane or point is found where it is now (#8527), as for the
+                        // first side. It has no face, so no body joins for it.
+                        Some(r) => match reference_end(&ctx, r, &ss.plane, centre, &regions)? {
+                            ReferenceEnd::Level(h) => h,
+                            ReferenceEnd::Slanted(_) => {
+                                return Err(DocError::Invalid(
+                                    "not supported yet: the second side's To Object on a plane not parallel to the sketch; pick a plane parallel to the sketch or a point, or use a Distance".into(),
+                                ));
+                            }
+                        },
+                        None => {
+                            let [to_named, from_named, _] = extent.named_picks();
+                            let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
+                            let face = object_face_at_level(&tst, name, p.0, &ss.plane);
+                            let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
+                            // A Join to it joins that body too, as for the first side.
+                            let second_body = face.filter(|_| !extent.to_body_apart).and_then(|(bi, _)| tst.bodies.get(bi)).map(|b| b.name.clone());
+                            to_body.extend(second_body.filter(|name| !to_body.contains(name)));
+                            // The second side ends on a level, so only a plane parallel to the sketch fits: the
+                            // first side cuts its tool back to a curved or slanted face, this one does not yet.
+                            if end_face.is_some_and(|face| square_face_level(&tst, face, &ss.plane).is_none()) {
+                                return Err(DocError::Invalid(
+                                    "not supported yet: the second side's To Object on a curved face or a face not parallel to the sketch; pick a plane parallel to the sketch, a vertex or a point, or use a Distance".into(),
+                                ));
+                            }
+                            height_at(ObjectEnd::To, &tst, end_face, &ss.plane, centre, p.0)
+                        }
+                    };
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                     let to = h + if h >= start { off } else { -off };
                     if (to - start).abs() < 1e-9 {
@@ -25066,7 +25080,7 @@ fn replays_finite_to_object(f: &Feature) -> bool {
 /// neighbours, and a Join or Cut can fail on its application targets even with unchanged ends.
 fn finite_seed_body_reads<'a>(doc: &Document, f: &Feature, st: &'a ModelState) -> Option<Vec<&'a ModelBody>> {
     let FeatureKind::Extrude { extent, operation: Operation::NewBody, .. } = &f.kind else { return None };
-    if extent.to_ref.is_some() || extent.from_ref.is_some() {
+    if extent.to_ref.is_some() || extent.from_ref.is_some() || extent.to2_ref.is_some() {
         return None;
     }
     let picks = [extent.to, extent.from, extent.to2].into_iter().flatten();

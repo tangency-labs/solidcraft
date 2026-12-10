@@ -20,8 +20,8 @@ use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
     NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
-    feature_common, present,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam,
+    TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -190,11 +190,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub through_all2: Option<bool>,
     /// Two Sides: the second side extrudes up to this vertex, point or face parallel to the
-    /// sketch (To Object for the second side) instead of `distance2`. A curved or slanted face is
-    /// not supported yet and is refused.
+    /// sketch (To Object for the second side), or up to a plane parallel to the sketch or a
+    /// construction point, followed when it moves, instead of `distance2`. A curved or slanted
+    /// face or plane is not supported yet and is refused.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "ToPoint")]
-    pub to2: Option<ToPoint>,
+    #[schemars(with = "ToObject2")]
+    pub to2: Option<ToObject2>,
     /// How far past `to2` to go.
     #[serde(default)]
     pub to_offset2: Option<LengthExpr>,
