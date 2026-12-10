@@ -2354,11 +2354,15 @@ const MAX_BODY_NAME: usize = 128;
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "body.rename";
     fn new_name<'a>(cmd: &str, p: &'a Value) -> Result<&'a str> {
-        str_(p, "name")
+        let name = str_(p, "name")
             .map(str::trim)
-            // A drawing's references and saved selections keep the name, and refuse a line break.
-            .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME && !n.chars().any(char::is_control))
-            .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters, without line breaks or other control characters"))
+            .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME)
+            .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
+        // A drawing's references and saved selections keep the name, and refuse a line break.
+        if name.chars().any(char::is_control) {
+            return Err(bad(cmd, "`name` must not contain line breaks or other control characters"));
+        }
+        Ok(name)
     }
     let Some(list) = p.get("bodies").filter(|v| !v.is_null()) else {
         let given = str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?;
