@@ -324,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");

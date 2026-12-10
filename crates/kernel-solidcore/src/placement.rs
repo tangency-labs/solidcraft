@@ -8,6 +8,7 @@
 //! ([`reflected`]) keeps a record of planes, splines, lines and conics with its parameters too,
 //! each face used from its other side and the edges numbered again; of other geometry it is
 //! the kernel's as well.
+use cad_geom::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
     SupportRecord,
@@ -566,6 +567,45 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     Some(out)
 }
 
+/// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices
+/// and the numbers of its planes, lines and splines within `source`'s tolerance of where `motion`
+/// puts them (a motion made in several steps rounds otherwise).
+pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
+    let Some(mut moved) = moved_record(source, motion) else { return false };
+    let mut brep = brep.clone();
+    let (want, at) = (points_of(&mut moved), points_of(&mut brep));
+    if want.len() != at.len() {
+        return false;
+    }
+    for (want, at) in want.into_iter().zip(at) {
+        if want.iter().zip(&*at).all(|(a, b)| (a - b).abs() <= source.tolerance) {
+            *want = *at;
+        }
+    }
+    moved == brep
+}
+
+/// The vertices of a record and the numbers of its planes, lines and splines.
+fn points_of(brep: &mut Brep) -> Vec<&mut [f64; 3]> {
+    let mut points = Vec::new();
+    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(&mut f.nurbs)) {
+        match s {
+            Surface::Plane { origin, u_axis, v_axis } => points.extend([origin, u_axis, v_axis]),
+            Surface::Spline { points: net, .. } => points.extend(net.iter_mut().flatten()),
+            _ => {}
+        }
+    }
+    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(&mut e.nurbs)) {
+        match c {
+            Curve::Line { start, end } => points.extend([start, end]),
+            Curve::Spline { points: controls, .. } => points.extend(controls),
+            _ => {}
+        }
+    }
+    points.extend(brep.vertices.iter_mut().map(|v| &mut v.point));
+    points
+}
+
 /// A linear map that keeps handedness (rows of a matrix with positive determinant) and a
 /// translation: `p ↦ linear · p + translation`.
 struct Affine {
@@ -621,8 +661,8 @@ impl Affine {
         };
         let p = self.direction(frame.x_axis).map(|x| x * radii[0]);
         let q = self.direction(frame.y_axis).map(|x| x * radii[1]);
-        let t0 = 0.5 * (2.0 * dot(p, q)).atan2(dot(p, p) - dot(q, q));
-        let (sin, cos) = t0.sin_cos();
+        let t0 = 0.5 * (2.0 * dot(p, q)).det_atan2(dot(p, p) - dot(q, q));
+        let (sin, cos) = t0.det_sin_cos();
         let e1: [f64; 3] = std::array::from_fn(|i| cos * p[i] + sin * q[i]);
         let e2: [f64; 3] = std::array::from_fn(|i| cos * q[i] - sin * p[i]);
         let (r1, x_axis) = unit(e1)?;

@@ -4,6 +4,7 @@
 //! parameter can be referenced by name from any expression; the dependency graph and cycles
 //! come from the expression references.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "params_import_order.rs"]
@@ -591,11 +592,11 @@ impl Document {
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
             _ => {
-                let scale = 10f64.powi(places);
+                let scale = 10f64.det_powi(places);
                 return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
             }
         };
-        let decimals = (f64::from(places) + per_unit.log10()).ceil().clamp(0.0, 18.0) as usize;
+        let decimals = (f64::from(places) + per_unit.det_log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
