@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::rigid;
 
 fn occurrence(id: u64, component: u64, parent: u64, x: f64) -> Occurrence {
     let mut transform = IDENTITY;
@@ -65,6 +66,17 @@ fn a_pose_is_for_one_occurrence_and_evaluation_does_not_see_it() {
     doc.assembly.poses = vec![pose(10, 20, 9.0)];
     assert_eq!(crate::joints::occurrence_world(&doc, 20)[3][0], 109.0);
     assert_eq!(shown(&doc, &[11, 20]), Some(205.0));
+}
+
+#[test]
+fn a_pose_a_hair_from_the_design_is_still_posed_for_picks() {
+    let mut doc = two_of_one();
+    doc.occurrences.iter_mut().find(|o| o.id == 20).unwrap().transform = IDENTITY;
+    doc.assembly.poses = vec![PlacedPose { occurrence: 11, through: Vec::new(), inner: 20, transform: rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 2e-7) }];
+    // The viewport shows this pose, so a frame read from the design would not match the face
+    // under the pointer: it is posed, although the joint writer would treat the step as rounding.
+    assert!(doc.path_is_posed(&[11, 20]));
+    assert!(!doc.path_is_posed(&[10, 20]), "the other copy stands as designed");
 }
 
 #[test]
