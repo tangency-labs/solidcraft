@@ -1935,6 +1935,13 @@ pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64>
     solidcore_ops::prism::level_on_plane(sketch, point, plane).map_err(|e| KernelError::Invalid(e.to_string()))
 }
 
+/// A point on each half of `plane` either side of the axis through `origin` along `axis`
+/// ([`solidcore_ops::prism::half_planes_about`]): where a revolve To the plane can end. Refused
+/// for a plane that does not hold the axis.
+pub fn half_planes_about(origin: Vec3, axis: Vec3, plane: &Plane) -> Result<[Vec3; 2]> {
+    solidcore_ops::prism::half_planes_about(origin, axis, plane).map_err(|e| KernelError::Invalid(e.to_string()))
+}
+
 /// The least and the most level of `plane` above `sketch` over the profiles' outer loops
 /// ([`solidcore_ops::prism::plane_rise`]).
 pub fn plane_rise(sketch: &Plane, plane: &Plane, regions: &[Region2]) -> Result<(f64, f64)> {

@@ -1192,6 +1192,44 @@ fn patterns_of_components_place_occurrences() {
     assert!(s.execute("solid.pattern.circular", &json!({"components": ["Nope"], "axis": "Z", "count": 2})).is_err());
 }
 
+/// A component inside a subassembly that is turned in the design is patterned along the
+/// direction given, in the design's axes: its copies are not laid out along the subassembly's
+/// own turned axes instead.
+#[test]
+fn a_pattern_of_a_component_in_a_turned_subassembly_follows_the_designs_axes() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let sub = s.doc.occurrences.iter().find(|o| o.name == "Sub:1").map(|o| o.id).unwrap();
+    // Sub turned a quarter turn about Z and moved 100 mm along X.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": sub, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    // A 10 mm cube at Peg's origin: in the world it spans x 90..100, y 0..10.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+    let mut corners: Vec<[f64; 2]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let min = b.mesh().bounds().min;
+            [min.x, min.y]
+        })
+        .collect();
+    corners.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let want = [[90.0, 0.0], [140.0, 0.0], [190.0, 0.0]];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "copies at {corners:?}, want {want:?}");
+    }
+}
+
 /// #12116: a Pattern of a component keeps its count expression, so changing the parameter
 /// adds or removes placements the way a body or feature pattern does. Survivors keep their ids.
 #[test]
@@ -1578,6 +1616,45 @@ fn component_pattern_copies_keep_the_design_unit_when_the_count_changes() {
     }
 }
 
+/// A component inside a subassembly moved 50 mm along X, patterned from the root along an L-shaped
+/// path. The copies are measured from where the part sits on the path (50 mm along it), not from
+/// where it sits inside the subassembly (the path's start), so the third copy turns the corner.
+#[test]
+fn a_path_pattern_of_a_component_in_a_moved_subassembly_measures_from_where_it_sits() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let sub = s.doc.occurrences.iter().find(|o| o.name == "Sub:1").map(|o| o.id).unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    // A 10 mm cube at Peg's origin: in the world its corner is at (50, 0).
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 0], [100, 200]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.pattern.path", json!({"components": ["Peg"], "path_sketch": sk, "path": ["l1", "l2"], "count": 3, "spacing": 50}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+    let mut corners: Vec<[f64; 2]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let min = b.mesh().bounds().min;
+            [min.x, min.y]
+        })
+        .collect();
+    corners.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    // Measured from 50 mm along the path: the copies sit at 100 mm (the corner) and 150 mm
+    // (50 mm up the second line), so they move by (50, 0) and (50, 50).
+    let want = [[50.0, 0.0], [100.0, 0.0], [100.0, 50.0]];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "copies at {corners:?}, want {want:?}");
+    }
+}
+
 /// #4763: a body of a component moved 60 mm along X, patterned from the root. The copy goes
 /// where the pattern puts the body as it is shown (beside it), not where the body sits before
 /// its component is placed (x 10, near the origin).
@@ -1766,6 +1843,26 @@ fn path_pattern_start_point_measures_the_copies_from_the_original() {
         ],
         "backwards",
     );
+}
+
+/// A Pattern on Path saved before `from_seed`, with no start point, measures its copies from the
+/// start of an open path. A negative spacing puts every copy before that start: the pattern is
+/// refused, as it is with a start point, instead of piling every copy onto the path's start.
+#[test]
+fn an_older_path_pattern_whose_copies_run_back_past_the_start_is_refused() {
+    let mut s = ball_on_half_circle(0.0);
+    run(&mut s, "solid.pattern.path", json!({"bodies": ["Ball"], "path_sketch": "Arc", "path": ["a1"], "count": 3, "spacing": "5 * pi"}));
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Path { from_seed, spacing, .. }, .. } = &mut f.kind {
+            *from_seed = false;
+            *spacing = "-5 * pi".into();
+        }
+    }
+    s.doc = Arc::new(doc);
+    s.refresh();
+    let error = s.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("past the start of the path"), "copies at {:?}, error {error:?}", copy_centres(&mut s, "Ball"));
 }
 
 /// #22097: copies follow a closed path from where the body sits, and continue round past the
@@ -8111,6 +8208,27 @@ fn chained_component_pattern_of_rectangular_pattern_updates_parametrically() {
     assert_eq!(count_comp(&s, "Pin"), 8);
     assert_eq!(count_comp(&s, "Sleeve"), 8);
     assert!(s.doc.occurrences.iter().any(|o| o.id == first_rect_occ), "reactivated inner occ keeps id");
+}
+
+/// A pattern of a component pattern places occurrences, which can't be skipped one by one, as a
+/// pattern of components can't. Asking to skip one says so, instead of saying the component
+/// pattern can't be patterned at all, which it can.
+#[test]
+fn a_pattern_of_a_component_pattern_refuses_skips_for_what_they_are() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [10, 0, 5], "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+    let ring = json!({"features": ["Row"], "axis": "Z", "count": 4});
+    for (key, value) in [("skip", json!([2])), ("skip_members", json!([[3, "Row", 0]]))] {
+        let mut p = ring.clone();
+        p[key] = value;
+        let error = reject_pattern_without_changing_design(&mut s, "solid.pattern.circular", &p);
+        assert!(error.contains("skipping instances is available for features and bodies"), "{key}: {error}");
+    }
+    let placed = run(&mut s, "solid.pattern.circular", ring);
+    assert_eq!(placed["occurrences"].as_array().map(Vec::len), Some(6), "two pins turned three times: {placed}");
 }
 
 #[test]

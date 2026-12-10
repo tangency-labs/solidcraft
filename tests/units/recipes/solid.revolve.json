@@ -577,7 +577,7 @@
         ]
       }
     },
-    "field": ".to<RevolveTo>",
+    "field": ".to",
     "note": "To Object: a pick on the post's round side; the reading doesn't scale with it",
     "read": {
       "bbox": "z",

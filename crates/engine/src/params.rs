@@ -66,11 +66,6 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
     }
 }
 
-/// Distinguish a plane selector from malformed values in the legacy revolve point form.
-pub(crate) fn revolve_to_plane_form(v: &Value) -> bool {
-    v.is_string() || v.is_u64() || ["face", "origin", "normal", "x_dir", "y_dir", "type"].iter().any(|key| v.get(key).is_some())
-}
-
 /// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
 /// numbers is refused rather than read as zero.
 pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {

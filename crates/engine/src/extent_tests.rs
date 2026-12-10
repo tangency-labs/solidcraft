@@ -281,18 +281,14 @@ fn revolve_to_an_angled_plane_through_the_axis_stops_at_its_first_crossing() {
     }
 }
 
+/// The sketch plane holds the axis, so the revolve takes main's path: it turns to the half of XZ
+/// the profile does not lie on, half a turn round: V = (π/2)(8² − 5²)·4 = 78·π.
 #[test]
-fn revolve_to_its_sketch_plane_reports_that_the_profile_lies_in_the_plane() {
+fn revolve_to_its_sketch_plane_turns_half_way_to_its_other_half() {
     let mut s = Session::default();
     revolve_stop_profile(&mut s);
-    let before = s.doc.to_json();
-    let error = s.execute("solid.revolve", &revolve_stop_params(json!("XZ"))).unwrap_err();
-    assert!(
-        matches!(&error, EngineError::Other(text) if text == "revolve to plane `XZ`: the starting profile lies in the target plane"),
-        "{error:?}"
-    );
-    assert_eq!(s.doc.to_json(), before);
-    assert!(s.model.state().bodies.is_empty());
+    run(&mut s, "solid.revolve", revolve_stop_params(json!("XZ")));
+    check_revolve_stop(&s, "XZ", 0.0, 1.0, 0.0, 0.0, 78.0 * PI);
 }
 
 #[test]
@@ -352,12 +348,6 @@ fn invalid_revolve_stop_planes_leave_the_design_unchanged() {
         "{unknown:?}"
     );
     assert_eq!(s.doc.to_json(), before, "To UnknownPlane changed the design");
-    let coincident = s.execute("solid.revolve", &revolve_stop_params(json!("XZ"))).unwrap_err();
-    assert!(
-        matches!(&coincident, EngineError::Other(text) if text == "revolve to plane `XZ`: the starting profile lies in the target plane"),
-        "{coincident:?}"
-    );
-    assert_eq!(s.doc.to_json(), before, "To XZ changed the design");
     assert!(s.execute("construct.plane.offset", &json!({"base": "XZ", "offset": "NaN", "name": "Invalid"})).is_err());
     assert_eq!(s.doc.to_json(), before);
 }
@@ -404,6 +394,43 @@ fn revolve_to_offset_plane_volume(d: f64, r0: f64, r1: f64) -> f64 {
     primitive(r1) - primitive(r0)
 }
 
+/// A construction plane that holds the axis takes main's turn-to-a-half-plane path: the body is
+/// the plain quarter turn. A plane parallel to the axis at distance d ends the solid in it.
+///
+/// The profile is the rectangle r 5..8, z 0..4 on XZ, turned about Z from +X toward +Y.
+/// Through the axis: the plane at 90° to XZ is YZ, whose +Y half is met after a quarter turn,
+/// so V = (θ/2)(r1² − r0²)h = (π/4)(64 − 25)·4 = 39·π.
+/// Parallel at d (the plane y = d, 0 < d < 5): the point at radius r has y = r·sin θ, so it
+/// meets the plane at θ(r) = asin(d/r), and V = h·∫₅⁸ r·asin(d/r) dr with h = 4. An
+/// antiderivative is F(r) = (r²·asin(d/r) + d·√(r² − d²))/2: F'(r) = r·asin(d/r)
+/// − d·r/(2√(r² − d²)) + d·r/(2√(r² − d²)) = r·asin(d/r). So V = 4·(F(8) − F(5)), which is
+/// `revolve_to_offset_plane_volume`.
+#[test]
+fn revolve_to_a_through_axis_construction_plane_matches_main_and_a_parallel_plane_trims() {
+    let quarter = 39.0 * PI;
+    let mut plain = Session::default();
+    revolve_stop_profile(&mut plain);
+    run(&mut plain, "solid.revolve", json!({"sketch": "R", "axis": "Z", "operation": "new", "angle": "90 deg", "body_name": "B"}));
+    let plain_volume = body(&mut plain, "B")["volume_mm3"].as_f64().unwrap();
+    assert!((plain_volume - quarter).abs() < quarter * EXACT, "plain quarter turn: got {plain_volume}, expected {quarter}");
+
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": "90 deg", "name": "Normal"}));
+    revolve_stop_profile(&mut s);
+    run(&mut s, "solid.revolve", revolve_stop_params(json!("Normal")));
+    check_revolve_stop(&s, "Normal", 1.0, 0.0, 0.0, 0.0, quarter);
+    let volume = body(&mut s, "B")["volume_mm3"].as_f64().unwrap();
+    assert!((volume - plain_volume).abs() < quarter * EXACT, "through the axis: got {volume}, the plain turn gives {plain_volume}");
+
+    for d in [1.0, 3.0, 4.5] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": d, "name": "Parallel"}));
+        revolve_stop_profile(&mut s);
+        run(&mut s, "solid.revolve", revolve_stop_params(json!("Parallel")));
+        check_revolve_stop(&s, &format!("y = {d}"), 0.0, 1.0, 0.0, d, revolve_to_offset_plane_volume(d, 5.0, 8.0));
+    }
+}
+
 /// The half-space box grows with the body's distance from the origin, but only the body's own
 /// size and its height over the plane matter, so a far profile is not refused.
 #[test]
@@ -441,22 +468,17 @@ fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
     }
 }
 
-/// The same plane to within tolerance gets the same answer, whether it is 0 or 1e-9 away.
+/// The same plane to within tolerance gets the same answer, whether it is 0 or 1e-9 away: each
+/// holds the axis, so each turns half way to XZ's other half, V = (π/2)(8² − 5²)·4 = 78·π.
 #[test]
-fn revolve_to_a_plane_within_tolerance_of_the_profile_says_so_alike() {
-    let mut errors = Vec::new();
+fn revolve_to_a_plane_within_tolerance_of_the_profile_turns_alike() {
     for offset in [0.0_f64, 1e-9, -1e-9] {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
-        let error = s.execute("solid.revolve", &revolve_stop_params(json!("P"))).expect_err("the plane holds the profile");
-        assert!(
-            matches!(&error, EngineError::Other(text) if text == "revolve to plane `P`: the starting profile lies in the target plane"),
-            "offset {offset}: {error:?}"
-        );
-        errors.push(error.to_string());
+        run(&mut s, "solid.revolve", revolve_stop_params(json!("P")));
+        check_revolve_stop(&s, &format!("offset {offset}"), 0.0, 1.0, 0.0, 0.0, 78.0 * PI);
     }
-    assert!(errors.iter().all(|e| e == &errors[0]), "{errors:?}");
 }
 
 #[test]
@@ -476,8 +498,8 @@ fn revolve_through_axis_at(a: f64) {
     revolve_stop_profile(&mut s);
     let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
     if a < 1e-5 {
-        let error = reply.expect_err("a sliver below the builder's smallest angle").to_string();
-        assert!(error.contains("too close") && !error.contains("out of reach"), "angle {a}: {error}");
+        // The plane holds the axis, so main's turn refuses the sliver in its own words.
+        reply.expect_err("a sliver below the builder's smallest angle");
         return;
     }
     reply.expect("a reachable plane builds");
@@ -514,16 +536,16 @@ fn fence_beside_profile(s: &mut Session) {
     revolve_stop_profile(s);
 }
 
+/// Each of these planes is XZ, which holds the axis: main's path turns half way to its other
+/// half, V = (π/2)(8² − 5²)·4 = 78·π.
 #[test]
-fn revolve_to_coincident_angles_reports_the_profile_lies_in_the_plane() {
+fn revolve_to_coincident_angles_turns_half_way() {
     for angle in [0, 180, 360, 720, -360] {
         let mut s = Session::default();
         run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Z", "angle": format!("{angle} deg"), "name": "Turn"}));
         revolve_stop_profile(&mut s);
-        let before = s.doc.to_json();
-        let error = s.execute("solid.revolve", &revolve_stop_params(json!("Turn"))).unwrap_err().to_string();
-        assert!(error.contains("the starting profile lies in the target plane"), "{angle}°: {error}");
-        assert_eq!(s.doc.to_json(), before, "{angle}° changed the design");
+        run(&mut s, "solid.revolve", revolve_stop_params(json!("Turn")));
+        check_revolve_stop(&s, &format!("{angle}°"), 0.0, 1.0, 0.0, 0.0, 78.0 * PI);
     }
 }
 
@@ -579,12 +601,12 @@ fn revolve_to_a_face_of_another_body_uses_that_faces_plane() {
     // The x = 0 face is the YZ plane: a quarter turn, V = 39·π.
     check_revolve_stop(&s, "x = 0", 1.0, 0.0, 0.0, 0.0, 39.0 * PI);
 
+    // The y = 0 face is XZ, which holds the axis: main's path turns half way to its other
+    // half, V = (π/2)(8² − 5²)·4 = 78·π.
     let mut s = Session::default();
     fence_beside_profile(&mut s);
-    let before = s.doc.to_json();
-    let error = s.execute("solid.revolve", &revolve_stop_params(json!({"face": [1, 0, 0]}))).unwrap_err().to_string();
-    assert!(error.contains("lies") && error.contains("plane"), "{error}");
-    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.revolve", revolve_stop_params(json!({"face": [1, 0, 0]})));
+    check_revolve_stop(&s, "y = 0", 0.0, 1.0, 0.0, 0.0, 78.0 * PI);
 }
 
 #[test]
@@ -2244,6 +2266,41 @@ fn an_edit_that_sets_another_to_point_or_clears_the_plane_ends_at_the_point() {
     }
 }
 
+/// An extrude kept on its old start at a slanted From face's level (`from_level`, as a design
+/// saved before From followed a slanted face) leaves that start once an edit moves From to a
+/// construction point, even one that lies on the same face: a reference is no face. Picking the
+/// face again is then a new pick, so it starts on the face, as a new extrude does (#8527). The
+/// wedge's top is z = 20 + x / 2; the post over x 5 to 15 starts on it at z 22.5, at its level
+/// through the middle of the profile at z 25, and at the point (4, 5, 22) at z 22.
+#[test]
+fn a_from_face_picked_again_after_a_construction_point_starts_on_the_face() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "body_name": "Wedge"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "Lid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 4, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 5, "name": "PY"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "Slope", "name": "OnSlope"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 2], "p1": [15, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_face = json!({"sketch": "Top", "from": [10, 5, 25], "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", on_face.clone())["feature"].clone();
+    let bottom = |s: &mut Session| volume_and_z(s, "Post").1;
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"from_level": true}}}));
+    assert!((bottom(&mut s) - 25.0).abs() < 1e-6, "{}", bottom(&mut s));
+    let on_point = json!({"sketch": "Top", "from": {"construct_point": "OnSlope"}, "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_point}));
+    assert!((bottom(&mut s) - 22.0).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_face}));
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+}
+
 /// The run between a slanted To plane and the start has no second side: two sides are refused,
 /// not dropped (#8527).
 #[test]
@@ -2257,6 +2314,108 @@ fn two_sides_to_a_slanted_construction_plane_are_refused() {
     let p = json!({"sketch": "Base", "to": {"plane": "Slope"}, "distance2": 5});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("two sides with a plane at a slant"), "{e}");
+}
+
+/// `base_rectangle` with a parameter `B` (-15 mm) for a level below the sketch.
+fn base_rectangle_with_b() -> Session {
+    let mut s = base_rectangle();
+    run(&mut s, "parameters.add", json!({"name": "B", "expression": "-15 mm"}));
+    s
+}
+
+/// The second side's To Object on a construction plane keeps the plane, so the second side
+/// follows it when a parameter moves it, also after a save and reload (#8527).
+#[test]
+fn the_second_side_to_a_construction_plane_follows_it() {
+    for to2 in [json!({"plane": "Below"}), json!("Below")] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * 25.0, -15.0, 10.0));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let mut cold = Session::new(doc);
+        for current in [&mut s, &mut cold] {
+            run(current, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+            assert_block(current, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+        }
+    }
+}
+
+/// The second side's To Object on a construction point ends at the plane through the point,
+/// parallel to the sketch, wherever the point lies beside the profile, and follows it. With To
+/// on a plane as well, both sides follow their references (#8527).
+#[test]
+fn the_second_side_to_a_construction_point_follows_it() {
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Target"}));
+    let p = json!({"sketch": "Base", "to": {"plane": "Target"}, "to2": {"construct_point": "End"}, "body_name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -15.0, 25.0));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 70.0, -30.0, 40.0));
+}
+
+/// The second side follows a rename of its plane, and the stored point on it names no face. A
+/// plane moved after the extrude in the timeline is refused, by name (#8527).
+#[test]
+fn the_second_side_follows_a_rename_of_its_plane_and_the_plane_must_come_first() {
+    let mut s = base_rectangle_with_b();
+    // A plate whose top face holds the plane's origin (0, 0, -15).
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -20], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    assert!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.is_empty());
+    run(&mut s, "timeline.rename", json!({"feature": "Below", "name": "Floor"}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Floor", "position": last, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Floor` must come before the feature that uses it"), "{error}");
+}
+
+/// The Extrude dialog sends the second side's stored point back: the same point keeps the plane,
+/// another point ends there. `timeline.edit` that leaves `to2` alone keeps it too (#8527).
+#[test]
+fn an_edit_that_sends_the_stored_to2_point_keeps_the_plane() {
+    for (to2, low) in [([0.0, 0.0, -15.0], -30.0), ([0.0, 0.0, -20.0], -20.0)] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"});
+        let id = run(&mut s, "solid.extrude", p)["feature"].clone();
+        let params = json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * (10.0 - low), low, 10.0));
+    }
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent.distance": "12 mm"}}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 42.0, -30.0, 12.0));
+}
+
+/// The second side ends on a level, so a plane at a slant to the sketch is refused for it, as a
+/// slanted face is (#8527).
+#[test]
+fn the_second_side_to_a_slanted_construction_plane_is_refused() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, -20]}, "b": {"point": [20, 0, -10]}, "c": {"point": [0, 10, -20]}, "name": "Slope"}),
+    );
+    let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Slope"}});
+    let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("not supported yet") && e.contains("not parallel to the sketch"), "{e}");
 }
 
 /// The Extend the To face option. A bar along X (radius 10, its axis at z 30, x -20 to 20),
@@ -2530,8 +2689,8 @@ fn revolve_accepts_the_to_plane_that_inspect_shows() {
     run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 2, "name": "Stop"}));
     revolve_stop_profile(&mut s);
     run(&mut s, "solid.revolve", revolve_stop_params(json!("Stop")));
-    let shown = run(&mut s, "timeline.inspect", json!({"feature": "Revolve1"}))["definition"]["to"].clone();
-    assert_eq!(shown, json!({"type": "construction", "feature": 1}));
+    let shown = run(&mut s, "timeline.inspect", json!({"feature": "Revolve1"}))["definition"]["to_ref"].clone();
+    assert_eq!(shown, json!({"type": "plane", "plane": {"type": "construction", "feature": 1}}));
     let mut again = revolve_stop_params(shown);
     again["body_name"] = json!("C");
     run(&mut s, "solid.revolve", again);
@@ -2541,8 +2700,12 @@ fn revolve_accepts_the_to_plane_that_inspect_shows() {
         assert!((volume - want).abs() < want * EXACT, "{name}: got {volume}, expected {want}");
     }
     // A plane that is not there is refused by name of the problem, not built.
-    let error = s.execute("solid.revolve", &revolve_stop_params(json!({"type": "construction", "feature": 999}))).unwrap_err();
-    assert!(matches!(&error, EngineError::BadParams { msg, .. } if msg == "`to`: no construction plane with id 999"), "{error:?}");
+    let error =
+        s.execute("solid.revolve", &revolve_stop_params(json!({"type": "plane", "plane": {"type": "construction", "feature": 999}}))).unwrap_err();
+    assert!(
+        matches!(&error, EngineError::BadParams { msg, .. } if msg == "`to`: `999` must come before the feature that uses it in the timeline"),
+        "{error:?}"
+    );
 }
 
 fn revolve_with_stop() -> (Session, Value) {
@@ -2613,12 +2776,12 @@ fn revolve_to_a_plane_grazing_the_profile_says_too_close_and_a_far_one_out_of_re
     revolve_stop_profile(&mut s);
     let before = s.doc.to_json();
     // Through the profile's outer edge, 1e-7 off the plane x = 8: only a sliver turns through it.
-    let near = s.execute("solid.revolve", &revolve_stop_params(json!({"origin": [8, 0, 0], "normal": [1, 1e-7, 0]}))).unwrap_err();
+    let near = s.execute("solid.revolve", &revolve_stop_params(json!({"plane": {"origin": [8, 0, 0], "normal": [1, 1e-7, 0]}}))).unwrap_err();
     assert!(
         matches!(&near, EngineError::Other(text) if text.ends_with("the plane is too close to the profile to build the thin solid between them")),
         "{near:?}"
     );
-    let far = s.execute("solid.revolve", &revolve_stop_params(json!({"origin": [9, 0, 0], "normal": [1, 0, 0]}))).unwrap_err();
+    let far = s.execute("solid.revolve", &revolve_stop_params(json!({"plane": {"origin": [9, 0, 0], "normal": [1, 0, 0]}}))).unwrap_err();
     assert!(matches!(&far, EngineError::Other(text) if text.ends_with("the plane is out of reach for the revolved profile")), "{far:?}");
     assert_eq!(s.doc.to_json(), before);
 }

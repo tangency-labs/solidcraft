@@ -257,15 +257,24 @@ macro_rules! target_point {
 }
 
 target_point!(
-    /// Extrude's `to2` and Surface Extrude's `to`: a [`Point3`], with the handler's message.
+    /// Surface Extrude's `to`: a [`Point3`], with the handler's message.
     ToPoint,
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point the extent follows
-/// (#8527), as `extent_param` reads them. Kept as given, for the handler.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
+/// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
+        object_target!(
+            $(#[$doc])* $name,
+            $message,
+            "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused.",
+            "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."
+        );
+    };
+    ($(#[$doc:meta])* $name:ident, $message:literal, $plane:literal, $point:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Value);
@@ -300,8 +309,8 @@ macro_rules! object_target {
                 json_schema!({
                     "anyOf": [
                         point,
-                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused."},
-                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."},
+                        {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
+                        {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
                         {"type": "string", "description": "A plane's name, as {plane: name}."}
                     ]
                 })
@@ -320,12 +329,72 @@ object_target!(
     FromObject,
     "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
 );
-
-target_point!(
-    /// Revolve's `to`: a [`Point3`], with the handler's message.
-    RevolveToPoint,
-    "must be a point [x, y, z] to turn to"
+object_target!(
+    /// Extrude's `to2`: a point, a plane or a construction point, with the handler's message.
+    ToObject2,
+    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
+    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
 );
+
+object_target!(
+    /// Revolve's `to` other than a planar face: a point, a plane or a construction point, with the
+    /// handler's message.
+    RevolveToObject,
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a planar face ({face: [x, y, z]})",
+    "A plane, followed when it moves: XY, XZ, YZ or a construction plane's name. A plane through the revolve's axis stops it at the first half of the plane it meets, turning its own way; a plane that does not hold the axis ends the solid in that plane, each point of the profile turning until it meets it.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves."
+);
+
+/// Revolve's `to`: a [`RevolveToObject`], or a planar face of a body (`{face: [x, y, z]}`, as
+/// `sketch::face::capture` reads it) whose plane the solid ends in. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevolveToPoint(pub Value);
+
+impl<'de> Deserialize<'de> for RevolveToPoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if v.get("face").is_some() && params::vec3(&v).is_none() {
+            return match crate::cmd::face_pick_form(&v) {
+                Ok(_) => Ok(RevolveToPoint(v)),
+                Err(why) => Err(D::Error::custom(whole(why))),
+            };
+        }
+        RevolveToObject::deserialize(v).map(|RevolveToObject(v)| RevolveToPoint(v)).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for RevolveToPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "RevolveToPoint".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let object = generator.subschema_for::<RevolveToObject>();
+        let point = generator.subschema_for::<Point3>();
+        let index_max = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        json_schema!({
+            "anyOf": [
+                object,
+                {
+                    "type": "object",
+                    "description": "A planar face of a body {\"face\": [x, y, z] in world coordinates, \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}: the solid ends in the face's plane, each point of the profile turning until it meets it, and follows the face as the model changes (\"fixed\": true keeps the plane where the face is now). \"body\" and \"index\" pick the face exactly and go together; \"path\" is the occurrence path of the body's placement, at most 64 ids.",
+                    "properties": {
+                        "face": point,
+                        "fixed": {"type": "boolean"},
+                        "body": {"type": "string", "minLength": 1},
+                        "index": {"type": "integer", "minimum": 0, "maximum": index_max},
+                        "path": {"type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 1, "maximum": u64::MAX}}
+                    },
+                    "required": ["face"],
+                    "anyOf": [{"required": ["body", "index"]}, {"not": {"anyOf": [{"required": ["body"]}, {"required": ["index"]}]}}]
+                }
+            ]
+        })
+    }
+}
 
 target_point!(
     /// Emboss's `face`: a [`Point3`], with the handler's message.
@@ -1970,35 +2039,6 @@ impl JsonSchema for PlaneOrFace {
                 {"anyOf": [plane], "not": {"type": "object", "required": ["face"]}}
             ]
         })
-    }
-}
-
-/// A solid revolve's point, construction plane or planar face target.
-#[derive(Clone, Debug)]
-pub struct RevolveToParam;
-
-impl<'de> Deserialize<'de> for RevolveToParam {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        if params::vec3(&v).is_some() {
-            Ok(Self)
-        } else if params::revolve_to_plane_form(&v) {
-            PlaneOrFace::deserialize(v).map(|_| Self).map_err(D::Error::custom)
-        } else {
-            RevolveToPoint::deserialize(v).map(|_| Self).map_err(D::Error::custom)
-        }
-    }
-}
-
-impl JsonSchema for RevolveToParam {
-    fn schema_name() -> Cow<'static, str> {
-        "RevolveTo".into()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<RevolveToPoint>();
-        let plane_or_face = generator.subschema_for::<PlaneOrFace>();
-        json_schema!({"anyOf": [point, plane_or_face]})
     }
 }
 

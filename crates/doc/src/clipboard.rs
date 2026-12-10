@@ -457,7 +457,10 @@ impl crate::Feature {
         placements: PlacementRemap<'_>,
     ) -> crate::Result<()> {
         use FeatureKind as K;
-        if let K::Revolve { to: Some(crate::RevolveTo::Plane(plane)), .. } = &self.kind {
+        // A revolve To a planar face keeps the face's anchor, as a sketch on that face does.
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &self.kind
+        {
             checked_plane(plane, 0)?;
         }
         match &self.kind {
@@ -554,7 +557,9 @@ impl crate::Feature {
             *e = clone_expression(e, parameters).into();
         }
         self.kind.remap_bodies(bodies);
-        if let K::Revolve { to: Some(crate::RevolveTo::Plane(plane)), .. } = &mut self.kind {
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &mut self.kind
+        {
             remap_plane(plane, ids, bodies, 0, placements)?;
         }
         match &mut self.kind {
