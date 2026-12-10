@@ -387,6 +387,20 @@ intersection tolerance of its line (`CurveClassification::classify_edge_interval
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
 it is short beside its edge, and the two edges were then never made one.
 
+**A face on the surface of the other body's face.** A tool face T that lies on the surface of
+a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a
+coincident pair, which copies B's edges onto T, and meets each neighbour F of B across an edge E
+along E itself, since T and B are one surface. The surface/surface curve of F and T then runs
+along E a few microns off it wherever E stands off the surface by its tolerance, and made a
+second edge on T beside E's copy, both related to E ("another entity is already related").
+Such a run is dropped from the pair (F, T) before any edge or vertex definition is made of it
+when B and T are proved one surface from their definitions over E's box
+(`Surface::same_analytic_surface`, coaxial cones and cylinders of equal radius, equal spheres and
+tori), the coincident pair (B, T) has a curve that is E whole on B, and every end of the run on
+an edge or vertex of T is also an end the coincident pair places there
+(`topology_intersector/coincident_copy_run.rs`, `drop_runs_along_coincident_copies`; test
+`boolean_api.rs` `a_bore_recut_coaxially_at_its_own_radius_keeps_the_block`).
+
 **One point per proto vertex.** Each body classifies a curve end within its own band, so a point
 1.4e-5 from a vertex of each body classifies onto both even when the two vertices are 2.8e-5 apart,
 beyond the 2e-5 they may differ by. `find_or_create_proto_vertex_pcs` (`proto_topology/p3.rs`)

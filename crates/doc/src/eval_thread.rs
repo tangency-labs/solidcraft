@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
+use cad_geom::det::DetMath;
 use solidcraft_kernel::threads::TipStandard;
 
 /// A thread: on which cylinder, its thread, and the threaded part of the axis.
@@ -707,9 +708,12 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     })
 }
 
-/// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder, when it
-/// has more than one (a bore a cross hole cut into pieces); `None` for a single face. Each
-/// piece's extent is read from its exact outline and mapped onto `cyl`'s axis by the kernel.
+/// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder and side
+/// that belongs to the same uninterrupted bore or shaft as `cyl`, when that includes more than one
+/// face (for example a bore a cross hole cut into pieces, #23507); `None` for a single face. Pieces
+/// separated by solid material inside a bore — or by a proud shoulder or collar outside a shaft —
+/// are not bridged (#29561). Each piece's extent is read from its exact outline and mapped onto
+/// `cyl`'s axis by the kernel.
 fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
     use kernel::services::face_pair::{CylinderFace, axial_range_in};
     if body.is_mesh() {
@@ -717,27 +721,107 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     }
     let region = body.exact_bounds().ok()?;
     let tol = (body.size() * 1e-6).max(1e-6);
+    let gap_tol = tol * 100.0;
     let picked = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius: cyl.radius };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
     let q = solidcraft_feature_sheet_metal::Query::of(body);
-    let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
+    let mut spans: Vec<(f64, f64)> = Vec::new();
     for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
-        if !kernel::same_surface(&picked, &s, tol * 100.0, &region) {
+        if !kernel::same_surface(&picked, &s, gap_tol, &region) {
+            continue;
+        }
+        // Only faces on the same side of the cylinder (bore vs shaft) belong to the same thread.
+        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
+        if material_inward != !cyl.internal {
             continue;
         }
         // The piece's extent along its own axis, from its outline in its own chart.
-        let chart = crate::sheet_surface_convert::cylinder_chart(body, &q, f, tol)?;
         let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
         for p in chart.outer.polyline(tol) {
             (a, b) = (a.min(p.x), b.max(p.x));
         }
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
         let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
-        (count, lo, hi) = (count + 1, lo.min(x0), hi.max(x1));
+        if x1 > x0 {
+            spans.push((x0, x1));
+        }
     }
-    (count > 1 && lo < hi).then_some((lo, hi))
+    if spans.len() <= 1 {
+        return None;
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Only merge overlapping spans or zero-width seams within the body's own tolerance so thin
+    // solid webs between separate coaxial bores are still tested by `gap_clear`.
+    let touch_tol = body.tolerance().max(1e-6);
+    let mut merged: Vec<(f64, f64, usize)> = Vec::new();
+    for (x0, x1) in spans {
+        if let Some(last) = merged.last_mut()
+            && x0 <= last.1 + touch_tol
+        {
+            last.1 = last.1.max(x1);
+            last.2 += 1;
+        } else {
+            merged.push((x0, x1, 1));
+        }
+    }
+    let picked_idx = merged
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.1.min(cyl.end) - a.0.max(cyl.start) >= -gap_tol)
+        .max_by(|(_, a), (_, b)| (a.1.min(cyl.end) - a.0.max(cyl.start)).total_cmp(&(b.1.min(cyl.end) - b.0.max(cyl.start))))
+        .map(|(i, _)| i)?;
+    // A gap between two coaxial pieces belongs to one bore only when no solid material intrudes
+    // inside the bore cylinder across the gap (e.g. a cross hole or relief groove is clear; solid
+    // between two separate coaxial holes or a narrower pilot bore blocks it, #29561). For an
+    // external shaft, the gap must be clear outside the shaft radius (no collar or shoulder) and
+    // a single continuous solid core lump must span all the way across the gap (so detached studs
+    // with stepped tips facing across an air gap do not bridge).
+    let gap_clear = |g0: f64, g1: f64| -> bool {
+        let span = g1 - g0;
+        let ea = touch_tol.min(0.25 * span);
+        let (a0, a1) = (g0 + ea, g1 - ea);
+        let gap_len = a1 - a0;
+        if !(gap_len > 0.0) {
+            return true;
+        }
+        let er = (cyl.radius * 1e-3).max(tol * 10.0).min(cyl.radius * 0.25);
+        if cyl.internal {
+            let r_out = cyl.radius - er;
+            r_out > 0.0 && matches!(kernel::material_in_ring(body, cyl, 0.0, r_out, (a0, a1)), Ok(false))
+        } else {
+            let band = (cyl.radius * 0.25).max(0.5);
+            let r_core = cyl.radius - er;
+            if !(r_core > 0.0 && matches!(kernel::material_in_ring(body, cyl, cyl.radius + er, cyl.radius + band, (a0, a1)), Ok(false))) {
+                return false;
+            }
+            let base = cyl.axis_point + *cyl.axis * a0;
+            let Some(cap_plane) = Plane::from_normal(base, *cyl.axis) else {
+                return false;
+            };
+            let Ok(core) = kernel::cylinder(base, *cyl.axis, r_core, gap_len) else {
+                return false;
+            };
+            let Ok(Some(inter)) = kernel::boolean(body, &core, BoolOp::Intersect) else {
+                return false;
+            };
+            let Ok(lumps) = inter.lumps() else {
+                return false;
+            };
+            lumps.iter().any(|lump| kernel::has_cap_at(lump, &cap_plane, 0.0, gap_len) && kernel::has_cap_at(lump, &cap_plane, gap_len, gap_len))
+        }
+    };
+    let (mut first, mut last) = (picked_idx, picked_idx);
+    while first > 0 && gap_clear(merged[first - 1].1, merged[first].0) {
+        first -= 1;
+    }
+    while last + 1 < merged.len() && gap_clear(merged[last].1, merged[last + 1].0) {
+        last += 1;
+    }
+    let kept_faces: usize = merged[first..=last].iter().map(|m| m.2).sum();
+    let (lo, hi) = (merged[first].0, merged[last].1);
+    (kept_faces > 1 && lo < hi).then_some((lo, hi))
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -983,7 +1067,7 @@ fn thread_grooves(
             // Start j is the first turned a j-th of a turn on: the same helix a j-th of the
             // lead along.
             let a = std::f64::consts::TAU * f64::from(j) / f64::from(n);
-            let x = u * a.cos() + k.cross(u) * a.sin();
+            let x = u * a.det_cos() + k.cross(u) * a.det_sin();
             // A left-handed groove: turning the same way about the reversed axis while rising
             // along it (the screw motion about −k rising −lead per turn).
             let (axis, pitch) = if h > 0.0 { (k, lead) } else { (-k, -lead) };
@@ -1451,12 +1535,6 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
     Ok(Some(next))
 }
 
-/// Cut a modelled thread with its historical half-turn faces and groove-before-chamfer
-/// order. Existing hole features use this layout; Thread features keep their saved choice.
-pub(super) fn cut(st: &mut ModelState, on: ThreadOn, (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>)) -> Result<Option<String>> {
-    cut_with_flanks(st, on, (tip, angle, depth), false, false)
-}
-
 /// The groove a modelled thread is cut with, the thread service's: [`thread_on`] refuses a
 /// modelled thread the service gives none, so only a cosmetic one is without it.
 fn modelled_groove(on: &ThreadOn) -> Result<ThreadGroove> {
@@ -1642,7 +1720,7 @@ fn narrowed_bore(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, ease
     Ok((Traced { body: filled, lineage, recipe: None }, r_min))
 }
 
-fn cut_with_flanks(
+pub(super) fn cut_with_flanks(
     st: &mut ModelState,
     on: ThreadOn,
     (tip, angle, depth): (ThreadTip, Option<f64>, Option<f64>),
@@ -1887,7 +1965,7 @@ fn tip_ends(
             // How the crest's radius changes going in from this end: a taper's, half its
             // diameter's change along the thread.
             crest_slope: if length > 0.0 { (major(1 - side) - here) / (2.0 * length) } else { 0.0 },
-            slope: a.tan(),
+            slope: a.det_tan(),
         });
     }
     if !any_free {
@@ -2015,6 +2093,7 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use std::cell::Cell;
 
     thread_local! {
@@ -2084,7 +2163,7 @@ mod tests {
         FAIL_CLEARANCE.set(false);
         let on = on.unwrap();
         assert!(on.ends.contains(&End::Closed) && !on.ends.contains(&End::Shoulder), "{:?}", on.ends);
-        let note = cut(&mut st, on, (ThreadTip::None, None, None)).unwrap();
+        let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).unwrap();
         assert!(note.is_some_and(|n| n.contains("M10") && n.contains("left uncut")));
     }
 
@@ -2100,7 +2179,7 @@ mod tests {
             st.bodies.push(ModelBody::new("Part".into(), body.clone(), 1));
             let on = thread_on(&st, 1, Vec3::new(5.0, 0.0, 14.0), &ask()).unwrap();
             EMPTY_TRIM.set(fail);
-            let note = cut(&mut st, on, (ThreadTip::None, None, None));
+            let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false);
             EMPTY_TRIM.set(false);
             (note.unwrap(), kernel::measure(&st.bodies[0].body).unwrap().volume)
         };
@@ -2126,7 +2205,7 @@ mod tests {
             st.bodies.push(ModelBody::new("Part".into(), body.clone(), 1));
             let on = thread_on(&st, 1, Vec3::new(4.25, 0.0, 14.0), &ThreadAsk { to_bottom, ..ask() }).unwrap();
             let ends = on.ends;
-            let note = cut(&mut st, on, (ThreadTip::None, None, None)).unwrap();
+            let note = cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).unwrap();
             (ends, note, kernel::measure(&st.bodies[0].body).unwrap().volume)
         };
         let (clear, _, stops_clear) = build(false);
@@ -2136,7 +2215,7 @@ mod tests {
         assert_eq!(note, None, "the groove reaches the bottom");
         // The last turn or two of the groove more: at most the groove's ring (out to M10's major
         // radius) over two pitches, so nothing is cut under the bottom.
-        let ring = std::f64::consts::PI * (5.0_f64.powi(2) - 4.25_f64.powi(2)) * 2.0 * 1.5;
+        let ring = std::f64::consts::PI * (5.0_f64.det_powi(2) - 4.25_f64.det_powi(2)) * 2.0 * 1.5;
         let more = stops_clear - to_bottom;
         assert!(more > 1e-3 && more < ring, "{more} mm³ more cut (at most {ring})");
     }
@@ -2159,13 +2238,13 @@ mod tests {
         let ask = ThreadAsk { designation: Some("M6"), ..ask() };
         // The first hole takes a modelled M6 thread.
         let on = thread_on(&st, 1, Vec3::new(-17.5, 0.0, 10.0), &ask).unwrap();
-        cut(&mut st, on, (ThreadTip::None, None, None)).unwrap();
+        cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).unwrap();
         // The second hole's wall is still a cylinder: it takes a thread too.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask);
         assert!(on.is_ok(), "the second hole still has a cylinder to thread: {:?}", on.err());
         // And a modelled one cuts there as well.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask).unwrap();
-        assert!(cut(&mut st, on, (ThreadTip::None, None, None)).is_ok());
+        assert!(cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).is_ok());
     }
 
     /// A tapped hole of a Unified size of the thread catalogue is the thread service's thread of
@@ -2260,7 +2339,7 @@ mod tests {
         for (class, crest) in [(None, 6.0), (Some("6g"), (least + most) / 2.0)] {
             let mut st = shaft(3.1, 10.0);
             let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), class, ..ask() }).unwrap();
-            cut(&mut st, on, (ThreadTip::None, None, None)).unwrap();
+            cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).unwrap();
             assert!(st.bodies[0].body.validity().is_empty(), "{class:?}");
             let over = 2.0 * radii_about_z(&st).into_iter().fold(0.0, f64::max);
             assert!((over - crest).abs() < 1e-6, "{class:?}: {over} mm over the crests, not {crest}");
@@ -2274,7 +2353,7 @@ mod tests {
         let middle = (h6.minor_min.unwrap() + h6.minor_max.unwrap()) / 2.0;
         let tapped = ThreadAsk { designation: Some("M6"), class: Some("6H"), tapped: true, ..ask() };
         let on = thread_on(&st, 1, Vec3::new(2.5, 0.0, 5.0), &tapped).unwrap();
-        cut(&mut st, on, (ThreadTip::None, None, None)).unwrap();
+        cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).unwrap();
         assert!(st.bodies[0].body.validity().is_empty());
         let across = 2.0 * radii_about_z(&st).into_iter().fold(f64::INFINITY, f64::min);
         assert!((across - middle).abs() < 1e-6, "{across} mm across the crests, not the middle of 6H's minor diameter {middle} ({h6:?})");
@@ -2309,5 +2388,121 @@ mod tests {
         }
         let tr = crate::thread_forms::groove("Tr20x4", true).unwrap();
         assert!((tr.root_r - 10.25).abs() < 1e-6 && (10.0 - (tr.root_r - tr.crest_r) - 7.75).abs() < 1e-6, "{tr:?}");
+    }
+
+    /// A default-length thread spans coaxial pieces of one bore split by a cross hole (#23507),
+    /// but must stop before solid material instead of reaching a separate coaxial hole of the same
+    /// diameter (#29561) or jumping across a narrower coaxial pilot bore or an external collar.
+    #[test]
+    fn default_thread_length_stops_at_solid_between_coaxial_holes() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z_span = |on: &ThreadOn| {
+            let a = (on.info.axis_point + on.info.axis * on.info.start).z;
+            let b = (on.info.axis_point + on.info.axis * on.info.end).z;
+            (a.min(b), a.max(b))
+        };
+        let cosmetic_m8 = ThreadAsk { designation: Some("M8x1.25"), modeled: false, ..ask() };
+
+        // 1. Exact repro from #29561: 60 x 60 x 80 mm box with blind Ø8 holes from top (15 mm)
+        //    and bottom (20 mm) on the same axis. Each thread must stay in its own bore.
+        let box_body = kernel::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 80.0)).unwrap();
+        let top_hole = kernel::cylinder(Vec3::new(0.0, 0.0, 65.0), z, 4.0, 20.0).unwrap();
+        let bot_hole = kernel::cylinder(Vec3::new(0.0, 0.0, -5.0), z, 4.0, 25.0).unwrap();
+        let part = kernel::boolean(&box_body, &top_hole, BoolOp::Cut).unwrap().unwrap();
+        let part = kernel::boolean(&part, &bot_hole, BoolOp::Cut).unwrap().unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), part.clone(), 1));
+        let bot_on = thread_on(&st, 2, Vec3::new(4.0, 0.0, 10.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&bot_on);
+        assert!(lo.abs() < 1e-6 && (hi - 20.0).abs() < 1e-6, "bottom bore should span 0..20, got {lo}..{hi}");
+        let top_on = thread_on(&st, 3, Vec3::new(4.0, 0.0, 72.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&top_on);
+        assert!((lo - 65.0).abs() < 1e-6 && (hi - 80.0).abs() < 1e-6, "top bore should span 65..80, got {lo}..{hi}");
+
+        // 2. Two coaxial Ø8 holes joined by a narrower Ø4 pilot bore: solid shoulder in r in [2, 4]
+        //    must still keep each Ø8 thread in its own bore.
+        let pilot = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 2.0, 82.0).unwrap();
+        let with_pilot = kernel::boolean(&part, &pilot, BoolOp::Cut).unwrap().unwrap();
+        let mut st_pilot = ModelState::default();
+        st_pilot.bodies.push(ModelBody::new("Part".into(), with_pilot, 1));
+        let pilot_on = thread_on(&st_pilot, 2, Vec3::new(4.0, 0.0, 10.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&pilot_on);
+        assert!(lo.abs() < 1e-6 && (hi - 20.0).abs() < 1e-6, "stepped pilot bore must not bridge, got {lo}..{hi}");
+
+        // 3. Bottom bore (0..30) split by a Ø10 cross hole at z = 15, plus a separate top blind
+        //    hole (65..80): thread on z = 5 must span 0..30 across its cross hole, yet stop before
+        //    the solid wall at z = 30..65.
+        let deep_bot = kernel::cylinder(Vec3::new(0.0, 0.0, -5.0), z, 4.0, 35.0).unwrap();
+        let cross = kernel::cylinder(Vec3::new(0.0, -35.0, 15.0), y, 5.0, 70.0).unwrap();
+        let split_part = kernel::boolean(&box_body, &top_hole, BoolOp::Cut).unwrap().unwrap();
+        let split_part = kernel::boolean(&split_part, &deep_bot, BoolOp::Cut).unwrap().unwrap();
+        let split_part = kernel::boolean(&split_part, &cross, BoolOp::Cut).unwrap().unwrap();
+        let mut st_split = ModelState::default();
+        st_split.bodies.push(ModelBody::new("Part".into(), split_part, 1));
+        let split_on = thread_on(&st_split, 2, Vec3::new(4.0, 0.0, 5.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&split_on);
+        assert!(lo.abs() < 1e-6 && (hi - 30.0).abs() < 1e-6, "split bore should span 0..30 only, got {lo}..{hi}");
+
+        // 4. External shafts: two coaxial Ø8 shafts separated by a Ø20 collar must not bridge,
+        //    whereas one Ø8 shaft split by a narrower Ø6 relief groove spans the full shaft.
+        let shaft = kernel::cylinder(Vec3::new(0.0, 0.0, 0.0), z, 4.0, 40.0).unwrap();
+        let collar = kernel::cylinder(Vec3::new(0.0, 0.0, 15.0), z, 10.0, 10.0).unwrap();
+        let collared = kernel::boolean(&shaft, &collar, BoolOp::Union).unwrap().unwrap();
+        let mut st_collar = ModelState::default();
+        st_collar.bodies.push(ModelBody::new("Shaft".into(), collared, 1));
+        let collar_on = thread_on(&st_collar, 2, Vec3::new(4.0, 0.0, 7.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&collar_on);
+        assert!(lo.abs() < 1e-6 && (hi - 15.0).abs() < 1e-6, "shaft thread must stop at collar, got {lo}..{hi}");
+
+        let outer_cut = kernel::cylinder(Vec3::new(0.0, 0.0, 14.0), z, 6.0, 4.0).unwrap();
+        let inner_keep = kernel::cylinder(Vec3::new(0.0, 0.0, 13.0), z, 3.0, 6.0).unwrap();
+        let groove = kernel::boolean(&outer_cut, &inner_keep, BoolOp::Cut).unwrap().unwrap();
+        let grooved = kernel::boolean(&shaft, &groove, BoolOp::Cut).unwrap().unwrap();
+        let mut st_groove = ModelState::default();
+        st_groove.bodies.push(ModelBody::new("Shaft".into(), grooved, 1));
+        let groove_on = thread_on(&st_groove, 2, Vec3::new(4.0, 0.0, 7.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&groove_on);
+        assert!(lo.abs() < 1e-6 && (hi - 40.0).abs() < 1e-6, "grooved shaft should span 0..40, got {lo}..{hi}");
+
+        // 5. Two separate coaxial studs on a C-frame facing across empty air must not bridge.
+        let spine = kernel::box_solid(Vec3::new(10.0, -6.0, -4.0), Vec3::new(20.0, 6.0, 44.0)).unwrap();
+        let bot_arm = kernel::box_solid(Vec3::new(-6.0, -6.0, -4.0), Vec3::new(10.0, 6.0, 0.0)).unwrap();
+        let top_arm = kernel::box_solid(Vec3::new(-6.0, -6.0, 40.0), Vec3::new(10.0, 6.0, 44.0)).unwrap();
+        let bot_stud = kernel::cylinder(Vec3::new(0.0, 0.0, 0.0), z, 4.0, 12.0).unwrap();
+        let top_stud = kernel::cylinder(Vec3::new(0.0, 0.0, 28.0), z, 4.0, 12.0).unwrap();
+        let frame = kernel::boolean(&spine, &bot_arm, BoolOp::Union).unwrap().unwrap();
+        let frame = kernel::boolean(&frame, &top_arm, BoolOp::Union).unwrap().unwrap();
+        let frame = kernel::boolean(&frame, &bot_stud, BoolOp::Union).unwrap().unwrap();
+        let frame = kernel::boolean(&frame, &top_stud, BoolOp::Union).unwrap().unwrap();
+        let mut st_frame = ModelState::default();
+        st_frame.bodies.push(ModelBody::new("Frame".into(), frame, 1));
+        let stud_on = thread_on(&st_frame, 2, Vec3::new(4.0, 0.0, 6.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&stud_on);
+        assert!(lo.abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "detached coaxial studs must not bridge across air, got {lo}..{hi}");
+
+        // 6. Detached coaxial studs with reduced-radius tips (r = 3 at z = 12..18 and 22..28) still
+        //    have an air gap at z = 18..22 and must not bridge.
+        let bot_tip = kernel::cylinder(Vec3::new(0.0, 0.0, 12.0), z, 3.0, 6.0).unwrap();
+        let top_tip = kernel::cylinder(Vec3::new(0.0, 0.0, 22.0), z, 3.0, 6.0).unwrap();
+        let tipped = kernel::boolean(&st_frame.bodies[0].body, &bot_tip, BoolOp::Union).unwrap().unwrap();
+        let tipped = kernel::boolean(&tipped, &top_tip, BoolOp::Union).unwrap().unwrap();
+        let mut st_tipped = ModelState::default();
+        st_tipped.bodies.push(ModelBody::new("Frame".into(), tipped, 1));
+        let tipped_on = thread_on(&st_tipped, 2, Vec3::new(4.0, 0.0, 6.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&tipped_on);
+        assert!(lo.abs() < 1e-6 && (hi - 12.0).abs() < 1e-6, "detached studs with stepped tips must not bridge, got {lo}..{hi}");
+
+        // 7. Thin solid web (0.005 mm, narrower than tol * 100) between two coaxial bores must
+        //    still stop the thread inside its own bore.
+        let low_bore = kernel::cylinder(Vec3::new(0.0, 0.0, -5.0), z, 4.0, 45.0).unwrap();
+        let high_bore = kernel::cylinder(Vec3::new(0.0, 0.0, 40.005), z, 4.0, 45.0).unwrap();
+        let thin_web = kernel::boolean(&box_body, &low_bore, BoolOp::Cut).unwrap().unwrap();
+        let thin_web = kernel::boolean(&thin_web, &high_bore, BoolOp::Cut).unwrap().unwrap();
+        let mut st_web = ModelState::default();
+        st_web.bodies.push(ModelBody::new("Part".into(), thin_web, 1));
+        let web_on = thread_on(&st_web, 2, Vec3::new(4.0, 0.0, 20.0), &cosmetic_m8).unwrap();
+        let (lo, hi) = z_span(&web_on);
+        assert!(lo.abs() < 1e-6 && (hi - 40.0).abs() < 1e-6, "0.005 mm solid web must not bridge, got {lo}..{hi}");
     }
 }

@@ -203,6 +203,41 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.author_path);
                 }
             }
+            FeatureKind::Mirror { plane, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                let skip_members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
+                        for end in [reference1, reference2].into_iter().flatten() {
+                            nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Circular { axis_ref, skip_members, .. } => {
+                        if let Some(geo) = axis_ref {
+                            nested_too_deep |= !geo_paths(geo, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        rebase(path);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -239,7 +274,13 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if too_deep || nested_too_deep {
-        return Err(bad(cmd, format!("moving {} would nest a face attachment or a joint's origin plane more than 64 placements deep", o.name)));
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would nest a face attachment, mirror or pattern placement, or joint origin plane more than 64 placements deep",
+                o.name
+            ),
+        ));
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.

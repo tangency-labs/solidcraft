@@ -16,6 +16,7 @@
 //! Either says "assembly" when the file brought more than one body or a component tree. The
 //! context menu's "Turn Up Axis" fixes it any time.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -138,7 +139,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         return [0.0; 3];
     }
     let stride = count.div_ceil(budget).max(1);
-    let planar = PLANAR_DEGREES.to_radians().cos();
+    let planar = PLANAR_DEGREES.to_radians().det_cos();
     let mut faces: std::collections::HashMap<u32, Face> = std::collections::HashMap::new();
     for (i, tri) in mesh.triangles.iter().enumerate().step_by(stride) {
         let corner = |k: usize| tri.get(k).and_then(|&v| mesh.positions.get(v as usize)).copied();
@@ -156,7 +157,7 @@ pub fn flat_areas(mesh: &solidcraft_engine::geom::Mesh, budget: usize) -> [f64; 
         face.area += len * 0.5;
         face.flat &= face.first.dot(unit) >= planar;
     }
-    let facing = FACING_DEGREES.to_radians().cos();
+    let facing = FACING_DEGREES.to_radians().det_cos();
     let mut areas = [0.0; 3];
     for face in faces.values().filter(|f| f.flat && f.area.is_finite()) {
         let n = face.first;
