@@ -4371,7 +4371,7 @@ mod tests {
         s.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[pulled.x,pulled.y,pulled.z]]})).unwrap();
         let asymmetric = s.forms_prototype.as_ref().unwrap().definition();
         let angle = 15.0_f64.to_radians();
-        let n = Vec3::new(angle.cos(), 0.0, angle.sin());
+        let n = Vec3::new(cad_geom::det::cos(angle), 0.0, cad_geom::det::sin(angle));
         let reply = s
             .execute("form.prototype.make_symmetric", &json!({"plane":{"origin":[2,0,0],"normal":[n.x,n.y,n.z]},"keep":"negative","tolerance":0.001}))
             .unwrap();
@@ -4381,7 +4381,7 @@ mod tests {
         let origin = Vec3::new(plane["origin"][0].as_f64().unwrap(), plane["origin"][1].as_f64().unwrap(), plane["origin"][2].as_f64().unwrap());
         assert!(normal.dist(n) < 1e-12);
         // The point of the plane nearest the origin: n (n · (2, 0, 0)).
-        assert!(origin.dist(n * (2.0 * angle.cos())) < 1e-12);
+        assert!(origin.dist(n * (2.0 * cad_geom::det::cos(angle))) < 1e-12);
         assert_eq!(reply["make_symmetric"]["groups"].as_u64(), Some(9));
         assert_eq!(reply["make_symmetric"]["fixed"].as_u64(), Some(8));
         let f = s.forms_prototype.as_ref().unwrap();
@@ -4409,7 +4409,7 @@ mod tests {
         let f = s.forms_prototype.as_ref().unwrap();
         let scaled_symmetry = f.symmetry.clone().unwrap();
         assert!(scaled_symmetry.normal.unwrap().dist(n) < 1e-12);
-        assert!((scaled_symmetry.origin - 3.0 * angle.cos()).abs() < 1e-9);
+        assert!((scaled_symmetry.origin - 3.0 * cad_geom::det::cos(angle)).abs() < 1e-9);
         scaled_symmetry.validate_reflection(&f.cage).unwrap();
         s.execute("form.prototype.undo", &json!({})).unwrap();
         s.execute("form.prototype.undo", &json!({})).unwrap();
@@ -4437,7 +4437,7 @@ mod tests {
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,30,30],"segments":[2,2,2],"levels":1})).unwrap();
         let angle = 15.0_f64.to_radians();
-        s.execute("form.prototype.make_symmetric", &json!({"plane":{"origin":[2,0,0],"normal":[angle.cos(),0,angle.sin()]}})).unwrap();
+        s.execute("form.prototype.make_symmetric", &json!({"plane":{"origin":[2,0,0],"normal":[cad_geom::det::cos(angle),0,cad_geom::det::sin(angle)]}})).unwrap();
         let f = s.forms_prototype.as_ref().unwrap();
         let partners = f.symmetry.as_ref().unwrap().partners.clone();
         // A base topology tool finds the partners again about the same plane.
