@@ -5179,17 +5179,17 @@ pub(crate) fn placement_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Docu
     let Some(&occ) = path.last() else { return std::sync::Arc::from([]) };
     PLACEMENT_JOINTS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if !cache.as_ref().is_some_and(|(held, _)| std::sync::Arc::ptr_eq(held, doc)) {
-            *cache = Some((doc.clone(), placement_joint_index(doc)));
+        if !cache.as_ref().is_some_and(|(held, _)| std::ptr::eq(held.as_ptr(), std::sync::Arc::as_ptr(doc))) {
+            *cache = Some((std::sync::Arc::downgrade(doc), placement_joint_index(doc)));
         }
         cache.as_ref().and_then(|(_, by)| by.get(&occ).cloned()).unwrap_or_else(|| std::sync::Arc::from([]))
     })
 }
 
 thread_local! {
-    /// [`placement_joint_index`] of the document it holds.
+    /// [`placement_joint_index`] of the document it holds, weakly: a closed design's is freed.
     #[allow(clippy::type_complexity)]
-    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::Document>, std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>)>> =
+    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::Document>, std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>)>> =
         const { std::cell::RefCell::new(None) };
 }
 

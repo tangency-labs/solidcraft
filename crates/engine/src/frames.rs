@@ -85,6 +85,18 @@ const PICKED_AXES: [&str; 5] = [
     "construct.axis.edge",
 ];
 
+/// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
+/// as a whole, as the picked planes and axes do.
+const PICKED_POINTS: [&str; 7] = [
+    "construct.point.vertex",
+    "construct.point.two_edges",
+    "construct.point.three_planes",
+    "construct.point.center",
+    "construct.point.edge_plane",
+    "construct.point.along_path",
+    "construct.point.average",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -121,7 +133,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
-        "solid.hole" => {
+        // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
+        "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
@@ -135,6 +148,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
         "solid.press_pull" => &[("face", Pick), ("edges", Picks), ("body", Body), ("face_body", Body)],
         "solid.replace_face" => &[("faces", Picks), ("target_face", Pick), ("target", Plane), ("body", Body)],
+        // A dogbone's edges, its faces and the bit's axis, all in the frame of the body picked.
+        "solid.dogbone" => &[("edges", Picks), ("faces", Picks), ("along", Dir), ("body", Body)],
         // Align finds its picks where they are shown and takes both ends into the moved bodies'
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
@@ -1604,6 +1619,27 @@ fn map_local_with_input(
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
             out[key] = serde_json::to_value(reference).ok()?;
+        }
+        return Some(out);
+    }
+    if PICKED_POINTS.contains(&id) && placed(s) {
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
+        // named once they are in the component's frame, by the command (`picked_point_in`).
+        let def = crate::cmd::picked_point_in(s, id, params, &solidcraft_doc::ModelState::default()).ok()??;
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
+        kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
+        let mut out = params.clone();
+        match def {
+            // The one parameter that is a list.
+            solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
+            // Its position and chain are not in the world: they stay as given.
+            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            _ => {
+                for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
+                    out[key] = serde_json::to_value(reference).ok()?;
+                }
+            }
         }
         return Some(out);
     }
