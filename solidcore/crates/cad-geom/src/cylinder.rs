@@ -41,9 +41,9 @@ pub fn wall_point(
 /// the sketch), measured along the sketch's y where `along_axis` (the text runs along the axis)
 /// and along x otherwise.
 #[must_use]
-pub fn region_half_width(centre: [f64; 2], lo: [f64; 2], hi: [f64; 2], along_axis: bool) -> f64 {
-    let i = usize::from(along_axis);
-    (centre[i] - lo[i]).max(hi[i] - centre[i])
+pub fn region_half_width([cx, cy]: [f64; 2], [lox, loy]: [f64; 2], [hix, hiy]: [f64; 2], along_axis: bool) -> f64 {
+    if along_axis { (cy - loy).max(hiy - cy) } else { (cx - lox).max(hix - cx) }
+}
 }
 
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
