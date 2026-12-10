@@ -122,90 +122,24 @@ pub struct Along {
     pub bound: f64,
 }
 
-/// Why a datum construction refuses, typed: what the construction found wrong with its inputs,
-/// and the record index it reads where the refusal names one. Exhaustive on the kernel's
-/// [`kd::DatumFailure`] (mapped by [`DatumRefusal::of_kernel`]), so a new kernel refusal fails to
-/// compile here instead of drifting.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum DatumRefusal {
-    /// Two planes are parallel: they meet in no line.
-    ParallelPlanes,
-    /// Two lines are parallel: they have no closest pair of points.
-    ParallelLines,
-    /// A line is parallel to a plane: it meets it nowhere.
-    LineParallelToPlane,
-    /// A line is square to a plane: every plane through it is square to the plane.
-    LineSquareToPlane,
-    /// Two points coincide.
-    CoincidentPoints,
-    /// Three points lie on one line.
-    CollinearPoints,
-    /// A point lies on an axis, where the construction has no one answer.
-    PointOnAxis,
-    /// Two lines are skew: no plane holds both.
-    NotCoplanar,
-    /// An edge's curve is not straight. `edge` is the record's edge index, where the call read one.
-    NotStraight {
-        /// The record's edge index.
-        edge: Option<usize>,
-    },
-    /// An edge's curve is not a circle. `edge` is the record's edge index, where the call read one.
-    NotCircular {
-        /// The record's edge index.
-        edge: Option<usize>,
-    },
-    /// A reference direction is parallel to the axis it turns about.
-    ReferenceAlongAxis,
-    /// A point lies behind a cone's apex: the cone has no surface at its height.
-    BehindApex,
-    /// An arc-length solve did not converge.
-    ArcLengthNotSolved,
-    /// The tolerance needs a curve's length narrower than it is certified: its brackets are no
-    /// narrower than `floor` (the pieces' rounding), and `asked` was needed.
-    LengthBelowFloor {
-        /// The width of bracket the tolerance needs.
-        asked: f64,
-        /// The narrowest bracket the curve's certified length reaches.
-        floor: f64,
-    },
-    /// A direction has no length.
-    NoDirection,
-    /// The body has no vertex to choose from.
-    NoVertex,
-    /// A face has no axis: it is not a cylinder, cone or torus. `face` is the record's face index.
-    NoAxis {
-        /// The record's face index.
-        face: Option<usize>,
-    },
-    /// A face has no centre: it is not a sphere or torus. `face` is the record's face index.
-    NoCentre {
-        /// The record's face index.
-        face: Option<usize>,
-    },
-    /// A face's surface is not one of the analytic kinds. `face` is the record's face index.
-    NotAnalytic {
-        /// The record's face index.
-        face: Option<usize>,
-    },
-    /// A chain of curves is not connected head to tail: curve `after` does not end where curve
-    /// `after + 1` starts (within the linear tolerance).
-    ChainNotConnected {
-        /// The curve whose end is apart from the next one's start.
-        after: usize,
-    },
-    /// A fraction outside 0 (the start) to 1 (the end) of a curve.
-    PastEnd {
-        /// The fraction asked.
-        fraction: f64,
-    },
-}
+pub use cad_refusals::DatumRefusal;
 
-impl DatumRefusal {
+/// What solidcore-ops adds to the neutral [`DatumRefusal`]: the refusal of a kernel datum failure,
+/// and its stable kind.
+pub trait DatumRefusalExt: Sized {
     /// The refusal of a kernel datum failure, with no record index (the record call that reads
     /// one fills it: [`at_edge`], [`at_face`]).
-    #[must_use]
-    pub fn of_kernel(failure: &kd::DatumFailure) -> Self {
+    fn of_kernel(failure: &kd::DatumFailure) -> Self;
+    /// The stable kind of the refusal, as the kernel's failure of the same reason states it:
+    /// [`ErrorKind::OutsideDomain`] for [`DatumRefusal::PastEnd`]; [`ErrorKind::InvalidInput`]
+    /// for a curve or face that is not of the kind asked, for [`DatumRefusal::NoVertex`] and for
+    /// [`DatumRefusal::ChainNotConnected`];
+    /// [`ErrorKind::Degenerate`] for the rest.
+    fn kind(&self) -> ErrorKind;
+}
+
+impl DatumRefusalExt for DatumRefusal {
+    fn of_kernel(failure: &kd::DatumFailure) -> Self {
         match *failure {
             kd::DatumFailure::ParallelPlanes => Self::ParallelPlanes,
             kd::DatumFailure::ParallelLines => Self::ParallelLines,
@@ -233,13 +167,10 @@ impl DatumRefusal {
         }
     }
 
-    /// The stable kind of the refusal, as the kernel's failure of the same reason states it:
-    /// [`ErrorKind::OutsideDomain`] for [`DatumRefusal::PastEnd`]; [`ErrorKind::InvalidInput`]
-    /// for a curve or face that is not of the kind asked, for [`DatumRefusal::NoVertex`] and for
-    /// [`DatumRefusal::ChainNotConnected`];
-    /// [`ErrorKind::Degenerate`] for the rest.
-    #[must_use]
-    pub const fn kind(&self) -> ErrorKind {
+    // The explicit arm lists today's degenerate refusals; the wildcard gives the same kind to
+    // one cad-refusals adds before it is given its own here.
+    #[allow(clippy::match_same_arms)]
+    fn kind(&self) -> ErrorKind {
         match self {
             Self::PastEnd { .. } => ErrorKind::OutsideDomain,
             Self::NotStraight { .. }
@@ -262,61 +193,9 @@ impl DatumRefusal {
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
             | Self::NoDirection => ErrorKind::Degenerate,
-        }
-    }
-}
-
-impl std::fmt::Display for DatumRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ParallelPlanes => f.write_str("the planes are parallel"),
-            Self::ParallelLines => f.write_str("the lines are parallel"),
-            Self::LineParallelToPlane => f.write_str("the line is parallel to the plane"),
-            Self::LineSquareToPlane => f.write_str("the line is square to the plane"),
-            Self::CoincidentPoints => f.write_str("the points coincide"),
-            Self::CollinearPoints => f.write_str("the points are on one line"),
-            Self::PointOnAxis => f.write_str("the point is on the axis"),
-            Self::NotCoplanar => f.write_str("the lines are not in one plane"),
-            Self::NotStraight { edge: Some(edge) } => write!(f, "the edge {edge} is not straight"),
-            Self::NotStraight { edge: None } => f.write_str("the curve is not straight"),
-            Self::NotCircular { edge: Some(edge) } => write!(f, "the edge {edge} is not circular"),
-            Self::NotCircular { edge: None } => f.write_str("the curve is not circular"),
-            Self::ReferenceAlongAxis => {
-                f.write_str("the reference direction is parallel to the axis")
-            }
-            Self::BehindApex => f.write_str("the point is behind the cone's apex"),
-            Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),
-            Self::LengthBelowFloor { asked, floor } => write!(
-                f,
-                "the tolerance needs the length to {asked}, but it is certified no closer than {floor}"
-            ),
-            Self::NoDirection => f.write_str("the direction has no length"),
-            Self::NoVertex => f.write_str("the body has no vertex"),
-            Self::NoAxis { face: Some(face) } => {
-                write!(f, "the face {face} is not a cylinder, cone or torus")
-            }
-            Self::NoAxis { face: None } => {
-                f.write_str("the surface is not a cylinder, cone or torus")
-            }
-            Self::NoCentre { face: Some(face) } => {
-                write!(f, "the face {face} is not a sphere or torus")
-            }
-            Self::NoCentre { face: None } => f.write_str("the surface is not a sphere or torus"),
-            Self::NotAnalytic { face: Some(face) } => write!(
-                f,
-                "the face {face} is not a plane, cylinder, cone, sphere or torus"
-            ),
-            Self::NotAnalytic { face: None } => {
-                f.write_str("the surface is not a plane, cylinder, cone, sphere or torus")
-            }
-            Self::PastEnd { fraction } => write!(
-                f,
-                "the fraction {fraction} is outside 0 (the start) to 1 (the end)"
-            ),
-            Self::ChainNotConnected { after } => write!(
-                f,
-                "the curve {after} of the chain does not end where the next one starts"
-            ),
+            // The refusal is non-exhaustive and now lives in cad-refusals; a variant added there
+            // without a kind here is a degenerate input until it is given one.
+            _ => ErrorKind::Degenerate,
         }
     }
 }
@@ -719,6 +598,48 @@ pub fn plane_at_angle(p: &Plane, axis: &Line, angle: f64) -> Result<Plane> {
             &kplane(p)?,
             &kline(axis)?,
             angle,
+        )?))
+    })
+}
+
+/// A path's unit directions at steps along it, in order, for [`plane_along_path`]
+/// ([`kd::path_directions`]): `direction_at(s)` is the path's direction `s` (0 to 1) of the way
+/// along it, or `None` where it has none. It runs outside a kernel call, so `direction_at` may
+/// call ops itself (a point along an edge).
+pub fn path_directions(mut direction_at: impl FnMut(f64) -> Option<Point>) -> Vec<Point> {
+    kd::path_directions(|s| direction_at(s).map(v))
+        .into_iter()
+        .map(arr)
+        .collect()
+}
+
+/// The plane that lies along a path at `origin`, where the path runs along `tangent`: it holds
+/// the tangent (its x axis), stands square to the plane the path turns in, and faces out of the
+/// path's turn, or the side of the one of `walls` (outward face normals at `origin`) nearest its
+/// normal ([`kd::plane_along_path`]). `directions` are the path's, from [`path_directions`].
+///
+/// # Errors
+/// [`Error::Argument`] for a number of `origin`, `tangent` or `directions` not finite; the
+/// datum refusals of [`kd::plane_along_path`] (a straight path, a tangent square to the path's
+/// plane).
+pub fn plane_along_path(
+    origin: Point,
+    tangent: Point,
+    walls: &[Point],
+    directions: &[Point],
+) -> Result<Plane> {
+    finite(&[origin, tangent])?;
+    finite(directions)?;
+    let walls: Vec<solidcore::Vec3> = walls.iter().map(|w| v(*w)).collect();
+    let directions: Vec<solidcore::Vec3> = directions.iter().map(|d| v(*d)).collect();
+    run("datum::plane_along_path", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(oplane(kd::plane_along_path(
+            v(origin),
+            v(tangent),
+            &walls,
+            &directions,
+            &tol,
         )?))
     })
 }

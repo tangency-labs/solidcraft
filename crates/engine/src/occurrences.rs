@@ -33,8 +33,15 @@ pub(crate) struct DisabledCache {
     bodies: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
+/// The world names of the bodies hidden by a hidden placement, folder or group above them
+/// ([`Session::body_visible`]), for the design, model and lists they were worked out from.
 pub(crate) struct VisibilityCache {
-    revision: u64,
+    /// The design and the model the bodies were found in, as for [`OpacityCache`]: weak, so their
+    /// addresses are not used again while the answer is kept, and an edit of either moves it to
+    /// another address. A change of the view alone (a selection, a body's own eye, a section)
+    /// keeps both, and so the answer (#28630).
+    doc: std::sync::Weak<solidcraft_doc::Document>,
+    model: std::sync::Weak<solidcraft_doc::ModelState>,
     paths: Vec<Vec<u64>>,
     folders: Vec<String>,
     bodies: std::collections::BTreeSet<String>,
@@ -536,13 +543,56 @@ impl Session {
         let st = self.model.state();
         let components = self.doc.model_body_components(&st);
         let names = solidcraft_doc::WorldNames::new(&self.doc, &st);
+        // The bodies each placement shows, in the model's order: naming every placement reads
+        // its own bodies once, not every body of the design for each placement (#1147).
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (body, component) in st.bodies.iter().zip(&components) {
+            by_component.entry(*component).or_default().push(&body.name);
+        }
         let mut out = PlacedNames::new();
         for (component, path, _) in self.doc.placements() {
-            for body in st.bodies.iter().zip(&components).filter(|(_, c)| **c == component).map(|(b, _)| b.name.as_str()) {
+            for body in by_component.get(&component).into_iter().flatten().copied() {
                 out.insert((body.to_string(), path.clone()), names.name(body, component, &path));
             }
         }
         out
+    }
+
+    /// A copy of the placement `from` placed at `to` shows hidden what `from` shows hidden
+    /// (#25107): each body hidden itself under `from` (`before`: the names then, `hidden`: the
+    /// hidden ones) hides its copy, which `body` and `occurrence` name in the copy (`None`: not
+    /// copied).
+    pub(crate) fn hide_copied_bodies(
+        &mut self,
+        before: &PlacedNames,
+        hidden: &[String],
+        (from, to): (&[u64], &[u64]),
+        body: impl Fn(&str) -> Option<String>,
+        occurrence: impl Fn(u64) -> Option<u64>,
+    ) {
+        if hidden.is_empty() {
+            return;
+        }
+        let after = self.placed_body_names();
+        let mut hid = false;
+        for ((source, path), world) in before {
+            let Some(rest) = path.strip_prefix(from) else { continue };
+            if !hidden.contains(world) {
+                continue;
+            }
+            let Some(copy) = body(source) else { continue };
+            let Some(rest) = rest.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>() else { continue };
+            let path = [to, &rest].concat();
+            if let Some(name) = after.get(&(copy, path))
+                && !self.visibility.hidden_bodies.contains(name)
+            {
+                self.visibility.hidden_bodies.push(name.clone());
+                hid = true;
+            }
+        }
+        if hid {
+            self.refresh_display();
+        }
     }
 
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
@@ -1271,18 +1321,27 @@ impl Session {
         if v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() {
             return true;
         }
+        let model = self.model.state();
         if let Ok(mut cache) = self.occurrence_visibility_cache.lock() {
-            if cache.as_ref().is_none_or(|c| c.revision != self.revision || c.paths != v.hidden_occurrences || c.folders != v.hidden_folders) {
+            // The bodies are worked out from the design, its model and these two lists alone.
+            let current = |c: &VisibilityCache| {
+                std::ptr::eq(c.doc.as_ptr(), std::sync::Arc::as_ptr(&self.doc))
+                    && std::ptr::eq(c.model.as_ptr(), std::sync::Arc::as_ptr(&model))
+                    && c.paths == v.hidden_occurrences
+                    && c.folders == v.hidden_folders
+            };
+            if !cache.as_ref().is_some_and(current) {
                 *cache = Some(VisibilityCache {
-                    revision: self.revision,
+                    doc: std::sync::Arc::downgrade(&self.doc),
+                    model: std::sync::Arc::downgrade(&model),
                     paths: v.hidden_occurrences.clone(),
                     folders: v.hidden_folders.clone(),
-                    bodies: self.bodies_hidden_by_parents(),
+                    bodies: self.bodies_hidden_by_parents(&model),
                 });
             }
             return cache.as_ref().is_none_or(|c| !c.bodies.contains(name));
         }
-        !self.bodies_hidden_by_parents().contains(name)
+        !self.bodies_hidden_by_parents(&model).contains(name)
     }
 
     /// How much of its appearance's opacity a body is drawn with in the modelling view, 0 to 1
@@ -1387,10 +1446,11 @@ impl Session {
         if v.hidden_bodies.is_empty() && v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() {
             return DesignHidden::default();
         }
+        let st = self.model.state();
         let by_parents =
-            if v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() { Default::default() } else { self.bodies_hidden_by_parents() };
+            if v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() { Default::default() } else { self.bodies_hidden_by_parents(&st) };
         let mut out: std::collections::HashMap<Vec<u64>, std::collections::HashSet<String>> = std::collections::HashMap::new();
-        for (name, body, _, path, _) in self.doc.body_frames_with_source(&self.model.state()) {
+        for (name, body, _, path, _) in self.doc.body_frames_with_source(&st) {
             if by_parents.contains(&name) || self.body_hidden_itself(&name) {
                 out.entry(path).or_default().insert(body);
             }
@@ -1414,11 +1474,10 @@ impl Session {
     /// The bodies are grouped by component once: asking every body's component at every
     /// placement cost the placements times the bodies, each time a design change or a joint
     /// drag frame found something hidden.
-    fn bodies_hidden_by_parents(&self) -> std::collections::BTreeSet<String> {
-        let st = self.model.state();
+    fn bodies_hidden_by_parents(&self, st: &solidcraft_doc::ModelState) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
-        for (b, component) in st.bodies.iter().zip(self.doc.model_body_components(&st)) {
+        for (b, component) in st.bodies.iter().zip(self.doc.model_body_components(st)) {
             by_component.entry(component).or_default().push(&b.name);
         }
         let mut names = None;
@@ -1430,7 +1489,7 @@ impl Session {
             let scope = Self::folder_scope(&path);
             for &body in bodies {
                 if placement_hidden || self.item_folder_hidden(&scope, component, "bodies", body) {
-                    let names = names.get_or_insert_with(|| solidcraft_doc::WorldNames::new(&self.doc, &st));
+                    let names = names.get_or_insert_with(|| solidcraft_doc::WorldNames::new(&self.doc, st));
                     out.insert(names.name(body, component, &path));
                 }
             }

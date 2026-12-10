@@ -117,7 +117,7 @@ impl AnchorPaste<'_> {
 pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
     match p {
         PlaneRef::Origin { name } => {
-            if let Some(plane) = solidcore_record::Plane::named(name) {
+            if let Some(plane) = cad_values::Plane::named(name) {
                 *p = PlaneRef::Custom { plane };
             }
         }
@@ -344,12 +344,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`.
         let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n));
-        let id = doc.add_feature(kind, Some(&name))?;
+        let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
-            nf.component = comp;
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            nf.plate_face_history = f.plate_face_history;
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
@@ -370,6 +371,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
+    solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
     for pasted in &made {
         let frame = s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind));
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
@@ -481,7 +484,7 @@ mod tests {
 
     #[test]
     fn foreign_sketch_paste_preserves_world_position_in_a_placed_component() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
 
         let mut source = dimensioned_sketch();
         let arc = [Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.), Vec3::new(-1., 0., 0.)];
@@ -642,6 +645,22 @@ mod tests {
         let text = &state.sketch(id).unwrap().sketch.links[0].source;
         assert!(matches!(text, solidcraft_sketch::LinkSource::Text { text, .. } if text == "ABC-X"));
         assert!(solidcraft_doc::Document::from_json(&target.doc.to_json()).is_ok());
+    }
+
+    /// A plane offset typed as a formula (`=height`, #4681) in an inch design keeps its size when
+    /// pasted into a millimetre one: the inch is written after the expression, without the `=`.
+    #[test]
+    fn foreign_sketch_paste_keeps_the_unit_of_an_offset_typed_as_a_formula() {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units":"in"}));
+        run(&mut source, "parameters.add", json!({"name":"height","expression":"2","unit":""}));
+        run(&mut source, "sketch.create", json!({"plane":"XY","offset":"=height","name":"Raised"}));
+        run(&mut source, "sketch.line", json!({"points":[[0,0],[10,0]]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Raised"]}));
+        let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+        let id = run(&mut target, "timeline.paste", json!({"from_design":true}))["pasted"][0]["id"].as_u64().unwrap();
+        assert!((target.model.state().sketch(id).unwrap().plane.origin.z - 50.8).abs() < 1e-9);
     }
 
     #[test]

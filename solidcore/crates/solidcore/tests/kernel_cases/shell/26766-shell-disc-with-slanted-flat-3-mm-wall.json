@@ -1,0 +1,86 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b22"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b24"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b24"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b25"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b25"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b26"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            }
+          ]
+        },
+        "thickness": -3.0
+      }
+    }
+  ],
+  "case": "26766-shell-disc-with-slanted-flat-3-mm-wall",
+  "expected": {
+    "body_count": 1,
+    "edges": 24,
+    "faces": 11,
+    "method": "K1(R, top, d, rho): the points with x^2 + y^2 <= R^2, 0 <= z <= top, 2y + z <= 100 - d sqrt 5, the corner between the top and the flat rounded with radius rho about the axis (y, z) = ((75 - 25 sqrt 5)/2, 25). Its volume is the integral over y of the chord 2 sqrt(R^2 - y^2) times the profile's height. The round of radius r removes from it the points p = s(t) + a nP + b nC(t), a, b >= 0, that lie outside the ball of radius r about s(t), where s(t) = (Rs cos t, Rs sin t, hs - 2 Rs sin t), Rs = 95, hs = 100 - 5 sqrt 5 is the curve at 5 inside both the flat and the cylinder of the body, nP = (0, 2, 1)/sqrt 5 and nC(t) = (cos t, sin t, 0): integrated in (t, a, b) with the Jacobian |(s' + b nC') . (nP x nC)|. Body = K1(100, 50, 0, 25) less its R5 round = 1142525.201 - 106.66 = 1142418.54 (the kernel measures 1142418.53). The wall is every face but the open bottom moved in by w = 3: cavity = K1(100 - w, 50 - w, w, 25 - w) = 999086.175 less its round of radius 5 - w on the same curve s, 15.75: 999070.43. Volume = body - cavity. Midpoint quadrature, 3000 x 240 x 240 cells for each round; halving the cells moves the volume by less than 0.01. The same calculation gives 24731.69, 49124.37, 73180.20, 120289.92 and 188481.94 for the walls 0.5, 1, 1.5, 2.5 and 4 mm, which build and measure 24731.69, 49124.4, 73180.2, 120289.9 and 188481.9",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#26766"
+    ],
+    "tolerance": {
+      "abs_mm": 0.5
+    },
+    "valid_after_reimport": true,
+    "vertices": 16,
+    "volume_mm3": 143348.11,
+    "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and one of the two edges where the flat meets the cylinder rounded R5 without its tangent chain; shelled 3 mm inward with the bottom face removed. The R5 round ends on the R25 round at the vertex (90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane, and the cavity's edge between the offsets of the two rounds ends at that vertex's image (90.951, 29.227, 34.839). The trace of that edge ends there with two spans of 1.5e-5 and 2.5e-6; trimming the edge to the vertex takes the last, shorter than the tolerance, out of the 3D curve and gives its length to the span before it, whose control points stay: the curve still runs straight through the knot before, its two legs there no longer in the ratio of the knot spans. That knot's point lies within the UV tolerance of the boundary v = 5 of the R5 round's offset, and the boundary fix-up of the UV trim dropped onto it spaced the next control point's v by the knot spans, leaving its u: the trim turned by 2.5 degrees at the knot, and the result was refused as a kink (\"Bad CurveKink\", the tangents' cosine 0.99905 against 0.99985). The 0.5, 1, 1.5, 2.5 and 4 mm walls of the same disc build"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "26766-shell-disc-with-slanted-flat-3-mm-wall.bodies.json.gz",
+  "result": [
+    {
+      "made": "b26"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#26766"
+  ],
+  "ungraded": [],
+  "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and one of the two edges where the flat meets the cylinder rounded R5 without its tangent chain; shelled 3 mm inward with the bottom face removed. The R5 round ends on the R25 round at the vertex (90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane, and the cavity's edge between the offsets of the two rounds ends at that vertex's image (90.951, 29.227, 34.839). The trace of that edge ends there with two spans of 1.5e-5 and 2.5e-6; trimming the edge to the vertex takes the last, shorter than the tolerance, out of the 3D curve and gives its length to the span before it, whose control points stay: the curve still runs straight through the knot before, its two legs there no longer in the ratio of the knot spans. That knot's point lies within the UV tolerance of the boundary v = 5 of the R5 round's offset, and the boundary fix-up of the UV trim dropped onto it spaced the next control point's v by the knot spans, leaving its u: the trim turned by 2.5 degrees at the knot, and the result was refused as a kink (\"Bad CurveKink\", the tangents' cosine 0.99905 against 0.99985). The 0.5, 1, 1.5, 2.5 and 4 mm walls of the same disc build",
+  "why_not": []
+}

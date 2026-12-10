@@ -701,7 +701,7 @@ fn zoomed_view_frame_cost() {
 #[test]
 #[ignore = "manual highlight measurement"]
 fn many_selected_bodies_hover_cost() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = match std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") {
         Some(path) => {
             let mut h = Harness::new();
@@ -1093,4 +1093,35 @@ fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
         assert_eq!(ui.input(|i| i.pointer.hover_pos()), Some(pointer));
     })
     .drop_without_applying_deltas();
+}
+
+/// What the open viewport menu costs per frame for many selected bodies of an assembly (the
+/// placement of each selected body is looked up for Isolate and Enable), with and without an
+/// uncaptured move. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual menu measurement"]
+fn viewport_menu_items_cost_by_selected_bodies() {
+    for moved in [false, true] {
+        let mut h = assembly(300, 500);
+        if moved {
+            let first = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().clone();
+            if first.grounded {
+                h.app.run("occurrence.ground", json!({"occurrence": first.id, "grounded": false})).unwrap();
+            }
+            h.app.run("occurrence.move", json!({"occurrence": first.id, "translate": [7, 0, 0], "capture": false})).unwrap();
+            assert!(!h.app.session.pending_moves.is_empty());
+        }
+        let st = h.app.session.world_state().unwrap();
+        let placed: Vec<String> = st.bodies.iter().filter(|b| h.app.session.doc.model_body_component(b) != 0).map(|b| b.name.clone()).collect();
+        drop(st);
+        for n in [1, 20, 50, 200] {
+            let n = n.min(placed.len());
+            h.app.session.selection = placed.iter().take(n).map(|name| solidcraft_engine::Sel::Body { name: name.clone() }).collect();
+            drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport));
+            let mut times: Vec<f64> =
+                (0..5).map(|_| ms(|| drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)))).collect();
+            times.sort_by(f64::total_cmp);
+            println!("MENUITEMS uncaptured_move={moved} selected={n} items_median_ms={:.2} items_max_ms={:.2}", times[2], times[4]);
+        }
+    }
 }

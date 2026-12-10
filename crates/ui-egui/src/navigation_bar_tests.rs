@@ -9,6 +9,30 @@ use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
 #[test]
+fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
+    let mut h = crate::scenario::Harness::new();
+    let slots = ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "visual_style", "display"];
+    let old = json!({"pick_bodies":true, "preferences":{"navigation_bar":{"slots":slots,"edge":"top"}}});
+    h.app.load_prefs(&old.to_string());
+    assert_eq!(
+        h.app.preferences.navigation_bar.slots,
+        ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+    );
+    assert_eq!(h.app.preferences.navigation_bar.edge, NavigationEdge::Top);
+    assert_eq!(h.app.ui.pick_mode, solidcraft_engine::PickMode::Bodies);
+
+    h.app.preferences.navigation_bar.remove(8).unwrap();
+    let saved = h.app.prefs();
+    h.app.load_prefs(&saved);
+    assert_eq!(h.app.preferences.navigation_bar.slots, slots);
+
+    let mut custom = old;
+    custom["preferences"]["navigation_bar"]["slots"] = json!(["home", "fit"]);
+    h.app.load_prefs(&custom.to_string());
+    assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
+}
+
+#[test]
 fn selection_mode_icons_resolve_to_real_masters() {
     crate::navigation_slots::install();
     assert_eq!(SELECTION_MODE_ICONS.len(), 6);
@@ -31,7 +55,8 @@ fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
     // The menus whose icon shows the setting they hold offer "Shows: Icon and value / Icon only".
     let holds_value = |id| !find(id).unwrap().value_icons.is_empty();
     assert!(holds_value("selection_mode") && holds_value("visual_style") && !holds_value("display"));
-    assert_eq!(NavigationBar::default().menu_display("selection_mode"), MenuDisplay::IconAndValue);
+    // The selection menu is a small icon like the bar's other buttons; its tooltip names the mode.
+    assert_eq!(NavigationBar::default().menu_display("selection_mode"), MenuDisplay::IconOnly);
 }
 
 #[test]
@@ -58,7 +83,7 @@ fn slot_catalogue_uses_registered_commands_and_existing_icons() {
     for slot in CATALOGUE {
         assert!(ids.insert(slot.id), "duplicate catalogue id {}", slot.id);
         match slot.command {
-            Some(command) => assert!(solidcraft_engine::find_command(command).is_some(), "{}", slot.id),
+            Some(command) => assert!(solidcraft_engine_app::find_command(command).is_some(), "{}", slot.id),
             None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate"].contains(&slot.id)),
         }
         if slot.kind != NavigationKind::Separator {
@@ -339,7 +364,7 @@ fn navigation_menu_options_round_trip_and_old_lists_load() {
     let old: NavigationBar = serde_json::from_value(json!({"slots":["visual_style","display","future"]})).unwrap();
     assert_eq!(old.slots, ["visual_style", "display", "future"]);
     assert_eq!(old.menu_display("visual_style"), MenuDisplay::IconOnly);
-    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconAndValue);
+    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconOnly);
     assert_eq!(old.menu_display("render_mode"), MenuDisplay::IconAndValue);
     let value = json!({"slots":["visual_style","display"], "slot_options":{"visual_style":{"shows":"icon_and_value"}}});
     validate(&value).unwrap();

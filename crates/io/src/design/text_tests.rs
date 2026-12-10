@@ -10,7 +10,14 @@ fn design() -> Document {
     let mut doc = Document::new("Text");
     let step = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n");
     doc.add_feature(
-        FeatureKind::Import { file: "part.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+        FeatureKind::Import {
+            file: "part.step".into(),
+            step: step.into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        },
         None,
     )
     .unwrap();
@@ -24,6 +31,7 @@ fn mesh() -> MeshData {
         triangles: vec![0, 1, 2].into(),
         color: Some([0.25, 0.5, 0.75]),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     }
 }
 

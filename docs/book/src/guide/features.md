@@ -6,7 +6,8 @@ For prerequisites, a readable options table and a first example, open the
 Features live on the **timeline** and rebuild incrementally from the first one that changed.
 Each one can be edited (double-click), suppressed, renamed, reordered (if nothing it depends on
 moves after it), rolled back to, and deleted. Deleting asks first when other features depend on
-it.
+it. In the view, double-click a body's face to edit the feature that made it, or a construction
+plane or axis to edit that plane or axis.
 
 ## Step by step
 
@@ -45,8 +46,10 @@ dialog opens. Type 20 and press Enter. Everything after it (shell, fillet, hole 
 rebuilds on the taller block. The Extrude window's **Name** row (the first one) shows what the
 feature is called, the name it will get while you make it: type another to name it yourself, or
 change it when editing (the rename is a step of its own to undo; a name another feature has is
-refused). Left blank it keeps the default name. Right-click › Rename (F2) on the timeline does
-the same for any feature.
+refused). Left blank it keeps the default name. The Fillet, Chamfer, Shell, Offset Face and
+Mirror windows have a **Name** row while you make the feature too: leave it empty for the
+default. Editing, every feature window has one, and Right-click › Rename (F2) on the timeline
+does the same.
 
 <video src="../media/features/edit.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Double-clicking Extrude1 on the timeline, changing its distance to 20: the shell, fillet, hole and pattern rebuild"></video>
 
@@ -57,7 +60,19 @@ the same for any feature.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass |
+| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+
+**Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
+the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
+torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
+it to see where a face became a spline instead of staying a plane, cylinder or other analytic
+surface. Your appearances, materials and component colours are not shown while it is on, and
+nothing in the design changes. A legend names the kinds the model has. Resting the pointer on a
+face shows what the kernel holds for it: its kind and surface data, its loops, edges and vertices,
+the curves its edges lie on, its area, tolerance and parameter domain, and the feature that made
+it with how long that feature took to build (the kernel keeps no time per face). Each view keeps
+its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
+it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
@@ -67,6 +82,13 @@ position, two items' distance and angle, several edges' or faces' total. A click
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
+turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
+shows their count and combined length, including arc lengths, and updates as the selection changes.
+The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
+For one or two items, use the readout or the Measure tool (I); two items show their distance and
+angle rather than a cumulative path length.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
@@ -82,16 +104,45 @@ face), **New Body** when it would be a separate piece, and **Cut** when it goes 
 (Extrude) or lies inside one (Revolve and the Box, Cylinder, Sphere and Torus). The window finds
 out by running the Join on a copy of the design in the background, so its choice is what OK
 makes; it changes only when that check is in, and OK waits for it. An operation you pick stays,
-and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body. Only
-shown bodies take part: with some bodies hidden, the feature names the shown ones as its targets,
-so a hidden body is never joined or cut, and showing it again later changes nothing.
+and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a New Body.
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
+new component under the active one, and the active component stays as it was. Every body the
+feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
+default name (`Component1`, `Component2` and so on). When you edit the feature you can change
+between New Body and New Component. SolidCraft refuses the change when it would move a body or give
+a later feature another result, and names that feature: a later cut that names no bodies, for
+example, reaches the bodies of the active component, or every body when that component has none, so
+moving a body into a new component can change what it cuts. It also refuses to take the feature out of a component
+that has been moved or turned, by a step in the history or now, or has a joint. A feature made with New Component shows
+it when you edit it. Choosing another operation takes it back to the parent component, and removes
+the component if nothing else uses it.
+
+Finish Form offers New Component too, in the Form panel's Operation list. Form Surface does not,
+because it replaces a face of its source body, and neither does a Form with Unweld or Weld objects
+still to finish.
+
+**Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
+Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
+those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
+whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+the other features, leave it empty. Until you pick or remove a body there, the box follows your
+other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
+body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
+intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
+bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
+shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
+nothing.
+
 A Join you pick whose material touches none of its target bodies still joins it, to the first
 one as a separate piece, and the feature's warning says so: "`Body1` is now in 2 separate
-pieces". Combine joins the bodies it is given without that warning. Changing the default does not
-alter operations already saved in a design.
+pieces". Combine Join also reports when disconnected pieces remain in one body. It keeps their
+shared body name and does not split the pieces into separate Browser entries. Undo the Combine to
+keep the original bodies separate. Changing the default does not alter operations already saved
+in a design.
 
 **A clearance round a Combine cut.** Parts that fit into each other, such as a pin in a hole
 or a slider in a slot, need a small gap. With the operation Cut, Combine's **Offset** grows each
@@ -117,9 +168,9 @@ scripts.
 
 **Extrude to a picked target** (Preferences › Tools, on by default) lets a pick choose the
 extent. With it on and a profile selected in the solid Extrude dialog, picking a face away from
-its plane, a curved face, an off-plane vertex or a parallel plane automatically switches
-**Distance** to **To Object**. Coplanar faces still join the profile selection; non-parallel
-planes are not targets. Clicking into the **Profiles** box first makes the next picks profiles
+its plane, a curved face, an off-plane vertex or a plane parallel or at a slant to it
+automatically switches **Distance** to **To Object**. Coplanar faces still join the profile
+selection; a plane the extrusion runs along is not a target. Clicking into the **Profiles** box first makes the next picks profiles
 again, even off the plane. The extent can still be chosen manually. For a new extrusion without
 start or end offsets or a From Object input, the target also sets the stored distance and
 one-sided direction, so returning to **Distance** keeps that reach. Thin Extrude keeps its
@@ -129,14 +180,34 @@ existing picks. With the setting off, picks only add profiles.
 or an edge and click one of the points that light up, its ends or its middle (a hole's centre
 too), the way Move's points are picked. So an extrude can end where two sketch lines meet.
 
-Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
-`to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the
-same for `from`. The extrusion follows the plane or the point when a parameter moves it. A
-plane parallel to the sketch ends the extrusion on it. A plane at a slant cuts the end along
-it, as a slanted face does. A plane the extrusion runs along gives no end, so it is refused. A
-point ends the extrusion on the plane through it, parallel to the sketch. The Extrude dialog
-doesn't offer these picks yet; editing such an extrusion in the dialog keeps its plane or
-point unless you pick another target.
+A Join **To Object** joins the body it runs to only when that body is one of its **Target
+Bodies**. Picking the To Object puts that body in the box, so you can see it. Take it out of the
+box and it stays a separate body that only sets where the extrusion ends, as long as another body
+is still in the box: an empty box is All, which joins every body the extrusion touches, the To
+body too. A hidden body is not put
+in. With **Two Sides**, each side whose extent is To Object puts its own body in the box, and
+each can be taken out on its own. A Join To Object saved by an earlier release joins the bodies it
+runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
+which shows those bodies in **Target Bodies** too.
+
+**To Object** and **From Object** also take an origin or construction plane, or a construction
+point. The extrusion follows the plane or the point when a parameter moves it. A plane parallel
+to the sketch ends the extrusion on it. A plane at a slant cuts the end along it, as a slanted
+face does. A plane the extrusion runs along gives no end, so it can't be picked. A point ends
+the extrusion on the plane through it, parallel to the sketch. Editing the extrusion shows the
+plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target"}` (or just the
+plane's name) and `to: {construct_point: "P1"}`, and the same for `from`. With **Two Sides**,
+scripts and MCP give the second side's To Object the same way, as `to2`. The second side ends on
+a level, so it takes a plane parallel to the sketch or a point; a plane at a slant is refused.
+
+**To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
+way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped
+floor or several faces at different heights, and follows them when they move. A profile that
+starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
+is refused, with the reason, where part of the profile meets no body, where part runs on past
+the side of a body that covers only part of it (split the profile, or use To Object), where the
+profile starts partly inside a body and partly outside, and for a Cut that starts outside every
+body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -211,6 +282,14 @@ angular placement when opened, edited or copied; creating another revolve uses t
 To Object follows that same direction for each selected profile, including curved target faces.
 Pick a target away from the axis so its angular position is defined.
 
+Scripts and MCP can turn a revolve to a construction plane or point: `to: {plane: "Stop"}` (or
+just the plane's name) and `to: {construct_point: "P1"}`. The revolve follows the plane or the
+point when a parameter moves it. The plane must hold the axis: the revolve stops at the first
+half of the plane it meets, turning its own way; the half that holds the profile does not stop
+it. A plane that does not hold the axis gives no end, so it is refused. The
+Revolve dialog doesn't offer these picks yet; editing such a revolve in the dialog keeps its
+plane or point unless you pick another target.
+
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a
 complete cylinder or coaxial sleeve every profile wraps round the wall by arc length: straight edges
@@ -262,7 +341,8 @@ start **Cylinder**: it stands where you clicked, and the window has **Reference 
 **Reference 2**. Pick one or two straight edges of that face; each gets a **Distance**, measured
 from where you clicked, which you can also type in the window or in its box on the canvas. The
 cylinder's base centre then follows the edges when the part changes, and the distances are
-parameters like its radius. Edit Feature picks the edges again.
+parameters like its radius. Edit Feature picks the edges again. A **Cone** takes its face and
+reference edges in the same way, and so does its base centre.
 
 A **Hole** with **Single** placement drills where you pick a planar face. A pick on or near a
 point of a shown sketch that lies on that face, such as a circle's centre, places the hole
@@ -308,9 +388,27 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
+**To Object** also takes an origin or construction plane, or a construction point. A plane
+drills to where the hole's axis meets it, and a point drills level with it, along the axis. The
+hole follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
+Scripts and MCP use `to: {plane: "Floor"}` (or just the plane's name) and
+`to: {construct_point: "P1"}`. A pattern's copies drill to the plane or the point moved with each
+copy, as they do to a picked point. A plane the hole runs along gives no end, so it is refused.
+
+A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
+face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
+section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
+**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+back into the part from the face where the hole comes out of the bodies it cuts for the last time:
+through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
+has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
+`far: {type: "countersink", cs_diameter, cs_angle}`, `far: {type: "counterbore", cb_diameter, cb_depth}`
+or `far: "same"` (the hole's own counterbore or countersink) on `solid.hole`.
+
 The **Thread** feature's **Hand** is **Right** (the default), **Left**, or **Both** (a right- and
 a left-handed groove crossing, as on a reversing screw). Scripts use `hand: "left"` (or `"right"`,
-`"both"`) on `solid.thread`; omitted, a thread is right-handed. Tapped holes are right-handed.
+`"both"`) on `solid.thread`; omitted, a thread is right-handed, unless its designation ends in LH
+(`M8x1-LH`). A tapped hole's **Hand** is Right or Left.
 
 **Shaft Spline** (MODEL › CREATE, in the Create menu) is one History feature that cuts a spline into a
 picked round shaft or bore, or, with nothing picked, makes a new splined shaft, a hub or both. Pick
@@ -335,7 +433,8 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Curvature continuous** (G2) in the Fillet dialog's **Type** blends straight edges between two
+**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
+the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
 planar faces with an exact quintic section. The tangent plane and curvature match each side
 face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
 must meet one planar face; perpendicular and sloped planar ends are supported. Curved
@@ -350,6 +449,11 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "type": "curvature"}}
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
+
+**Two distances** gives each adjacent face its own setback on straight edges between
+planes and circular rims between a cylinder and its cap. The conic is tangent to both
+faces and becomes circular when the distances are equal. Distance 1 starts on the
+more upward-facing face. **Flip sides** exchanges the two setbacks.
 
 To round several edges at different radii in one fillet (where rounding them one after another
 cannot meet at their shared corners), scripts give `edge_radii`: one radius per picked edge, in
@@ -571,7 +675,7 @@ still be added through `set`. The fields of the common features:
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
-| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each) |
+| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
 | Offset face | `distance`, `faces`, `body` |

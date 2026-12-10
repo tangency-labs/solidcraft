@@ -1,0 +1,39 @@
+[
+  {
+    "call": {
+      "command": "sketch.point",
+      "params": {
+        "point": [
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".point<PointOrSnap>[]",
+    "read": {
+      "path": "points.1.at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.5,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.5
+  }
+]

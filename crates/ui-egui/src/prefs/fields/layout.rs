@@ -26,6 +26,10 @@ macro_rules! layout_preferences {
             /// The Browser draws no Construction folder (except while searching): the History lists the
             /// construction planes, axes and points, so they are not shown twice. Off by default.
             browser_hide_construction_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser draws no Features folder (except while searching): the History panel lists the
+            /// features, so they are not shown twice. No effect with the History in the Browser, which
+            /// has no Features folder. Off by default.
+            browser_hide_features_folder: bool = false, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
@@ -35,10 +39,9 @@ macro_rules! layout_preferences {
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
-            /// opened. A body picked in the 3D view leaves the Browser as it is, and only the body Find in
-            /// Browser found has the rows above it marked, so a large assembly's placements are not named
-            /// again after each edit. Off by default: folders start open, placements as "Components start
-            /// open" says, and a pick in the 3D view opens the Browser down to its body (#3005), as before.
+            /// opened. A pick in the 3D view still opens the Browser down to what it picked (#3005, #25420):
+            /// this only decides how rows are first drawn. Off by default: folders start open and
+            /// placements as "Components start open" says.
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;
             /// Use distinct tab treatments for the focused view, cards, hidden views, and pop-outs.
             clear_view_tabs: bool = true, PAGE_LAYOUT;
@@ -118,6 +121,9 @@ macro_rules! layout_preferences {
             library_folder: String = String::new(), PAGE_LAYOUT;
             library_open: bool = false, PAGE_LAYOUT;
             library_size: LibrarySize = LibrarySize::default(), PAGE_LAYOUT;
+            /// The order the parts library lists a folder's cards in: by name (folders first) or
+            /// by the files' date modified, each ascending or descending. Name A–Z, as before.
+            library_sort: LibrarySort = LibrarySort::default(), PAGE_LAYOUT;
             library_subfolder: String = String::new(), PAGE_LAYOUT;
             /// Preview panel placement and reflow while dragging. Off shows the drop outline.
             live_panel_drag_preview: bool = true, PAGE_LAYOUT;
@@ -138,8 +144,10 @@ macro_rules! layout_preferences {
             /// Each design tab keeps its toolbar tab (MODEL, SURFACE, ...) while another design is shown,
             /// with or without `keep_work_on_tab_switch`. Off: a switch shows the MODEL tab, as before.
             remember_toolbar_tab: bool = false, PAGE_LAYOUT;
-            /// Legacy serialized choice, retained so old preference files still load.
-            /// Command menus now use the shared compact menu rows.
+            /// Ribbon tooltips show a tool's description where it has one. On by default, as before.
+            ribbon_help: bool = true, PAGE_LAYOUT;
+            /// Show the ribbon's panel drop-downs as a grid of large icons, their names in the tooltips,
+            /// instead of the shared menu's rows (#4739, #25167).
             ribbon_icon_grid: bool = false, PAGE_LAYOUT;
             /// Show command names beneath ribbon icons, independently of workspace layout.
             ribbon_labels: bool = true, PAGE_LAYOUT;
@@ -153,6 +161,9 @@ macro_rules! layout_preferences {
             /// blinks there, and a running command that sits in a drop-down marks its section label. Off
             /// by default: the ribbon stays as it was.
             ribbon_reveal: bool = false, PAGE_LAYOUT;
+            /// Ribbon panels add more commands as galleries of small icons beside their large buttons,
+            /// three rows high (#6165). Off by default: the standard ribbon.
+            ribbon_small_icons: bool = false, PAGE_LAYOUT;
             /// Fold the ribbon to its tab row, so the view has the room its panels took (#10112). A tab's
             /// click shows its panels over the view until a command starts or the pointer leaves them.
             /// Off by default: the whole ribbon shows. `view.ribbon_tabs_only` switches it.

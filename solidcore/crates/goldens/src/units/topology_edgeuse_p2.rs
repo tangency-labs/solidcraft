@@ -28,7 +28,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::math::NOW;
-use solidcore::surface::surface::p2::DropCurveFail;
+use solidcore::surface::surface::p2::{DropCurveFail, DropOutcome};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::edgeuse::p2 as eu2;
 use solidcore::topology::{Brep, EdgeuseId, ObjectHandle};
@@ -384,7 +384,7 @@ pub(super) fn put_eu_state(k: &Kernel, o: &mut Vec<f64>, b: &Brep, eu: Option<Ed
     o.push(crate::own_builder::uv_owner_index(b, eu, None));
     let fail = r.drop_curve_fail.as_deref();
     o.push(flag(fail.is_some()));
-    o.push(fail.map_or(0.0, |f| f64::from(f.fail_status)));
+    o.push(fail.map_or(0.0, |f| f64::from(f.outcome.status())));
     o.push(flag(fail.is_some_and(|f| f.brep.is_some())));
     o.push(match r.vertexuse {
         Some(vu) => flag(b.vertexuse(vu)?.vertex_face_gap.is_init()),
@@ -506,7 +506,7 @@ fn run_rust_op(
             };
             let curve = SmCurve::from(super::topology_edgeuse_p1::bspline_of(&c)?);
             let mut rec = fail.map(|s| DropCurveFail::<ObjectHandle> {
-                fail_status: i32::try_from(s).unwrap_or(0),
+                outcome: DropOutcome::from_status(i32::try_from(s).unwrap_or(0)),
                 ..DropCurveFail::default()
             });
             let mate = eu1::mate(b, eu);

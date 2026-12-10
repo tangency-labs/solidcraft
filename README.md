@@ -14,7 +14,8 @@
 <div align="center">
 
 [![Download for Windows][badge-windows]][windows-msi]
-[![Download for macOS][badge-macos]][macos-dmg]
+[![Download for Apple silicon Macs][badge-macos]][macos-dmg]
+[![Download for Intel Macs][badge-macos-intel]][macos-intel-dmg]
 [![Download for Linux][badge-linux]][linux-appimage]
 [![Download Snap package][badge-snap]][snap-install]
 [![Try it in your browser][badge-web]][web-app]
@@ -34,8 +35,8 @@
 <p align="center">
   <a href="https://github.com/tangency-labs/solidcraft/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/tangency-labs/solidcraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/tangency-labs/solidcraft/releases/latest"><img src="https://img.shields.io/github/v/release/tangency-labs/solidcraft?label=release" alt="Latest release" /></a>
-  <a href="https://github.com/tangency-labs/solidcraft/releases"><img src="https://img.shields.io/github/downloads/tangency-labs/solidcraft/total?label=downloads" alt="Downloads" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/tangency-labs/solidcraft" alt="Licence" /></a>
+  <a href="https://github.com/tangency-labs/solidcraft/releases"><img src="https://img.shields.io/endpoint?url=https://solidcraft.io/badges/downloads.json" alt="Downloads" /></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0" /></a>
   <a href="https://discord.gg/FtU4NQNVDH"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
   <a href="https://remade.wiki/projects/solidcraft/"><img src="https://remade.wiki/badges/listed-on-remade-classic.svg" alt="Listed on Remade" /></a>
   <a href="https://github.com/tangency-labs/solidcraft/stargazers"><img src="https://img.shields.io/github/stars/tangency-labs/solidcraft?style=flat" alt="Stars" /></a>
@@ -53,7 +54,7 @@
 ## Download
 
 - **Windows:** the [installer][windows-msi].
-- **macOS:** the [disk image][macos-dmg] (Apple silicon and Intel).
+- **macOS:** the disk image for [Apple silicon][macos-dmg] or [Intel][macos-intel-dmg] Macs.
 - **Linux:** the [AppImage][linux-appimage], or a [Snap package][linux-snap]
   ([installation instructions][snap-install], including ARM64).
 - **Web:** [try it in your browser][web-app], no install.
@@ -63,6 +64,9 @@ ARM64 and 32-bit builds, portable zip, .deb, .rpm, Flatpak and the other package
 Apple. The Windows files are unsigned for now ([code signing and privacy](https://docs.solidcraft.io/code-signing-policy.html)),
 so SmartScreen may warn: choose **More info**, then **Run anyway**. On SolidCraft 0.11 to 0.14, download once by hand; see
 [updating](https://docs.solidcraft.io/guide/updates.html#updating-from-011-to-014).
+On Windows with SolidCraft 0.53 or earlier, also download the MSI or the portable ZIP once by hand: from
+0.58.0 the standalone x64 EXE is no longer published, so the in-app update can't finish. 0.54 and later
+update in the app as usual.
 
 ## What works
 
@@ -103,6 +107,9 @@ Claude Code: `claude mcp add solidcraft -- solidcraft-cli mcp`. If a terminal do
 `solidcraft-cli` (older Windows installers don't put it on `PATH`), give its full path (by default
 `"C:\\Program Files\\SolidCraft\\solidcraft-cli.exe"`). Tools, access rules and an example session:
 [docs/mcp.md](docs/mcp.md).
+
+Agents and scripts that run Python can use the typed client on PyPI instead: `pip install solidcraft`
+([python/README.md](python/README.md), [docs/python-api.md](docs/python-api.md)).
 
 ## Scripts
 
@@ -241,11 +248,20 @@ reach past the open design are grouped: `file` (saving, exporting, importing, in
 libraries), `doc` (opening or switching designs), `app` (settings, window, diagnostics) and `plugin`
 (inspecting or running plugins). Each group is refused unless the manifest requests it in
 `runtime.permissions.command_groups` and the user grants it; this version has no grant UI yet.
-Filesystem calls require matching manifest permissions and approved folder grants. The clock
-requires its manifest permission; otherwise it returns a fixed epoch. No WASI, socket or process
-API is linked. A design container reserves `plugins/<plugin-id>/` for a plugin's own data, kept
-and saved back untouched when the plugin is missing; plugins cannot read or write it until the
-`storage` capability arrives.
+Filesystem calls require matching manifest permissions and approved folder grants. Native commands
+in the `file` and `doc` groups also stay within any caller file scope; a plugin grant cannot widen it.
+Plugin scopes exclude hidden children, including when the caller explicitly approves a folder.
+The clock requires its manifest permission; otherwise it returns a fixed epoch. No WASI, socket or
+process API is linked.
+
+A design container reserves `plugins/<plugin-id>/` for a plugin's own data. Valid, readable files
+are kept and saved back untouched when the plugin is missing. The limit is 1024 files per design,
+across all plugins; see the [plugin data rules](docs/plugins.md#plugin-data-in-a-design).
+Unsupported names are ignored. Excess files and unreadable supported data produce named warnings
+while the design still opens. Autosave and Save As to a different file keep edits, readable data
+and omission warnings. Only writes that would replace the unread source are refused; recovery
+and partial copies retain that source protection. Plugins access their own design data through
+the `storage@0.1` capability.
 Inspection commands can disclose model data, so review them as permissions too. In particular, the optional
 `model.mesh` permission exposes the requested body's evaluated vertices and triangles in its owning
 component's coordinates (millimetres), with explicit transfer limits. It performs no conversion.
@@ -306,17 +322,19 @@ first. ATTRIBUTION.md lists the licence of every asset file.
 SolidCraft is independent. Behaviour is designed from public documentation, general CAD
 conventions and user feedback. Reference tests use analytic values and open-source tools.
 SolidCraft is not affiliated with, sponsored by or endorsed by Autodesk, Dassault Systèmes, PTC,
-Siemens or any other CAD vendor. Fusion, AutoCAD, Inventor, SolidWorks, Onshape, Creo, Blender and
+Siemens or any other CAD vendor. Fusion, AutoCAD, Inventor, SolidWorks, CATIA, Onshape, Creo, Blender and
 Tinkercad are trademarks of their respective owners, named only to describe compatibility
 (see [NOTICE](NOTICE)).
 
 [badge-windows]: https://img.shields.io/badge/Windows-Download-0078D6?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0yIDJoOS41djkuNUgyek0xMi41IDJIMjJ2OS41aC05LjV6TTIgMTIuNWg5LjVWMjJIMnpNMTIuNSAxMi41SDIyVjIyaC05LjV6Ii8%2BPC9zdmc%2B
-[badge-macos]: https://img.shields.io/badge/macOS-Download-333333?style=for-the-badge&logo=apple&logoColor=white
+[badge-macos]: https://img.shields.io/badge/macOS-Apple_silicon-333333?style=for-the-badge&logo=apple&logoColor=white
+[badge-macos-intel]: https://img.shields.io/badge/macOS-Intel-333333?style=for-the-badge&logo=apple&logoColor=white
 [badge-linux]: https://img.shields.io/badge/Linux-AppImage-E95420?style=for-the-badge&logo=linux&logoColor=white
 [badge-snap]: https://img.shields.io/badge/Snap-Download-82BEA0?style=for-the-badge&logo=snapcraft&logoColor=white
 [badge-web]: https://img.shields.io/badge/Web-Try_in_browser-2EA44F?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIyIj48Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSIxMCIvPjxwYXRoIGQ9Ik0yIDEyaDIwTTEyIDJhMTUgMTUgMCAwIDEgMCAyME0xMiAyYTE1IDE1IDAgMCAwIDAgMjAiLz48L3N2Zz4%3D
 [windows-msi]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-windows-x64.msi
-[macos-dmg]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-macos-universal.dmg
+[macos-dmg]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-macos-aarch64.dmg
+[macos-intel-dmg]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-macos-x86_64.dmg
 [linux-appimage]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-linux-x86_64.AppImage
 [linux-snap]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-linux-x86_64.snap
 [snap-install]: https://docs.solidcraft.io/guide/getting-started.html#linux-snap

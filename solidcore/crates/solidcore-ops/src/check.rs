@@ -11,6 +11,7 @@ use solidcore::topology::brep::validation::{
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
 pub use solidcore::topology::brep::validation::ValidityScope;
+use solidcore::topology::edgeuse::p1::blend_gap_samples;
 use solidcore::topology::NamingScheme;
 use solidcore::topology::{EdgeId, FaceId};
 use solidcore::EntityRef;
@@ -133,8 +134,39 @@ impl Body {
             if trusted_record {
                 b.set_validate_only(true);
             }
+            if !unknown && lv.code() > 0 {
+                take_blend_gaps_side_by_side(k, b, lv, scope);
+            }
             answer(unknown, || check_brep_scoped(k, b, lv, scope))
         })?)
+    }
+
+    /// Diagnose a tight UV trim on a result whose ordinary full check already
+    /// refused it. Return its edge in the supplied record order, if exact.
+    ///
+    /// # Errors
+    /// As for a session check on a copy of this body.
+    pub fn tight_uv_trim_edge(&self, order: &Order) -> Result<Option<usize>> {
+        let guard = self.lock();
+        let known = guard.naming() != NamingScheme::Unknown;
+        let trusted = guard.trusted_record();
+        drop(guard);
+        if !known {
+            return Ok(None);
+        }
+        measure_body_mapped("locate refused UV trim", self, |k, copy, map| {
+            if trusted {
+                copy.set_validate_only(true);
+            }
+            let check = check_brep_scoped(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
+            let Some(edge) = check.tight_uv_trim_edge(copy) else {
+                return Ok(None);
+            };
+            let Ok(Some(EntityRef::Edge(source))) = map.get_at(Some(EntityRef::Edge(edge))) else {
+                return Ok(None);
+            };
+            Ok(order.edges.iter().position(|id| *id == source))
+        })
     }
 
     /// The tests [`Body::check`] runs of some of the body's entities and of no other
@@ -197,6 +229,54 @@ impl Body {
         })?)
     }
 
+    /// Those of the record faces `faces` (`order`, the [`Order`] of this body's record) with a
+    /// loop that runs across itself, in the order given
+    /// ([`solidcore::topology::face::assert_tests::loop_crosses_itself`]): a bow-tie loop, which
+    /// [`Body::check`] lets pass, since its test of crossing loops (test 38) compares two loops.
+    /// Runs on a copy; the body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the record's faces, or naming one the body does not
+    /// have; the kernel's error.
+    pub fn faces_with_crossing_loop(&self, order: &Order, faces: &[usize]) -> Result<Vec<usize>> {
+        let picked = {
+            let b = self.lock();
+            let mut fs: Vec<FaceId> = Vec::new();
+            for &i in faces {
+                let f = crate::order::face(order, i)?;
+                if b.face(f).is_err() {
+                    return Err(Error::Argument);
+                }
+                fs.push(f);
+            }
+            fs
+        };
+        let crossing = measure_body_mapped("faces with crossing loop", self, |k, b, map| {
+            let Some(copies) =
+                crate::split::copies_of(map, &picked, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                })
+            else {
+                return Err(SolidError::InvalidInput {
+                    operation: "faces_with_crossing_loop",
+                    reason: "a face has no copy",
+                });
+            };
+            let mut found = Vec::new();
+            for (at, f) in copies.into_iter().enumerate() {
+                if solidcore::topology::face::assert_tests::loop_crosses_itself(k, b, f)? {
+                    found.push(at);
+                }
+            }
+            Ok(found)
+        })?;
+        Ok(crossing
+            .into_iter()
+            .filter_map(|at| faces.get(at).copied())
+            .collect())
+    }
+
     /// The flat corners of record face `face`'s surface (`order`): the corners of its natural
     /// domain where its u and v derivatives are parallel, to the angle the surface's check holds
     /// them to ([`ANG_TOL_DEG`]; `Surface::flat_corners`, test #1 of a surface's check), as
@@ -234,6 +314,44 @@ const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {
         CheckLevel::Geometry => KernelCheckLevel::Level1,
         CheckLevel::All => KernelCheckLevel::Level2,
     }
+}
+
+/// Takes the edge/face gap samples a check of `b` would take of the edges on its procedural
+/// blend faces ([`blend_gap_samples`]) side by side, on the session's kernels, into the memos `k`
+/// reads; the check then reads each one from there instead of taking them one after another.
+///
+/// Each sample drops every point of a round's rail onto the round's exact definition, a station
+/// solve per point, and is a function of the geometry and kernel inputs its key names only
+/// ([`solidcore::topology::edgeuse::p1::BlendGapSample::take`]): taken on another kernel, it is
+/// the sample the check takes. So the check's result is the same; only its time differs. The
+/// check after a round that meets an earlier one (two rim rounds sharing a rail) took three
+/// such samples of about 120 ms each, one after another.
+///
+/// Nothing here can change the check: a sample that fails to be taken is left to the check,
+/// which takes it as before (and meets the same failure).
+fn take_blend_gaps_side_by_side(
+    k: &mut solidcore::Kernel,
+    b: &solidcore::topology::Brep,
+    level: KernelCheckLevel,
+    scope: ValidityScope,
+) {
+    let stitched = scope == ValidityScope::Stitched;
+    let Ok(samples) = blend_gap_samples(k, b, level.code(), stitched) else {
+        return;
+    };
+    if samples.len() < 2 {
+        return;
+    }
+    // the workers read and keep `k`'s memos for the call, then have their own back
+    let memos = k.shared_memos();
+    let _ = crate::session::run_parallel(k, samples, |wk, sample| {
+        let own = wk.shared_memos();
+        wk.share_memos(&memos);
+        // (a failure is the check's to meet: the other samples are still taken)
+        let _ = sample.take(wk);
+        wk.share_memos(&own);
+        Ok(())
+    });
 }
 
 /// The kernel's check `run`, or why it cannot run: a body whose naming is `unknown`, or a test

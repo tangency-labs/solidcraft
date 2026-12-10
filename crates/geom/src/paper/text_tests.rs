@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::json;
@@ -62,7 +63,7 @@ fn scene(runs: Vec<TextRun>, fonts: Vec<Font>) -> Scene {
 fn ring(n: usize) -> Loop2 {
     let at = |i: usize| {
         let turn = TAU * (i % n) as f64 / n as f64;
-        p(50.0 * turn.cos(), 50.0 * turn.sin())
+        p(50.0 * turn.det_cos(), 50.0 * turn.det_sin())
     };
     Loop2 { segs: (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect() }
 }
@@ -95,6 +96,32 @@ fn a_run_and_its_font_pass_and_count_toward_the_records() {
     assert!(scene.prepare().unwrap().font(&run()).is_some_and(|f| f.id == [7; 32]));
 }
 
+#[test]
+fn simple_clusters_need_no_records_and_keep_the_same_text_mapping() {
+    let accented =
+        TextRun { text: "éB".into(), clusters: vec![Cluster { glyphs: 0..1, text: 0..2 }, Cluster { glyphs: 1..2, text: 2..3 }], ..run() };
+    let mut compact = accented.clone();
+    compact.compact_clusters();
+    assert!(compact.clusters.is_empty());
+    assert_eq!(compact.clusters().collect::<Vec<_>>(), accented.clusters);
+    assert_eq!(serde_json::to_vec(&compact).unwrap(), serde_json::to_vec(&accented).unwrap());
+    let compact = scene(vec![compact], vec![font()]);
+    assert_eq!(compact.groups[0].records(), 4);
+    compact.validate().unwrap();
+
+    let encoded = serde_json::to_vec(&compact).unwrap();
+    let mut decoded: Scene = serde_json::from_slice(&encoded).unwrap();
+    decoded.fonts[0].bytes = font().bytes;
+    assert_eq!(decoded.groups[0].records(), compact.groups[0].records());
+    assert_eq!(decoded, compact);
+    decoded.validate().unwrap();
+
+    let mut combined = TextRun { clusters: vec![Cluster { glyphs: 0..2, text: 0..2 }], ..run() };
+    combined.compact_clusters();
+    assert_eq!(combined.clusters, [Cluster { glyphs: 0..2, text: 0..2 }]);
+    assert_eq!(serde_json::from_value::<TextRun>(serde_json::to_value(&combined).unwrap()).unwrap(), combined);
+}
+
 /// A clip on another object leaves the text and its fonts: the scene it makes keeps them.
 #[test]
 fn a_clip_elsewhere_keeps_the_fonts() {
@@ -110,7 +137,9 @@ fn a_clip_elsewhere_keeps_the_fonts() {
 fn font_bytes_never_go_through_json() {
     let plain = Scene::new(p(420.0, 297.0), vec![]);
     assert_eq!(serde_json::to_value(&plain).unwrap(), json!({"size_mm": [420.0, 297.0], "groups": []}));
-    let scene = scene(vec![run()], vec![font()]);
+    let mut text = run();
+    text.compact_clusters();
+    let scene = scene(vec![text], vec![font()]);
     let value = serde_json::to_value(&scene).unwrap();
     assert!(value["fonts"][0].get("bytes").is_none() && value["fonts"][0]["id"] == json!(vec![7; 32]), "{value}");
     assert_eq!(value["groups"][0]["items"][0]["kind"], json!("text"));

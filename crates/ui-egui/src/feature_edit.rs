@@ -48,7 +48,7 @@ impl SolveApp {
     /// it opens, as a double-click on that feature's row does (a fillet's or chamfer's arrow sits
     /// by the face clicked). A face of a component other than the active one, or one no feature
     /// made (imported or lost), leaves everything as it was. Whether an editor was started.
-    pub(crate) fn edit_feature_of_face(&mut self, body: &str, index: usize, point: solidcore_record::Vec3) -> bool {
+    pub(crate) fn edit_feature_of_face(&mut self, body: &str, index: usize, point: cad_values::Vec3) -> bool {
         if self.pending_feature_edit.is_some() {
             return false;
         }
@@ -87,6 +87,24 @@ impl SolveApp {
         true
     }
 
+    /// Construction plane or axis `id` double-clicked in the view: its editor opens, as a
+    /// double-click on its History row does. One of a component other than the active one, or
+    /// another kind of feature, leaves everything as it was. Whether an editor was started.
+    pub(crate) fn edit_construction(&mut self, id: u64) -> bool {
+        use solidcraft_engine::doc::FeatureKind;
+        if self.pending_feature_edit.is_some() {
+            return false;
+        }
+        let Some(f) = self.session.doc.feature(id) else { return false };
+        if f.component != self.session.active_component
+            || !matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. })
+        {
+            return false;
+        }
+        self.edit_feature(id);
+        true
+    }
+
     pub(crate) fn prepare_feature_edit(&mut self, feature: u64, index: usize, marker: Option<usize>) {
         let source = self.session.scratch();
         let mut original = source.scratch();
@@ -117,6 +135,7 @@ impl SolveApp {
     pub(crate) fn poll_feature_edit(&mut self, ctx: &egui::Context) {
         // A tab switch cancels opening the editor, but its original model still belongs
         // to that design. Finish its guarded restoration in its own inactive slot.
+        let mut finished_background = false;
         for slot in self.docs.background_mut() {
             let Some(pending) = slot.pending_feature_edit.take() else { continue };
             match pending.result() {
@@ -126,9 +145,15 @@ impl SolveApp {
                 }
                 Some(Ok((original, _))) => {
                     let _ = slot.session.restore_editor(&pending.source, original);
+                    finished_background = true;
                 }
-                Some(Err(_)) => {}
+                Some(Err(_)) => {
+                    finished_background = true;
+                }
             }
+        }
+        if finished_background {
+            crate::documents::release_idle_background_forms(self);
         }
         let Some(mut pending) = self.pending_feature_edit.take() else { return };
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {

@@ -1,8 +1,9 @@
 //! Components as frames: what a component holds moves with its occurrence, and picks in the
 //! world land in the component's own frame (user bug #4).
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;
@@ -102,6 +103,18 @@ fn world_picks_map_into_the_component() {
     let last = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     let (lo, _) = world_bbox(&s, &last);
     assert!(near(lo, Vec3::new(100.0, 0.0, 0.0)), "{lo:?}");
+}
+
+/// (b) A loft's face sections picked on a moved component, in the world (#21216): the block's
+/// top (z = 10) to the bottom of a block above it (z = 30), both 30 x 20, a prism 20 high.
+#[test]
+fn loft_face_sections_map_into_the_component() {
+    let mut s = moved_part();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [50, 0, 30], "operation": "new", "body_name": "Lid"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [65, 10, 10]}, {"face": [65, 10, 30], "body": "Lid"}], "body_name": "Neck"}));
+    let (lo, hi) = world_bbox(&s, "Neck");
+    assert!(near(lo, Vec3::new(50.0, 0.0, 10.0)) && near(hi, Vec3::new(80.0, 20.0, 30.0)), "{lo:?} {hi:?}");
+    assert!((volume(&mut s) - 2.0 * 6000.0 - 12000.0).abs() < 1e-6, "{}", volume(&mut s));
 }
 
 /// (b) A pasted instance's pick fillets the component (every instance).
@@ -216,6 +229,93 @@ fn canvases_move_with_their_component() {
     // The component survives a save and reopen.
     let back = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(back.canvases, s.doc.canvases);
+}
+
+/// #27739: `canvas.insert` and `canvas.decal` take a world face pick on an activated moved or
+/// repeated component just as `sketch.create` does, keeping the picked point (and `at`) in place.
+#[test]
+fn canvas_and_decal_on_activated_moved_components_face() {
+    let mut s = moved_part();
+    let part = s.active_component;
+    assert_ne!(part, 0);
+    let occ1 = s.doc.occurrence_of(part).unwrap().id;
+    let top_face = s.model.state().body("Body1").unwrap().body.faces_within(Vec3::new(15.0, 10.0, 10.0), 1e-4).unwrap()[0].0;
+    let pick = json!({"body": "Body1", "face": [65, 10, 10], "path": [occ1], "index": top_face});
+    let img = || crate::tests::image_file(&png_1x1());
+
+    run(&mut s, "canvas.insert", json!({"path": img(), "plane": pick.clone(), "name": "FaceCanvas", "width": 10}));
+    let framed = run(
+        &mut s,
+        "canvas.insert",
+        json!({"path": img(), "plane": {"face": [65, 10, 10]}, "at": [70, 14, 10], "name": "AtCanvas", "width": 10, "frame": true}),
+    );
+    assert!(framed["frame"]["sketch"].as_u64().is_some(), "framed canvas should anchor to a sketch: {framed}");
+    run(
+        &mut s,
+        "canvas.insert",
+        json!({"path": img(), "plane": {"origin": [50, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "FixedCanvas", "width": 10}),
+    );
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": pick, "name": "PickDecal", "width": 10}));
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": [65, 10, 10], "at": [62, 6, 10], "name": "AtDecal", "width": 10}));
+
+    let world_center = |s: &Session, name: &str| {
+        let (vals, _) = s.doc.param_values();
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+        let p = s.doc.canvas_plane(&vals, c, &s.model.state()).unwrap();
+        (c.component, p.origin, p.to_world(c.center))
+    };
+
+    for (name, expected) in [
+        ("FaceCanvas", Vec3::new(65.0, 10.0, 10.0)),
+        ("AtCanvas", Vec3::new(70.0, 14.0, 10.0)),
+        ("PickDecal", Vec3::new(65.0, 10.0, 10.0)),
+        ("AtDecal", Vec3::new(62.0, 6.0, 10.0)),
+    ] {
+        let (comp, _, center) = world_center(&s, name);
+        assert_eq!(comp, part, "{name}");
+        assert!(near(center, expected), "{name}: {center:?} vs {expected:?}");
+    }
+    let (comp, origin, _) = world_center(&s, "FixedCanvas");
+    assert_eq!(comp, part);
+    assert!(near(origin, Vec3::new(50.0, 0.0, 10.0)), "FixedCanvas origin: {origin:?}");
+
+    // Moving the occurrence carries its face-attached canvases and decals with it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 40, 0]}));
+    for (name, expected) in [
+        ("FaceCanvas", Vec3::new(65.0, 50.0, 10.0)),
+        ("AtCanvas", Vec3::new(70.0, 54.0, 10.0)),
+        ("PickDecal", Vec3::new(65.0, 50.0, 10.0)),
+        ("AtDecal", Vec3::new(62.0, 46.0, 10.0)),
+    ] {
+        let (_, _, center) = world_center(&s, name);
+        assert!(near(center, expected), "{name} after move: {center:?} vs {expected:?}");
+    }
+
+    // A second moved & rotated occurrence of the same component, activated at its own path.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "space": "world", "translate": [0, 100, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 100, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": occ2, "path": [occ2]}));
+    let frame2 = s.active_component_frame();
+    let world_pick = solidcraft_doc::apply_point(&frame2, Vec3::new(15.0, 10.0, 10.0));
+    let body2 = s.doc.world_body_name(&s.model.state(), "Body1", part, &[occ2]);
+    let pick2 = json!({
+        "body": body2,
+        "face": [world_pick.x, world_pick.y, world_pick.z],
+        "path": [occ2],
+        "index": top_face,
+    });
+    run(&mut s, "canvas.insert", json!({"path": img(), "plane": pick2.clone(), "name": "CopyCanvas", "width": 10}));
+    run(&mut s, "canvas.decal", json!({"path": img(), "face": pick2, "name": "CopyDecal", "width": 10}));
+    let (vals, _) = s.doc.param_values();
+    for name in ["CopyCanvas", "CopyDecal"] {
+        let c = s.doc.canvases.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(c.component, part, "{name}");
+        let local = s.doc.canvas_plane_local(&vals, c, &s.model.state()).unwrap();
+        let on_occ2 = solidcraft_doc::apply_point(&frame2, local.to_world(c.center));
+        assert!(near(on_occ2, world_pick), "{name}: {on_occ2:?} vs {world_pick:?}");
+    }
 }
 
 /// World points of a sketch's curves' points (sorted).
@@ -591,6 +691,45 @@ fn an_object_form_pick_in_a_list_maps_into_a_moved_component() {
     assert!((array - object).abs() < 1e-9 * array.max(1.0), "{array} against {object}");
 }
 
+/// A fillet's other points, given in the world, are found in a moved component as its edges are:
+/// the faces of a fillet by faces, a corner setback's vertex, and a variable fillet's start.
+#[test]
+fn fillet_faces_setbacks_and_start_map_into_a_moved_component() {
+    // What a fillet removes from the part where it was made (local points), and from the part
+    // moved 50 mm along X (the same points in the world).
+    let removed = |local: Value, world: Value| {
+        let mut home = moved_part();
+        run(&mut home, "occurrence.move", json!({"occurrence": "Part:1", "translate": [-50, 0, 0]}));
+        let v0 = volume(&mut home);
+        run(&mut home, "solid.fillet", local);
+        let mut moved = moved_part();
+        run(&mut moved, "solid.fillet", world);
+        (v0 - volume(&mut home), v0 - volume(&mut moved))
+    };
+    // The block's top face, rounded all round.
+    let (home, moved) = removed(json!({"faces": [[15, 10, 10]], "radius": 1}), json!({"faces": [[65, 10, 10]], "radius": 1}));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "faces: {home} against {moved}");
+    // Three edges meeting at the corner (30, 0, 10), set back 4 mm there.
+    let corner =
+        |x: f64| json!({"edges": [[x - 15.0, 0, 10], [x, 10, 10], [x, 0, 5]], "radius": 2, "setbacks": [{"vertex": [x, 0, 10], "distance": 4}]});
+    let (home, moved) = removed(corner(30.0), corner(80.0));
+    assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "setbacks: {home} against {moved}");
+    // Radius 1 at the start (local x = 0), 3 at the far end: a point 0.5 mm in from both faces
+    // stays in the material at the start and is cut away at the far end. Moved, and also turned a
+    // quarter about Z there (local x along world Y).
+    for (turn, edge, start) in [(false, [65, 0, 10], [50, 0, 10]), (true, [50, 15, 10], [50, 0, 10])] {
+        let mut s = moved_part();
+        if turn {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "origin": [50, 0, 0]}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 1, "radius2": 3, "type": "variable", "start": start}));
+        let state = s.model.state();
+        let body = &state.body("Body1").unwrap().body;
+        let at = |x: f64| body.classify_point(Vec3::new(x, 0.5, 9.5)).unwrap();
+        assert_eq!((at(0.5), at(29.5)), (solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside), "turned: {turn}");
+    }
+}
+
 /// A revolve axis given only by its direction passes through the world origin in a moved
 /// component, as one with `origin: [0, 0, 0]` does: solid and surface revolves, made and edited.
 #[test]
@@ -918,6 +1057,26 @@ fn primitives_in_a_turned_active_component_take_world_axes() {
     }
 }
 
+/// A box's corner and sizes typed after a formula's `=` (#4681), with a turned component active,
+/// are read as without it: the corner is mapped into the component's frame, and the size along an
+/// axis that points the other way is taken from it. Both put the text inside a larger expression,
+/// where the `=` was refused.
+#[test]
+fn a_box_in_a_turned_active_component_takes_a_leading_equals_sign() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let p = json!({"corner": ["=w", "=0", "=5 * w"], "length": "=4", "width": "=w", "height": "=w / 2", "operation": "new", "body_name": "Key"});
+    run(&mut s, "solid.box", p);
+    let (lo, hi) = world_bbox(&s, "Key");
+    assert!(near(lo, Vec3::new(2.0, 0.0, 10.0)) && near(hi, Vec3::new(6.0, 2.0, 11.0)), "{lo:?} {hi:?}");
+}
+
 /// The volume of one body in its own frame (a component's body once, however often it is placed).
 fn body_volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).unwrap_or_else(|| panic!("no body {body}")).measure().unwrap().volume
@@ -1220,6 +1379,20 @@ fn coincident_round_edges_of_two_parts_are_refused() {
         assert_eq!(blend_body(&s).as_deref(), Some("A rod"), "{pick:?}");
         let (v, b) = (body_volume(&s, "A rod"), body_volume(&s, "B disc"));
         assert!((v - rounded).abs() < 2e-4 * rounded && (b - disc(10.2)).abs() < 1e-6 * b, "{pick:?}: {v} vs {rounded}, {b}");
+    }
+}
+
+/// #21216: a loft's face sections on two parts placed apart, picked in the world without `body`.
+/// Base's top (z = 10) to Cap's bottom (z = 50), and to Cap's top (z = 60), which is the same
+/// point as Base's top in its part's frame: each section is the face under its own pick.
+#[test]
+fn loft_face_sections_on_two_parts_are_each_the_face_under_its_pick() {
+    for top in [50.0, 60.0] {
+        let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+        run(&mut s, "solid.loft", json!({"sections": [{"face": [20, 15, 10]}, {"face": [20, 15, top]}], "body_name": "Neck"}));
+        let (lo, hi) = world_bbox(&s, "Neck");
+        assert!(near(lo, Vec3::new(0.0, 0.0, 10.0)) && near(hi, Vec3::new(40.0, 30.0, top)), "{top}: {lo:?} {hi:?}");
+        assert!((body_volume(&s, "Neck") - 1200.0 * (top - 10.0)).abs() < 1e-6, "{top}: {}", body_volume(&s, "Neck"));
     }
 }
 
@@ -1913,4 +2086,31 @@ fn placed_draft_neutral_plane_in_the_air_maps_into_the_blocks_frame() {
             assert!((got - want).abs() < 1e-6, "place {place}, neutral z {neutral_z}: volume {got}, unplaced {want}");
         }
     }
+}
+
+/// Vertex chamfer picks spanning multiple placed bodies without `body` are refused explicitly
+/// rather than silently cutting only the first body, while picks on one moved body target it.
+#[test]
+fn vertex_chamfer_refuses_multi_body_picks_and_targets_moved_body() {
+    let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+    let err = refused(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 0], [40, 30, 60]], "distance": 1}));
+    assert!(err.contains("the picks lie on 2 bodies, Base block and Cap block"), "{err}");
+    assert_eq!((body_volume(&s, "Base block"), body_volume(&s, "Cap block")), (BLOCK, BLOCK));
+
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 50]], "distance": 3}));
+    assert_eq!(body_volume(&s, "Base block"), BLOCK);
+    assert!((body_volume(&s, "Cap block") - (BLOCK - 4.5)).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
+}
+
+/// An extrude in a moved component ends on a plane given as a plane object, where the view shows
+/// it (#8527): the plane goes into the component's frame, as a picked point does.
+#[test]
+fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
+    // The top face is at world z 20; the plane is at world z 40.
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "to": {"plane": {"origin": [65, 10, 40], "normal": [0, 0, 1]}}, "operation": "new"}));
+    let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let (min, max) = world_bbox(&s, &body);
+    assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
 }

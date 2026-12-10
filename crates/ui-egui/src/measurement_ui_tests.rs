@@ -1,6 +1,7 @@
 //! World-axis component dimensions use the same endpoints as the displayed measurement.
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -34,7 +35,7 @@ fn measure_starts_with_selected_vertices_edges_and_faces() {
                     _ => {
                         let st = crate::open_meshing::session_world(&h.app.session);
                         let mesh = st.body("Box").unwrap().mesh();
-                        let point = solidcore_record::Vec3::from(point);
+                        let point = cad_values::Vec3::from(point);
                         let index = if kind == "edge" {
                             mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
                         } else {
@@ -203,7 +204,8 @@ fn a_datum_plane_and_a_point_measure_their_distance() {
     h.app.set_origin_shown(false);
     h.app.ui.show_browser = false;
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
-    h.app.session.selection = vec![Sel::Plane { name: "XY".into() }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
+    h.app.session.selection =
+        vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Vertex { body: "Box".into(), point: [5.0, 5.0, 10.0].into() }];
     h.app.start("inspect.measure");
     h.settle();
     let d = result(&h)["distance_mm"].as_f64().unwrap();
@@ -446,6 +448,28 @@ fn the_distance_row_has_a_copy_button_that_copies_the_shown_value() {
     assert_eq!(copied, [want]);
 }
 
+/// With the pointer on an offset's row, the view draws that offset alone.
+#[test]
+fn hovering_an_offset_row_draws_only_that_offset() {
+    for dual in [false, true] {
+        let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+        if let Some(Kind::Measure { dual_units, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *dual_units = dual;
+        }
+        h.frames(4);
+        let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
+        assert_eq!(drawn(), [true; 3]);
+        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let at = crate::scenario::rect_of(row).unwrap().center();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert_eq!(drawn(), [false, true, false], "dual units: {dual}");
+        h.call("ui.move", json!({"x": 5, "y": 5}));
+        h.frames(3);
+        assert_eq!(drawn(), [true; 3]);
+    }
+}
+
 /// STL outlines are real distances even though they are not B-rep operands.
 #[test]
 fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
@@ -554,7 +578,7 @@ fn measure_takes_a_spheres_woken_centre_through_its_face() {
     h.settle();
     h.app.start("inspect.measure");
     h.step(&json!({ "move": { "world": [35.774, 35.774, 35.774] } })).unwrap();
-    let centre = solidcore_record::Vec3::new(30.0, 30.0, 30.0);
+    let centre = cad_values::Vec3::new(30.0, 30.0, 30.0);
     assert!(
         h.app.viewport.woken.points.iter().any(|p| p.at.dist(centre) < 1e-6),
         "hover {:?} woken {:?}",
@@ -602,7 +626,7 @@ fn measure_takes_a_sketch_lines_woken_middle() {
     h.settle();
     h.app.start("inspect.measure");
     h.step(&json!({ "move": { "sketch": [10, 2.5] } })).unwrap();
-    let middle = solidcore_record::Vec3::new(20.0, 5.0, 0.0);
+    let middle = cad_values::Vec3::new(20.0, 5.0, 0.0);
     assert!(h.app.viewport.woken.points.iter().any(|p| p.at.dist(middle) < 1e-9), "{:?}", h.app.viewport.woken);
     h.step(&json!({ "click": { "sketch": [20, 5] } })).unwrap();
     let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
@@ -683,7 +707,7 @@ fn dual_measure_shows_a_selected_edges_length_in_both_units() {
     h.app.home.open = false;
     h.app.preferences.length_decimals = 2;
     h.app.run("solid.box", json!({"length":6.5,"width":10,"height":5,"body_name":"Box"})).unwrap();
-    let point = solidcore_record::Vec3::new(3.25, 0., 0.);
+    let point = cad_values::Vec3::new(3.25, 0., 0.);
     let index = {
         let st = crate::open_meshing::session_world(&h.app.session);
         let mesh = st.body("Box").unwrap().mesh();
@@ -723,10 +747,10 @@ fn panel_with_a_row_of_holes() -> Harness {
 fn hole_wall(h: &Harness, x: f64) -> Sel {
     let st = crate::open_meshing::session_world(&h.app.session);
     let mesh = st.body("Panel").unwrap().mesh();
-    let on_wall = |p: &solidcore_record::Vec3| ((p.x - x).hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
+    let on_wall = |p: &cad_values::Vec3| ((p.x - x).det_hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
     let index =
         mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(tri, face)| mesh.tri(tri)?.iter().all(on_wall).then_some(*face as usize)).unwrap();
-    Sel::Face { body: "Panel".into(), index, point: solidcore_record::Vec3::new(x + 1.5, 20.0, 2.5) }
+    Sel::Face { body: "Panel".into(), index, point: cad_values::Vec3::new(x + 1.5, 20.0, 2.5) }
 }
 
 fn pick_hole(h: &mut Harness, x: f64) {
@@ -807,7 +831,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
             .iter()
             .zip(&mesh.tri_face)
             .find_map(|(tri, f)| mesh.tri(tri)?.iter().all(|p| (p.z - 5.0).abs() < 1e-6).then_some(*f as usize));
-        Sel::Face { body: "Panel".into(), index: index.unwrap(), point: solidcore_record::Vec3::new(300.0, 20.0, 5.0) }
+        Sel::Face { body: "Panel".into(), index: index.unwrap(), point: cad_values::Vec3::new(300.0, 20.0, 5.0) }
     };
     let mut d = h.app.dialog.take().unwrap();
     d.pick(&h.app.session, top);

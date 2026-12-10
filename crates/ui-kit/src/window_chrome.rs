@@ -224,11 +224,41 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
         let bare = ctx.viewport(|v| v.hits.click.is_some_and(|w| w.id == resp.id));
         ctx.data_mut(|d| d.insert_temp(resp.id, bare));
     }
-    if resp.double_clicked() {
+    #[cfg(not(target_os = "macos"))]
+    let double_click = resp.double_clicked();
+    #[cfg(target_os = "macos")]
+    let double_click = mac_title_bar_double_click(&resp);
+    if double_click {
         toggle_maximize(ctx);
     } else if resp.drag_started_by(PointerButton::Primary) && ctx.data(|d| d.get_temp(resp.id).unwrap_or(false)) {
         hand_press_to_os(ctx, ViewportCommand::StartDrag);
     }
+}
+
+/// egui can count a click from before this window lost focus toward a double or triple click.
+#[cfg(target_os = "macos")]
+fn mac_title_bar_double_click(resp: &egui::Response) -> bool {
+    let ctx = &resp.ctx;
+    let (now, lost_focus, clicked) = ctx.input(|i| (i.time, i.raw.events.contains(&egui::Event::WindowFocused(false)), i.pointer.any_click()));
+    let key = bar_key(ctx).with("clicks-after-focus-loss");
+    if lost_focus {
+        ctx.data_mut(|d| d.insert_temp(key, (now, false)));
+    }
+    if !clicked {
+        return false;
+    }
+    let Some((since, saw_first_click)) = ctx.data_mut(|d| d.remove_temp::<(f64, bool)>(key)) else {
+        return resp.double_clicked();
+    };
+    if now - since >= ctx.options(|o| o.input_options.max_double_click_delay) {
+        return resp.double_clicked();
+    }
+    if !saw_first_click {
+        ctx.data_mut(|d| d.insert_temp(key, (now, true)));
+        return false;
+    }
+    // This is the second click since focus returned, even if egui also counted an older click.
+    resp.double_clicked() || resp.triple_clicked()
 }
 
 /// Where the press handed to the OS by a window move or resize was, until the next frame.
@@ -270,6 +300,41 @@ fn button_index(button: PointerButton) -> Option<usize> {
     }
 }
 
+/// Pointer motion queued since the last frame, joined while no button is held: in each run of
+/// motion events, a `PointerMoved` takes the later position and a `MouseMoved` adds the deltas
+/// (platforms report the two interleaved). An app that skips the frames pointer motion asks for
+/// (`RawInput::repaint_on_pointer_move`) then holds at most one of each between two other events,
+/// not one per platform report. Every other event keeps its place between the motions; with a
+/// button held every report is kept, so a drag sees the whole path. Call it first, on the
+/// platform's events alone.
+pub fn collapse_pointer_motion(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let mut button_down = ctx.input(|i| i.pointer.any_down());
+    let mut events: Vec<egui::Event> = Vec::with_capacity(raw.events.len());
+    'events: for event in std::mem::take(&mut raw.events) {
+        if let egui::Event::PointerButton { pressed, .. } = event {
+            button_down = pressed;
+        }
+        if !button_down {
+            let run = events.iter_mut().rev().take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
+            for queued in run {
+                match (queued, &event) {
+                    (egui::Event::PointerMoved(last), egui::Event::PointerMoved(pos)) => {
+                        *last = *pos;
+                        continue 'events;
+                    }
+                    (egui::Event::MouseMoved(last), egui::Event::MouseMoved(delta)) => {
+                        *last += *delta;
+                        continue 'events;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events.push(event);
+    }
+    raw.events = events;
+}
+
 fn stale_input_id() -> Id {
     Id::unique("window-chrome-stale-input")
 }
@@ -288,7 +353,7 @@ pub fn mark_input_stale(ctx: &egui::Context) {
 /// pick (#16460).
 pub fn release_stale_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
     recover_after_focus(ctx, raw, true);
-    release_lost_presses(ctx, raw);
+    release_lost_presses(ctx, raw, &[]);
 }
 
 /// [`release_stale_input`] for a platform that reports the buttons it holds itself and lets go of
@@ -297,8 +362,15 @@ pub fn release_stale_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// box takes or gives up the keyboard, reaches egui as the window losing and regaining focus; that
 /// must not let go of a held button (#16209, #21283). Modifiers are still cleared.
 pub fn release_stale_input_with_tracked_buttons(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &[]);
+}
+
+/// [`release_stale_input_with_tracked_buttons`] with touch contacts the platform identifies as
+/// pen input. Keep their mirrored press/start pairs intact for the pen source filter; a finger's
+/// new press must still recover a release that was lost.
+pub fn release_stale_input_with_tracked_buttons_and_pen_touches(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     recover_after_focus(ctx, raw, false);
-    release_lost_presses(ctx, raw);
+    release_lost_presses(ctx, raw, pen_touches);
 }
 
 /// After the window lost focus (or a native dialog closed), on the next frame the window has
@@ -410,7 +482,7 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// back with no motion reported outside lost that press to the system (a compositor gesture or
 /// grab took the release), and a press of a button egui still holds means its release was lost.
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
-fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
+fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
     let mut held: Vec<PointerButton> = BUTTONS.into_iter().filter(|b| ctx.input(|i| i.pointer.button_down(*b))).collect();
     let mut left_holding = ctx.data(|d| d.get_temp::<bool>(left_holding_id())).unwrap_or(false);
@@ -422,7 +494,8 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
     };
     let mut events = Vec::with_capacity(raw.events.len());
     let mut at = last;
-    for event in std::mem::take(&mut raw.events) {
+    let mut pending = std::mem::take(&mut raw.events).into_iter().peekable();
+    while let Some(event) = pending.next() {
         match &event {
             egui::Event::PointerGone => left_holding = !held.is_empty(),
             egui::Event::PointerMoved(p) => {
@@ -433,14 +506,20 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 at = *p;
             }
             egui::Event::PointerButton { pos, button, pressed: true, .. } => {
-                if held.contains(button) {
+                // The browser identifies a pen's mirrored touch before source filtering runs.
+                // A finger has the same event pair, so only known pen contacts are duplicates.
+                let mirrored_touch = *button == PointerButton::Primary
+                    && matches!(pending.peek(), Some(egui::Event::Touch { id, phase: egui::TouchPhase::Start, .. }) if pen_touches.contains(id));
+                if held.contains(button) && !mirrored_touch {
                     held.retain(|b| b != button);
                     let away = *pos + egui::vec2(1000.0, 1000.0);
                     events.push(egui::Event::PointerMoved(away));
                     events.push(egui::Event::PointerButton { pos: away, button: *button, pressed: false, modifiers });
                     events.push(egui::Event::PointerMoved(*pos));
                 }
-                held.push(*button);
+                if !held.contains(button) {
+                    held.push(*button);
+                }
                 left_holding = false;
                 at = *pos;
             }
@@ -783,6 +862,47 @@ mod tests {
 
     const BAR: f32 = 34.0;
 
+    /// Motion queued between frames collapses to one event of each run while no button is held,
+    /// and keeps its order around the other events; with a button held every report stays.
+    #[test]
+    fn queued_pointer_motion_collapses_between_other_events() {
+        let ctx = crate::test_support::context();
+        let button = |pressed| Event::PointerButton { pos: pos2(3.0, 3.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let collapse = |events: Vec<Event>| {
+            let mut raw = RawInput { events, ..Default::default() };
+            collapse_pointer_motion(&ctx, &mut raw);
+            raw.events
+        };
+        // Window and raw motion come interleaved, one of each per report.
+        let reports = (0..1000).flat_map(|i| [Event::PointerMoved(pos2(i as f32, 1.0)), Event::MouseMoved(vec2(1.0, 0.5))]).collect();
+        assert_eq!(collapse(reports), [Event::PointerMoved(pos2(999.0, 1.0)), Event::MouseMoved(vec2(1000.0, 500.0))]);
+        let events = vec![
+            Event::PointerMoved(pos2(1.0, 1.0)),
+            button(true),
+            Event::PointerMoved(pos2(6.0, 6.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            button(false),
+            Event::MouseMoved(vec2(1.0, 2.0)),
+            Event::MouseMoved(vec2(3.0, -1.0)),
+            Event::PointerMoved(pos2(5.0, 5.0)),
+        ];
+        assert_eq!(
+            collapse(events),
+            [
+                Event::PointerMoved(pos2(1.0, 1.0)),
+                button(true),
+                Event::PointerMoved(pos2(6.0, 6.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                button(false),
+                Event::MouseMoved(vec2(4.0, 1.0)),
+                Event::PointerMoved(pos2(5.0, 5.0)),
+            ],
+            "a held button keeps the whole path; after the release motion joins again"
+        );
+    }
+
     /// Each test that hands a bar to the platform's side has native windows of its own: the list
     /// of them is one per process.
     const WINDOWS: u64 = 0xC4A0_0000;
@@ -804,17 +924,20 @@ mod tests {
                 v.native_window = Some(main_window);
             }
             let (mut main, mut other) = (false, false);
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
                 let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
                 let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
                 child.viewports.insert(pop_out, info);
-                let _ = ui.ctx().run_ui(child, |ui| {
-                    drag_area(ui, bar);
-                    other = ui.input(|i| i.pointer.any_pressed());
-                });
-            });
+                ui.ctx()
+                    .run_ui(child, |ui| {
+                        drag_area(ui, bar);
+                        other = ui.input(|i| i.pointer.any_pressed());
+                    })
+                    .drop_without_applying_deltas();
+            })
+            .drop_without_applying_deltas();
             (main, other)
         };
         assert_eq!(frame(), (false, false));
@@ -1056,18 +1179,21 @@ mod tests {
             input
         };
         let (mut main, mut other) = (None, None);
-        let _ = ctx.run_ui(main_input(), |ui| {
+        ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
             let mut child =
                 RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
             let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
             child.viewports.insert(pop_out, info);
-            let _ = ui.ctx().run_ui(child, |ui| {
-                drag_area(ui, pop_out_bar);
-                other = bar_this_pass(ui.ctx());
-            });
+            ui.ctx()
+                .run_ui(child, |ui| {
+                    drag_area(ui, pop_out_bar);
+                    other = bar_this_pass(ui.ctx());
+                })
+                .drop_without_applying_deltas();
             main = bar_this_pass(ui.ctx());
-        });
+        })
+        .drop_without_applying_deltas();
         assert_eq!(other, Some(pop_out_bar), "the pop-out's own bar");
         assert_eq!(main, Some(bar), "the main window's bar, not the pop-out's laid out after it");
         let ppp = ctx.pixels_per_point();
@@ -1078,7 +1204,7 @@ mod tests {
         // A window that lays out no bar this pass has none: last pass's bar is not this pass's.
         // The pop-out, not drawn in this frame, keeps the bar of its own last pass.
         let mut stale = Some(bar);
-        let _ = ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx()));
+        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx())).drop_without_applying_deltas();
         assert_eq!(stale, None);
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside);
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
@@ -1204,7 +1330,7 @@ mod tests {
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(window);
             }
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
                 let layer = |order, name: &'static str| LayerId::new(order, Id::unique(name));
@@ -1214,7 +1340,8 @@ mod tests {
                     let front = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Foreground, "menu over the bar")).max_rect(ui.max_rect()));
                     front.interact(Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)), Id::unique("menu row"), Sense::click());
                 }
-            });
+            })
+            .drop_without_applying_deltas();
         };
         let ppp = ctx.pixels_per_point();
         let hit = |x: f32| caption::hit(window, (x * ppp) as i32, (BAR / 2.0 * ppp) as i32);
@@ -1236,7 +1363,7 @@ mod tests {
                 if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                     v.native_window = Some(window);
                 }
-                let _ = ctx.run_ui(input, resize_zones);
+                ctx.run_ui(input, resize_zones).drop_without_applying_deltas();
             }
             ctx.read_response(Id::unique(("titlebar-resize", 0usize))).is_some()
         };
@@ -1456,6 +1583,98 @@ mod tests {
         h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))], true, |_| {});
         assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(300.0, 60.0))], true, |_| {})));
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    #[test]
+    fn a_mirrored_stylus_touch_start_keeps_its_pointer_press() {
+        let ctx = crate::test_support::context();
+        ctx.options_mut(|o| o.input_options.max_click_dist = 12.0);
+        let at = pos2(780.5, 372.5);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |time, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 892.0))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+            raw
+        };
+        let mut raw = input(114.203, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mirrored = vec![
+            button(at, true),
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId((-1676258992_i64) as u64),
+                phase: egui::TouchPhase::Start,
+                pos: at,
+                force: Some(0.08),
+            },
+        ];
+        let mut raw = input(114.208, mirrored.clone());
+        release_stale_input_with_tracked_buttons_and_pen_touches(&ctx, &mut raw, &[egui::TouchId((-1676258992_i64) as u64)]);
+        assert_eq!(raw.events, mirrored, "a stylus touch mirrors the pointer press; its release is still coming");
+        // The pen source filter removes this pair after window recovery has run.
+        raw.events.clear();
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = input(114.245, vec![Event::PointerMoved(at + vec2(-0.5, -2.0))]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.could_any_button_be_click()), "the recorded tap remains a click");
+        let mut raw = input(114.266, vec![button(at + vec2(2.5, -6.0), false)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.primary_clicked()));
+        let mut raw = input(114.4, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = input(114.5, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })), "a genuine repeated press still recovers");
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    #[test]
+    fn a_finger_press_after_a_lost_release_uses_the_new_click_target() {
+        let ctx = crate::test_support::context();
+        let clicks = std::cell::Cell::new([0, 0]);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let touch = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
+        let frame = |time, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                focused: true,
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                for (index, label) in ["Old", "New"].into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(20.0 + index as f32 * 160.0, 20.0), vec2(100.0, 40.0));
+                    if ui.put(rect, egui::Button::new(label)).clicked() {
+                        let mut count = clicks.get();
+                        count[index] += 1;
+                        clicks.set(count);
+                    }
+                }
+            })
+            .drop_without_applying_deltas();
+        };
+        let old = pos2(50.0, 40.0);
+        let new = pos2(210.0, 40.0);
+        frame(0.0, Vec::new());
+        frame(0.05, vec![Event::PointerMoved(old), button(old, true)]);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        // Its release was lost. A fresh finger contact must use the new widget.
+        frame(0.10, vec![button(new, true), touch(egui::TouchPhase::Start, new)]);
+        frame(0.15, vec![button(new, false), touch(egui::TouchPhase::End, new)]);
+        assert_eq!(clicks.get(), [0, 1]);
     }
 
     #[test]

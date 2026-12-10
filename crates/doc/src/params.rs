@@ -4,6 +4,7 @@
 //! parameter can be referenced by name from any expression; the dependency graph and cycles
 //! come from the expression references.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "params_import_order.rs"]
@@ -30,9 +31,9 @@ pub(crate) fn thread_size_references(source: &str) -> Vec<String> {
     if is_literal_thread_size(source) { Vec::new() } else { crate::text_params::references(source) }
 }
 
+/// A designation the thread service reads is the size itself, not an expression to evaluate.
 fn is_literal_thread_size(source: &str) -> bool {
-    crate::parse_tapped_thread(source).is_some()
-        || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
+    crate::read_thread(source).is_ok()
 }
 
 impl FeatureKind {
@@ -109,6 +110,7 @@ impl FeatureKind {
         if let FeatureKind::Sketch { sketch, .. } = self {
             inputs.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()));
             inputs.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values().map(String::as_str)));
+            inputs.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions().map(String::as_str)));
         }
         inputs
     }
@@ -300,32 +302,45 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
+        // For each name, the latest driven dimension it reaches: `(owner feature index, driven
+        // name, owner name)`. Found once for all names, from the latest sketch back, so a check
+        // is one lookup: walking the references again for every input of every feature took
+        // minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, refs) in &refs_map {
+            for r in refs {
+                readers.entry(r.as_str()).or_default().push(name.as_str());
+            }
+        }
+        let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
+        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
+        for (driven, idx, owner) in latest_first {
+            let mut pending = vec![driven];
+            while let Some(cur) = pending.pop() {
+                if reaches.contains_key(cur) {
+                    continue;
+                }
+                reaches.insert(cur, (idx, driven, owner));
+                pending.extend(readers.get(cur).into_iter().flatten().copied());
+            }
+        }
         // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
         // dimensions, #11138; `own_driven_problem` refuses the loops).
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
-            let mut stack: Vec<String> = start.to_vec();
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                if !seen.insert(cur.clone()) || seen.len() > 10_000 {
-                    continue;
+            start.iter().rev().find_map(|name| {
+                let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                    return None;
                 }
-                if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
-                    && owner_idx >= feat_idx
-                    && !(own && owner_idx == feat_idx)
-                {
-                    return Some(if owner_idx == feat_idx {
-                        format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
-                    } else {
-                        format!(
-                            "forward reference: driven dimension `{cur}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                        )
-                    });
-                }
-                if let Some(next) = refs_map.get(&cur) {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            None
+                Some(if owner_idx == feat_idx {
+                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                } else {
+                    format!(
+                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
+                    )
+                })
+            })
         };
         let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -356,7 +371,7 @@ impl Document {
                     }
                 }
                 for p in &sketch.patterns {
-                    for e in p.count_expression.iter().chain(p.expressions.values()) {
+                    for e in p.count_expression.iter().chain(p.expressions.values()).chain(p.kind.row_expressions()) {
                         let refs = expr::references(e);
                         if let Some(err) = first_bad(&refs, feat_idx) {
                             first_error.get_or_insert(err);
@@ -406,12 +421,33 @@ impl Document {
             .unwrap_or_else(|| base.to_string())
     }
 
+    /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
+    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    pub fn free_param_name(&self, base: &str) -> String {
+        // One candidate more than there are names, so one of them is free.
+        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        (1..=names + self.driven_params().len() + 1)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
+            .find(|name| !self.name_taken(name))
+            .unwrap_or_else(|| base.to_string())
+    }
+
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
+        self.free_d_names().next().unwrap_or_else(|| "d1".into())
+    }
+
+    /// Available model parameter names in order, including when an edit adds several inputs.
+    pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let driven: Vec<&str> = self
-            .features
+        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+        (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
+    }
+
+    /// The names of the sketches' named driven dimensions (read-only parameters).
+    fn driven_names(&self) -> impl Iterator<Item = &str> {
+        self.features
             .iter()
             .filter_map(|f| match &f.kind {
                 FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
@@ -419,10 +455,6 @@ impl Document {
             })
             .flatten()
             .map(String::as_str)
-            .collect();
-        let taken = numbers_after("d", self.taken_names().chain(driven));
-        let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
-        format!("d{n}")
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -431,8 +463,9 @@ impl Document {
         let n = self.features.get(idx).map(|f| f.kind.inputs().len()).unwrap_or(0);
         let missing = self.features.get(idx).is_some_and(|f| (0..n).any(|k| f.param_names.get(k).is_none_or(|x| x.is_empty())));
         if missing {
-            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name.
-            let taken = numbers_after("d", self.taken_names());
+            // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name,
+            // nor a named driven dimension's, as `free_d_names` and the file reader leave those out too.
+            let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
             let mut next = 1u64;
             if let Some(f) = self.features.get_mut(idx) {
                 if f.param_names.len() < n {
@@ -547,12 +580,26 @@ impl Document {
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
     pub fn design_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 6)
+    }
+
+    /// [`Document::design_length`] for a measured value that must not move its geometry (Auto
+    /// Constrain, #26188): kept to a picometre, which only drops floating-point noise.
+    pub fn measured_length(&self, mm: f64) -> (String, String) {
+        self.design_length_to(mm, 12)
+    }
+
+    /// `mm` as an expression in the design's units, to `places` decimal places of a millimetre.
+    fn design_length_to(&self, mm: f64, places: i32) -> (String, String) {
         let u = self.units.trim();
         let per_unit = match expr::unit_info(u) {
             Some((Kind::Length, s)) if u != "mm" && s.is_finite() && s > 0.0 => s,
-            _ => return ("mm".into(), format!("{} mm", (mm * 1e6).round() / 1e6)),
+            _ => {
+                let scale = 10f64.det_powi(places);
+                return ("mm".into(), format!("{} mm", (mm * scale).round() / scale));
+            }
         };
-        let decimals = (-(1e-6 / per_unit).log10()).ceil().clamp(0.0, 12.0) as usize;
+        let decimals = (f64::from(places) + per_unit.det_log10()).ceil().clamp(0.0, 18.0) as usize;
         let text = format!("{:.*}", decimals, mm / per_unit);
         let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
         let text = if text == "-0" { "0" } else { text };
@@ -636,11 +683,13 @@ impl Document {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
-                let text = crate::text_params::unquote(expression);
-                if p.text != text {
+                let built = crate::text_params::is_built(expression);
+                let text = if built { expression.trim().to_string() } else { crate::text_params::unquote(expression) };
+                if p.text != text || p.built != built {
                     changed.insert(name.clone());
                 }
                 p.text = text;
+                p.built = built;
                 continue;
             }
             if let Some(p) = next.params.iter_mut().find(|p| p.name == *name) {
@@ -663,10 +712,17 @@ impl Document {
             }
             *target = normalized.into();
         }
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         for (name, error) in errors {
             if changed.contains(&name) || !before_errors.contains_key(&name) {
                 return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
+            }
+        }
+        // A text built from parameters must come to a text, read with this batch's numbers: an unknown
+        // name or a circle is refused here as it is for one change (#26038).
+        for p in next.text_params.iter().filter(|p| p.built && changed.contains(&p.name)) {
+            if let Err(e) = next.text_value(&p.name, &vals) {
+                return Err(DocError::Expr(format!("parameter `{}`: {}", p.name, e.to_string().trim_start_matches("expression: "))));
             }
         }
         next.check_driven_timeline()?;
@@ -681,27 +737,68 @@ impl Document {
 
     /// [`Document::param_rows`], using live evaluated driven dimension values when provided (#14426).
     pub fn param_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, true)
+    }
+
+    /// Lighter [`Document::param_rows_with`] for expression completions: skips reference and
+    /// `used_by` analysis across all features, which completion suggestions never read (#24011).
+    pub fn param_completion_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, false)
+    }
+
+    fn param_rows_inner(&self, live_driven: Option<&BTreeMap<String, Value>>, with_usage: bool) -> Vec<ParamRow> {
         let (vals, errs) = self.param_values_with(live_driven);
-        let all = self.all_param_exprs();
-        let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
-        // Who uses each name, in name order: one pass over the references (a design an agent
-        // built names every feature input, so a search per row was quadratic).
-        let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for (k, r) in &refs {
-            for x in r {
-                users.entry(x.as_str()).or_default().push(k.clone());
+        // The names each text parameter built from parameters reads (#26038).
+        let text_refs: BTreeMap<String, Vec<String>> =
+            self.text_params.iter().filter(|p| p.built).map(|p| (p.name.clone(), crate::text_params::references(&p.text))).collect();
+        // Who reads each built text parameter, in one pass over those references: asking per text
+        // parameter which texts read it walked every reference once per text parameter (#29895).
+        let mut built_readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (n, reads) in &text_refs {
+            for x in reads {
+                built_readers.entry(x.as_str()).or_default().push(n.as_str());
             }
         }
-        // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
-        // too, named as `parameters.graph` names it (#12293).
-        let rules = self.rule_reads();
-        let reads: Vec<(String, BTreeSet<String>)> =
-            self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-        for (feature, names) in &reads {
-            for n in names {
-                users.entry(n.as_str()).or_default().push(feature.clone());
+        let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
+        {
+            let all = self.all_param_exprs();
+            let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
+            // Who uses each name, in name order: one pass over the references (a design an agent
+            // built names every feature input, so a search per row was quadratic).
+            let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, r) in refs.iter().chain(&text_refs) {
+                for x in r {
+                    users.entry(x.clone()).or_default().push(k.clone());
+                }
             }
-        }
+            // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
+            // too, named as `parameters.graph` names it (#12293).
+            let rules = self.rule_reads();
+            let reads: Vec<(String, BTreeSet<String>)> =
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
+            for (feature, names) in &reads {
+                for n in names {
+                    users.entry(n.clone()).or_default().push(feature.clone());
+                }
+            }
+            // The sketches whose texts' words read each name, in timeline order, found in one pass
+            // over the features. Asking for each text parameter's readers in turn walked every
+            // feature once per text parameter.
+            let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in &self.features {
+                let mut names = BTreeSet::new();
+                if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+                }
+                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                for n in names {
+                    text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
+                }
+            }
+            (refs, users, text_readers)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        };
         let used_by = |n: &str| -> Vec<String> { users.get(n).cloned().unwrap_or_default() };
         let value = |n: &str, k: Kind| {
             vals.get(n).and_then(|v| v.to_kind(k).ok()).map(|x| if k == Kind::Angle { x.to_degrees() } else { x }).map(expr::round_reported)
@@ -714,20 +811,6 @@ impl Document {
         let mut units: BTreeMap<&str, &str> = BTreeMap::new();
         for p in &self.params {
             units.entry(p.name.as_str()).or_insert(p.unit.as_str());
-        }
-        // The sketches whose texts' words read each name, in timeline order, found in one pass
-        // over the features. Asking for each text parameter's readers in turn walked every
-        // feature once per text parameter.
-        let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in &self.features {
-            let mut names = BTreeSet::new();
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-            }
-            names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
-            for n in names {
-                text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
-            }
         }
         let mut rows = Vec::new();
         for p in &self.params {
@@ -795,22 +878,40 @@ impl Document {
                 });
             }
         }
+        // One index of the text parameters for the whole listing: reading each built text's words
+        // looks up every name it reads, and a scan of the text list per name made many text
+        // parameters quadratic to list (#29895).
+        let text_lookup = crate::text_params::TextLookup::new(&self.text_params);
         for p in &self.text_params {
+            // A text built from parameters shows what it comes to now, or why it can't. A plain text
+            // shows its own text: looking it up by name would show another row's when two share a name.
+            let (text, error) = if !p.built {
+                (p.text.clone(), None)
+            } else {
+                match self.text_value_indexed(&text_lookup, &p.name, &vals) {
+                    Ok(text) => (text, None),
+                    Err(e) => (p.text.clone(), Some(e.to_string())),
+                }
+            };
+            let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
+            if let Some(readers_of_it) = built_readers.get(p.name.as_str()) {
+                readers.extend(readers_of_it.iter().map(|&n| n.to_string()));
+            }
             rows.push(ParamRow {
                 name: p.name.clone(),
                 expression: p.text.clone(),
                 unit: crate::text_params::TEXT_UNIT.into(),
                 value: None,
                 display_value: None,
-                error: None,
+                error,
                 comment: p.comment.clone(),
                 source: "user",
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
-                uses: Vec::new(),
-                used_by: text_readers.get(&p.name).cloned().unwrap_or_default(),
-                text: Some(p.text.clone()),
+                uses: text_refs.get(&p.name).cloned().unwrap_or_default(),
+                used_by: readers,
+                text: Some(text),
                 read_only: false,
             });
         }
@@ -855,11 +956,12 @@ impl Document {
         let q = crate::csv::field;
         let mut out = String::from("name,unit,expression,value,comment,favorite\n");
         for r in self.param_rows().into_iter().filter(|r| r.source == "user") {
+            let expression = self.text_param(&r.name).map_or_else(|| r.expression.clone(), |p| crate::text_params::exported(&p.text, p.built));
             out += &format!(
                 "{},{},{},{},{},{}\n",
                 q(&r.name),
                 q(&r.unit),
-                q(&r.expression),
+                q(&expression),
                 r.display_value.or(r.value).map(|v| format!("{v}")).unwrap_or_default(),
                 q(&r.comment),
                 r.favorite
@@ -953,9 +1055,14 @@ impl Document {
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
         let names = rows.iter().map(|(name, ..)| name.clone()).collect();
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
+        }
+        // A text built from parameters must come to a text, as `parameters.add` asks of it: one
+        // that reads an unknown name, or texts built from each other in a circle, are refused.
+        if let Some((n, e)) = rows.iter().find_map(|(n, ..)| next.text_param(n).and_then(|_| next.text_value(n, &vals).err()).map(|e| (n, e))) {
+            return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
         *self = next;
@@ -1057,10 +1164,15 @@ pub enum ParamUser {
     Joint { joint: u64, name: String, input: String },
     /// A component's quantity in bills of materials ([`crate::metadata::BOM_QUANTITY`]).
     Quantity { component: u64, name: String },
+    /// A part number built from an expression ([`crate::metadata::PART_NUMBER_EXPRESSION`]): a
+    /// component's, or the design's own (component 0).
+    PartNumber { component: u64, name: String },
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
     Canvas { canvas: u64, name: String, input: String },
+    /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
+    Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
 }
@@ -1077,8 +1189,11 @@ impl ParamUser {
             },
             ParamUser::Joint { name, input, .. } => format!("joint {name} ({input})"),
             ParamUser::Quantity { name, .. } => format!("component {name} (quantity)"),
+            ParamUser::PartNumber { component: 0, .. } => "the design's part number".into(),
+            ParamUser::PartNumber { name, .. } => format!("component {name} (part number)"),
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
+            ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
         }
     }
@@ -1115,7 +1230,9 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, old: &str
             *param = Some(new.to_string());
         }
     }
-    for e in sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut())) {
+    for e in
+        sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
+    {
         let r = rename(e, old, new);
         if r != *e {
             *e = r;
@@ -1165,7 +1282,12 @@ impl Document {
     pub fn param_defs(&self) -> Vec<ParamDef> {
         let mut v: Vec<ParamDef> =
             self.params.iter().map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }).collect();
-        let design_unit = expr::unit_info(self.units.trim()).is_some_and(|(k, _)| k == Kind::Length).then(|| self.units.trim());
+        // In a design in mm a length input is in mm whether or not it is a bare number, so its
+        // expression is not read to tell: every command builds this list for every named input.
+        let design_unit = expr::unit_info(self.units.trim())
+            .is_some_and(|(k, _)| k == Kind::Length)
+            .then(|| self.units.trim())
+            .filter(|u| *u != Kind::Length.default_unit());
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;
@@ -1307,8 +1429,15 @@ impl Document {
                 if target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
+                // A text column's cell names parameters only when it is built from them.
+                let text = self.text_param(target).is_some();
+                let references = |value: &String| match text {
+                    true if crate::text_params::is_built(value) => crate::text_params::references(value),
+                    true => Vec::new(),
+                    false => expr::references(value),
+                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| expr::references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -1316,6 +1445,11 @@ impl Document {
         }
         for p in &self.params {
             if p.name != name && expr::references(&p.expr).iter().any(|r| r == name) {
+                out.push(ParamUser::Parameter { name: p.name.clone() });
+            }
+        }
+        for p in &self.text_params {
+            if p.built && p.name != name && crate::text_params::references(&p.text).iter().any(|r| r == name) {
                 out.push(ParamUser::Parameter { name: p.name.clone() });
             }
         }
@@ -1355,8 +1489,10 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
-                for (what, e) in
-                    sketch.text_exprs().into_iter().chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e))))
+                for (what, e) in sketch
+                    .text_exprs()
+                    .into_iter()
+                    .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: what.to_string() });
@@ -1388,10 +1524,45 @@ impl Document {
                 out.push(ParamUser::Joint { joint, name: jname, input });
             }
         }
+        if name != "step" && name != "t" {
+            for study in &self.assembly.studies {
+                for key in &study.keys {
+                    for e in key.curves.iter().flatten() {
+                        if expr::references(e).iter().any(|r| r == name) {
+                            let jname = self
+                                .assembly
+                                .joints
+                                .iter()
+                                .find(|j| j.id == key.joint)
+                                .map(|j| j.name.clone())
+                                .unwrap_or_else(|| key.joint.to_string());
+                            out.push(ParamUser::Joint { joint: key.joint, name: jname, input: format!("motion study {} curve", study.name) });
+                        }
+                    }
+                }
+            }
+        }
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                    out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
+                }
+            }
+        }
         for c in &self.components {
             if c.metadata.bom_quantity().is_some_and(|e| expr::references(e).iter().any(|r| r == name)) {
                 out.push(ParamUser::Quantity { component: c.id, name: c.name.clone() });
             }
+        }
+        // Part numbers built from an expression (#26038).
+        let part_number_uses = |m: &crate::Metadata| {
+            m.text(crate::metadata::PART_NUMBER_EXPRESSION).is_some_and(|e| crate::text_params::references(e).iter().any(|r| r == name))
+        };
+        if part_number_uses(&self.metadata) {
+            out.push(ParamUser::PartNumber { component: 0, name: "the design".into() });
+        }
+        for c in self.components.iter().filter(|c| part_number_uses(&c.metadata)) {
+            out.push(ParamUser::PartNumber { component: c.id, name: c.name.clone() });
         }
         let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
         let rule_uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| r == name);
@@ -1416,6 +1587,14 @@ impl Document {
             c.plane.walk_exprs(&mut |(label, e, _, _)| {
                 if uses(e) {
                     out.push(ParamUser::Canvas { canvas: c.id, name: c.name.clone(), input: label.into() });
+                }
+            });
+        }
+        for m in &self.assembly.mirrors {
+            m.plane.walk_exprs(&mut |(label, e, _, _)| {
+                if uses(e) {
+                    let name = self.occurrences.iter().find(|o| o.id == m.occurrence).map_or_else(|| m.occurrence.to_string(), |o| o.name.clone());
+                    out.push(ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() });
                 }
             });
         }
@@ -1459,12 +1638,21 @@ impl Document {
     /// saved the design read it (`2 g` was 2 × `g`, not 2 grams), and its comment says why. No
     /// value changes. A listed name that isn't reserved now, or that nothing has, is left alone.
     pub(crate) fn rename_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_word)
+    }
+
+    /// Recover names from readers that already recognised unit literals.
+    pub(crate) fn recover_unit_word_params(&mut self, names: &[String]) -> Result<()> {
+        self.rename_unit_params_with(names, expr::rename_reference)
+    }
+
+    fn rename_unit_params_with(&mut self, names: &[String], rename: fn(&str, &str, &str) -> String) -> Result<()> {
         for old in names {
             if !expr::is_reserved(old) || !self.name_taken(old) {
                 continue;
             }
             let new = self.free_name(&format!("{old}_param"));
-            self.rename_param_with(old, &new, expr::rename_word)?;
+            self.rename_param_with(old, &new, rename)?;
             let note = format!("renamed from `{old}`, which is now a unit");
             let had = self.param_comment(&new);
             let comment = if had.is_empty() { note } else { format!("{had} ({note})") };
@@ -1504,6 +1692,17 @@ impl Document {
                 )));
             }
         }
+        // Outside a motion study curve's own `step`/`t` locals, renaming a referenced parameter to
+        // `step` or `t` would make those curves read the local variable instead.
+        if (new == "step" || new == "t")
+            && old != "step"
+            && old != "t"
+            && self.assembly.study_curve_exprs().iter().any(|e| expr::references(e).iter().any(|r| r == old))
+        {
+            return Err(DocError::Invalid(format!(
+                "`{old}` can't be renamed to `{new}`: motion study curve formulas reserve `{new}` for local step/progress"
+            )));
+        }
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
@@ -1523,6 +1722,13 @@ impl Document {
         for p in &mut self.text_params {
             if p.name == old {
                 p.name = new.to_string();
+            }
+            if p.built {
+                let r = crate::text_params::rename_reference(&p.text, old, new);
+                if r != p.text {
+                    p.text = r;
+                    n += 1;
+                }
             }
         }
         for p in &mut self.params {
@@ -1586,12 +1792,39 @@ impl Document {
         for rule in &mut self.configs.rules {
             rule.rename_parameter(old, new, rename);
         }
-        // A text parameter's cells are texts, not expressions.
+        // A text parameter's cells are texts, not expressions: only one built from parameters
+        // names them, in its own words (`'STRIP-' + number(k, 0)`).
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
+        // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            for (column, cell) in self.configs.columns.iter().zip(&mut r.cells) {
-                if !text && matches!(column, crate::config::Column::Param(c) if !texts.contains(c)) {
-                    *cell = rename(cell, old, new);
+            let changed: Vec<(usize, String)> = self
+                .configs
+                .columns
+                .iter()
+                .zip(&r.cells)
+                .enumerate()
+                .filter_map(|(i, (column, cell))| {
+                    let crate::config::Column::Param(c) = column else { return None };
+                    let renamed = if texts.contains(c) {
+                        if !crate::text_params::is_built(cell) {
+                            return None;
+                        }
+                        crate::text_params::rename_reference(cell, old, new)
+                    } else if text {
+                        return None;
+                    } else {
+                        rename(cell, old, new)
+                    };
+                    (renamed != *cell).then_some((i, renamed))
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            let r = std::sync::Arc::make_mut(r);
+            for (i, renamed) in changed {
+                if let Some(cell) = r.cells.get_mut(i) {
+                    *cell = renamed;
                 }
             }
         }
@@ -1609,10 +1842,45 @@ impl Document {
                 n += 1;
             }
         }
+        if old != "step" && old != "t" {
+            for e in self.assembly.study_curve_exprs_mut() {
+                let r = rename(e, old, new);
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
+            }
+        }
+        for study in &mut self.assembly.studies {
+            for pk in &mut study.params {
+                let target_is_text = texts.contains(&pk.name);
+                if pk.name == old {
+                    pk.name = new.to_string();
+                    n += 1;
+                }
+                if !text && !target_is_text {
+                    let r = rename(&pk.value, old, new);
+                    if r != pk.value {
+                        pk.value = r;
+                        n += 1;
+                    }
+                }
+            }
+        }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
             let r = expr::rename_reference(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
+                n += 1;
+            }
+        }
+        // Part numbers built from an expression (#26038).
+        let owners = std::iter::once((crate::metadata::Owner::Design, &mut self.metadata))
+            .chain(self.components.iter_mut().map(|c| (crate::metadata::Owner::Component, &mut c.metadata)));
+        for (owner, m) in owners {
+            let Some(e) = m.text(crate::metadata::PART_NUMBER_EXPRESSION) else { continue };
+            let r = crate::text_params::rename_reference(e, old, new);
+            if r != e && m.set(owner, crate::metadata::PART_NUMBER_EXPRESSION, r.into()).is_ok() {
                 n += 1;
             }
         }
@@ -1626,8 +1894,10 @@ impl Document {
                 n += 1;
             }
         }
-        for c in &mut self.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, _, _)| {
+        // Canvas planes, and the planes mirrored occurrences are placed across.
+        let planes = self.canvases.iter_mut().map(|c| &mut c.plane).chain(self.assembly.mirrors.iter_mut().map(|m| &mut m.plane));
+        for plane in planes {
+            plane.walk_exprs_mut(&mut |(_, e, _, _)| {
                 let r = rename(e, old, new);
                 if r != *e {
                     *e = r.into();
@@ -1702,6 +1972,7 @@ impl Document {
         names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -1731,20 +2002,24 @@ impl Document {
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
         let defs = self.param_defs();
         let mut affected: BTreeSet<String> = BTreeSet::from([name.to_string()]);
-        let propagate = |affected: &mut BTreeSet<String>| {
-            for _ in 0..defs.len().min(MAX_PARAMS * 2) {
-                let before = affected.len();
-                for d in &defs {
-                    if expr::references(&d.expr).iter().any(|r| affected.contains(r)) {
-                        affected.insert(d.name.clone());
+        // Each parameter's readers, so a change walks only the parameters it reaches: one pass
+        // over the list per round took minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for d in &defs {
+            for r in expr::references(&d.expr) {
+                readers.entry(r).or_default().push(&d.name);
+            }
+        }
+        let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
+            while let Some(changed) = pending.pop() {
+                for reader in readers.get(&changed).into_iter().flatten() {
+                    if affected.insert((*reader).to_string()) {
+                        pending.push((*reader).to_string());
                     }
-                }
-                if affected.len() == before {
-                    break;
                 }
             }
         };
-        propagate(&mut affected);
+        propagate(&mut affected, vec![name.to_string()]);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
@@ -1769,15 +2044,9 @@ impl Document {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let mut added = false;
-                    for dp in sketch.driven_dimension_params() {
-                        if affected.insert(dp.clone()) {
-                            added = true;
-                        }
-                    }
-                    if added {
-                        propagate(&mut affected);
-                    }
+                    let added: Vec<String> =
+                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
+                    propagate(&mut affected, added);
                 }
             }
         }
@@ -1897,22 +2166,68 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
 
 /// Parameters whose definitions depend on each other in a loop.
 pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
-    let refs: BTreeMap<&str, Vec<String>> = list.iter().map(|(n, e, _)| (n.as_str(), expr::references(e))).collect();
-    let mut bad = BTreeSet::new();
-    for (start, _, _) in list {
-        // Depth-first from `start`; reaching it again is a cycle.
-        let mut stack: Vec<(String, usize)> = refs.get(start.as_str()).map(|r| r.iter().map(|x| (x.clone(), 1)).collect()).unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        while let Some((n, d)) = stack.pop() {
-            if &n == start {
-                bad.insert(start.clone());
-                break;
+    // The loops are the groups of parameters that reach each other, found in one pass over the
+    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
+    // minutes on a long chain of them (#23823).
+    let ids: BTreeMap<&str, usize> = list.iter().enumerate().map(|(i, (n, _, _))| (n.as_str(), i)).collect();
+    let reads: Vec<Vec<usize>> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (n, e, _))| {
+            if ids.get(n.as_str()) == Some(&i) {
+                expr::references(e).iter().filter_map(|r| ids.get(r.as_str()).copied()).collect()
+            } else {
+                Vec::new()
             }
-            if d > 10_000 || !seen.insert(n.clone()) {
+        })
+        .collect();
+    const UNSEEN: usize = usize::MAX;
+    let mut order = vec![UNSEEN; list.len()];
+    let mut low = vec![0usize; list.len()];
+    let mut open = vec![false; list.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0usize;
+    let mut bad = BTreeSet::new();
+    for &root in ids.values() {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        walk.push((root, 0));
+        while let Some(&(node, at)) = walk.last() {
+            if at == 0 {
+                order[node] = next;
+                low[node] = next;
+                next += 1;
+                group.push(node);
+                open[node] = true;
+            }
+            if let Some(&to) = reads[node].get(at) {
+                if let Some(top) = walk.last_mut() {
+                    top.1 += 1;
+                }
+                if order[to] == UNSEEN {
+                    walk.push((to, 0));
+                } else if open[to] {
+                    low[node] = low[node].min(order[to]);
+                }
                 continue;
             }
-            if let Some(r) = refs.get(n.as_str()) {
-                stack.extend(r.iter().map(|x| (x.clone(), d + 1)));
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] != order[node] {
+                continue;
+            }
+            // `node` closes a group: a loop when it has several members or reads itself.
+            let from = group.iter().rposition(|&m| m == node).unwrap_or(0);
+            let looped = group.len() - from > 1 || reads[node].contains(&node);
+            for member in group.drain(from..) {
+                open[member] = false;
+                if looped && let Some((name, _, _)) = list.get(member) {
+                    bad.insert(name.clone());
+                }
             }
         }
     }
@@ -2053,8 +2368,8 @@ pub(crate) mod param_rows_tests {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
     use super::{ParamRow, thread_size_references};
@@ -2068,11 +2383,17 @@ pub(crate) mod param_rows_tests {
         static PARAM_SEARCHES: Cell<usize> = const { Cell::new(0) };
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
     pub(crate) fn count_param_search() {
         PARAM_SEARCHES.set(PARAM_SEARCHES.get() + 1);
+    }
+
+    /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
+    pub(crate) fn count_text_search() {
+        TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -2093,6 +2414,7 @@ pub(crate) mod param_rows_tests {
         let mut names = BTreeSet::new();
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
+            names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
             names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
             names.extend(sketch.patterns.iter().filter_map(|p| p.count_expression.as_deref()).flat_map(expr::references));
             names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
@@ -2227,7 +2549,7 @@ pub(crate) mod param_rows_tests {
 
     fn cube(sizes: [&str; 3]) -> FeatureKind {
         let [length, width, height] = sizes.map(Expr::new);
-        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false }
+        FeatureKind::Box { corner: crate::point_expr(Vec3::ZERO), length, width, height, operation: Operation::NewBody, centred: false, turn: None }
     }
 
     /// A feature as `add_feature` makes one, to give another id, name, kind and input names.
@@ -2297,7 +2619,7 @@ pub(crate) mod param_rows_tests {
         for i in 0..n {
             let (expr, unit) = (pick.from(&exprs).into(), pick.from(&["mm", "in", "", "deg"]).into());
             doc.params.push(Param { name: name(&mut pick, "p", i), expr, unit, comment: format!("c{i}"), model: pick.of(4) == 0 });
-            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new() });
+            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new(), built: false });
         }
         let template = template();
         let words = ["t0", "t1 + '-' + t0", "'A' + t2", "nobody", "'x'", "t0 + number(a)", "t3 + t3", "'open"];
@@ -2386,7 +2708,8 @@ pub(crate) mod param_rows_tests {
         doc.params = (0..params)
             .map(|i| Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
             .collect();
-        doc.text_params = (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new() }).collect();
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new(), built: false }).collect();
         let template = template();
         doc.features =
             (0..sketches).map(|i| feature(&template, i as u64 + 1, &format!("S{i}"), sketch(vec![text_link(0, "t0", "5")]), Vec::new())).collect();
@@ -2477,6 +2800,33 @@ pub(crate) mod param_rows_tests {
         assert!(texts[1..].iter().all(|r| r.used_by.is_empty()));
     }
 
+    /// Listing a design of many text parameters built from parameters took quadratic time: every
+    /// built text's words looked each name they read up in the text list by a scan, and every row
+    /// walked every built text's references to find its readers (#29895). The rows read through
+    /// one index of the text parameters, so listing them searches the text list not at all.
+    #[test]
+    fn the_listing_searches_the_text_list_no_thing_like_its_number_of_text_parameters() {
+        let texts = 2000;
+        let mut doc = Document::new("many texts");
+        doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
+        TEXT_SEARCHES.set(0);
+        let rows = doc.param_rows();
+        // Reading the words of the 2000 built texts used to search the list once per name per
+        // text, 2000 × 2000 at least; the index makes it none.
+        assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // Every text reads the same words and comes to the same text.
+        let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
+        assert_eq!(built.len(), texts);
+        assert!(built.iter().all(|r| r.text.as_deref() == Some("S5")));
+        // Each text reads `h`, so `h` lists every one of them, in name order.
+        let h = rows.iter().find(|r| r.name == "h").unwrap();
+        assert_eq!(h.used_by.len(), texts);
+        assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
+        assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
+    }
+
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`
     /// features, sheet metal and plastic in turn, as a design file can hold them. The first rule
     /// of each kind reads `p0`, the others hold numbers and `Thickness` only.
@@ -2508,5 +2858,28 @@ pub(crate) mod param_rows_tests {
         // `p0` lists every feature, in timeline order.
         let all: Vec<String> = (0..features).map(|i| format!("Feature:F{i}")).collect();
         assert_eq!(rows[0].used_by, all);
+    }
+
+    #[test]
+    fn renaming_numeric_param_keeps_text_study_param_values_unchanged() {
+        let mut doc = Document::new("rename-study-param");
+        doc.set_param("width", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "width", None).unwrap();
+        doc.set_param("height", "20 mm", None, None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![
+                crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "width".into() },
+                crate::motion::StudyParamKey { step: 0, name: "height".into(), value: "width * 2".into() },
+            ],
+        });
+        doc.rename_param("width", "span").unwrap();
+        let pks = &doc.assembly.studies[0].params;
+        assert_eq!(pks[0].value, "width");
+        assert_eq!(pks[1].value, "span * 2");
     }
 }

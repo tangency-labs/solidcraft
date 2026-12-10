@@ -2,10 +2,12 @@
 //! as if the faces went on and cut by the opening (the blend-overflow decision, 237f0ae74), so it
 //! never bridges it; one that stops short builds as it always did.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::path::Path;
 
-use serde_json::json;
+use solidcraft_derive::json;
+use solidcraft_kernel::api::DisplayPlan as _;
 
 use super::{run, volume};
 use crate::Session;
@@ -19,6 +21,22 @@ fn open_fixture() -> Session {
 
 fn chamfer_error(s: &Session) -> Option<String> {
     s.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.error.clone())
+}
+
+#[test]
+fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"curves": line["curves"], "axis": "Z"}));
+
+    let rim = [[-10, 0, -5]];
+    for (command, params) in [("solid.chamfer", json!({"edges": rim, "distance": 0.1})), ("solid.fillet", json!({"edges": rim, "radius": 0.1}))] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("This open rim belongs to only one face."), "{command}: {error}");
+        assert!(error.contains("thicken the surface first"), "{command}: {error}");
+    }
 }
 
 /// The report's design: a 20 mm cube with a 10 mm square opening into each of three faces,
@@ -46,6 +64,35 @@ fn chamfer_that_fits_still_builds() {
     }
 }
 
+/// #12906: a window 30 mm wide cut through a wall 3 mm thick. The chamfer of the window's top
+/// edge runs across the window's top face, which is as wide as the wall is thick, so 3 mm fits
+/// and a wider one would leave the wall through its far side. It failed inside the blend
+/// (status 1001), naming no size. It is refused as too large, naming a distance that builds:
+/// the wall's 3 mm, or the few micrometres more the kernel's tolerance lets through.
+#[test]
+fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 3, "height": 180}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 150, "corner": [35, -1, 15], "operation": "cut"}));
+    let edge = json!([[50, 0, 165]]);
+    let mut fits = 0.0;
+    for d in [4.0, 8.0] {
+        let e = s.execute("solid.chamfer", &json!({"edges": edge, "distance": d})).unwrap_err().to_string();
+        assert!(!e.contains("1001"), "{d}: {e}");
+        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{d}: {e}");
+        let named: f64 = e
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{d}: no distance named: {e}"));
+        assert!((3.0..3.01).contains(&named), "{d}: {named}: {e}");
+        fits = named;
+    }
+    // 100 x 3 x 180 less the window's 30 x 3 x 150
+    assert!((volume(&mut s) - 40500.0).abs() < 1e-6, "the part stays as it was");
+    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the
@@ -57,9 +104,10 @@ fn a_round_past_a_full_round_is_refused_naming_the_largest_that_fits_and_its_edg
     let uprights = json!([[14, 0, 5], [28, 0, 5], [14, 6, 5], [28, 6, 5]]);
     for r in [3.001, 3.5] {
         let e = s.execute("solid.fillet", &json!({"edges": uprights, "radius": r})).unwrap_err().to_string();
-        assert!(e.contains("the largest radius that fits is 3 mm"), "{r}: {e}");
+        // 3, the full round, a radius solidcore built the rounds at
+        assert!(e.contains("it builds at a radius of 3 mm"), "{r}: {e}");
         assert!(e.contains("allow, at the edge at ("), "{r}: {e}");
-        assert_eq!(e.matches("that fits is").count(), 1, "{r}: {e}");
+        assert_eq!(e.matches("it builds at").count(), 1, "{r}: {e}");
     }
     assert!((volume(&mut s) - 840.0).abs() < 1e-6, "the part stays as it was");
 }
@@ -74,8 +122,51 @@ fn blends_crossing_each_other_are_refused_naming_the_largest_that_fits() {
     let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 3})).unwrap_err().to_string();
     assert!(e.contains("the largest distance that fits is 2 mm"), "{e}");
     let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 3})).unwrap_err().to_string();
-    assert!(e.contains("the largest radius that fits is 2 mm"), "{e}");
+    assert!(e.contains("it builds at a radius of 2 mm"), "{e}");
     assert!((volume(&mut s) - 3200.0).abs() < 1e-6, "the part stays as it was");
+}
+
+/// #15984: a 42.2 x 30.2 plate 4 thick with R4 corners and two 3.2 mm square holes, one by a
+/// corner at (-17, -11) and one beside it, its outline and both holes' top edges chamfered
+/// together. 0.8 mm was refused with "retained band interval outside exact arithmetic range":
+/// the check for parallel bands across the top face squared expansions out of range. It is
+/// refused as too large, naming the largest that fits. The corner hole's outer corner is
+/// 1.5 √2 from the R4 arc's centre, so 4 − 1.5 √2 from the arc. The hole's mitred chamfer
+/// reaches d √2 along that diagonal and the outline's d in from the arc. The two meet at
+/// d = (4 − 1.5 √2) / (1 + √2) = 0.77818, named rounded down. Below it the chamfers build.
+/// The outline (perimeter P = 2 (42.2 + 30.2) − 32 + 8π, offset inwards with corners whose
+/// turning totals 2π) takes off P d²/2 − π d³/3. Each hole (perimeter 12.8, offset outwards
+/// with four mitred corners) takes off 12.8 d²/2 + 4 d³/3.
+#[test]
+fn chamfering_a_plate_and_a_hole_by_its_round_corner_too_far_names_the_largest_that_fits() {
+    for neighbour in [[-8.5, -11.0], [-17.0, -5.5]] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-21.1, -15.1], "p1": [21.1, 15.1], "radius": 4}));
+        let mut edges = vec![json!([0, -15.1, 4]), json!([21.1, 0, 4]), json!([0, 15.1, 4]), json!([-21.1, 0, 4])];
+        let c = 19.928427;
+        edges.extend([[c, -c + 6.0], [c, c - 6.0], [-c, c - 6.0], [-c, -c + 6.0]].map(|[x, y]| json!([x, y, 4])));
+        for [x, y] in [[-17.0, -11.0], neighbour] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x - 1.6, y - 1.6], "p1": [x + 1.6, y + 1.6]}));
+            edges.extend([[x, y - 1.6], [x - 1.6, y], [x, y + 1.6], [x + 1.6, y]].map(|[x, y]| json!([x, y, 4])));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 4}));
+        let plate = (42.2 * 30.2 - (4.0 - PI) * 16.0 - 2.0 * 3.2 * 3.2) * 4.0;
+        assert!((volume(&mut s) - plate).abs() < 1e-6, "{neighbour:?}: {}", volume(&mut s));
+        let limit = (4.0 - 1.5 * 2f64.sqrt()) / (1.0 + 2f64.sqrt());
+        assert!((limit - 0.77818).abs() < 1e-5, "{limit}");
+        let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 0.8})).unwrap_err().to_string();
+        assert!(e.contains("the largest distance that fits is 0.7781 mm"), "{neighbour:?}: {e}");
+        assert!((volume(&mut s) - plate).abs() < 1e-6, "{neighbour:?}: the part stays as it was");
+        let d = 0.778;
+        run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": d}));
+        let perimeter = 2.0 * (42.2 + 30.2) - 32.0 + 8.0 * PI;
+        let outline = perimeter * d * d / 2.0 - PI * d * d * d / 3.0;
+        let hole = 12.8 * d * d / 2.0 + 4.0 * d * d * d / 3.0;
+        let want = plate - outline - 2.0 * hole;
+        assert!((volume(&mut s) - want).abs() < 1e-6 * want, "{neighbour:?}: {} vs {want}", volume(&mut s));
+    }
 }
 
 /// #10849: an oversized `solid.fillet` reports SMLib's largest fitting radius directly in its
@@ -131,7 +222,7 @@ fn shallow_ellipse_boss_on_plate() -> Session {
 }
 
 fn assert_shallow_boss_fillet_refusal(error: &str) {
-    assert!(error.contains("the largest radius that fits is 0.3 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -158,7 +249,7 @@ fn shallow_ellipse_boss_round_builds_at_and_below_its_height() {
         // The ellipse perimeter is 16 E(sqrt(3)/2). At height z above the base, the fillet
         // adds a parallel band of width w = r - sqrt(r² - (r - z)²) and area Lw + πw².
         let perimeter = 19.376_896_441_095_35;
-        let added = perimeter * radius.powi(2) * (1.0 - PI / 4.0) + PI * radius.powi(3) * (5.0 / 3.0 - PI / 2.0);
+        let added = perimeter * radius.det_powi(2) * (1.0 - PI / 4.0) + PI * radius.det_powi(3) * (5.0 / 3.0 - PI / 2.0);
         let expected = 800.0 + 0.3 * PI * 4.0 * 2.0 + added;
         assert!((measured.volume - expected).abs() < 2e-3, "{radius} mm: {} vs {expected}", measured.volume);
     }
@@ -170,7 +261,7 @@ fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
     // A circular boss already refused through the rail-misses-edge fit, which keeps a margin of
     // a thousand edge tolerances below the 0.3 mm height, so it names 0.29 mm.
-    assert!(error.contains("the largest radius that fits is 0.29 mm"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.29 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -207,8 +298,8 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
     assert_shallow_boss_fillet_refusal(&error);
 }
 
-// ---- fit: keep_edge: a concave round taller than its wall ends on
-// the wall's top edge ----
+// ---- the default fit's edge-contact round: a concave round taller than its wall ends on the
+// wall's top edge, tangent to the floor only (what `fit: keep_edge`, since removed, built) ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -225,41 +316,42 @@ fn rib_on_plate(h: f64) -> Session {
     s
 }
 
-/// What the keep-edge round adds per edge and mm of a wall `h` high at radius `r`: the section
+/// What the edge-contact round adds per edge and mm of a wall `h` high at radius `r`: the section
 /// between the wall, the floor and the circle of radius r tangent to the floor through the wall's
 /// top edge, its centre c = sqrt(r^2 - (r - h)^2) from the wall. Integrated over the height, the
 /// width the circle leaves at height z is c - sqrt(r^2 - (r - z)^2), which is
 /// c h - (r^2 theta - (r - h) c) / 2 with theta = asin(c / r), the closed form
 /// r c - (c (r - h) + r^2 theta) / 2 of the issue's figures.
-fn keep_edge_section(r: f64, h: f64) -> f64 {
+fn edge_contact_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
+    r * c - (c * (r - h) + r * r * (c / r).det_asin()) / 2.0
 }
 
 /// What the ordinary round adds (the wall's plane carried on, the top face grown to meet it) per
 /// edge and mm: the same region and the strip between the wall and the circle's top, (r - c) h.
 fn carried_on_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    keep_edge_section(r, h) + (r - c) * h
+    edge_contact_section(r, h) + (r - c) * h
 }
 
-fn keep_edge(edges: serde_json::Value, r: f64) -> serde_json::Value {
-    json!({"edges": edges, "radius": r, "fit": "keep_edge", "tangent_chain": false})
+/// A constant fillet of `edges` with the default fit, the picked edges only.
+fn concave_round(edges: serde_json::Value, r: f64) -> serde_json::Value {
+    json!({"edges": edges, "radius": r, "tangent_chain": false})
 }
 
 #[test]
-fn keep_edge_section_matches_the_issue_figures() {
-    assert!((keep_edge_section(1.25, 1.0) - 0.3079642).abs() < 1e-7);
+fn edge_contact_section_matches_the_issue_figures() {
+    assert!((edge_contact_section(1.25, 1.0) - 0.3079642).abs() < 1e-7);
     assert!((carried_on_section(1.25, 1.0) - 0.3332194).abs() < 1e-7);
 }
 
 /// A single wall, the radius just over its height and well over it.
 #[test]
-fn keep_edge_round_on_a_single_wall_adds_the_circle_section() {
+fn edge_contact_round_on_a_single_wall_adds_the_circle_section() {
     for r in [1.02, 1.25, 2.0, 5.0] {
         let mut s = rib_on_plate(1.0);
-        run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
-        let want = 840.0 + 20.0 * keep_edge_section(r, 1.0);
+        run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+        let want = 840.0 + 20.0 * edge_contact_section(r, 1.0);
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-6, "R {r}: {got} vs {want}");
         let state = s.model.state();
@@ -267,64 +359,84 @@ fn keep_edge_round_on_a_single_wall_adds_the_circle_section() {
     }
 }
 
-/// Both edges of a rib in one fillet, which the ordinary round refuses, are
+/// Both edges of a rib in one fillet are
 /// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3.
 #[test]
-fn keep_edge_round_on_both_edges_of_a_rib() {
+fn edge_contact_round_on_both_edges_of_a_rib() {
     let mut s = rib_on_plate(1.0);
-    assert!(s.execute("solid.fillet", &json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25})).is_err(), "the ordinary round refuses it");
-    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
     let got = volume(&mut s);
     assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
-    assert!((got - (840.0 + 40.0 * keep_edge_section(1.25, 1.0))).abs() < 1e-9);
+    assert!((got - (840.0 + 40.0 * edge_contact_section(1.25, 1.0))).abs() < 1e-9);
     // With the default tangent chain the same edges give the same body.
     let mut t = rib_on_plate(1.0);
-    run(&mut t, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge"}));
+    run(&mut t, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25}));
     assert!((volume(&mut t) - got).abs() < 1e-9);
 }
 
-/// A wall as high as the radius, or higher, is rounded as usual; so is an edge that is not
-/// concave. The round tangent to both faces adds (1 - pi/4) r^2 per mm.
+/// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds
+/// (1 - pi/4) r^2 per mm.
 #[test]
-fn keep_edge_leaves_other_edges_to_the_ordinary_round() {
+fn a_wall_as_high_as_the_radius_gets_the_round_tangent_to_both_faces() {
     let mut s = rib_on_plate(1.0);
-    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.0));
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.0));
     let want = 840.0 + 40.0 * (1.0 - PI / 4.0);
     assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
-/// The default is unchanged: no `fit` saves no `fit`, and `keep_edge` is saved by name.
+/// A design saved with `fit: keep_edge` by an earlier release reads as the default exact fit,
+/// builds the same volume as a fillet saved without `fit`, and saves back without `fit`.
 #[test]
-fn keep_edge_is_saved_reloaded_undone_and_redone() {
-    let mut s = rib_on_plate(1.0);
-    let before = volume(&mut s);
-    let out = run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
+fn a_saved_fit_keep_edge_reads_as_exact_builds_the_same_and_saves_without_fit() {
+    let mut plain = rib_on_plate(1.0);
+    let before = volume(&mut plain);
+    let out = run(&mut plain, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
     let id = out["feature"].as_u64().unwrap();
-    let after = volume(&mut s);
+    let after = volume(&mut plain);
     assert!(after > before + 12.0);
-    let json = serde_json::to_string(&s.doc.features).unwrap();
-    assert_eq!(json.matches("\"fit\":\"keep_edge\"").count(), 1, "{json}");
-    assert!(run(&mut s, "timeline.inspect", json!({"feature": id}))["error"].is_null());
+    assert!(saved_fillet(&plain).get("fit").is_none());
+    assert!(run(&mut plain, "timeline.inspect", json!({"feature": id}))["error"].is_null());
 
-    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    // The same design as the earlier release saved it: the fillet with `fit: keep_edge`.
+    let mut saved: serde_json::Value = serde_json::from_str(&plain.doc.to_json()).unwrap();
+    let last = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let fillet = if last.get("type").is_some() { last } else { last.get_mut("kind").unwrap() };
+    assert_eq!(fillet["type"], "fillet");
+    fillet.as_object_mut().unwrap().insert("fit".into(), json!("keep_edge"));
+    let doc = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+    let mut old = Session::new(doc);
+    assert!((volume(&mut old) - after).abs() < 1e-9);
+    assert!(old.model.results.iter().all(|r| r.error.is_none()));
+    assert!(saved_fillet(&old).get("fit").is_none(), "{}", saved_fillet(&old));
+
+    let bytes = crate::io::write_design_container(&old.doc).unwrap();
     let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
     assert!((volume(&mut reopened) - after).abs() < 1e-9);
+    run(&mut plain, "edit.undo", json!({}));
+    assert!((volume(&mut plain) - before).abs() < 1e-9);
+    run(&mut plain, "edit.redo", json!({}));
+    assert!((volume(&mut plain) - after).abs() < 1e-9);
+    // A script's `fit: keep_edge` is accepted as a synonym of the default fit, and not saved.
+    let mut script = rib_on_plate(1.0);
+    run(&mut script, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge", "tangent_chain": false}));
+    assert!((volume(&mut script) - after).abs() < 1e-9);
+    assert!(saved_fillet(&script).get("fit").is_none());
+}
 
-    run(&mut s, "edit.undo", json!({}));
-    assert!((volume(&mut s) - before).abs() < 1e-9);
-    run(&mut s, "edit.redo", json!({}));
-    assert!((volume(&mut s) - after).abs() < 1e-9);
-    // Without `fit` the fillet is the ordinary one and saves none.
-    let mut plain = rib_on_plate(1.0);
-    run(&mut plain, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 0.5}));
-    assert!(!serde_json::to_string(&plain.doc.features).unwrap().contains("keep_edge"));
+/// The last feature as saved: the fillet's own object.
+fn saved_fillet(s: &Session) -> serde_json::Value {
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let last = saved["features"].as_array_mut().unwrap().pop().unwrap();
+    let fillet = if last.get("type").is_some() { last } else { last["kind"].clone() };
+    assert_eq!(fillet["type"], "fillet");
+    fillet
 }
 
 /// A top face that is curved (a cylinder about the rib's length) with the top edge straight: the
 /// round meets the top edge, so the section is the same circle's. The rib's top bulges 0.2 over
 /// the chord of 2.
 #[test]
-fn keep_edge_round_under_a_curved_top_face() {
+fn edge_contact_round_under_a_curved_top_face() {
     let (h, sag, r) = (1.0_f64, 0.2_f64, 1.25_f64);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -340,12 +452,12 @@ fn keep_edge_round_under_a_curved_top_face() {
     run(&mut s, "sketch.line", json!({"points": [[-1.0, h], [-1.0, 0.0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "join"}));
-    let segment = rc * rc * ((rc - sag) / rc).acos() - (rc - sag) * 1.0;
+    let segment = rc * rc * ((rc - sag) / rc).det_acos() - (rc - sag) * 1.0;
     let rib = (2.0 * h + segment) * 20.0;
     let joined = volume(&mut s);
     assert!((joined - (800.0 + rib)).abs() < 1e-6, "{joined} vs {}", 800.0 + rib);
-    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0], [-1, 0, 0]]), r));
-    let want = joined + 40.0 * keep_edge_section(r, h);
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), r));
+    let want = joined + 40.0 * edge_contact_section(r, h);
     assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
@@ -355,7 +467,7 @@ fn keep_edge_round_under_a_curved_top_face() {
 /// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
 /// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
 #[test]
-fn keep_edge_round_between_curved_ends() {
+fn edge_contact_round_between_curved_ends() {
     let (r, h) = (1.02_f64, 1.0_f64);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -363,7 +475,7 @@ fn keep_edge_round_between_curved_ends() {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 13}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new", "direction": "negative", "body_name": "Main"}));
-    let (c4, s4) = (0.4_f64.cos(), 0.4_f64.sin());
+    let (c4, s4) = (0.4_f64.det_cos(), 0.4_f64.det_sin());
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[13.0 * c4, 13.0 * s4], [14.0 * c4, 14.0 * s4]]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [14.0 * c4, -14.0 * s4], "end": [14.0 * c4, 14.0 * s4]}));
@@ -373,11 +485,10 @@ fn keep_edge_round_between_curved_ends() {
     run(&mut s, "solid.extrude", json!({"distance": h, "operation": "join"}));
     let joined = volume(&mut s);
     let at = [13.5 * c4, 13.5 * s4, 0.0];
-    assert!(s.execute("solid.fillet", &json!({"edges": [at], "radius": r, "tangent_chain": false})).is_err(), "the ordinary round is refused");
-    run(&mut s, "solid.fillet", keep_edge(json!([at]), r));
+    run(&mut s, "solid.fillet", concave_round(json!([at]), r));
     // sum over the round's section of the ring's length at each distance from the wall
     let c = (r * r - (r - h) * (r - h)).sqrt();
-    let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).asin());
+    let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).det_asin());
     let n = 20000;
     let added: f64 = (0..n)
         .map(|i| {
@@ -404,7 +515,7 @@ fn cut_through(s: &mut Session, sketch: impl FnOnce(&mut Session)) {
 }
 
 /// Area of the round's section over x in [x0, x1] from the wall (the wall at x = 0, c as in
-/// `keep_edge_section`): the section's height at distance x is the circle's z(x) = r - sqrt(r^2 -
+/// `edge_contact_section`): the section's height at distance x is the circle's z(x) = r - sqrt(r^2 -
 /// (c - x)^2) for x < c.
 fn section_between(r: f64, h: f64, x0: f64, x1: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
@@ -420,7 +531,7 @@ fn section_between(r: f64, h: f64, x0: f64, x1: f64) -> f64 {
 }
 
 #[test]
-fn keep_edge_round_is_cut_by_a_hole_in_the_floor() {
+fn edge_contact_round_is_cut_by_a_hole_in_the_floor() {
     for r in [1.25, 3.0] {
         let h = 1.0;
         // A through hole of radius 0.8 centred 1 mm from the wall (x = 1) at y = 8: the round's
@@ -430,7 +541,7 @@ fn keep_edge_round_is_cut_by_a_hole_in_the_floor() {
             run(s, "sketch.circle.center", json!({"center": [2.0, 8.0], "radius": 0.8}));
         });
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
+        run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
         let added = volume(&mut s) - before;
         // Integrate over y the section area for x in the hole's span at y removed.
         let n = 4000;
@@ -440,14 +551,14 @@ fn keep_edge_round_is_cut_by_a_hole_in_the_floor() {
             let half = (0.64_f64 - (y - 8.0) * (y - 8.0)).max(0.0).sqrt();
             lost += section_between(r, h, 2.0 - half - 1.0, 2.0 + half - 1.0).max(0.0) * 1.6 / n as f64;
         }
-        let want = 20.0 * keep_edge_section(r, h) - lost;
+        let want = 20.0 * edge_contact_section(r, h) - lost;
         assert!((added - want).abs() < 2e-3, "R {r}: {added} vs {want}");
-        assert!(added < 20.0 * keep_edge_section(r, h) - 1e-3, "R {r}: the hole is bridged");
+        assert!(added < 20.0 * edge_contact_section(r, h) - 1e-3, "R {r}: the hole is bridged");
     }
 }
 
 #[test]
-fn keep_edge_round_is_cut_by_a_slot_and_a_partial_hole() {
+fn edge_contact_round_is_cut_by_a_slot_and_a_partial_hole() {
     let (r, h) = (1.25_f64, 1.0_f64);
     let c = (r * r - (r - h) * (r - h)).sqrt();
     // A slot across the whole round's reach, 2 long in y at x from 1.2 to 3: the round's section
@@ -457,8 +568,8 @@ fn keep_edge_round_is_cut_by_a_slot_and_a_partial_hole() {
         run(s, "sketch.rectangle.two_point", json!({"p0": [1.2, 5.0], "p1": [3.0, 7.0]}));
     });
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
-    let want = 20.0 * keep_edge_section(r, h) - 2.0 * section_between(r, h, 0.2, c);
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+    let want = 20.0 * edge_contact_section(r, h) - 2.0 * section_between(r, h, 0.2, c);
     assert!((volume(&mut s) - before - want).abs() < 2e-3, "{} vs {want}", volume(&mut s) - before);
     // A slot from x = 1.5 (0.5 from the wall) takes the section beyond 0.5 over its 2 mm.
     let mut s = rib_on_plate(h);
@@ -466,8 +577,8 @@ fn keep_edge_round_is_cut_by_a_slot_and_a_partial_hole() {
         run(s, "sketch.rectangle.two_point", json!({"p0": [1.5, -3.0], "p1": [4.0, -1.0]}));
     });
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", keep_edge(json!([[1, 0, 0]]), r));
-    let want = 20.0 * keep_edge_section(r, h) - 2.0 * section_between(r, h, 0.5, c);
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+    let want = 20.0 * edge_contact_section(r, h) - 2.0 * section_between(r, h, 0.5, c);
     assert!((volume(&mut s) - before - want).abs() < 2e-3, "{} vs {want}", volume(&mut s) - before);
 }
 
@@ -479,7 +590,7 @@ fn leaning_rib(theta: f64, h: f64) -> Session {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10.0, -10.0], "p1": [10.0, 10.0]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new", "direction": "negative", "body_name": "Main"}));
-    let d = h / theta.to_radians().tan();
+    let d = h / theta.to_radians().det_tan();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
     run(&mut s, "sketch.line", json!({"points": [[-1.5, 0.0], [1.5, 0.0], [1.5 - d, h], [-1.5 + d, h]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -490,63 +601,59 @@ fn leaning_rib(theta: f64, h: f64) -> Session {
 /// What the ordinary round adds per mm where the faces meet at `alpha` (radians, in the air): the
 /// corner's area R^2 (cot(alpha/2) - (pi - alpha)/2).
 fn ordinary_section(r: f64, alpha: f64) -> f64 {
-    r * r * (1.0 / (alpha / 2.0).tan() - (PI - alpha) / 2.0)
+    r * r * (1.0 / (alpha / 2.0).det_tan() - (PI - alpha) / 2.0)
 }
 
-/// Where the ordinary round's contact line is on the wall, keep_edge is the ordinary round: the
-/// same volume as the default and the closed form. The wall's height `h` is under R (the old
-/// scope) but at least R (1 + cos alpha) (the height of the ordinary round's contact line on the wall, R / tan(alpha/2) along it), so the ordinary round fits. The last case is the contact line at the top edge itself.
+/// Where the ordinary round's contact line is on the wall, the round is the ordinary round: the
+/// closed form. The wall's height `h` is under R but at least R (1 + cos alpha) (the height of
+/// the ordinary round's contact line on the wall, R / tan(alpha/2) along it), so the ordinary round
+/// fits. The last case is the contact line at the top edge itself.
 #[test]
-fn keep_edge_is_the_ordinary_round_where_that_fits() {
+fn the_round_is_the_ordinary_round_where_that_fits() {
     let r = 2.0;
     // (angle of the wall to the floor inside the rib, height); the faces' angle in the air is
     // 180 - theta degrees.
-    for (theta, h) in [(45.0_f64, 1.0), (80.0, 1.8), (85.0, 1.9), (80.0, 2.0 * (1.0 + (100.0_f64).to_radians().cos()))] {
+    for (theta, h) in [(45.0_f64, 1.0), (80.0, 1.8), (85.0, 1.9), (80.0, 2.0 * (1.0 + (100.0_f64).to_radians().det_cos()))] {
         let alpha = (180.0 - theta).to_radians();
         let mut base = leaning_rib(theta, h);
         let before = volume(&mut base);
-        let edge = json!([[1.5, 0, 0]]);
-        run(&mut base, "solid.fillet", json!({"edges": edge, "radius": r, "tangent_chain": false}));
+        run(&mut base, "solid.fillet", concave_round(json!([[1.5, 0, 0]]), r));
         let ordinary = volume(&mut base);
-        let mut s = leaning_rib(theta, h);
-        run(&mut s, "solid.fillet", keep_edge(edge, r));
-        let kept = volume(&mut s);
         let want = before + 20.0 * ordinary_section(r, alpha);
         assert!((ordinary - want).abs() < 1e-6 * want, "{theta} deg: default {ordinary} vs {want}");
-        assert!((kept - ordinary).abs() < 1e-9, "{theta} deg h {h}: keep_edge {kept} vs default {ordinary}");
     }
 }
 
-/// What the keep-edge round adds per mm on a wall leaning back (the faces meet at `alpha` radians
+/// What the edge-contact round adds per mm on a wall leaning back (the faces meet at `alpha` radians
 /// in the air, a wall `h` high, its top edge at x = tx = -h / tan(theta) from the foot): the
 /// circle of radius r tangent to the floor through (tx, h), centre (tx + c, r),
 /// c = sqrt(r^2 - (r - h)^2), and the area between the wall, the floor and the arc: the integral
 /// over z from 0 to h of (arc x at z) minus (wall x at z).
-fn leaning_keep_edge_section(r: f64, h: f64, theta: f64) -> f64 {
-    let tx = -h / theta.to_radians().tan();
+fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
+    let tx = -h / theta.to_radians().det_tan();
     let c = (r * r - (r - h) * (r - h)).sqrt();
     let n = 400_000;
     (0..n)
         .map(|i| {
             let z = h * (i as f64 + 0.5) / n as f64;
             let arc = tx + c - (r * r - (r - z) * (r - z)).sqrt();
-            arc + z / theta.to_radians().tan()
+            arc + z / theta.to_radians().det_tan()
         })
         .sum::<f64>()
         * h
         / n as f64
 }
 
-/// just below the threshold on a wall leaning back, part of the keep-edge round stands over
+/// just below the threshold on a wall leaning back, part of the edge-contact round stands over
 /// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor.
 #[test]
-fn keep_edge_round_on_a_wall_leaning_back_is_whole() {
+fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
     let r = 2.0_f64;
     for (theta, h) in [(80.0_f64, 0.4121759_f64), (60.0, 0.249)] {
         let mut s = leaning_rib(theta, h);
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", keep_edge(json!([[1.5, 0, 0]]), r));
-        let want = 20.0 * leaning_keep_edge_section(r, h, theta);
+        run(&mut s, "solid.fillet", concave_round(json!([[1.5, 0, 0]]), r));
+        let want = 20.0 * leaning_edge_contact_section(r, h, theta);
         let got = volume(&mut s) - before;
         assert!((got - want).abs() < 2e-3, "{theta} deg: {got} vs {want}");
     }
@@ -554,7 +661,8 @@ fn keep_edge_round_on_a_wall_leaning_back_is_whole() {
 
 /// a shaft along x (radius 4 for x in [0, 6], radius 2 for x in [-8, 0]) with a flat
 /// cutting away everything below y = -d; the inside corner of the shoulder x = 0 is a circle of
-/// radius 2 cut in two unequal edges by the flat.
+/// radius 2 that the flat opens, and the seam of the radius 2 cylinder (at +z) splits what is
+/// left in two unequal pieces.
 fn flatted_shaft(d: Option<f64>) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
@@ -574,10 +682,10 @@ fn flatted_shaft(d: Option<f64>) -> Session {
     s
 }
 
-/// keep_edge gives the ordinary round where it fits, all of the circle's edges, in every
-/// row of the issue's closed-form table (the default round matches the integral to 1e-7).
+/// the default round matches the issue's closed-form table on all of the circle's edges, in every
+/// row (to 1e-7).
 #[test]
-fn keep_edge_on_a_circle_split_by_a_flat_equals_the_default_round() {
+fn the_default_round_on_a_circle_split_by_a_flat_matches_the_closed_form_table() {
     let rows = [
         (None, 403.159_751_6),
         (Some(1.0), 279.847_524_5),
@@ -591,22 +699,271 @@ fn keep_edge_on_a_circle_split_by_a_flat_equals_the_default_round() {
         for pick in [[0.0, 2.0, 0.0], [0.0, 0.0, 2.0]] {
             let mut plain = flatted_shaft(d);
             run(&mut plain, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": true}));
-            let mut kept = flatted_shaft(d);
-            run(&mut kept, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": true, "fit": "keep_edge"}));
-            let (p, k) = (volume(&mut plain), volume(&mut kept));
-            assert!((p - want).abs() < 1e-6, "d {d:?}: default {p} vs {want}");
-            assert!((k - want).abs() < 1e-6, "d {d:?} pick {pick:?}: keep_edge {k} vs {want}");
+            let p = volume(&mut plain);
+            assert!((p - want).abs() < 1e-6, "d {d:?} pick {pick:?}: default {p} vs {want}");
         }
     }
 }
 
-/// without the tangent chain, keep_edge rounds the edge picked, not the other one.
+/// without the tangent chain, a pick on either piece of the circle rounds the whole circle: the
+/// cylinder's seam alone splits it, and the seam is no edge of the part (the d = 1.9 row of the
+/// closed-form table above).
 #[test]
-fn keep_edge_without_the_chain_rounds_the_picked_edge_of_a_split_circle() {
-    for (pick, want) in [([0.0, 2.0, 0.0], 339.002_321_5), ([0.0, -1.0, 1.732_050_8], 338.484_375_5)] {
+fn the_default_round_without_the_chain_rounds_the_whole_circle_that_the_seam_alone_splits() {
+    for pick in [[0.0, 2.0, 0.0], [0.0, -1.0, 1.732_050_8]] {
         let mut s = flatted_shaft(Some(1.9));
-        run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": false, "fit": "keep_edge"}));
+        run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 0.6, "tangent_chain": false}));
         let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-6, "pick {pick:?}: {got} vs {want}");
+        assert!((got - 339.184_922_1).abs() < 1e-6, "pick {pick:?}: {got} vs 339.1849221");
     }
+}
+
+// ---- chamfer of a rim cut by a torus groove ----
+
+/// A cylinder of radius 10 and height 8 on the XY plane, axis Z.
+fn rim_cylinder(s: &mut Session) {
+    run(s, "solid.cylinder", json!({"radius": 10, "height": 8, "base": [0, 0, 0], "axis": "Z", "body_name": "B"}));
+}
+
+fn step(s: &mut Session, id: &str, p: serde_json::Value) -> Result<(), String> {
+    s.execute(id, &p).map(|_| ()).map_err(|e| format!("{id}: {e}"))
+}
+
+fn no_feature_error(s: &Session) -> Result<(), String> {
+    let err = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect::<Vec<_>>().join("; ");
+    if err.is_empty() { Ok(()) } else { Err(err) }
+}
+
+/// A torus groove: a circle of radius `tube` at `center` on the YZ plane, revolved a full turn
+/// about the line through `[0, 0, axis_z]` along Y.
+fn cut_torus_groove(s: &mut Session, tube: f64, center: [f64; 2], axis_z: f64) -> Result<(), String> {
+    step(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}))?;
+    step(s, "sketch.circle.center", json!({"center": center, "radius": tube}))?;
+    step(s, "sketch.finish", json!({}))?;
+    step(s, "solid.revolve", json!({"axis": {"origin": [0, 0, axis_z], "dir": [0, 1, 0]}, "angle": "360 deg", "operation": "cut"}))?;
+    no_feature_error(s)
+}
+
+/// The cylinder of `rim_cylinder` with a torus groove (tube radius 2.5, centre circle of radius
+/// 14 about the line x = 0, z = 18 along Y) cut through its top, then the two pieces of top rim
+/// on either side of the groove chamfered by `distance` (picks at y = +10 and y = -10).
+///
+/// The expected volumes below are derived, not read from the kernel or from chamfering the rim
+/// first. A chamfer is the cut that takes equal distances along the two faces at the edge, at
+/// 45 degrees: with r the distance from the cylinder's axis, it removes the points of the
+/// cylinder where r + z > 18 - distance (the cone through (r, z) = (10 - distance, 8) and
+/// (10, 8 - distance)). The groove has already removed its own material, and the chamfer
+/// removes exactly the cone region that is still there, so the solid is the cylinder less the
+/// union of the groove's torus and that cone region.
+///
+/// Take the vertical line through (x, y). The solid on it is the interval 0 <= z <= zt, with
+/// zt = min(8, 18 - distance - r), r = sqrt(x^2 + y^2), less the torus. The torus is the set
+/// where (sqrt(x^2 + (18 - z)^2) - 14)^2 + y^2 <= 2.5^2; for |y| < 2.5 put w = sqrt(2.5^2 - y^2)
+/// and u = 18 - z, and it is u1 <= u <= u2 with u1 = sqrt((14 - w)^2 - x^2) and
+/// u2 = sqrt((14 + w)^2 - x^2) (real over the whole cylinder, |x| <= 10). In u the solid is
+/// 18 - zt <= u <= 18, so the length of the line inside the solid is
+/// zt - max(0, min(18, u2) - max(18 - zt, u1)), and for |y| >= 2.5 it is zt. The volume is the
+/// integral of that length over the disc x^2 + y^2 <= 100, the sum of the slice areas at
+/// constant y: each slice is the rectangle |x| <= sqrt(100 - y^2), 0 <= z <= 8 with its top
+/// corners cut by the chamfer cone and the band 14 - w <= sqrt(x^2 + (18 - z)^2) <= 14 + w taken
+/// out. The band overlaps the chamfer corner near the rim, where the groove leaves it, and
+/// that overlap is bounded by a conic and a circle, so the slice area has no elementary closed
+/// form and there is one integral that is evaluated numerically, not a formula.
+///
+/// The integral was evaluated before the kernel was run on this shape, by an adaptive 15-point
+/// Gauss-Kronrod rule in each variable, with the places where the line's structure changes
+/// (the kinks of the integrand) found by scanning and bisection and used as panel ends, and
+/// substitutions (y = 2.5 sin, y = 10 sin) that remove the square-root ends. Done twice, in
+/// the two orders (y outside and x inside, then x outside and y inside), the two results
+/// agree to 3e-9 mm^3 at every distance; the values are given to 1e-7. Without any chamfer the
+/// same integral gives 2126.5202469 (800 pi less the groove, 386.7538760 mm^3), and the
+/// chamfer removes from that: the whole corner ring is pi d^2 (10 - d/3) (0.3: 2.79916,
+/// 0.6: 11.08354, 1: 30.36873, 2: 117.28613 mm^3), less the part of it the groove had already
+/// taken (0.3: 0.45441, 0.6: 1.81469, 1: 5.02007, 2: 19.66133 mm^3), giving the values below.
+#[test]
+fn groove_then_chamfer_tube_2_5_has_the_derived_volume() {
+    // (distance, volume of the grooved cylinder after the rim chamfer)
+    let rows = [(0.3, 2_124.175_494_4), (0.6, 2_117.251_394_5), (1.0, 2_101.171_591_2), (2.0, 2_028.895_447_4)];
+    let mut lines = Vec::new();
+    for (distance, want) in rows {
+        let mut s = Session::default();
+        rim_cylinder(&mut s);
+        let built = cut_torus_groove(&mut s, 2.5, [0.0, 4.0], 18.0).and_then(|()| {
+            step(&mut s, "solid.chamfer", json!({"edges": [[0, 10, 8], [0, -10, 8]], "distance": distance}))?;
+            no_feature_error(&s)
+        });
+        match built {
+            Err(e) => lines.push(format!("distance {distance}: FAIL {e}")),
+            Ok(()) => {
+                let got = volume(&mut s);
+                // `want` is the integral in the doc comment, known to 1e-7 (its two orders agree to
+                // 3e-9). 1e-2 mm^3 is far above that and above rounding in the kernel's own volume,
+                // and far below what it must catch: the smallest chamfer, 0.3, removes 2.34475 mm^3
+                // in two equal pieces, so a missing piece is off by 1.17.
+                if (got - want).abs() < 1e-2 {
+                    lines.push(format!("distance {distance}: passed"));
+                } else {
+                    lines.push(format!("distance {distance}: FAIL volume {got}, derived {want} (difference {})", got - want));
+                }
+            }
+        }
+    }
+    assert!(!lines.iter().any(|l| l.contains("FAIL")), "{}", lines.join("\n"));
+}
+
+/// #26589: a 20 x 40 x 3 plate with 2 mm plan corners, its top edge rounded r 1 (cylinders
+/// along the sides, tori at the corners), then cut flat at z 2.4. The crease between the flat
+/// top and the narrow strip of the r 1 round left below it (z 2.0 to 2.4) takes a round only
+/// while the ball touching the top at z 2.4 touches the strip above its lower edge: r <= 0.4.
+fn plate_with_cut_round_top() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-10, -20], "p1": [10, 20], "radius": "2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3", "operation": "new", "body_name": "plate"}));
+    run(&mut s, "solid.fillet", json!({"body": "plate", "radius": "1", "edges": [[0, 20, 3]]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "30", "width": "50", "height": "2.4", "corner": [-15, -25, 0], "operation": "intersect", "targets": ["plate"]}),
+    );
+    s
+}
+
+/// A round of the crease just too large for the strip is refused naming the radius that fits,
+/// not failed with SMLib's corner error (status 1001).
+#[test]
+fn crease_round_too_large_for_a_narrow_round_names_the_fit() {
+    let mut s = plate_with_cut_round_top();
+    let error = s.execute("solid.fillet", &json!({"body": "plate", "radius": "0.5", "edges": [[-9.9165, 0, 2.4]]})).unwrap_err().to_string();
+    assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+    assert!(error.contains("it builds at a radius of 0.3"), "{error}");
+    assert!(!error.contains("status 1001"), "{error}");
+    let named: f64 = error.split_once("it builds at a radius of ").and_then(|(_, r)| r.split(' ').next()).and_then(|r| r.parse().ok()).unwrap();
+    assert!(named > 0.38 && named < 0.4, "{error}");
+}
+
+/// The material the crease's round of `radius` takes off the plate (`fit` as the fillet's),
+/// after checking the result is one closed valid body.
+fn crease_round_removes(radius: &str, fit: Option<&str>) -> f64 {
+    let mut s = plate_with_cut_round_top();
+    let before = volume(&mut s);
+    let mut params = json!({"body": "plate", "radius": radius, "edges": [[-9.9165, 0, 2.4]]});
+    if let Some(fit) = fit {
+        params["fit"] = json!(fit);
+    }
+    run(&mut s, "solid.fillet", params);
+    {
+        let state = s.model.state();
+        let body = &state.body("plate").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "{radius} {fit:?}");
+        assert!(body.validity().is_empty(), "{radius} {fit:?}: {:?}", body.validity());
+    }
+    before - volume(&mut s)
+}
+
+/// Below the limit the crease's round builds, one closed valid body, taking material off.
+#[test]
+fn crease_round_that_fits_the_narrow_round_builds() {
+    let removed = crease_round_removes("0.39", None);
+    assert!(removed > 0.0, "{removed}");
+}
+
+/// With `fit: reduce` the same round is reduced to a radius that builds: the search for the
+/// largest that builds starts from the fit named (between 0.38 and 0.4 mm) and may end a
+/// little past it, short of 0.41 mm, which the report found failing. The section a round takes
+/// grows as its radius squared, so it takes off between 0.38²/0.39² and 0.41²/0.39² of what
+/// the 0.39 mm round does.
+#[test]
+fn crease_round_too_large_for_a_narrow_round_reduces_to_fit() {
+    let reduced = crease_round_removes("0.5", Some("reduce"));
+    let at_039 = crease_round_removes("0.39", None);
+    let ratio = reduced / at_039;
+    assert!(ratio > 0.94 && ratio < 1.11, "{reduced} vs {at_039}");
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812): a block with its long top edges rounded, cut
+/// through by a periodic spline that leaves a sliver ("Body1"), and the sliver's rim rounded 2 mm
+/// with Certify geometry off (the design as filed). The rim is one tangent chain of four edges:
+/// two straight ones on the flat top, whose rounds are built exactly (an arc in two rational
+/// spans), and two along the first rounds, kept as their definitions (an arc in one span). Where
+/// an exact round meets the next one, the section they share was trimmed on the exact round by a
+/// UV line that lies on the same arc but at other parameters: up to 0.15 mm from the edge's point
+/// at the same parameter. The display plan left that face out, so the part showed a hole where
+/// the round should be. The rim builds, the body passes the check, and every face meshes.
+#[test]
+fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = s.model.state();
+        let body = &state.body("Body1").unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        // the sliver's top, its spline wall, the two first rounds and the rim's four rounds
+        assert_eq!(body.face_count(), 8);
+        let plan = body.mesh_plan(&solidcraft_kernel::display_tolerance(body.size())).unwrap();
+        let meshed = plan.faces_with_triangles(body.face_count());
+        assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
+    });
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812) with Certify geometry on: the rim's rounds along
+/// the r 10 round (Fillet3, Fillet4) are certified on the r 10 round's definition. That round's
+/// feet cross its spline wall's old end (u = 1, where the wall's tangent extension starts: `C^1`),
+/// and the rim's crossing station sits there; the definition's enclosure over a box across that
+/// line was refused at the order the certificate needs, at every budget, so both rounds failed
+/// "not certified". The box is now taken on the wall's piece the feet are in. Every feature
+/// builds and every body passes the check.
+///
+/// Before that, the rim's round along the first round, where the sliver runs down to its lowest,
+/// was refused as cutting the part in pieces: at one of its 32 sections the plane solve had found
+/// a ball touching the faces' extensions about 32 mm from the edge, whose section lies wholly
+/// outside the part. No feature failing covers that refusal too.
+#[test]
+fn a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let names: Vec<&str> = s.model.results.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"Fillet3") && names.contains(&"Fillet4"), "{names:?}");
+    let state = s.model.state();
+    for b in &state.bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+    }
+}
+
+/// #851's knife-edge part, its three edges at the arc's front corner (the front's top edge, the
+/// arc's top edge and the front upright at the arc) rounded R1000: no corner where the rounds
+/// meet is found ("Unable to Compute Geometry"), which solidcore refuses as too large naming no
+/// size. The exact fit is refused saying so; `fit: reduce` searches down and builds (the rounds
+/// build at 2, 5 and 9 and fail from 10), where before it failed with the corner's bare status.
+#[test]
+fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
+    let mut s = Session::default();
+    let x0 = 41.166666666666664;
+    run(&mut s, "solid.box", json!({"length": x0, "width": 21, "height": 10, "corner": [0, -21, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 21, "width": 21, "height": 10, "corner": [x0, -21, 0], "body_name": "Corner"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 21, "height": 10, "base": [x0 + 21.0, -21, 0], "body_name": "Round"}));
+    run(&mut s, "solid.combine", json!({"target": "Corner", "tools": ["Round"], "operation": "cut"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Corner"], "operation": "join"}));
+    let before = volume(&mut s);
+    let edges = json!([[20, -21, 10], [47.3174, -6.1508, 10], [41.1667, -21, 5]]);
+    let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1000})).unwrap_err().to_string();
+    assert!(e.contains("no corner where its rounds meet could be built at this size"), "{e}");
+    assert!(!e.contains("status 1001"), "{e}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1000, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!(applied > 2.0 && applied < 10.0, "{out}");
+    // Each round takes at most its square corner less the ball's quarter disc, (1 - π/4) r², along
+    // its edge: the front top edge 41.17 long, the front upright 10, and the arc's top edge a
+    // quarter of the 21 mm wall (the material lies outside the wall, so at most (21 + r) / 21 of
+    // the arc's length); the corner they meet in is counted twice over.
+    let removed = before - volume(&mut s);
+    let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
+    assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
 }

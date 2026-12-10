@@ -4,7 +4,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::schema::forms_prototype::FinishOptions;
 
-const OPERATIONS: [&str; 4] = ["new", "join", "cut", "intersect"];
+const OPERATIONS: [&str; 5] = ["new", "join", "cut", "intersect", "new_component"];
+const NEW_COMPONENT: usize = crate::dialogs_new_component::NEW_COMPONENT;
 
 #[derive(Clone, Copy)]
 struct Closure {
@@ -26,6 +27,7 @@ pub(super) struct Fields {
     scale: [String; 3],
     pub(super) tolerance: String,
     operation: usize,
+    component_name: String,
     projection_direction: usize,
     projection_controls: bool,
 }
@@ -45,6 +47,7 @@ impl Default for Fields {
             scale: std::array::from_fn(|_| "1".into()),
             tolerance: "0.01 mm".into(),
             operation: 0,
+            component_name: String::new(),
             projection_direction: 0,
             projection_controls: false,
         }
@@ -95,6 +98,14 @@ pub(super) fn load(app: &mut SolveApp) {
             solidcraft_engine::doc::Operation::Cut => 2,
             solidcraft_engine::doc::Operation::Intersect => 3,
         };
+    }
+    // A Form that started a component opens on New Component, with its name.
+    let doc = &app.session.doc;
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id)) {
+        app.forms_prototype.controls.operation = NEW_COMPONENT;
+        if let Some(component) = doc.components.iter().find(|c| c.id == component) {
+            app.forms_prototype.controls.component_name.clone_from(&component.name);
+        }
     }
     let fields = &mut app.forms_prototype.controls;
     if let Some(tolerance) = &form.finish_options.tolerance {
@@ -309,14 +320,24 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
     let operation = tr!(app, "forms.prototype.operation").to_owned();
-    let options: [String; 4] =
+    let mut options: Vec<String> =
         [msg!("forms.prototype.new_body"), msg!("forms.prototype.join"), msg!("forms.prototype.cut"), msg!("forms.prototype.intersect")]
-            .map(|s| app.tr(s).to_owned());
+            .map(|s| app.tr(s).to_owned())
+            .into();
+    options.push(app.tr(msg!("cmd.component_create")).to_owned());
+    // Staged Unweld and Weld objects must stay standalone New Body Forms.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| !f.parts.is_empty() || f.consumed_features().next().is_some()) {
+        options.truncate(NEW_COMPONENT);
+    }
+    let name_label = tr!(app, "ui.component_name").to_owned();
+    let name_hint = tr!(app, "ui.component_name_hint").to_owned();
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
-        if fields.operation != 0 {
+        if fields.operation == NEW_COMPONENT {
+            crate::ui_kit::text_row(ui, &name_label, &mut fields.component_name, &name_hint);
+        } else if fields.operation != 0 {
             let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
             crate::scenario::publish_handle("forms_show_combination", response.rect.center());
@@ -481,8 +502,13 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
     (app.forms_prototype.controls.projection_direction, app.forms_prototype.controls.projection_controls)
 }
+/// The boolean the Form finishes with, as an index into [`OPERATIONS`]. New Component makes new
+/// bodies, so previews take it as New Body.
 pub(super) fn operation(app: &SolveApp) -> usize {
-    app.forms_prototype.controls.operation
+    match app.forms_prototype.controls.operation {
+        NEW_COMPONENT => 0,
+        operation => operation,
+    }
 }
 pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let fields = &app.forms_prototype.controls;
@@ -491,7 +517,18 @@ pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String>
         return Ok(json!({"tolerance":tolerance}));
     }
     let operation = OPERATIONS.get(fields.operation).copied().unwrap_or("new");
-    let params = json!({"tolerance":tolerance,"operation":operation});
+    let mut params = json!({"tolerance":tolerance,"operation":operation});
+    let started = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature).and_then(|id| app.session.doc.component_started_by(id));
+    if let Some(map) = params.as_object_mut() {
+        let name = fields.component_name.trim();
+        if fields.operation == NEW_COMPONENT {
+            if !name.is_empty() {
+                map.insert("component_name".into(), json!(name));
+            }
+        } else if started.is_some() {
+            map.insert("new_component".into(), json!(false));
+        }
+    }
     Ok(params)
 }
 pub(super) fn finish_params(app: &mut SolveApp) -> Result<serde_json::Value, String> {
@@ -560,6 +597,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -586,7 +624,7 @@ mod tests {
                     match mode {
                         "move" => point + Vec3::Z * 0.15,
                         "rotate" => {
-                            let (sin, cos) = 5.0f64.to_radians().sin_cos();
+                            let (sin, cos) = 5.0f64.to_radians().det_sin_cos();
                             center + Vec3::new(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos, delta.z)
                         }
                         "axis" => center + Vec3::new(delta.x * 1.05, delta.y, delta.z),
@@ -1009,6 +1047,7 @@ mod tests {
 #[cfg(test)]
 mod soft_transform_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1055,6 +1094,69 @@ mod soft_transform_tests {
     }
 
     #[test]
+    fn soft_sculpt_on_a_trimmed_form_keeps_skin_weights_and_refuses_wall_rim_targets() {
+        let mut app = plane();
+        app.session.execute("form.prototype.refine", &json!({"faces":[5],"counts":[2,2]})).unwrap();
+        let child = app.session.forms_prototype.as_ref().unwrap().logical.faces[16].clone();
+        app.session.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[16]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let hierarchy = form.hierarchy.as_ref().unwrap();
+        let edge = child
+            .iter()
+            .zip(child.iter().cycle().skip(1))
+            .take(child.len())
+            .find_map(|(&a, &b)| hierarchy.trim_attachments(&[[a, b]]).ok()?.into_iter().find(|t| t.root == 5).map(|t| t.edge))
+            .unwrap();
+        let attachment = form.surface.vertices[edge[0]];
+        let seed = form
+            .logical
+            .faces
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| form.selectable_control(id))
+            .max_by(|&a, &b| form.surface.vertices[a].dist(attachment).total_cmp(&form.surface.vertices[b].dist(attachment)))
+            .unwrap();
+        app.forms_prototype.selected = BTreeSet::from([seed]);
+        app.forms_prototype.elements = BTreeSet::from([Element::Vertex(seed)]);
+        app.forms_prototype.soft.radius = "7.5 mm".into();
+        let original = soft_selection::targets(&app, false).unwrap();
+        assert!(original.weights.iter().any(|&w| w > 0.0 && w < 1.0));
+
+        app.session.execute("form.prototype.extrude_drag", &json!({"edges":[edge],"displacement":[0,0,2]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let before = form.definition();
+        let undo = form.inspect()["undo"].as_u64().unwrap();
+        let rim = form.extruded_edges()[0];
+        let targets = soft_selection::targets(&app, false).unwrap();
+        assert_eq!(targets.influence, original.influence);
+        transform(&mut app, &egui::Context::default());
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        for ((&id, &p), &w) in targets.indices.iter().zip(&targets.points).zip(&targets.weights) {
+            assert!(form.surface.vertices[id].dist(p + Vec3::Z * (2.0 * w)) < 1e-6);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+        assert_eq!(
+            form.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap(),
+            before.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap()
+        );
+        app.session.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
+
+        for (point, radius) in [(seed, "100 mm"), (rim[0], "0.1 mm"), (rim[1], "0.1 mm")] {
+            app.forms_prototype.selected = BTreeSet::from([point]);
+            app.forms_prototype.elements = BTreeSet::from([Element::Vertex(point)]);
+            app.forms_prototype.soft.radius = radius.into();
+            assert_eq!(soft_selection::targets(&app, false).err().as_deref(), Some(solidcraft_ui_text::tr_by_id("forms.soft.trim_wall")));
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            assert_eq!(form.definition(), before);
+            assert_eq!(form.inspect()["undo"].as_u64(), Some(undo));
+            assert_eq!(app.forms_prototype.elements, BTreeSet::from([Element::Vertex(point)]));
+        }
+    }
+
+    #[test]
     fn invalid_soft_numeric_edit_is_atomic_and_disabled_soft_preserves_sharp_editing() {
         let mut app = plane();
         app.forms_prototype.soft.radius = "-1 mm".into();
@@ -1096,7 +1198,7 @@ mod soft_transform_tests {
                 .map(|(&p, &w)| {
                     let d = p - center;
                     let (a, b, z) = (d.x * (1.0 + w), d.y * (1.0 - 0.5 * w), d.z * (1.0 + 0.5 * w));
-                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).sin_cos();
+                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).det_sin_cos();
                     center + Vec3::new(a * cos - b * sin, a * sin + b * cos, z) + Vec3::new(1.0, 2.0, 3.0) * w
                 })
                 .collect();

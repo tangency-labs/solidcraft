@@ -1,10 +1,11 @@
 //! Straight extrusion feedback from existing display triangles, without a scratch design.
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::{Seg2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec3};
 use solidcraft_engine::{Sel, doc::Document, geom::Aabb3};
 
 use crate::{
@@ -59,7 +60,7 @@ impl StraightPreview {
             }
         }
         if app.session.doc.units != "mm"
-            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin"]
+            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin", "to_next"]
                 .iter()
                 .any(|key| params.get(*key).is_some())
             || params.get("through_all").and_then(Value::as_bool) == Some(true)
@@ -85,7 +86,9 @@ impl StraightPreview {
         if !distance.is_finite() || distance.abs() > 1e6 {
             return None;
         }
+        // New Component builds the same material as New Body.
         let operation = params.get("operation").and_then(Value::as_str).unwrap_or("new");
+        let operation = if solidcraft_engine::doc::Operation::names_new_component(operation) { "new" } else { operation };
         if !matches!(operation, "new" | "join" | "cut" | "intersect") {
             return None;
         }
@@ -167,10 +170,14 @@ impl StraightPreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
+            evaluated: None,
             report: None,
             tapered: Vec::new(),
+            grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),
@@ -338,7 +345,7 @@ fn walls(edges: &[[Vec3; 2]], normal: Vec3, vertex: &dyn Fn(Vec3) -> bool) -> Op
     // The turn at the start of edge `i`.
     let turn = |i: usize| -> Option<f64> {
         let p = prev.get(i).copied().flatten()?;
-        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).acos())
+        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).det_acos())
     };
     let corner: Vec<bool> = (0..edges.len())
         .map(|i| {

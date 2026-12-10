@@ -7,7 +7,7 @@ use crate::job::{
     CancelToken, DenoiseGuideClass as GuideClass, DielectricBoundary, DielectricOptions, ImageRequest, RaytraceOptions, ReflectionMode, Result,
     denoise::{Guide, SurfaceGuide},
 };
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 #[derive(Clone, Copy)]

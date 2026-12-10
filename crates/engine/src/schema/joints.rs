@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::cam::MAX_PROFILE_EDGES;
 use solidcraft_doc::joints::{Constraint, Coupling, JointExprs, JointKind, Snap};
 use solidcraft_geom::Vec3Geom;
@@ -15,7 +15,7 @@ use solidcraft_geom::Vec3Geom;
 use super::check::whole;
 use super::component::OccurrencePath;
 use super::motion::require;
-use super::types::{AngleExpr, IdOrName, LengthExpr, present};
+use super::types::{AngleExpr, IdOrName, LengthExpr, Point3, present};
 use crate::cmd::joints::{MAX_FACE_NAME, MAX_REACH_JOINTS};
 use crate::params;
 
@@ -164,6 +164,22 @@ pub struct EditJointParams {
     /// The turn about that distance: an angle, or an expression the joint follows.
     #[serde(default, deserialize_with = "present")]
     pub angle: Option<AngleExpr>,
+    /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
+    /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
+    /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
+    /// the number.
+    #[serde(default, deserialize_with = "present")]
+    pub translate_world: Option<Point3>,
+    /// Keep both occurrences at their current world placements when changing `a`, `b`,
+    /// alignment or `type` (default false): derives `flip`, `offset`, `offset_x`, `offset_y`,
+    /// `angle` and relation values from the current poses instead of moving the ungrounded
+    /// occurrence. Refuses if combined with explicit placement overrides (`offset`, `offset_x`,
+    /// `offset_y`, `angle`, `flip`, `translate_world`), expression-driven offsets/angle, or
+    /// origins/constraints that cannot hold the current poses.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub keep_in_place: Option<bool>,
     /// Suppress the joint (true) or bring it back (false).
     #[serde(default, deserialize_with = "present")]
     pub suppressed: Option<bool>,
@@ -185,6 +201,87 @@ pub struct JointProblem {
     pub name: String,
     /// Why it conflicts or could not be applied.
     pub why: String,
+    /// For a conflict: what kind it is. Left out for an error, and in quiet replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ConflictKind>,
+    /// For a conflict: the joint's loop in words with the names of its joints and occurrences, and
+    /// why it conflicts (`why` as before). Left out for an error, and in quiet replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For a conflict: the joints of the loop it closes, around it, the conflicting joint last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<ConflictJoint>,
+    /// For a conflict: the occurrences of that loop, around it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<ConflictOccurrence>,
+    /// For a conflict: the origins of the loop's joints that hold persistent face or edge names,
+    /// with the feature that made each. Left out when they hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<ConflictOrigin>,
+}
+
+impl JointProblem {
+    /// A problem with no loop detail.
+    pub fn plain(joint: u64, name: String, why: String) -> Self {
+        JointProblem { joint, name, why, kind: None, message: None, joints: Vec::new(), occurrences: Vec::new(), origins: Vec::new() }
+    }
+}
+
+/// What a conflict is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    /// The joint joins two held parts (grounded, or the root): nothing can move to close it.
+    BothPartsHeld,
+    /// The joint closes a loop of joints that places its parts elsewhere: the loop is over-constrained.
+    OverConstrainedLoop,
+    /// The loop meets at the values but would have to come apart on the way to them.
+    LoopCannotStayClosed,
+}
+
+impl From<solidcraft_doc::joints::ConflictKind> for ConflictKind {
+    fn from(kind: solidcraft_doc::joints::ConflictKind) -> Self {
+        use solidcraft_doc::joints::ConflictKind as K;
+        match kind {
+            K::BothPartsHeld => ConflictKind::BothPartsHeld,
+            K::OverConstrainedLoop => ConflictKind::OverConstrainedLoop,
+            K::LoopCannotStayClosed => ConflictKind::LoopCannotStayClosed,
+        }
+    }
+}
+
+/// A joint of a conflicting loop.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictJoint {
+    /// The joint, by id.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+}
+
+/// An occurrence of a conflicting loop.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictOccurrence {
+    /// The occurrence, by id (0 is the root).
+    pub id: u64,
+    /// Its name (`root` for the root).
+    pub name: String,
+}
+
+/// An origin of a conflicting loop's joint, with the persistent names it holds.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConflictOrigin {
+    /// The joint the origin belongs to, by id.
+    pub joint: u64,
+    /// The joint's side: `a` or `b`.
+    pub side: String,
+    /// The occurrence the origin is on, by id (0 is the root).
+    pub occurrence: u64,
+    /// That occurrence's name.
+    pub occurrence_name: String,
+    /// The faces and edges the origin is made on, by persistent name with the feature that made
+    /// each: `Feature (F3:top)`.
+    pub references: Vec<String>,
 }
 
 /// The degrees of freedom one occurrence keeps (6 free, 0 fixed).
@@ -703,6 +800,12 @@ pub struct CreateJointParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
     #[serde(default)]
     pub quiet: Option<bool>,
+    /// When the joint moves a part, capture the new position at once: a Capture Position marker
+    /// at the timeline's insertion point records the move, and the timeline before it keeps the
+    /// parts where they stood, so features made earlier are not moved off them (#26617).
+    /// Default: false; the Joint tool sends true unless its Capture position option is cleared.
+    #[serde(default)]
+    pub capture: Option<bool>,
 }
 
 fn create_required(schema: &mut Schema) {
@@ -744,6 +847,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             angle,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
+            capture: flag(&m, "capture")?,
         })
     }
 }
@@ -1212,6 +1316,10 @@ pub struct JointAddedResult {
     pub joint: u64,
     /// Its name.
     pub name: String,
+    /// The Capture Position marker that recorded the move the joint made, which the joint holds
+    /// from. Left out when the joint moved nothing or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
     /// moves neither (#12867). Left out when there is none.
@@ -1442,6 +1550,9 @@ pub struct ListedJoint {
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost: a positive `offset` puts b that far along it (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// Side a's frame in the world, `null` when its origin is lost.
     pub frame_a: Option<JointFrame>,
     /// Side b's frame in the world, `null` when its origin is lost.
@@ -1466,7 +1577,8 @@ pub struct ListedOrigin {
     pub occurrence: u64,
 }
 
-/// Joints joined to nothing grounded, which the solver places none of.
+/// Joints joined to nothing grounded, which the solver holds afloat: it keeps one of their parts
+/// where the design has it and places the rest, so driving them moves nothing.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FloatingChain {
     /// The chain's occurrences, by name.
@@ -1884,6 +1996,9 @@ pub struct InspectedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
+    /// origin is lost (#24112).
+    pub offset_axis_world: Option<[f64; 3]>,
     /// The turn about that distance, in degrees.
     pub angle: f64,
     /// Its values as the solver places them, as joint.list gives them.
@@ -1900,6 +2015,10 @@ pub struct InspectedJoint {
     pub errors: Vec<String>,
     /// Where it disagrees with the placement found through other joints.
     pub conflicts: Vec<String>,
+    /// The loop behind each of its conflicts: the joints and occurrences around it and the origins
+    /// that close it, by name. Left out when it has no conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_details: Vec<JointProblem>,
     /// The expressions it follows. Left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointExpressions")]
@@ -2001,6 +2120,10 @@ pub struct DriveJointResult {
     /// The occurrence joined to nothing grounded, when that is the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected: Option<String>,
+    /// A value asked for beyond its joint's limits is held at the limit: one warning for each such
+    /// value, saying how far past which limit it was. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2920,8 +3043,9 @@ pub struct RigidGroupResult {
 /// Move an occurrence's point to a place in the world by changing the values of the joints on its
 /// chain, from where they are to the nearest pose within their limits, through motion links and
 /// keeping closed loops closed as joint.drive does. With contact sets on, the joints stop where
-/// two parts of a set would pass into each other (`stopped_by_contact`). With `z` the
-/// occurrence's axis is turned to point that way too. Reaches as far as it can: the reply says how
+/// two parts of a set would pass into each other (`stopped_by_contact`), and those that leave both
+/// parts where they are go on toward the point. With `z` the occurrence's axis is turned to point
+/// that way too, and a contact stops every joint. Reaches as far as it can: the reply says how
 /// close it got and what stopped it.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = reach_required)]
@@ -3071,7 +3195,7 @@ pub struct ReachResult {
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
-    /// says; `null` when none.
+    /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3443,10 +3567,6 @@ pub struct CamResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "joints_tests.rs"]
-mod tests;
 
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.
