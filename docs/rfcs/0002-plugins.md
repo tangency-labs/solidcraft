@@ -345,6 +345,7 @@ is the row's icon, as it is the entry's icon today.
 | Expressions | Today's plugin form turns a number field into a number. In a feature entry's form, every `"type": "number"` field also takes an expression, as a native dimension field does: the row stores the text, the host works it out against the design's parameters, and the schema's checks (type, minimum, maximum) run on the worked-out number, both when the form is confirmed and before each run. The plugin only ever receives numbers. An expression that can't be worked out leaves the row failed with a message naming the field. |
 | Place | The row is added where the timeline's roll marker is, like any feature, and keeps its place. Later rows stay later. |
 | Look | Drawn by the timeline's one code path for rows: the plugin's icon and label, a plugin badge, and the usual failed, suppressed and rolled-back states. |
+| The selection | A form that reads the selection when a pick field is left empty gets it at confirm instead: when a feature entry's form is confirmed, each empty pick field takes the current selection's items of the kinds its `accept` lists, and the row stores them as persistent names like any other pick. So a row stores picks either way, and the plugin's run reads them from its parameters. A required pick field still empty after that is refused at confirm, naming the field. |
 | Editing | Edit on the row opens the entry's form, filled with the stored parameters, through the same mechanism that reopens a native command's form. OK changes the stored parameters as one undo step, and the timeline rebuilds from that row through its normal path: everything after it is rebuilt, nothing is removed. |
 
 ### Running on rebuild
@@ -357,8 +358,12 @@ plugin builds its result with ordinary model commands through `run`, as a one-sh
 |---|---|
 | Output | The commands a run issues become the row's own steps, kept inside the row. Each run replaces the row's previous steps and nothing else, so edits the row makes to existing bodies (a cut, a lengthened board) are replayed in place, as a native cut's are. |
 | Names | Each of the row's steps gets an ordinary numeric feature id from the design, stored with the plain version. A later run gives its first step the id the previous run's first step had, its second step the second id, and so on; only steps beyond the previous count get new ids, and ids of steps a run no longer issues are retired, never reused. So a run that issues the same kinds of command in the same order gives its faces and edges the same names, and a chamfer or pattern after the row that points at them keeps working when the parameters change, under the existing naming rules. |
-| What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
+| What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices, and no `selection.get`: the selection is not an input a rebuild can repeat. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
 | Limits | The same fuel, memory and host-call limits as an ordinary call. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
+
+### Listing a plugin's rows
+
+A plugin's panel or one-shot entry can list its own rows with `features.list` (part of `features@0.1`, read-only, refused during a run): for each row of this plugin in the open design, its feature id, entry name, stored parameters (expression text and worked-out values; picks as persistent names and whether each still resolves), and state (built, failed with its message, suppressed or rolled back). It never returns another plugin's rows. With it a panel such as a list of joints reads the rows themselves instead of a record kept in plugin storage, which a run may not write.
 
 ### Two versions side by side
 
@@ -415,7 +420,7 @@ Undo brings the rows back.
 fallback); rows that insert components or
 library parts (the routing case); re-running when the plugin's own design data changes rather
 than the timeline (the PCB case); more host calls per run than an ordinary call; installing the version a
-row was made with; skipping a run whose inputs have not changed; and the web build. Each
+row was made with; skipping a run whose inputs have not changed; turning features a plugin made before rows existed (for example a timeline folder with the parameters kept in plugin storage) into a row, so until then a plugin keeps its own update entry for those designs; and the web build. Each
 is a later step on the same row.
 
 ### Tests
@@ -445,9 +450,10 @@ helical groove into a picked cylindrical face from a size and a pitch.
    the same file and leaves the open design's row untouched.
 9. **Failures.** A run that traps, loops past its fuel, or issues a failing command leaves the row
    failed with its message and none of its steps applied, later rows rebuild, and nothing panics.
-10. **A run stays pure.** Opening a form, writing storage or reading a file during a run is refused.
+10. **A run stays pure.** Opening a form, writing storage, reading a file or calling `selection.get` during a run is refused. A form confirmed with an empty pick field and a face selected stores that face as a persistent name, and the row rebuilds the same with nothing selected.
 11. **Hostile parameters.** The row's stored parameters edited to nonsense in the file never panic
    on open or rebuild.
+12. **Listing rows.** `features.list` from the plugin's panel returns its own rows with their parameters and states, including a failed one with its message, and none of another plugin's rows; called during a run it is refused.
 
 The public plugins that offered to test this in #20885 (the joinery and woodwork plugins, whose
 output is already native features) are the first real test beds once the host side exists.
