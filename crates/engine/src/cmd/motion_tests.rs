@@ -4139,8 +4139,8 @@ fn saved_route_od_only_supplies_clearance_against_requested_parts() {
     let err = |s: &mut Session, params: &Value| {
         let e = s.execute("route.check", params).unwrap_err().to_string();
         // Both refusals: `od` without a target, and a target without `od` (its message names
-        // `against` alone, as before `solved_against` existed).
-        assert!(e.contains("give `od` and `against`"), "{e}");
+        // `against` alone, as before `solved_against` and `wall` existed).
+        assert!(e.contains("give `od`"), "{e}");
     };
     let mut explicit = check.clone();
     explicit["od"] = json!(6);
@@ -5188,6 +5188,109 @@ fn route_accept_refuses_what_it_cannot_solve() {
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
     let e = s.execute("route.accept", &json!({"route": "Hinge cable"})).unwrap_err().to_string();
     assert!(e.contains("too short"), "{e}");
+}
+
+/// The R20 hinge with a wall facing its arc's bulge and a keep-out block behind the wall: the
+/// parts the wall-vs-keep-out demo of #3719 needs. The wall's plane is 6.5 mm past the
+/// anchors' chord towards the arc's 5.86 mm bulge — the cable's surface rests on it, so the
+/// centreline is held a radius (1 mm) above, at 5.5 mm, where the free arc's 0.36 mm dip is a
+/// point contact. The block sits past the wall: the free cable's body dips into it, the leaned
+/// cable's surface only reaches the plane.
+fn r20_wall_demo() -> Session {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "component.create", json!({"name": "Block", "activate": true, "grounded": true}));
+    run(&mut s, "solid.box", json!({"center": [7.0, 12.5, 12.0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// The wall's plane 6.5 mm past the R20 anchors' chord (the cable's surface rests on it),
+/// anchored to the part `occurrence` names.
+fn chord_wall(occurrence: &str) -> Value {
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    json!({"occurrence": occurrence, "point": [6.5 * inv, 20.0 - 6.5 * inv, 12.0], "normal": [-inv, inv, 0.0]})
+}
+
+/// The #3719 demo, in the app's own terms: the same design, the same motion — the keep-out
+/// flags the overlap and the cable's shape stands as it was, while the wall in the same place
+/// bends the cable onto it and the keep-out then reads the leaned shape: one cable, two
+/// honest answers.
+#[test]
+fn a_wall_bends_the_cable_a_keep_out_only_flags() {
+    let mut s = r20_wall_demo();
+    // The keep-out alone: the free cable dips into the block at the start of the motion, and
+    // its shape is the free solve's (nothing bends it away).
+    let flagged = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    assert!(flagged["shape"]["wall"].is_null(), "{flagged}");
+    let parts = flagged["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["result"], "overlap", "{flagged}");
+    assert!(parts[0]["volume_mm3"].as_f64().is_some_and(|v| v > 0.0), "{flagged}");
+    // The wall in the same place: the cable leans on it, the touch where the free arc's
+    // deepest point is lifted onto the centreline's plane (5.5 mm past the chord), and the
+    // keep-out behind the wall reads the leaned shape: the cable's surface rests on the plane
+    // and no further — pure contact, certified apart.
+    let leaned = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("A:1"), "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let wall = leaned["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[0]["result"], "contact", "{leaned}");
+    let at = wall[0]["at"].as_array().unwrap();
+    for (got, want) in at.iter().zip([3.89, 16.11, 12.0]) {
+        assert!((got.as_f64().unwrap() - want).abs() < 0.05, "{leaned}");
+    }
+    let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
+    // Deeper into the swing the cable would take the wall along a stretch: said so, never
+    // passed off as clear.
+    assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("along a stretch")), "{leaned}");
+    let unbuilt = leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().unwrap_or_default();
+    assert!(unbuilt.contains("along a stretch"), "{leaned}");
+}
+
+/// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
+/// and the cable stands free — the pose between, where the cable would take the wall along a
+/// stretch, is said so.
+#[test]
+fn the_cable_leaves_the_wall_as_its_part_moves_away() {
+    let mut s = r20_wall_demo();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("B:1"), "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[0]["result"], "contact", "{checked}");
+    assert_eq!(wall[1]["result"], "unsupported", "{checked}");
+    for sample in &wall[2..] {
+        assert_eq!(sample["result"], "free", "{checked}");
+    }
+}
+
+/// A dip the cable would take along a stretch of the wall is refused with the reason, at every
+/// level of the reply: the wall's own report, the shape's per-pose result, and the overlap
+/// check's unbuilt. Never a silent clear.
+#[test]
+fn a_deep_parallel_dip_is_refused_not_pretended() {
+    let mut s = r20_wall_demo();
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let deep = json!({"occurrence": "A:1", "point": [3.0 * inv, 20.0 - 3.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": deep, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert!(wall.iter().all(|w| w["result"] == "unsupported" && w["reason"].as_str().is_some_and(|r| r.contains("along a stretch"))), "{checked}");
+    assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
+    let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
+    assert!(unbuilt.contains("along a stretch"), "{checked}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
