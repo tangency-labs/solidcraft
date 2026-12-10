@@ -3817,7 +3817,7 @@ impl Session {
                 if let Some(solution) = self.solve_joints() {
                     solved = Some(solution);
                 }
-                if Arc::ptr_eq(&before, &self.doc) || before.occurrences == self.doc.occurrences {
+                if Arc::ptr_eq(&before, &self.doc) || !joint_solve_moved(&before.occurrences, &self.doc.occurrences) {
                     evaluated_after_solve = false;
                     break;
                 }
@@ -7442,6 +7442,29 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
     let mut design = (**original).clone();
     design.params = step.params.clone();
     Arc::new(design)
+}
+
+/// Whether a joint solve moved a part: the same occurrences, each placed further than the
+/// tolerance a solve writes by (1e-9 mm, 1e-10 rad). Comparing exactly saw the rounding a solve
+/// leaves (1e-18 mm) as a move and evaluated the model three times more for it (#29937). Every
+/// other field is compared exactly, and named, so a new one has to be decided on here.
+fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_doc::Occurrence]) -> bool {
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(a, b)| {
+            let solidcraft_doc::Occurrence { id, component, parent, name, transform: _, base_transform, grounded, bom_type, expressed_moves } = a;
+            *id != b.id
+                || *component != b.component
+                || *parent != b.parent
+                || *name != b.name
+                || *base_transform != b.base_transform
+                || *grounded != b.grounded
+                || *bom_type != b.bom_type
+                || *expressed_moves != b.expressed_moves
+                || {
+                    let (dt, da) = solidcraft_doc::joints::transform_mismatch(&a.transform, &b.transform);
+                    dt > 1e-9 || da > 1e-10
+                }
+        })
 }
 
 /// Whether two designs differ at most in their features. Every field is named, so a new one has
