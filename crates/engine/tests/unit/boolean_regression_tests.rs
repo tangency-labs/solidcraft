@@ -4817,3 +4817,36 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
     }
 }
+
+/// #19256: two radius-0.18 bosses on a radius-1.5 cylindrical base.
+/// The bosses' centres are 0.35999 mm apart: their walls almost touch.
+#[test]
+fn joining_almost_overlapping_cylindrical_bosses_builds() {
+    let mut s = crate::session();
+    s.execute("solid.cylinder", &json!({"radius": 1.5, "height": 4, "body_name": "Base"})).unwrap();
+    for y in [-0.179995, 0.179995] {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": {"origin": [1.2, y, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 0.18})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 0.36, "operation": "join", "targets": ["Base"]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Base").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    // The base plus two discs, less their lens, extruded through 0.36 mm.
+    // For equal radii r and centre separation d, the lens has area
+    // 2 r² acos(d/(2r)) - d/2 sqrt(4r²-d²).
+    let r: f64 = 0.18;
+    let d: f64 = 0.35999;
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let want = std::f64::consts::PI * 1.5 * 1.5 * 4.0 + (2.0 * std::f64::consts::PI * r * r - lens) * 0.36;
+    let got = volume(&s, "Base");
+    assert!((got - want).abs() < 1e-7, "{got} expected {want}");
+}
