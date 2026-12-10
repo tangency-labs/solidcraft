@@ -4174,6 +4174,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         let old_tol = brep
                             .topology_tolerance(del_face)
                             .ok_or(dangling("face handle is unknown"))?;
+                        // Read both pre-update tolerances: the bound is their sum. The
+                        // survivor inherits the deleted face's tolerance as its floor
+                        // (`this_tol`), so the neighbour is the smaller of the two, which
+                        // makes the update's `max(current, this_tol) + neighbour` exactly
+                        // `sav_tol + old_tol` instead of counting the larger one twice.
+                        let sav_tol = brep
+                            .topology_tolerance(sav_face)
+                            .ok_or(dangling("face handle is unknown"))?;
                         brep.brep_delete_face(k, f_brep, del_face)?;
 
                         // Add to the output lists.
@@ -4189,7 +4197,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         out.processed_faces.push(sav_face);
                         out.deleted_faces.push(del_face);
 
-                        brep.update_object_tolerance(k, sav_face, gap, old_tol, false, old_tol)?;
+                        brep.update_object_tolerance(
+                            k,
+                            sav_face,
+                            gap,
+                            old_tol,
+                            false,
+                            f64::min(sav_tol, old_tol),
+                        )?;
 
                         if del_face == face1 {
                             if let Some(slot) = faces_of_edge.get_mut(jj) {
@@ -6807,6 +6822,46 @@ mod tests {
             r.unwrap_err().geom_failure(),
             Some(GeomFailure::ToleranceGrowthPastBound { .. })
         ));
+
+        // The coincident-face deletion passes the deleted face's tolerance as the
+        // survivor's inherited floor (`this_tol`) and the smaller of the two pre-update
+        // tolerances as the neighbour, so the bound is `sav_tol + old_tol`: a gap past
+        // that sum is refused, and one at it is accepted with the survivor capped at it.
+        let f = b.faces().ids().next().unwrap();
+        let sav_tol = crate::topology::face::p2::tolerance(&b, f).unwrap();
+        let del_tol = 4.0 * sav_tol;
+        let neighbour = f64::min(sav_tol, del_tol);
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            6.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(matches!(
+            r.unwrap_err().geom_failure(),
+            Some(GeomFailure::ToleranceGrowthPastBound { .. })
+        ));
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            sav_tol
+        );
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            5.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            5.0 * sav_tol
+        );
 
         // Imported data (an infinite bound) keeps the unbounded growth.
         let r = update_object_tolerance_within(

@@ -166,6 +166,11 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
         }
         let first = super::edits::vertex(role, first)?;
         let second = super::edits::vertex(role, second)?;
+        // The insertion's gap is the blend's own construction error (its δ is not carried by
+        // the curve's or the face's tolerance): the imprint keeps upstream's growth with the
+        // merge (validity §8).
+        let growth_is_bounded =
+            crate::intersect::curve_class::p6::MergeIntervalBrep::growth_is_bounded(self);
         self.with_edit(role, |body, env| {
             let type_code = curve.type_code();
             let context = env
@@ -188,6 +193,7 @@ impl ProtoBrep<FilletObject> for InsertionGeometry<'_> {
                 interval,
                 orientation,
                 tolerance,
+                growth_is_bounded,
                 &mut output,
                 env,
                 &curve_ref,

@@ -1690,38 +1690,8 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         _ => false,
     };
 
-    let edge_id = b.add_edge_record(crate::topology::Edge::new([start_vertex, end_vertex]))?;
-    let mut uses = Vec::new();
-    let mut vertexuses = Vec::new();
-    for _ in 0..4 {
-        uses.push(b.add_edgeuse_record(crate::topology::Edgeuse::default())?);
-    }
-    for _ in 0..4 {
-        vertexuses.push(b.add_vertexuse_record(Vertexuse::default())?);
-    }
-    register_entities(env, &[EntityRef::Edge(edge_id)]);
-    // This actual allocation precedes the original first SetCurve notification.
-    // An observer may track pending birth; it is not source/coverage evidence.
-    if crate::geom::object::reserve_boundary_source_work(env.context.as_deref_mut(), 4) {
-        let target = (env.key_of)(EntityRef::Edge(edge_id));
-        crate::geom::object::report_boundary_edit(
-            env.context.as_deref_mut(),
-            crate::geom::object::BoundaryEdit::FreshAllocated { target },
-        );
-    }
-    for &eu in &uses {
-        register_entities(env, &[EntityRef::Edgeuse(eu)]);
-    }
-    for &vu in &vertexuses {
-        register_entities(env, &[EntityRef::Vertexuse(vu)]);
-    }
-    let [eu1, eu2, eu3, eu4] = uses.as_slice() else {
-        return Err(SolidError::invalid_input(
-            OP,
-            "insertion allocation incomplete",
-        ));
-    };
-    let [eu1, eu2, eu3, eu4] = [*eu1, *eu2, *eu3, *eu4];
+    // Decide the drop and its §8 refusal before any topology is allocated: a refused
+    // insertion must leave the caller's B-rep as it found it.
     let mut uv_trim = input.uv_trim;
     let mut drop_fail = input.drop_fail;
     let mut max_dist = 0.0;
@@ -1773,6 +1743,38 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             ));
         }
     }
+    let edge_id = b.add_edge_record(crate::topology::Edge::new([start_vertex, end_vertex]))?;
+    let mut uses = Vec::new();
+    let mut vertexuses = Vec::new();
+    for _ in 0..4 {
+        uses.push(b.add_edgeuse_record(crate::topology::Edgeuse::default())?);
+    }
+    for _ in 0..4 {
+        vertexuses.push(b.add_vertexuse_record(Vertexuse::default())?);
+    }
+    register_entities(env, &[EntityRef::Edge(edge_id)]);
+    // This actual allocation precedes the original first SetCurve notification.
+    // An observer may track pending birth; it is not source/coverage evidence.
+    if crate::geom::object::reserve_boundary_source_work(env.context.as_deref_mut(), 4) {
+        let target = (env.key_of)(EntityRef::Edge(edge_id));
+        crate::geom::object::report_boundary_edit(
+            env.context.as_deref_mut(),
+            crate::geom::object::BoundaryEdit::FreshAllocated { target },
+        );
+    }
+    for &eu in &uses {
+        register_entities(env, &[EntityRef::Edgeuse(eu)]);
+    }
+    for &vu in &vertexuses {
+        register_entities(env, &[EntityRef::Vertexuse(vu)]);
+    }
+    let [eu1, eu2, eu3, eu4] = uses.as_slice() else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "insertion allocation incomplete",
+        ));
+    };
+    let [eu1, eu2, eu3, eu4] = [*eu1, *eu2, *eu3, *eu4];
     let curve_identity = curve_identity.resolve(edge_id, &mut curve, env)?;
     // The native excessive-distance SE(SM_ERR) is logging-only.
     ignore_status(edge::set_curve(
@@ -4136,6 +4138,9 @@ mod tests {
             type_code,
         };
         // no UV trim: the insertion drops the curve onto the face
+        let edges_before = b.edges().ids().count();
+        let edgeuses_before = b.edgeuses().ids().count();
+        let vertexuses_before = b.vertexuses().ids().count();
         let made = make_edge_in_face_with_vu(
             k,
             &mut b,
@@ -4156,7 +4161,34 @@ mod tests {
             },
             &mut env,
             &curve_ref,
-        )?;
+        );
+        if let Err(e) = &made {
+            // A refused insertion leaves no edge, edge use, vertex use or notification
+            // record behind: the bound is decided before the allocation.
+            if growth_is_bounded && e.is_edge_merge_overreach() {
+                assert_eq!(
+                    b.edges().ids().count(),
+                    edges_before,
+                    "a refused insertion left an edge: {e:?}"
+                );
+                assert_eq!(
+                    b.edgeuses().ids().count(),
+                    edgeuses_before,
+                    "a refused insertion left an edge use: {e:?}"
+                );
+                assert_eq!(
+                    b.vertexuses().ids().count(),
+                    vertexuses_before,
+                    "a refused insertion left a vertex use: {e:?}"
+                );
+                assert_eq!(
+                    records.values_mut().count(),
+                    0,
+                    "a refused insertion left a notification record: {e:?}"
+                );
+            }
+        }
+        let made = made?;
         let tolerance = b.edge(made.edge)?.tolerance;
         Ok((made, bound, tolerance))
     }

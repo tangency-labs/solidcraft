@@ -774,8 +774,9 @@ pub enum OpenLoop {
     EdgeOverreaches {
         /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The certified bound it is past: the two inputs' tolerances summed, or the
-        /// edge's certified length.
+        /// The certified bound it is past: the two inputs' tolerances summed, or a
+        /// certified upper bound on the edge's covered length (the tolerance that would
+        /// cover it, not its measured length).
         limit: f64,
     },
 }

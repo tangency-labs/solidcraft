@@ -1632,7 +1632,8 @@ pub(super) trait Imprint<O: ClassObject> {
     /// Not upstream (#23891): whether the merge's tolerance growth is bounded by the two
     /// inputs' certificates (validity §8). If it is, the merge refuses a measured gap past
     /// the sum of the two entities' tolerances (`EdgeMergeOverreaches`) instead of growing
-    /// an edge to cover it; imported data and a read-only adapter keep upstream's growth
+    /// an edge to cover it. Imported data, a read-only adapter and an adapter whose
+    /// construction does not carry its own approximation error keep upstream's growth
     /// ([`MergeIntervalBrep::growth_is_bounded`]).
     fn growth_is_bounded(&self) -> bool;
     /// `pVertex->SetExact(exact)`.
