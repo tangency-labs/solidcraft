@@ -541,7 +541,8 @@ sock.sendall((json.dumps({"id": 1, "method": "ui.inspect", "params": {}, "token"
 
 The channel is untrusted input. A request line may be at most 16 MiB; a longer one is answered
 with `{"ok": false, "error": "request too large"}` and the connection is closed, as are
-connections that send eight lines that are not JSON. At most 16 connections are served at once
+connections that send eight lines that are not JSON. A line that is not UTF-8 is one of those: it
+is answered with `{"ok": false, "error": "bad JSON: the request is not UTF-8"}` and not run. At most 16 connections are served at once
 (further ones get `{"ok": false, "error": "too many connections"}` and are closed, their request
 unrun; the app reads what they sent first, so the refusal is not lost to a reset), at most 64
 queued requests run per frame so a flood cannot starve drawing, and a request that the UI thread has not
@@ -1167,6 +1168,12 @@ rolls the numbering back with the design), so they can go straight into later co
 → {"curves":["l1"],"created":{"points":["l1.start","l1.end"],"curves":["l1"],"constraints":["k1"],"dimensions":[]},…}
 {"id":8,"method":"engine.execute","params":{"command":"sketch.dimension","params":{"entities":["l1"],"value":50}}}
 ```
+
+The ids of features, components, occurrences, joints and the design's other numbered items work
+the other way. While a design is open, it never gives one of these ids twice, not even after an
+undo. After an undo, a rolled-back batch, a restored checkpoint or a cancelled sketch, the next
+new item takes a new id. Redo brings an item back with the id it had. A design saved right after
+an undo and opened again can give an undone item's id again.
 
 A bare numeric `value` given to `sketch.dimension` (from the control channel, scripts or MCP) is
 read in the design's units, exactly as if it were typed into the dimension box: in an inch design

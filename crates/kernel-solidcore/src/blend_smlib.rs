@@ -710,6 +710,14 @@ mod imp {
                     edge_at(body, order.as_ref(), edge),
                     edge_at(body, order.as_ref(), continues_into)
                 )),
+                // #24765: a round that failed on a closed edge whose law has a corner where the edge
+                // closes, named by a point on the edge, the round's own failure after it
+                SmError::Refused(solidcore_ops::Error::LawCornerWhereItCloses { edge, cause }) => KernelError::Invalid(format!(
+                    "the {what} on the closed edge at {} did not build; its radius law changes slope where the closed edge \
+                     meets itself, which this blend cannot build except when the two ends nearly coincide; give the law the same \
+                     slope at both ends (the {what}'s failure: {cause})",
+                    edge_at(body, order.as_ref(), edge)
+                )),
                 SmError::Refused(solidcore_ops::Error::RoundTooSmall { edge, turn, tolerance, smallest }) => KernelError::Invalid(format!(
                     "the round on the edge at {} is too small: its faces turn only {:.2}° across the edge, so the round stays within the \
                      model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {:.3} mm",
@@ -933,6 +941,7 @@ mod imp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
 
     use super::*;
@@ -989,10 +998,10 @@ mod tests {
         let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 22.5, 17.5)).unwrap();
         let ball = crate::sphere(Vec3::new(2.5, 22.5, 5.0), 5.0).unwrap();
         let b = crate::boolean(&block, &ball, crate::BoolOp::Cut).unwrap().unwrap();
-        let on_rim = |[x, y, z]: [f64; 3]| (y - 22.5).abs() < 1e-6 && ((x - 2.5).hypot(z - 5.0) - 5.0).abs() < 1e-3;
+        let on_rim = |[x, y, z]: [f64; 3]| (y - 22.5).abs() < 1e-6 && ((x - 2.5).det_hypot(z - 5.0) - 5.0).abs() < 1e-3;
         for degrees in [2.0f64, 5.0, 10.0, 20.0, 45.0] {
             let a = degrees.to_radians();
-            let pick = Vec3::new(2.5 + 5.0 * a.sin(), 22.5, 5.0 - 5.0 * a.cos());
+            let pick = Vec3::new(2.5 + 5.0 * a.det_sin(), 22.5, 5.0 - 5.0 * a.det_cos());
             let picked = imp::resolve(&b, &[pick]).unwrap();
             assert!(on_rim(picked.points[0]), "{degrees} degrees from the tangent point: took the edge through {:?}", picked.points[0]);
             let beside = imp::resolve(&b, &[Vec3::new(pick.x, 22.5, 0.0)]).unwrap();
@@ -1007,7 +1016,7 @@ mod tests {
         assert!(c.edge_count() > 2, "the cylinder has a seam");
         for k in 0..8 {
             let a = k as f64 * std::f64::consts::FRAC_PI_4;
-            let picked = imp::resolve(&c, &[Vec3::new(8.0 * a.cos(), 8.0 * a.sin(), 10.0)]).unwrap();
+            let picked = imp::resolve(&c, &[Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), 10.0)]).unwrap();
             let [_, _, z] = picked.points[0];
             assert!((z - 10.0).abs() < 1e-9, "the pick at {a} took an edge through z = {z}");
         }
@@ -1104,7 +1113,7 @@ mod tests {
         let body = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 0.6, 10.0)).unwrap();
         let picks = [Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 0.6, 10.0)];
         let angle = 80.0_f64.to_radians();
-        for second in [crate::ChamferSide::Angle(angle), crate::ChamferSide::Distance(angle.tan())] {
+        for second in [crate::ChamferSide::Angle(angle), crate::ChamferSide::Distance(angle.det_tan())] {
             let e = imp::sides(&body, &picks, 1.0, second, false).unwrap_err();
             let KernelError::TooLarge(text) = e else { panic!("{e:?}") };
             assert!(text.contains("at the edge at ("), "{text}");
