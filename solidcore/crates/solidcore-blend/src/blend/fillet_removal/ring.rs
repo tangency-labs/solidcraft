@@ -164,13 +164,21 @@ impl PlannedChamferRing {
     /// Those of the edits.
     pub fn remove(mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         if self.0.opened_chamfer_supports {
-            Context::with_committed_notifications(k, |k| {
-                b.with_rollback_untouched(|b| self.0.do_removal(k, b), Result::is_ok)
-            })
+            commit_ring_removal(k, b, |k, b| self.0.do_removal(k, b))
         } else {
             self.0.do_removal(k, b)
         }
     }
+}
+
+fn commit_ring_removal(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edit: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
+) -> Result<()> {
+    Context::with_committed_notifications(k, |k| {
+        b.with_rollback_untouched(|b| edit(k, b), Result::is_ok)
+    })
 }
 
 /// `lNumSamples`: the samples taken along each rail.
@@ -863,7 +871,8 @@ impl RingFilletRemoval {
     }
 
     /// `RemoveFace`: collects the ring's topology, intersects the tangent surfaces,
-    /// finds the side edges' extensions, then edits the B-rep.
+    /// finds the side edges' extensions, then edits the B-rep. A failed chamfer
+    /// removal leaves the input B-rep and its observers untouched.
     ///
     /// # Errors
     ///
@@ -871,10 +880,18 @@ impl RingFilletRemoval {
     /// cannot be found exactly ([`RingFilletRemoval::not_exact`] then tells); those of
     /// the intersections and the edits.
     pub fn remove_face(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
-        self.plan(k, b)?;
-
-        // Everything is known: change the Brep.
-        self.do_removal(k, b)
+        let chamfer = self.kind == RingRails::Chamfer;
+        let mut edit = |k: &mut Kernel, b: &mut Brep| {
+            self.plan(k, b)?;
+            self.do_removal(k, b)
+        };
+        if chamfer {
+            // Collecting the topology can make UV trims before we know whether the
+            // supports need opening. Include those writes in the transaction.
+            commit_ring_removal(k, b, edit)
+        } else {
+            edit(k, b)
+        }
     }
 
     /// The stages of [`Self::remove_face`] before the B-rep changes. `CollectRingTopology`
@@ -2269,8 +2286,12 @@ mod tests {
             let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
             let trims = trimmed_uses(&b);
             let serial = notify_serial(&mut k.context, &mut b).unwrap();
-            let tracker =
-                TrackTopologyChanges::new(Some(BrepId::from_index(0)), 1, true, Some(&mut k.context));
+            let tracker = TrackTopologyChanges::new(
+                Some(BrepId::from_index(0)),
+                1,
+                true,
+                Some(&mut k.context),
+            );
             let token = CancelToken::after_polls(budget);
             k.set_cancel_token(token.clone());
 
@@ -2288,7 +2309,9 @@ mod tests {
                     (3, 3, 2)
                 );
                 assert_eq!(
-                    crate::topology::brep::p1::shells(&mut k, &b, None).unwrap().len(),
+                    crate::topology::brep::p1::shells(&mut k, &b, None)
+                        .unwrap()
+                        .len(),
                     2
                 );
                 assert!(tracker
