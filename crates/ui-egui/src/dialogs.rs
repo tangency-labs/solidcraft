@@ -1003,6 +1003,12 @@ pub struct Dialog {
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
     /// hover (`viewport::list_hover`).
     pub(crate) list_hover: Option<(usize, Sel)>,
+    /// The listed item (and its input) whose member or plate is under the pointer in the view:
+    /// its row is lit and scrolled into sight (`viewport::preview_row_hover`).
+    pub(crate) view_hover: Option<(usize, Sel)>,
+    /// The listed item a plain click in the view picked again: kept, and its row lit and scrolled
+    /// into sight until the pointer is on another row or item (`viewport::mark_picked_row`).
+    pub(crate) marked: Option<(usize, Sel)>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
@@ -1416,6 +1422,8 @@ impl Dialog {
             pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
+            view_hover: None,
+            marked: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
             pick_listing: Default::default(),
@@ -5577,6 +5585,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
+        // The row of the item lit from the view (under the pointer there, or clicked again).
+        let lit = d
+            .view_hover
+            .as_ref()
+            .or(d.marked.as_ref())
+            .filter(|(j, _)| *j == i)
+            .and_then(|(_, item)| (0..count).find(|&row| item_at(row) == Some(item)));
         let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
@@ -5589,7 +5604,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
+            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList {
+                count,
+                label: &label_at,
+                missing: gone,
+                lit,
+                turn: Some(&turn_at),
+            }),
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5639,6 +5660,7 @@ impl PickSlot {
                 count: self.listed.len(),
                 label: &*self.list_label,
                 missing: 0,
+                lit: None,
                 turn: Some(&*self.list_turn),
             }),
         }
