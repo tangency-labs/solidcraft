@@ -26,6 +26,7 @@
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
+//! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
 //!
@@ -78,14 +79,14 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
-use crate::query::brep::{self as qbrep, BoundingBoxOptions};
+use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
 use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
     edge, edgeuse::p1 as eu, face::p2 as face, Brep, BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId,
     VertexId,
@@ -896,6 +897,23 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
         return crate::query::face::p3::calculate_tight_bounding_box(k, brep, face);
     }
     crate::query::face::p1::calculate_bounding_box(k, brep, face, false)
+}
+
+/// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
+/// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
+/// upstream). A point further than `r` from this box is further than `r` from the face by any
+/// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
+/// search.
+///
+/// # Errors
+///
+/// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
+pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
+    let mut x = face_bounding_box(k, brep, face, false)?;
+    x.expand_absolute(
+        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
+    );
+    Ok(x)
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
@@ -1719,6 +1737,25 @@ pub fn point_distance(a: Point3, b: Point3) -> Result<Distance> {
     })
 }
 
+/// The cosine of the angle between the directions `a` and `b` in a plane, `a·b / (|a| |b|)`
+/// held to `[-1, 1]`. `None` when either has no length.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a non-finite input or a length that overflows.
+pub fn direction_cosine_2d(a: Vec2, b: Vec2) -> Result<Option<f64>> {
+    if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "non-finite direction"));
+    }
+    let (la, lb) = (a.length(), b.length());
+    if !la.is_finite() || !lb.is_finite() {
+        return Err(SolidError::invalid_input(OP, "direction length overflows"));
+    }
+    if la == 0.0 || lb == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some((a.dot(b) / la / lb).clamp(-1.0, 1.0)))
+}
+
 /// The vector from point `from` to point `to`.
 ///
 /// # Errors
@@ -2094,12 +2131,23 @@ pub fn edgeuse_face_frame(
     parameter: f64,
     faceuse: FaceuseId,
 ) -> Result<EdgeuseFaceFrame> {
-    let f = eu::face(brep, eu)?
+    edgeuse_face_frame_in(k, &mut brep.into(), eu, parameter, faceuse)
+}
+
+fn edgeuse_face_frame_in(
+    k: &Kernel,
+    brep: &mut LazyBrep<'_>,
+    eu: EdgeuseId,
+    parameter: f64,
+    faceuse: FaceuseId,
+) -> Result<EdgeuseFaceFrame> {
+    let f = eu::face(brep.get(), eu)?
         .ok_or_else(|| SolidError::invalid_input(OP, "edge use bounds no face"))?;
-    let at = evaluate_binormal(k, brep, eu, parameter, false, &BinormalOptions::default())?;
+    let at = evaluate_binormal_in(k, brep, eu, parameter, false, BinormalOptions::default())?;
+    let uv = at.eval.uv;
     Ok(EdgeuseFaceFrame {
-        uv: at.uv,
-        normal: face_normal_at_uv(k, brep, f, at.uv, faceuse)?,
+        uv,
+        normal: face_normal_at_uv(k, brep.get(), f, uv, faceuse)?,
     })
 }
 
@@ -2323,14 +2371,29 @@ pub fn face_normal_at_edge(
     f: FaceId,
     faceuse: FaceuseId,
 ) -> Result<EdgeuseFaceFrame> {
-    let eu = edge::edgeuse_of_face(brep, e, Some(f))?
+    face_normal_at_edge_in(k, &mut brep.into(), e, f, faceuse)
+}
+
+/// [`face_normal_at_edge`] with deferred B-rep edits.
+///
+/// # Errors
+/// Those of [`face_normal_at_edge`], or [`SolidError::PreparationRequired`] if the
+/// query needs to build a trim or face cache on a [`LazyBrep::Prepared`] body.
+pub fn face_normal_at_edge_in(
+    k: &Kernel,
+    brep: &mut LazyBrep<'_>,
+    e: EdgeId,
+    f: FaceId,
+    faceuse: FaceuseId,
+) -> Result<EdgeuseFaceFrame> {
+    let eu = edge::edgeuse_of_face(brep.get(), e, Some(f))?
         .ok_or_else(|| SolidError::invalid_input(OP, "the edge does not bound the face"))?;
-    let ivl = brep.edge(e)?.interval;
+    let ivl = brep.get().edge(e)?.interval;
     let t = 0.5 * (ivl.min() + ivl.max());
     if !t.is_finite() {
         return Err(SolidError::invalid_input(OP, "edge interval not finite"));
     }
-    edgeuse_face_frame(k, brep, eu, t, faceuse)
+    edgeuse_face_frame_in(k, brep, eu, t, faceuse)
 }
 
 /// The unit normal of face `f` at vertex `v` (one of `f`'s boundary or loop vertices),
@@ -2974,6 +3037,20 @@ mod tests {
         assert!(point_distance(Point3::ZERO, nan).is_err());
         let inf = Point3::new(0.0, f64::INFINITY, 0.0);
         assert!(point_distance(inf, Point3::ZERO).is_err());
+    }
+
+    #[test]
+    fn direction_cosine_2d_is_the_cosine_between_two_directions() {
+        let c = |a: [f64; 2], b: [f64; 2]| {
+            direction_cosine_2d(Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]))
+        };
+        assert_eq!(c([3.0, 0.0], [0.0, 5.0]).unwrap(), Some(0.0));
+        assert_eq!(c([2.0, 0.0], [-7.0, 0.0]).unwrap(), Some(-1.0));
+        let half = c([1.0, 0.0], [1.0, 3f64.sqrt()]).unwrap().unwrap();
+        assert!((half - 0.5).abs() < 1e-12, "{half}");
+        assert_eq!(c([0.0, 0.0], [1.0, 0.0]).unwrap(), None);
+        assert!(c([f64::NAN, 0.0], [1.0, 0.0]).is_err());
+        assert!(c([f64::MAX, f64::MAX], [1.0, 0.0]).is_err());
     }
 
     #[test]
@@ -4216,5 +4293,53 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    /// (#28826) No point is nearer a face than the face's reach box: on a plate and a cylinder,
+    /// from points inside, on and around them, the box's distance never exceeds the one the
+    /// closest-point solve measures, and each box is the face's own, grown past its loose box.
+    #[test]
+    fn face_reach_box_is_never_further_than_the_face() {
+        let mut k = Kernel::default();
+        let id = BrepId::from_index(0);
+        let plate = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, 0.0),
+            10.0,
+            10.0,
+            1.0,
+        )
+        .unwrap();
+        let rod = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, -1.0),
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let probes = [
+            Point3::new(0.0, 0.0, 0.5),
+            Point3::new(3.0, 1.0, 1.0),
+            Point3::new(-7.0, 2.0, 4.0),
+            Point3::new(0.5, -9.0, -2.0),
+            Point3::new(1.5, 1.5, -1.0),
+        ];
+        for (mut b, half) in [(plate, 5.0), (rod, 2.0)] {
+            for f in get_faces(&b).unwrap() {
+                let x = face_reach_box(&k, &b, f).unwrap();
+                let loose = face_bounding_box(&k, &b, f, false).unwrap();
+                assert!(
+                    x.min().x < loose.min().x && x.max().z > loose.max().z,
+                    "{x:?} {loose:?}"
+                );
+                assert!(x.min().x > -half - 0.1 && x.max().y < half + 0.1, "{x:?}");
+                for p in probes {
+                    let d =
+                        closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
+                    let gap = x.min_distance(&Extent3d::from_point(p));
+                    assert!(gap <= d.distance, "{f:?} {x:?} {p:?}: {d:?}");
+                }
+            }
+        }
     }
 }

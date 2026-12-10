@@ -2,10 +2,11 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::AnalysisColors;
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -281,11 +282,18 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds())
+    bounds_by(s, true, |body| body.mesh_bounds(), true)
+}
+
+/// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
+/// this and scales its controls by it, and Render draws no routes, so a route reaching past
+/// the bodies must not move the lights' aim.
+pub fn product_bounds(s: &Session) -> Result<Aabb3> {
+    bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -301,10 +309,10 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
     let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
     if warm {
@@ -322,6 +330,15 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
             b.add(p);
         }
     }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    if routes {
+        for (_, points) in s.shown_routes() {
+            for p in points {
+                b.add(p);
+            }
+        }
+    }
     Ok(b)
 }
 
@@ -330,7 +347,7 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
     let mut b = Aabb3::EMPTY;
     // All four corners: on a tilted plane two opposite ones don't span the rectangle.
     if let Some((lo, hi)) = ss.sketch.bounds() {
-        for p in [lo, hi, solidcore_record::Vec2::new(lo.x, hi.y), solidcore_record::Vec2::new(hi.x, lo.y)] {
+        for p in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
             b.add(ss.plane.to_world(p));
         }
     }
@@ -462,7 +479,7 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
     if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.powf((minor.log10() + 1e-9).floor());
+    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
     let mantissa = (minor / p).round();
     // The neighbouring steps of the 1, 2, 5 sequence.
     let (finer, coarser) = if mantissa < 1.5 {
@@ -473,17 +490,17 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
         (minor * 0.4, minor * 2.0)
     };
     let half = GRID_LEVEL_BLEND * 0.5;
-    let l = raw.log10();
+    let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
-    let (lo, hi) = if coarser.log10() - l < half {
+    let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
         (finer, minor)
     } else {
         return None;
     };
-    let s = ((l - hi.log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
+    let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
     // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
     // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
     // same zooms as before; its two halves are each as long as half a nested cross-fade.
@@ -880,8 +897,9 @@ fn sketch_lines_in(
     // While a group is open for editing its contents, they take the group's colour and the rest
     // of the sketch the colour of a sketch not being edited.
     let open = if active { sk.open_contents().map(|(_, curves)| curves) } else { None };
+    let shown = sketch_curves_visible(sk);
     for (i, c) in sk.curves.iter().enumerate() {
-        if !sketch_curve_visible(sk, i) {
+        if !shown.get(i).copied().unwrap_or(false) {
             continue;
         }
         let determined_now = determined.get(i).copied().unwrap_or(false);
@@ -912,10 +930,22 @@ fn sketch_lines_in(
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
-    // curves to the corner, like construction geometry.
+    // curves to the corner, like construction geometry. An arc's extension comes as short pieces
+    // end to end: they join into one polyline, so its dashes run on instead of restarting at each.
     for (_, ext) in sk.virtual_corners() {
+        let mut run: Vec<Vec2> = Vec::new();
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+            if !run.is_empty() && run.last() != Some(&a) {
+                out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
+                run.clear();
+            }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        }
+        if !run.is_empty() {
+            out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
@@ -945,8 +975,23 @@ fn sketch_lines_in(
 /// Drawing and picking share this one answer so they cannot drift: geometry that is not on
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
+    curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
+/// once for the whole sketch, for a loop over its curves.
+pub fn sketch_curves_visible(sk: &Sketch) -> Vec<bool> {
+    let sources = sk.cut_sources();
+    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || sources.get(i).copied().unwrap_or(false))).collect()
+}
+
+fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) -> bool {
     let Some(c) = sk.curves.get(i) else { return false };
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
+        return false;
+    }
+    // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
+    if c.link.is_some() && c.construction && cut_source() {
         return false;
     }
     if c.link.is_some() && !sk.is_text_curve(i) {
@@ -1004,7 +1049,8 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
 /// fit nodes private until their association is broken, except an open offset's two ends,
-/// which other curves snap and constrain to. Build once per sketch/frame.
+/// which other curves snap and constrain to. A projected control point spline shows its two
+/// ends only. Build once per sketch/frame.
 pub struct SketchPointVisibility<'a> {
     hidden: std::collections::HashSet<&'a str>,
 }
@@ -1036,10 +1082,36 @@ impl<'a> SketchPointVisibility<'a> {
             .filter(|p| p.link.as_deref().is_some_and(|l| text.contains(l) || concealed.contains(l)))
             .map(|p| p.id.as_str())
             .collect();
-        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str())) {
+        // A projected (linked) control point spline is fixed to its source and its control points
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
+        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
+        }
+        // The points of a projected curve that pieces were cut from (#8979), where no other curve
+        // uses them: the trimmed-away end of a projected edge is not there to snap to.
+        let sources = sk.cut_sources();
+        if sources.contains(&true) {
+            let mut shown = vec![false; sk.points.len()];
+            let mut cut = vec![false; sk.points.len()];
+            for (i, curve) in sk.curves.iter().enumerate() {
+                let flags = if sources.get(i).copied().unwrap_or(false) { &mut cut } else { &mut shown };
+                for p in curve.kind.point_ids() {
+                    if let Some(f) = flags.get_mut(p) {
+                        *f = true;
+                    }
+                }
+            }
+            hidden.extend(
+                sk.points
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| cut.get(*i).copied().unwrap_or(false) && !shown.get(*i).copied().unwrap_or(true))
+                    .map(|(_, p)| p.id.as_str()),
+            );
         }
         for handle in sk.curves.iter().flat_map(|curve| match &curve.kind {
             CurveKind::Spline { handles, .. } => handles.as_slice(),
@@ -1208,7 +1280,9 @@ fn build_scene(
     cosmetic_threads: bool,
     tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
-    let track_motions = tracked_out.is_some();
+    // A route can join independently moving occurrences and change shape between frames.
+    // Do not freeze the line in the first scene of an animation that only updates motion slots.
+    let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
@@ -1350,17 +1424,21 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
             let mut out = Vec::new();
+            let mut opaque = true;
             for (f, l) in s.doc.face_colors(body) {
+                opaque &= l.opacity >= 0.999;
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
             }
+            all_faces_opaque = Some(opaque);
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
@@ -1388,6 +1466,7 @@ fn build_scene(
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
+                .flatten()
                 .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
                 .map(|m| m.values.clone()),
             motion_slot,
@@ -1397,7 +1476,7 @@ fn build_scene(
             && thread_budget.available()
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
-            && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
+            && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
@@ -1464,6 +1543,9 @@ fn build_scene(
                 });
             }
         }
+    }
+    for (_, points) in s.shown_routes() {
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -1846,7 +1928,8 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
+        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })
 }
@@ -2023,6 +2106,58 @@ mod tests {
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
         assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn a_saved_route_does_not_freeze_in_a_reused_animation_scene() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let capture = |s: &Session| scene_with_motion_slots(s, &cam, &[], &Palette::DEFAULT, Guides::default()).unwrap();
+        assert!(capture(&s).1.is_some(), "the same assembly without a route can reuse its scene");
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [0, 0, 24]}, {"occurrence": [], "point": [10, 0, 24]}]})).unwrap();
+        let (scene, tracked) = capture(&s);
+        assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
+        assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
+    }
+
+    /// Render lights aim at the product and scale their controls by it, and Render draws no
+    /// routes: the product's own bounds stay clear of the route lines Home and Fit frame.
+    #[test]
+    fn product_bounds_leave_the_route_lines_out() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        let framed = bounds(&s).unwrap();
+        let product = product_bounds(&s).unwrap();
+        assert_eq!(framed.max.x, 1010.0, "Home and Fit frame the route: {framed:?}");
+        assert_eq!(product.max.x, 40.0, "Render aims at the product alone: {product:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

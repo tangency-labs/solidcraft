@@ -11,12 +11,13 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::metadata::{CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
@@ -403,9 +404,9 @@ fn point(v: &Value) -> Option<Vec3> {
 /// significant digits; never a signed zero.
 fn number_text(app: &SolveApp, x: f64) -> String {
     let decimals = i32::from(app.preferences.length_decimals.min(8));
-    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().log10().floor() as i32 };
+    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().det_log10().floor() as i32 };
     let digits = decimals.max(2 - lead).clamp(0, 12);
-    let x = if x.abs() < 0.5 * 10f64.powi(-digits) { 0.0 } else { x };
+    let x = if x.abs() < 0.5 * 10f64.det_powi(-digits) { 0.0 } else { x };
     format!("{x:.*}", digits as usize)
 }
 
@@ -963,7 +964,7 @@ mod tests {
     /// its centre of mass with three principal axes a third of the box's diagonal long.
     #[test]
     fn the_measure_panels_properties_button_opens_the_window_with_the_moment_of_inertia() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
         h.step(&json!({"start": "component.properties"})).unwrap();

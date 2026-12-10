@@ -195,8 +195,8 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1]})).unwrap();
         let original = app.session.forms_prototype.as_ref().unwrap().cage.clone();
-        app.services.pick_open = Some(Box::new(|ext| {
-            assert_eq!(ext, ["blend"]);
+        app.services.pick_open = Some(Box::new(|groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
             Box::pin(std::future::ready(None))
         }));
         app.services.pick_save = Some(Box::new(|name, ext| {
@@ -217,9 +217,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &source,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object { name: "Picked cage".into(), cage, levels: 2 }]).unwrap(),
@@ -273,9 +271,7 @@ mod tests {
         let document = h.app.session.execute("document.revision", &json!({})).unwrap();
         let input = h.dir.join("picked-input.blend");
         let output = h.dir.join("picked-output.blend");
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &input,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object {
@@ -286,7 +282,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let assert_picked_cage = |actual: &solidcraft_engine::geom::subdivision::Cage| {
+        let assert_picked_cage = |actual: &solidcraft_feature_forms::Cage| {
             assert_eq!(actual.faces, cage.faces);
             assert_eq!(actual.edge_creases, cage.edge_creases);
             assert_eq!(actual.vertex_creases, cage.vertex_creases);
@@ -305,8 +301,8 @@ mod tests {
         h.app.services.pick_open = Some(Box::new({
             let answer = answer_open.clone();
             let calls = open_calls.clone();
-            move |extensions| {
-                assert_eq!(extensions, ["blend"]);
+            move |groups| {
+                assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
                 calls.set(calls.get() + 1);
                 let answer = answer.clone();
                 let path = open_path.clone();

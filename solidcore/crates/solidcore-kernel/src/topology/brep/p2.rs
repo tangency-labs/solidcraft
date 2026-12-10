@@ -76,7 +76,7 @@
 //!   `CreateExtendedSurface`, where upstream never returns
 //!   (HANG-18).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::curve::curve::p2::is_curve_class;
 use crate::curve::curve::{p8::CurveIntersectOptions, Curve, CurveKind};
@@ -134,8 +134,9 @@ use crate::topology::topology::Topology;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    vertex, Brep, BrepId, Edge, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId, ObjectHandle,
-    RegionId, Shell, ShellId, Vertex, VertexId, Vertexuse, VertexuseId, VertexuseOwner,
+    vertex, Brep, BrepEdit, BrepId, Edge, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId,
+    ObjectHandle, RegionId, Shell, ShellId, Vertex, VertexId, Vertexuse, VertexuseId,
+    VertexuseOwner,
 };
 
 const OP: &str = "topology::brep::p2";
@@ -1350,15 +1351,16 @@ pub fn seed_brep_attributes(
     source: AttributeStore,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<()> {
-    let mut named = BTreeSet::new();
-    for key in source.attributed_objects() {
-        if let Some(e) = crate::topology::loopuse::entity_of_notify_key(key) {
-            if !named.insert(key_of(e).key) {
-                return Err(shared_attribute_key(
-                    "topology::brep::p2::seed_brep_attributes",
-                ));
-            }
-        }
+    let named: Vec<ObjectKey> = source
+        .attributed_objects()
+        .into_iter()
+        .filter_map(crate::topology::loopuse::entity_of_notify_key)
+        .map(|e| key_of(e).key)
+        .collect();
+    if has_repeated_key(named) {
+        return Err(shared_attribute_key(
+            "topology::brep::p2::seed_brep_attributes",
+        ));
     }
     store.absorb(source, &|key| {
         crate::topology::loopuse::entity_of_notify_key(key)
@@ -1384,15 +1386,82 @@ pub(crate) fn restore_decoded_attributes(
 ) -> Result<()> {
     if !store.attributed_objects().is_empty() {
         let live = &*b;
-        let listed = live.listed_entities();
+        let listed = ListedFlags::of(live);
         store.retain_rekeyed(&|key| {
             decode(key)
-                .filter(|&e| live.still_has(&listed, e))
+                .filter(|&e| listed.still_has(live, e))
                 .map(|e| crate::topology::loopuse::notify_ref(e).key)
         })?;
     }
     b.set_attributes(store);
     Ok(())
+}
+
+/// Whether two of `keys` are equal: in one pass when they increase (a naming that keeps
+/// the order of the notification keys, as an edit's does), else once sorted.
+fn has_repeated_key(mut keys: Vec<ObjectKey>) -> bool {
+    let increasing = |keys: &[ObjectKey]| keys.iter().zip(keys.iter().skip(1)).all(|(a, b)| a < b);
+    if increasing(&keys) {
+        return false;
+    }
+    keys.sort_unstable();
+    keys.iter().zip(keys.iter().skip(1)).any(|(a, b)| a == b)
+}
+
+/// The faces, edges and vertices on a B-rep's lists ([`Brep::listed_entities`]) as
+/// flags by arena index, so that an edit's end asks [`Brep::still_has`] of each
+/// attributed object without sorting the whole B-rep into a set.
+struct ListedFlags {
+    faces: Vec<bool>,
+    edges: Vec<bool>,
+    vertices: Vec<bool>,
+}
+
+impl ListedFlags {
+    fn of(b: &Brep) -> Self {
+        // (a listed index past the arena's slots names no live object, so leaving it out
+        // changes no answer of `still_has`)
+        fn flags(slots: usize, listed: impl Iterator<Item = u32>) -> Vec<bool> {
+            let mut on = vec![false; slots];
+            for i in listed {
+                if let Some(flag) = usize::try_from(i).ok().and_then(|i| on.get_mut(i)) {
+                    *flag = true;
+                }
+            }
+            on
+        }
+        Self {
+            faces: flags(
+                b.faces().slot_count(),
+                b.face_list().iter().map(|f| f.index()),
+            ),
+            edges: flags(
+                b.edges().slot_count(),
+                b.edge_list().iter().map(|e| e.index()),
+            ),
+            vertices: flags(
+                b.vertices().slot_count(),
+                b.vertex_list().iter().map(|v| v.index()),
+            ),
+        }
+    }
+
+    /// [`Brep::still_has`] of `e` in `b`, these flags being its listed objects.
+    fn still_has(&self, b: &Brep, e: EntityRef) -> bool {
+        let on = |flags: &[bool], i: u32| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| flags.get(i))
+                .is_some_and(|&flag| flag)
+        };
+        b.is_live_entity(e)
+            && match e {
+                EntityRef::Face(f) => on(&self.faces, f.index()),
+                EntityRef::Edge(x) => on(&self.edges, x.index()),
+                EntityRef::Vertex(v) => on(&self.vertices, v.index()),
+                _ => true,
+            }
+    }
 }
 
 /// [`restore_decoded_attributes`] for identities `key_of` without a decoder: `b`'s
@@ -1516,6 +1585,19 @@ fn add_to_tree(
         TreeKind::Surface => cache.surface_tree_mut(),
     }
     .ok_or(null_deref("B-rep cache without spatial tree"))?;
+    // (not upstream, #26758) a face that joins the surface tree with a surface its box may not
+    // hold (`face_box_holds_surface`): the tree no longer vouches for its surface boxes, so
+    // the segment cull keeps them all
+    if let (TreeKind::Surface, Some(CacheObject::Surface(f))) = (kind, object) {
+        let exact = b
+            .face(f)
+            .ok()
+            .and_then(|data| data.surface.as_ref())
+            .is_some_and(crate::intersect::topology_solver::p2::face_box_holds_surface);
+        if !exact {
+            tree.set_surface_boxes_exact(false);
+        }
+    }
     match tree.add_to_spatial_tree(bbox, object, NodeGeomType::Default) {
         Ok(()) => return Ok(()),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1859,14 +1941,19 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// use; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
-pub fn local_curve_sector(
+///
+/// A face hit is sectored from its (u, v) and only reads `b`; an edge's radial sectoring and
+/// a vertex's write through [`BrepEdit::edit`] (so under
+/// [`Brep::with_rollback_on_write`] they take the snapshot first).
+pub fn local_curve_sector<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     curve: &Curve,
     interval: &Extent1d,
     orientation: OrientType,
     hit: &PointClassification<EntityRef>,
 ) -> Result<Option<RegionId>> {
+    let mut b = b.into();
     // Do this thing by stepping off the curve end a little and finding
     // the closest face point.  Compute the normals of the found face
     // and see which one is toward the point.
@@ -1899,20 +1986,20 @@ pub fn local_curve_sector(
             // Just find the local sectoring of this one face.
             let uv_guess = hit.uv_param();
             let (_dist, region) =
-                p1::find_sector_of_face(k, b, f, Some(uv_guess), test_pnt, test_dir)?;
+                p1::find_sector_of_face(k, b.reborrow(), f, Some(uv_guess), test_pnt, test_dir)?;
             Ok(region)
         }
         (PointClassType::Edge, Some(EntityRef::Edge(e))) => {
             // when intersecting a wire - the region is just the wire's region
-            if edge::is_wire(b, e)? {
-                let eu = eu1::primary_edgeuse(b, e)?.ok_or(null_deref("edge without edge use"))?;
-                return edgeuse_region(b, eu);
+            if edge::is_wire(&b, e)? {
+                let eu = eu1::primary_edgeuse(&b, e)?.ok_or(null_deref("edge without edge use"))?;
+                return edgeuse_region(&b, eu);
             }
 
             // classify the curve against the radial sectors of the intersected edge
             let sector = edge::find_radial_sector_of_curve(
                 k,
-                b,
+                b.edit()?,
                 e,
                 hit.t_param(),
                 curve,
@@ -1925,15 +2012,15 @@ pub fn local_curve_sector(
                 .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSector))?;
 
             // region of point is region of classification sector
-            edgeuse_region(b, found)
+            edgeuse_region(&b, found)
         }
         (PointClassType::Vertex, Some(EntityRef::Vertex(v))) => {
             // when intersecting a shellVertex - the region is just the vertex's region
-            if vertex::is_shell_vertex(b, v)? {
+            if vertex::is_shell_vertex(&b, v)? {
                 let vu =
-                    vertex::primary_vertexuse(b, v)?.ok_or(null_deref("vertex without use"))?;
-                let s = vu1::shell(b, vu)?.ok_or(null_deref("vertex use without shell"))?;
-                return shell_region(b, s);
+                    vertex::primary_vertexuse(&b, v)?.ok_or(null_deref("vertex without use"))?;
+                let s = vu1::shell(&b, vu)?.ok_or(null_deref("vertex use without shell"))?;
+                return shell_region(&b, s);
             }
 
             // Find the local sectoring of all of the faces around
@@ -1942,10 +2029,10 @@ pub fn local_curve_sector(
             let mut votes: Vec<u64> = Vec::new();
 
             // for every vertexuse
-            for vu in vertex::vertexuses(b, v)? {
-                if vu1::is_edge_vertexuse(b, vu)? {
+            for vu in vertex::vertexuses(&b, v)? {
+                if vu1::is_edge_vertexuse(&b, vu)? {
                     // vertex connects to an edge
-                    let Some(eu) = vu1::edgeuse(b, vu)? else {
+                    let Some(eu) = vu1::edgeuse(&b, vu)? else {
                         continue;
                     };
 
@@ -1962,7 +2049,7 @@ pub fn local_curve_sector(
                     };
                     let sector = edge::find_radial_sector_of_curve(
                         k,
-                        b,
+                        b.edit()?,
                         e,
                         edge_t,
                         curve,
@@ -1973,20 +2060,20 @@ pub fn local_curve_sector(
                     let Some(found) = sector.radial_edgeuse else {
                         continue;
                     };
-                    let region = edgeuse_region(b, found)?;
+                    let region = edgeuse_region(&b, found)?;
                     p1::vote_for_region(&mut regions, &mut votes, region);
                 } else {
                     // when vertex DOES NOT connect to an edge
-                    if vu1::is_loop_vertexuse(b, vu)? {
+                    if vu1::is_loop_vertexuse(&b, vu)? {
                         // TestPnt can be classified against vertexuse->Face
-                        let fu = vu1::faceuse(b, vu)?
+                        let fu = vu1::faceuse(&b, vu)?
                             .ok_or(null_deref("vertex use without face use"))?;
                         let f = b
                             .faceuse(fu)?
                             .face
                             .ok_or(null_deref("face use without face"))?;
                         let (_dist, found) =
-                            p1::find_sector_of_face(k, b, f, None, test_pnt, test_dir)?;
+                            p1::find_sector_of_face(k, b.reborrow(), f, None, test_pnt, test_dir)?;
                         p1::vote_for_region(&mut regions, &mut votes, found);
                     } else {
                         return Err(SolidError::topology(
@@ -2152,33 +2239,85 @@ pub fn ray_fire(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        |mut b, point, options| {
+            let identity = crate::query::brep::BrepIdentity {
+                brep_id,
+                keys,
+                owner_of,
+            };
+            crate::query::brep::solve_mutable_brep_point(
+                k,
+                b.edit()?,
+                &identity,
+                cache,
+                point,
+                options,
+            )
+        },
+    )
+}
+
+/// [`ray_fire`] whose solve finds the face surface caches `faces` holds from earlier solves
+/// of `b` in the same state, and keeps those it makes for the next
+/// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
+/// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
+/// without each face's trimmed cache made again for each ray.
+///
+/// # Errors
+///
+/// As [`ray_fire`].
+#[allow(clippy::too_many_arguments)] // one upstream routine
+pub fn ray_fire_kept<'e>(
+    k: &Kernel,
+    b: impl Into<BrepEdit<'e>>,
+    brep_id: BrepId,
+    cache: &BrepCache,
+    faces: &crate::query::brep::KeptFaceCaches,
+    keys: &dyn Fn(CacheObject) -> ObjectRef,
+    owner_of: &dyn Fn(ObjectRef) -> Option<ObjectRef>,
+    start: Point3,
+    direction: Vec3,
+    ray_zone_tol_3d: f64,
+    answer_limit: Option<f64>,
+) -> Result<RayFireResult> {
+    ray_fire_with_solver(
+        k,
+        b,
+        start,
+        direction,
+        ray_zone_tol_3d,
+        answer_limit,
         |b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
                 keys,
                 owner_of,
             };
-            crate::query::brep::solve_mutable_brep_point(k, b, &identity, cache, point, options)
+            crate::query::brep::solve_mutable_brep_point_kept(
+                k, b, &identity, cache, faces, point, options,
+            )
         },
     )
 }
 
 /// Shared numeric ray selection and sector classification; the caller supplies the
 /// solve's geometry access, including mutable lazy preparation when available.
-pub(crate) fn ray_fire_with_solver(
+pub(crate) fn ray_fire_with_solver<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     start: Point3,
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     solve: impl FnOnce(
-        &mut Brep,
+        BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
-    let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+    let b = b.into();
+    // (the loose box, `tight` off: it only reads the B-rep)
+    let bbox = qbrep::calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
     ray_fire_with_bbox_and_solver(
         k,
         b,
@@ -2191,20 +2330,21 @@ pub(crate) fn ray_fire_with_solver(
     )
 }
 
-pub(crate) fn ray_fire_with_bbox_and_solver(
+pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     bbox: Extent3d,
     start: Point3,
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     solve: impl FnOnce(
-        &mut Brep,
+        BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
+    let mut b = b.into();
     let sphere = bbox.sphere_bound();
     let radius = sphere.radius;
 
@@ -2216,7 +2356,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
     let best_sq = answer_limit.map_or(BIG_DOUBLE, |l| l * l);
     let vectors = [ray];
     let solutions = solve(
-        b,
+        b.reborrow(),
         start,
         TopologySolveOptions {
             operation: SolverOperation::Rayfire,
@@ -2313,7 +2453,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
             .collect();
         if !others.is_empty() {
             let point = start + best.start.solution_value * ray;
-            if let Some(found) = shared_boundary_of_faces(k, b, face, &others, point)? {
+            if let Some(found) = shared_boundary_of_faces(k, &b, face, &others, point)? {
                 intersection.set_class_object(found.class, Some(found.object));
                 intersection.set_gap_3d(best.start.solution_value);
                 intersection.set_t_param(found.parameter, false);
@@ -2326,7 +2466,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
         (intersection.point_class(), intersection.object())
     {
-        if ray_grazes_edge(k, b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
+        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
             return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
         }
     }
@@ -3990,6 +4130,82 @@ mod tests {
         }
     }
 
+    /// A review case on #26759: a face added to a built cache through the notification
+    /// path (`AddToBrep`) with a surface that keeps a procedural definition clears the
+    /// surface tree's `surface_boxes_exact`, which the build set for a box of planes; a
+    /// plain face added the same way leaves it set.
+    #[test]
+    fn a_procedural_face_added_to_a_cache_clears_its_exact_surface_boxes() {
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        use crate::surface::surface::Surface;
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let keys = |o: CacheObject| caller_cache_key(&notify_ref, o);
+        let mut cache =
+            Some(brep_cache::make_brep_cache(&k, CacheSource::Brep(&b), &keys).unwrap());
+        let exact = |c: &Option<BrepCache>| {
+            c.as_ref()
+                .and_then(BrepCache::surface_tree)
+                .unwrap()
+                .surface_boxes_exact()
+        };
+        assert!(exact(&cache), "a box of planes vouches for its boxes");
+
+        let faces = crate::topology::brep::faces(&b, None).unwrap();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attrs = AttributeStore::default();
+        let add = |b: &Brep, cache: &mut Option<BrepCache>, records: &mut _, attrs: &mut _, f| {
+            let mut env = NotifyEnv {
+                records,
+                attributes: attrs,
+                context: None,
+                key_of: &notify_ref,
+            };
+            let mut slot = BrepCacheSlot { kernel: &k, cache };
+            notify(
+                b,
+                &mut env,
+                Some(&mut slot),
+                NotifyOperation::AddToBrep,
+                [Some(NotifyArg::Entity(EntityRef::Face(f))), None, None],
+            )
+            .unwrap();
+        };
+        // a plain face joins: still exact
+        add(&b, &mut cache, &mut records, &mut attrs, faces[0]);
+        assert!(exact(&cache), "a plane joined");
+
+        // a face whose surface keeps a swept definition joins
+        let mut swept = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        swept.set_sweep_definition(
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap(),
+        );
+        b.face_mut(faces[1]).unwrap().surface = Some(swept);
+        add(&b, &mut cache, &mut records, &mut attrs, faces[1]);
+        assert!(!exact(&cache), "a swept face joined");
+    }
+
     /// The bytes of the upstream test file `name`.
     fn test_file(name: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4346,5 +4562,131 @@ mod tests {
         // (not cancelled, the same cover raises the edge again)
         cover_kept_uv_trim_curves(&k, &mut b, true).unwrap();
         assert_eq!(edge::tolerance(&b, e).unwrap(), after);
+    }
+
+    // ---- an edit's attributes handed back in one pass (#28867) --------------------
+
+    /// An edit's naming of a box's attributed objects, then their return, as before
+    /// (the set of named keys, the B-rep's listed objects as a set: one search per
+    /// object), and with no search: the same store, through an edit that unlinks a face,
+    /// deletes a listed edge and a vertex, and attributes a key of no object.
+    #[test]
+    fn an_edit_hands_its_attributes_back_as_before_without_a_search() {
+        use crate::geom::attribute::{Attribute, Behavior, LISTS_SEARCHED};
+        use crate::topology::brep::p3::{topology_entity, topology_ref};
+        use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
+        use std::collections::BTreeSet;
+        // (the same box built twice, by the same constructor: one for each way)
+        let build = || {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                    .unwrap();
+            for (i, &e) in brep_entities(&b).iter().skip(1).enumerate() {
+                let behavior = [Behavior::Copy, Behavior::StandaloneCopy][i % 2];
+                b.add_attribute(e, Attribute::long(500, i as i64, behavior))
+                    .unwrap();
+            }
+            b
+        };
+        let b = build();
+        let objects = brep_entities(&b);
+        let (face, edge, vertex) = (b.face_list()[0], b.edge_list()[1], b.vertex_list()[2]);
+        let edit = |b: &mut Brep, store: &mut AttributeStore| {
+            b.retain_face_list(&BTreeSet::from([face]));
+            b.remove_edge_record_unlisted(edge).unwrap();
+            b.remove_vertex_record(vertex).unwrap();
+            let h = store
+                .insert(Attribute::long(501, 0, Behavior::Copy))
+                .unwrap();
+            store.add_attribute(ObjectKey(5), h).unwrap();
+        };
+        let key_of = |e: EntityRef| topology_ref(3, e);
+        let decode = |key: ObjectKey| topology_entity(3, key);
+
+        let mut old = build();
+        assert_eq!(old.attribute_store(), b.attribute_store());
+        assert_eq!(brep_entities(&old), objects);
+        let source = old.take_attributes();
+        let mut named = BTreeSet::new();
+        let keys = source.attributed_objects();
+        assert!(keys
+            .iter()
+            .filter_map(|&key| entity_of_notify_key(key))
+            .all(|e| named.insert(key_of(e).key)));
+        let mut store = AttributeStore::default();
+        store
+            .absorb(source, &|key| {
+                Ok(key_of(entity_of_notify_key(key).unwrap()).key)
+            })
+            .unwrap();
+        edit(&mut old, &mut store);
+        let listed = old.listed_entities();
+        store
+            .retain_rekeyed(&|key| {
+                decode(key)
+                    .filter(|&e| old.still_has(&listed, e))
+                    .map(|e| notify_ref(e).key)
+            })
+            .unwrap();
+        old.set_attributes(store);
+
+        let mut new = build();
+        assert_eq!(brep_entities(&new), objects);
+        LISTS_SEARCHED.with(|n| n.set(0));
+        let mut store = AttributeStore::default();
+        seed_brep_attributes(&mut store, new.take_attributes(), &key_of).unwrap();
+        edit(&mut new, &mut store);
+        restore_decoded_attributes(&mut new, store, &decode).unwrap();
+        assert_eq!(new.attribute_store(), old.attribute_store());
+        assert_eq!(
+            LISTS_SEARCHED.with(std::cell::Cell::get),
+            0,
+            "{} lists",
+            keys.len()
+        );
+        assert_eq!(
+            new.attribute_store().attributed_objects().len(),
+            keys.len() - 3
+        );
+
+        // the flags answer as the set, for every object and for indices past the arenas
+        let flags = ListedFlags::of(&old);
+        let past = [
+            EntityRef::Face(FaceId::from_index(99)),
+            EntityRef::Edge(EdgeId::from_index(99)),
+            EntityRef::Vertex(VertexId::from_index(99)),
+        ];
+        for e in objects.into_iter().chain(past) {
+            assert_eq!(flags.still_has(&old, e), old.still_has(&listed, e), "{e:?}");
+        }
+    }
+
+    /// A naming that gives two attributed objects one key is still refused, whatever
+    /// the order of its keys.
+    #[test]
+    fn a_naming_that_repeats_a_key_is_still_refused() {
+        use crate::geom::attribute::{Attribute, Behavior};
+        let keys = |k: [u64; 3]| k.map(ObjectKey).to_vec();
+        assert!(!has_repeated_key(keys([1, 4, 9])));
+        assert!(!has_repeated_key(keys([9, 1, 4])));
+        assert!(has_repeated_key(keys([9, 1, 9])));
+        let (mut b, v, e, f) = brep();
+        for x in [EntityRef::Vertex(v), EntityRef::Edge(e), EntityRef::Face(f)] {
+            b.add_attribute(x, Attribute::long(500, 1, Behavior::Copy))
+                .unwrap();
+        }
+        // (arena indices alone: the face, the edge and the vertex of index 0 share a key)
+        let by_index = |e: EntityRef| ObjectRef {
+            type_code: 0,
+            key: ObjectKey(crate::topology::loopuse::notify_ref(e).key.0 & 0xffff_ffff),
+        };
+        let mut store = AttributeStore::default();
+        assert_eq!(
+            seed_brep_attributes(&mut store, b.take_attributes(), &by_index),
+            Err(shared_attribute_key(
+                "topology::brep::p2::seed_brep_attributes"
+            ))
+        );
     }
 }

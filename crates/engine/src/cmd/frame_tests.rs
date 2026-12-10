@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
 use solidcraft_geom::prelude::*;
@@ -62,7 +63,7 @@ fn properties_fill_defaults_and_give_mass_per_metre() {
     let area = 40.0 * 40.0 - 34.0 * 34.0;
     assert!(rel(f(&r["area"]), area) < 1e-12, "{r}");
     assert!(rel(f(&r["mass_per_m"]), area * 1e-6 * 7850.0) < 1e-12, "{r}");
-    assert!(rel(f(&r["ixx"]), (40f64.powi(4) - 34f64.powi(4)) / 12.0) < 1e-12, "{r}");
+    assert!(rel(f(&r["ixx"]), (40f64.det_powi(4) - 34f64.det_powi(4)) / 12.0) < 1e-12, "{r}");
     let r = run(&mut s, "frame.profile.properties", json!({"profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}));
     assert_eq!(r["profile"]["outer_radius"], json!(6.0), "{r}");
     assert!(r.get("mass_per_m").is_none(), "{r}");
@@ -887,7 +888,7 @@ fn a_mitred_rectangle_meets_at_its_corners() {
 #[test]
 fn mitres_at_30_70_110_and_140_degrees() {
     for deg in [30.0f64, 70.0, 110.0, 140.0] {
-        let (c, sn) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * c, 300.0 * sn]]), "mitre");
         r.unwrap_or_else(|e| panic!("{deg}: {e}"));
         let bs = bodies(&mut s);
@@ -896,7 +897,7 @@ fn mitres_at_30_70_110_and_140_degrees() {
             assert!(rel(b.1, tube_area() * 300.0) < MEASURED, "{deg}: {b:?} vs {}", tube_area() * 300.0);
         }
         // The member along X runs past the corner on its outer side, to where the mitre meets y = -20.
-        let reach = -20.0 / (deg.to_radians() / 2.0).tan();
+        let reach = -20.0 / (deg.to_radians() / 2.0).det_tan();
         assert!(bs.iter().any(|b| (b.2[0] - reach).abs() < 1e-6), "{deg}: {reach} {bs:?}");
     }
 }
@@ -904,7 +905,7 @@ fn mitres_at_30_70_110_and_140_degrees() {
 #[test]
 fn a_corner_sharper_than_five_degrees_fails() {
     let a = 4.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * a.cos(), 300.0 * a.sin()]]), "mitre");
+    let (mut s, r) = polyline_frame(json!([[300, 0], [0, 0], [300.0 * a.det_cos(), 300.0 * a.det_sin()]]), "mitre");
     let e = r.unwrap_err();
     assert!(e.contains("Corner at (0, 0, 0) is too sharp to finish"), "{e}");
     assert!(bodies(&mut s).is_empty());
@@ -1385,7 +1386,7 @@ fn a_coped_member_too_short_to_reach_is_refused() {
 #[test]
 fn a_short_coped_brace_keeps_its_own_side() {
     let deg = 30.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [70.0 * deg.cos(), 70.0 * deg.sin()]]), "coped_butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [70.0 * deg.det_cos(), 70.0 * deg.det_sin()]]), "coped_butt");
     r.unwrap_or_else(|e| panic!("{e}"));
     let bs = bodies(&mut s);
     assert_eq!(bs.len(), 2, "{bs:?}");
@@ -1619,7 +1620,7 @@ fn a_coped_that_is_not_true_or_false_is_refused() {
 #[test]
 fn butts_at_70_and_110_degrees_meet_flush() {
     for deg in [70.0f64, 110.0] {
-        let (c, sn) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * c, 300.0 * sn]]), "butt");
         r.unwrap_or_else(|e| panic!("{deg}: {e}"));
         let bs = bodies(&mut s);
@@ -1634,16 +1635,16 @@ fn butts_at_70_and_110_degrees_meet_flush() {
 #[test]
 fn a_butt_at_150_degrees_is_flush() {
     let deg = 150.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.cos(), 300.0 * deg.sin()]]), "butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.det_cos(), 300.0 * deg.det_sin()]]), "butt");
     r.unwrap();
     let bs = bodies(&mut s);
     let t = bs.iter().find(|b| b.3[0] > 300.0).unwrap_or_else(|| panic!("{bs:?}"));
-    let want = tube_area() * (400.0 + 20.0 / deg.sin());
+    let want = tube_area() * (400.0 + 20.0 / deg.det_sin());
     assert!(rel(t.1, want) < MEASURED, "{t:?} vs {want}");
     // T is cut on U's outer face: the plane 20 from the corner along m = (−sin 30°, −cos 30°),
     // facing −m. T's face y = +20 meets it furthest back: 0.5 (x + 10) + 0.866 (20 + 17.32) = 0,
     // so x = −20 (1 + cos 30°) / sin 150° = −74.641.
-    let min_x = -20.0 * (1.0 + 30f64.to_radians().cos()) / deg.sin();
+    let min_x = -20.0 * (1.0 + 30f64.to_radians().det_cos()) / deg.det_sin();
     assert!((t.2[0] - min_x).abs() < 1e-6, "{t:?} vs {min_x}");
 }
 
@@ -1651,7 +1652,7 @@ fn a_butt_at_150_degrees_is_flush() {
 fn a_nearly_straight_butt_is_refused() {
     // At 175° T would run back 458 mm, past the far end of the 300 mm U.
     let deg = 175.0f64.to_radians();
-    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.cos(), 300.0 * deg.sin()]]), "butt");
+    let (mut s, r) = polyline_frame(json!([[400, 0], [0, 0], [300.0 * deg.det_cos(), 300.0 * deg.det_sin()]]), "butt");
     let e = r.unwrap_err();
     assert!(e.contains("Corner at (0, 0, 0) is too flat to butt"), "{e}");
     assert!(bodies(&mut s).is_empty());
@@ -2517,7 +2518,7 @@ fn removing_a_tube_drops_the_corner_overrides_that_name_it() {
 /// A `polyline_frame` of a 400 line along +X to the origin and a 300 line out of it at `theta` degrees, "auto".
 fn auto_vee(theta: f64) -> (Session, Result<Value, String>) {
     let t = theta.to_radians();
-    polyline_frame(json!([[400, 0], [0, 0], [300.0 * t.cos(), 300.0 * t.sin()]]), "auto")
+    polyline_frame(json!([[400, 0], [0, 0], [300.0 * t.det_cos(), 300.0 * t.det_sin()]]), "auto")
 }
 
 /// The long (400, reaching x > 300) and the short member of an `auto_vee`.
@@ -2563,7 +2564,7 @@ fn auto_at_45_and_140_degrees_mitres() {
         assert!(rel(short.1, tube_area() * 300.0) < MEASURED, "{swing}: {short:?} vs {}", tube_area() * 300.0);
         // The inside angle is 180 − swing; the 400 runs past the corner on its outer side (y = −20) to where the
         // bisecting plane meets it: x = −20 / tan(inside / 2): −8.284 at 45°, −54.950 at 140°.
-        let reach = -20.0 / ((180.0 - swing).to_radians() / 2.0).tan();
+        let reach = -20.0 / ((180.0 - swing).to_radians() / 2.0).det_tan();
         assert!((long.2[0] - reach).abs() < 1e-6, "{swing}: {reach} {long:?}");
     }
     // A swing of 176° (4° inside) is a mitre too sharp to finish, as stage 1 says.
@@ -2581,7 +2582,7 @@ fn auto_at_70_90_110_degrees_butts_and_fits() {
         let (long, short) = long_and_short(&mut s);
         // T, the 400, runs through to U's outer face: h / sin φ = 20 / sin φ past the corner along its line
         // (21.28 at 70° and 110°, 20 at 90°).
-        let sn = swing.to_radians().sin();
+        let sn = swing.to_radians().det_sin();
         let t = tube_area() * (400.0 + 20.0 / sn);
         assert!(rel(long.1, t) < MEASURED, "{swing}: T {long:?} vs {t}");
         // U, the 300, is fitted to T's squared-off box: flat on T's near face, a plane 20 from T's line which meets
@@ -5044,6 +5045,267 @@ fn an_overlap_piece_of_a_line_with_no_pin_is_found() {
     assert_eq!(member_of(&s, fid, "T (2) · T").as_deref(), Some("pair2>pair1"));
 }
 
+/// The sharp 200 × 90 channel (web 7, flanges 14) of the turned-rail tests.
+fn rail_channel() -> Value {
+    json!({"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14, "root_radius": 0})
+}
+
+/// Frame Member `Rails` on the line (0, 0)…(600, 0) of the sketch `Rail path`: [`rail_channel`] with its top right on
+/// the line, so the rail `Rail` lies in y −90…0, z −200…0, its web at y −90…−83 and its open side at y = 0. `more`
+/// joins the command's parameters.
+fn channel_rail(s: &mut Session, more: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["rail"]}));
+    run(s, "sketch.finish", json!({}));
+    let mut p = json!({"sketch": "Rail path", "profile": rail_channel(), "anchor": "top_right", "name": "Rails", "body_name": "Rail"});
+    if let (Some(p), Value::Object(more)) = (p.as_object_mut(), more) {
+        p.extend(more);
+    }
+    run(s, "frame.member", p);
+}
+
+/// The rail's top face, as the view picks it.
+fn rail_top(s: &mut Session) -> Value {
+    let rail = measured(s, "Rail");
+    face_pick(s, "Rail", [450.0, (rail.2[1] + rail.3[1]) / 2.0, rail.3[2]], [0.0, 0.0, 1.0])
+}
+
+/// Frame Member `B`, Butt with Fit Ends, in a 177.8 × 101.2 I-beam with its top right on the line (300, 400)…(300, −90):
+/// the line ends flush with the rail's far side, y = −90. The bodies whose names start with `B`.
+fn beam_to_rail(s: &mut Session) -> Vec<Measured> {
+    beam_to_rail_ending(s, -90.0)
+}
+
+/// [`beam_to_rail`] with the line ending at y = `end`.
+fn beam_to_rail_ending(s: &mut Session, end: f64) -> Vec<Measured> {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Later"}));
+    run(s, "sketch.line", json!({"points": [[300.0, 400.0], [300.0, end]]}));
+    run(s, "sketch.finish", json!({}));
+    let beam = json!({"kind": "i_beam", "height": 177.8, "width": 101.2, "web": 4.8, "flange": 7.9, "root_radius": 0});
+    run(s, "frame.member", json!({"sketch": "Later", "profile": beam, "anchor": "top_right", "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    named(s, "B")
+}
+
+/// The one body of B, running y `lo`…400.
+fn assert_one_beam_from(bs: &[Measured], lo: f64) {
+    assert_eq!(bs.len(), 1, "one beam, nothing past the rail: {bs:?}");
+    let b = &bs[0];
+    assert!((b.2[1] - lo).abs() < 1e-6 && (b.3[1] - 400.0).abs() < 1e-6, "B runs y {}…{}, not {lo}…400: {b:?}", b.2[1], b.3[1]);
+}
+
+/// An I-beam fitted to a channel rail that a Rotate step turned half round: the rail's web now faces the beam, at
+/// y −7…0, and its open side the other way. The beam's end stops on the web's back, y = 0, as one body; it used to run
+/// on through the web and out past the rail's far side as a second piece (`B · Rail`). Unturned, the open side faces
+/// the beam, which runs into it to the web, y = −83.
+#[test]
+fn a_later_end_fits_to_an_earlier_member_turned_by_a_rotate_step() {
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({}));
+    assert_one_beam_from(&beam_to_rail(&mut s), -83.0);
+
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({}));
+    let top = rail_top(&mut s);
+    run(&mut s, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+    let rail = measured(&mut s, "Rail");
+    // Turned about its centre, the rail keeps its place; its web moves to y −7…0 (its centre of mass with it).
+    assert!(near3(rail.2, [0.0, -90.0, -200.0]) && near3(rail.3, [600.0, 0.0, 0.0]) && rail.4[1] > -45.0, "{rail:?}");
+    assert_one_beam_from(&beam_to_rail(&mut s), 0.0);
+}
+
+/// A beam fitted to the channel rail, turned half round (web towards the beam, y −7…0) or not (open side towards it,
+/// web at y −90…−83), with its line ending flush with the rail's far side (y −90), within the frame's tolerance
+/// (`CORNER_TOL`, 1 µm) past it, 10 mm short of it or 10 mm past it: nothing of it is built past its line's end but into
+/// the face it is fitted to.
+/// - Flush, within tolerance or short, the end lies in the rail and is fitted to it, one body: on the turned web's back
+///   (y 0), or into the open side to the web (y −83, 3 mm past a line ending 10 mm short: an open section's fitted end
+///   is built on to the face it meets).
+/// - 10 mm past, the rail crosses the beam short of its end (#4003's crossing rule): the beam is cut where it meets the
+///   rail and keeps what lies beyond as a piece of its own, down to its line's end and no further (it used to be built
+///   on some 219 mm past it). Unturned, that is the 10 mm stub past the web, y −100…−90. Turned, it is everything from
+///   the web down, y −100…−7: the 83 mm in the channel's open side and the 10 mm past it.
+#[test]
+fn a_fitted_beam_never_runs_past_its_line_end_or_the_face_it_meets() {
+    for (turned, end, from, stub) in [
+        (true, -90.0, 0.0, None),
+        (true, -90.0005, 0.0, None),
+        (true, -80.0, 0.0, None),
+        (true, -100.0, 0.0, Some(-7.0)),
+        (false, -90.0, -83.0, None),
+        (false, -90.0005, -83.0, None),
+        (false, -80.0, -83.0, None),
+        (false, -100.0, -83.0, Some(-90.0)),
+    ] {
+        // As far as any of it may run: its line's end, or the web it is fitted into.
+        let lowest = f64::min(end, from);
+        let mut s = Session::default();
+        channel_rail(&mut s, json!({}));
+        if turned {
+            let top = rail_top(&mut s);
+            run(&mut s, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+        }
+        let bs = beam_to_rail_ending(&mut s, end);
+        let case = format!("turned {turned}, line ending at y = {end}: {bs:?}");
+        assert!(bs.iter().all(|b| b.2[1] >= lowest - 1e-6), "nothing past y = {lowest}; {case}");
+        let b = bs.iter().find(|b| b.0 == "B").unwrap_or_else(|| panic!("{case}"));
+        assert!((b.2[1] - from).abs() < 1e-6 && (b.3[1] - 400.0).abs() < 1e-6, "B runs y {from}…400; {case}");
+        match stub {
+            None => assert_eq!(bs.len(), 1, "{case}"),
+            Some(top) => {
+                let piece = bs.iter().find(|p| p.0 != "B");
+                let pinned = piece.is_some_and(|p| (p.2[1] - end).abs() < 1e-6 && (p.3[1] - top).abs() < 1e-6);
+                assert!(bs.len() == 2 && pinned, "the piece past the rail runs y {end}…{top}; {case}");
+            }
+        }
+    }
+}
+
+/// A later member's line ending on an earlier closed tube's far face (a rail drawn to its far edge): the end lies in the
+/// tube and is fitted to its near side, one body; it used to be taken for a crossing short of the end and run on
+/// through, leaving a piece in the tube's bore. A 40 square tube rail (y −20…20): the 25 tube stops at y = 20. A 40
+/// round tube rail: the end is cut to the tube's round, its corners (z ±12.5) at y = √(20² − 12.5²).
+#[test]
+fn a_line_ending_on_a_closed_tubes_far_face_is_fitted_to_its_near_side() {
+    for (rail, lo) in [
+        (json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0}), 20.0),
+        (json!({"kind": "round_tube", "diameter": 40, "wall": 3}), (20.0f64 * 20.0 - 12.5 * 12.5).sqrt()),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "Rail path", "profile": rail, "anchor": "center", "body_name": "Rail"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Later"}));
+        run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, -20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "Later", "profile": square_of(25.0), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+        let bs = named(&mut s, "B");
+        assert_eq!(bs.len(), 1, "{} rail: {bs:?}", rail["kind"]);
+        assert!((bs[0].2[1] - lo).abs() < 1e-6 && (bs[0].3[1] - 400.0).abs() < 1e-6, "{} rail: B from y {lo}: {bs:?}", rail["kind"]);
+    }
+}
+
+/// A rail turned by its own turn (`turns`) is the rail a Rotate step turns, and what is fitted to it meets it turned.
+/// A Rotate step's turn adds to its own.
+#[test]
+fn a_members_own_turn_turns_it_as_a_rotate_step_does() {
+    let mut own = Session::default();
+    channel_rail(&mut own, json!({"turns": {"rail": 180}}));
+    let mut rotated = Session::default();
+    channel_rail(&mut rotated, json!({}));
+    let top = rail_top(&mut rotated);
+    run(&mut rotated, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+    let (a, b) = (measured(&mut own, "Rail"), measured(&mut rotated, "Rail"));
+    assert!(near3(a.2, b.2) && near3(a.3, b.3) && near3(a.4, b.4) && rel(a.1, b.1) < 1e-9, "{a:?} vs {b:?}");
+    assert_one_beam_from(&beam_to_rail(&mut own), 0.0);
+    // A quarter turn lays the channel's height across, about the centre of its box, (y, z) = (−45, −100): it lies in
+    // y −145…55, z −145…−55. A Rotate step's quarter turn on top of it makes the half turn.
+    let mut s = Session::default();
+    channel_rail(&mut s, json!({"turns": {"rail": 90}}));
+    let r = measured(&mut s, "Rail");
+    assert!(near3(r.2, [0.0, -145.0, -145.0]) && near3(r.3, [600.0, 55.0, -55.0]), "{r:?}");
+    // Its flange's outer side, at y = 55, faces +Y now.
+    let side = face_pick(&s, "Rail", [450.0, 55.0, -100.0], [0.0, 1.0, 0.0]);
+    run(&mut s, "frame.rotate_member", json!({"face": side, "angle": "90 deg"}));
+    let r = measured(&mut s, "Rail");
+    assert!(near3(r.2, a.2) && near3(r.3, a.3) && near3(r.4, a.4), "{r:?} vs {a:?}");
+}
+
+/// Two channels of one frame meeting at a Butt corner (lines (0, 0)…(600, 0) and (600, 0)…(600, 400), centred on
+/// them): the longer, along X, runs through and the other butts against its side. Unturned, the through channel lies in
+/// y −45…45, so the butting one runs y 45…400; turned a quarter by its own turn, it lies in y −100…100, and the
+/// butting one stops on its turned side, y 100…400. The turn is saved with the feature and comes back through save
+/// and open; a turn of 0 is not saved.
+#[test]
+fn a_butt_meets_a_member_turned_by_its_own_turn() {
+    let laid = |turns: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ell"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["long"]}));
+        run(&mut s, "sketch.line", json!({"points": [[600, 0], [600, 400]], "ids": ["short"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Ell", "profile": rail_channel(), "anchor": "center", "corner": "butt", "turns": turns,
+            "names": {"long": "Long", "short": "Short"}});
+        run(&mut s, "frame.member", p);
+        s
+    };
+    let mut flat = laid(json!({"long": 0}));
+    let short = measured(&mut flat, "Short");
+    assert!((short.2[1] - 45.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+    let text = flat.doc.to_json();
+    assert!(!text.contains("\"turns\""), "no turn, nothing saved: {text}");
+
+    let mut turned = laid(json!({"long": 90}));
+    let long = measured(&mut turned, "Long");
+    assert!((long.2[1] + 100.0).abs() < 1e-6 && (long.3[1] - 100.0).abs() < 1e-6, "{long:?}");
+    let short = measured(&mut turned, "Short");
+    assert!((short.2[1] - 100.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+
+    // Saved and opened again, the turn and the members are as they were.
+    let doc = solidcraft_doc::Document::from_json(&turned.doc.to_json()).unwrap();
+    let saved = doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::FrameMember { turns, .. } => Some(turns.clone()),
+        _ => None,
+    });
+    assert_eq!(saved, Some([("long".to_string(), 90.0)].into()));
+    let mut reopened = Session::default();
+    *reopened.doc_mut() = doc;
+    reopened.refresh();
+    let short = measured(&mut reopened, "Short");
+    assert!((short.2[1] - 100.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+}
+
+/// A design file whose Frame Member turns an arc (which the command refuses) fails that feature, saying why.
+#[test]
+fn a_design_file_turning_an_arc_member_fails_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bend"}));
+    let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [100, 0], "through": [50, 30]}));
+    let arc = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Bend", "lines": [arc.clone()], "profile": square_tube()}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    let frame = features.iter_mut().find(|f| f["type"] == "frame_member").unwrap();
+    let mut turns = serde_json::Map::new();
+    turns.insert(arc, json!(90.0));
+    frame["turns"] = Value::Object(turns);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let fid = reopened.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. })).unwrap().id;
+    let failing = reopened.model.result(fid).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(failing.contains("not supported yet: rotation on curved frame members"), "{failing}");
+}
+
+#[test]
+fn frame_member_refuses_a_bad_turn() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bend"}));
+    let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [100, 0], "through": [50, 30]}));
+    let arc = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut turns = serde_json::Map::new();
+    turns.insert(arc.clone(), json!(90));
+    let e = s.execute("frame.member", &json!({"sketch": "Bend", "lines": [arc], "profile": rail_channel(), "turns": turns})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet: rotation on curved frame members"), "{e}");
+    let path = chassis_path(&mut s);
+    let p = json!({"sketch": "Chassis", "lines": path, "continuous": true, "profile": rail_channel(), "turns": {"$path": 90}});
+    let e = s.execute("frame.member", &p).unwrap_err().to_string();
+    assert!(e.contains("not supported yet: rotation on curved frame members"), "{e}");
+    for (turns, why) in [
+        (json!({"other": 90}), "not a line or pair"),
+        (json!({"rail": "ninety"}), "number of degrees"),
+        (json!({"rail": 1e9}), "number of degrees"),
+        (json!([90]), "must map"),
+    ] {
+        let p = json!({"sketch": "Rail path", "profile": rail_channel(), "turns": turns});
+        let e = s.execute("frame.member", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{turns}: {e}");
+    }
+}
+
 #[test]
 fn fit_ends_fits_a_later_frame_to_an_earlier_short_end_piece() {
     // The rail at y = −120 cuts the brace (300, −200)…(300, 200) in its first quarter: its short piece `T (2)` runs
@@ -5371,7 +5633,7 @@ fn an_auto_angled_butt_sets_only_the_short_member_back() {
         let t = 160f64.to_radians();
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
-        run(&mut s, "sketch.line", json!({"points": [[400, 0], [0, 0], [300.0 * t.cos(), 300.0 * t.sin()]]}));
+        run(&mut s, "sketch.line", json!({"points": [[400, 0], [0, 0], [300.0 * t.det_cos(), 300.0 * t.det_sin()]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "frame.member", json!({"sketch": "V", "profile": bar45(), "corner": "auto", "gap": gap}));
         let (long, short) = long_and_short(&mut s);
@@ -5380,7 +5642,7 @@ fn an_auto_angled_butt_sets_only_the_short_member_back() {
     let a = 2025.0;
     let (plain, gapped) = (vee(0.0), vee(2.0));
     assert!(rel(plain.0, a * 400.0) < 1e-6 && rel(plain.1, a * 300.0) < 1e-6, "{plain:?}");
-    let short = a * (300.0 - 2.0 / 20f64.to_radians().cos());
+    let short = a * (300.0 - 2.0 / 20f64.to_radians().det_cos());
     assert!(rel(gapped.0, plain.0) < 1e-9, "the long bar: {gapped:?} vs {plain:?}");
     assert!(rel(gapped.1, short) < 1e-6, "the short bar: {} vs {short}", gapped.1);
 }
@@ -5688,6 +5950,48 @@ fn multi_trim_replaces_and_removes() {
     let e = s.execute("frame.multi_trim", &json!({"feature": "Rect", "members": [bottom, left], "remove": true})).unwrap_err().to_string();
     assert!(e.contains("no override"), "{e}");
     assert_eq!(frame_entries(&s), 1);
+}
+
+/// A corner's gap set by Multi-Trim is an input of the frame, as when the frame is made with
+/// it: it has a parameter name, so it can be changed by name, and the design opens as it was
+/// saved. Taken away again, the name goes with it.
+#[test]
+fn multi_trim_names_the_gap_it_sets() {
+    let (mut s, bottom, left) = named_bar_rectangle("auto", json!({}));
+    let frame = |s: &Session| s.doc.features.iter().find(|f| f.name == "Rect").unwrap().clone();
+    let reopens = |s: &Session| {
+        let saved = s.doc.to_json();
+        assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved, "the design opens as it was saved");
+    };
+    let before = frame(&s).param_names;
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "kind": "mitre", "gap": "2 mm"}));
+    let names = frame(&s).param_names;
+    assert_eq!(names.len(), frame(&s).kind.inputs().len(), "{names:?}");
+    assert_eq!(names.len(), before.len() + 1, "the gap has a name: {names:?}");
+    assert_eq!(names[..before.len()], before[..], "the frame's other names stay");
+    reopens(&s);
+    // Gap 4: B's centre line set back 2·√2 at the mitred corner (see `multi_trim_sets_a_corner`).
+    run(&mut s, "parameters.change", json!({"name": names[before.len()], "expression": "4 mm"}));
+    let want = 2025.0 * (600.0 + 22.5 - 2.0 * 2f64.sqrt());
+    let got = blrt(&mut s)[0];
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+    // A second corner's gap gets its own name; taking the first corner away leaves the second's
+    // name on the second's gap.
+    let (top, right) = (line_at_y(&s, "Frame", 400.0), line_at_x(&s, "Frame", 600.0));
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "kind": "mitre", "gap": "3 mm"}));
+    let both = frame(&s).param_names;
+    assert_eq!(both.len(), before.len() + 2, "{both:?}");
+    let second = both[before.len() + 1].clone();
+    assert_ne!(second, names[before.len()]);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [bottom, left], "remove": true}));
+    let kept = frame(&s);
+    assert_eq!(kept.param_names, [before.clone(), vec![second.clone()]].concat(), "the second corner keeps its name");
+    let gap = kept.kind.inputs().into_iter().zip(&kept.param_names).find(|(_, n)| **n == second).map(|((_, e, _), _)| e);
+    assert_eq!(gap.as_deref(), Some("3 mm"), "the name is on the second corner's gap");
+    reopens(&s);
+    run(&mut s, "frame.multi_trim", json!({"feature": "Rect", "members": [top, right], "remove": true}));
+    assert_eq!(frame(&s).param_names, before);
+    reopens(&s);
 }
 
 #[test]
@@ -6037,7 +6341,7 @@ fn profile_dimensions_follow_parameters() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
-    let square = |t: f64| (1600.0 - (40.0 - 2.0 * t).powi(2)) * 1000.0;
+    let square = |t: f64| (1600.0 - (40.0 - 2.0 * t).det_powi(2)) * 1000.0;
     let sharp = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": "T", "outer_radius": 0});
     let props = run(&mut s, "frame.profile.properties", json!({"profile": sharp}));
     assert!(rel(f(&props["area"]), square(3.0) / 1000.0) < 1e-12, "{props}");
@@ -6131,8 +6435,8 @@ fn capped_post(profile: Value) -> Session {
 fn face_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -6663,7 +6967,7 @@ fn brace_at(anchor: &str) -> Session {
 fn brace_side(s: &Session, deg: f64) -> Value {
     let t = deg.to_radians();
     let y = [-1.0 / 2f64.sqrt(), 0.0, 1.0 / 2f64.sqrt()];
-    let n = [t.sin() * y[0], t.cos(), t.sin() * y[2]];
+    let n = [t.det_sin() * y[0], t.det_cos(), t.det_sin() * y[2]];
     face_pick(s, "Brace", [150.0 + 20.0 * n[0], 20.0 * n[1], 150.0 + 20.0 * n[2]], n)
 }
 
@@ -6836,7 +7140,7 @@ fn an_end_cap_follows_a_turned_member() {
     let post = measured(&mut s, "Post");
     let cap = measured(&mut s, "Post End Cap");
     // Turned 30°, the 40 × 40 section spans 20 (cos 30° + sin 30°) each side in X and Y.
-    let half = 20.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let half = 20.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
     assert!(near3(post.2, [-half, -half, 0.0]) && near3(post.3, [half, half, 300.0]), "{post:?}");
     assert!(near3([cap.2[0], cap.2[1], 0.0], [post.2[0], post.2[1], 0.0]), "{cap:?} vs {post:?}");
     assert!(near3([cap.3[0], cap.3[1], 0.0], [post.3[0], post.3[1], 0.0]), "{cap:?} vs {post:?}");
@@ -6856,7 +7160,7 @@ fn a_turned_member_keeps_its_face_names() {
     // The same side, turned 30° about Z with the member.
     let t = 30f64.to_radians();
     let n = post.body.planar_face(now).unwrap().normal();
-    assert!(near3([n.x, n.y, n.z], [t.cos(), t.sin(), 0.0]), "{name}: {n:?}");
+    assert!(near3([n.x, n.y, n.z], [t.det_cos(), t.det_sin(), 0.0]), "{name}: {n:?}");
 }
 
 /// A Rotate step whose angle can't be worked out reports it itself; its Frame Member builds as
@@ -8024,7 +8328,7 @@ fn a_member_is_coped_to_a_curved_face() {
         let r: f64 = 50.0 + gap;
         let far = y0.abs().max(y1.abs());
         assert!(lo[0].abs() < 1e-6 && (hi[0] - (300.0 - (r * r - far * far).sqrt())).abs() < 1e-4, "gap {gap}: {lo:?} {hi:?}");
-        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).asin()) / 2.0;
+        let arc = |y: f64| (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin()) / 2.0;
         let want = (b.max.z - b.min.z) * (300.0 * (y1 - y0) - (arc(y1) - arc(y0)));
         assert!(rel(volume, want) < MEASURED, "gap {gap}: {volume} against {want}");
     }
@@ -9259,7 +9563,7 @@ fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
-    let origin = solidcore_record::Vec3::ZERO;
+    let origin = cad_values::Vec3::ZERO;
     let error = stock_line(origin, origin).unwrap_err();
     assert!(matches!(&error, PathFailure::Refused { why: PathRefusal::Line, .. }), "{error:?}");
     assert_eq!(error.to_string(), "the line has no length or has invalid coordinates");
@@ -9338,8 +9642,8 @@ fn gusset_joint() -> Session {
 fn gusset_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -9492,7 +9796,7 @@ fn gusset_nonorthogonal_faces_use_the_actual_included_angle() {
     run(&mut s, "solid.box", json!({"corner":[-40,-20,-100],"length":40,"width":40,"height":400,"body_name":"Post"}));
     run(&mut s, "solid.box", json!({"corner":[-20,-20,-40],"length":320,"width":40,"height":40,"body_name":"Rail"}));
     run(&mut s, "solid.move", json!({"bodies":["Rail"],"axis":[0,1,0],"angle":"30 deg"}));
-    let c = 30f64.to_radians().cos();
+    let c = 30f64.to_radians().det_cos();
     let p = json!({"supports":[gusset_pick(&s,"Post",[0.,0.,100.],[1.,0.,0.]),gusset_pick(&s,"Rail",[100.*c,0.,-50.],[0.5,0.,c])],"leg1":80,"leg2":100,"thickness":6,"body_name":"Gusset"});
     run(&mut s, "frame.gusset", p);
     assert!(rel(gusset_volume(&s), 24000. * c) < 1e-7);
@@ -9903,7 +10207,7 @@ fn dxf_entities(text: &str) -> Vec<(String, String, Vec<[f64; 2]>, Option<i32>)>
 }
 
 fn polyline_length(points: &[[f64; 2]]) -> f64 {
-    points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
+    points.windows(2).map(|w| (w[1][0] - w[0][0]).det_hypot(w[1][1] - w[0][1])).sum()
 }
 
 /// A cope template, exported without a path, against its closed form: the datum, the segment
@@ -9919,12 +10223,12 @@ fn check_cope(s: &Session, member: &str, out: &Value, stock: (f64, f64, f64), ma
     assert!((f(&out["outer_diameter"]) - 2.0 * r).abs() < 1e-12 && (f(&out["circumference"]) - TAU * r).abs() < 1e-9);
     // The radial frame: seam_direction = x*cos(seam) + y*sin(seam), with y = axis x x.
     let (seam, d) = (f(&out["seam"]), v3(&out["seam_direction"]));
-    let x = combine(&[(seam.cos(), d), (-seam.sin(), cross(axis, d))]);
+    let x = combine(&[(seam.det_cos(), d), (-seam.det_sin(), cross(axis, d))]);
     let y = cross(axis, x);
-    let radial = |rho: f64, theta: f64| combine(&[(rho * theta.cos(), x), (rho * theta.sin(), y)]);
+    let radial = |rho: f64, theta: f64| combine(&[(rho * theta.det_cos(), x), (rho * theta.det_sin(), y)]);
     // |dt/dtheta| <= r*(1 + |cos|)/sin for each mate, so n = ceil(2*pi*max(that)/tolerance) keeps
     // the axial error within half the tolerance (the radial sag bound does not bind here).
-    let lipschitz = mates.iter().map(|&(m, _)| r * (1.0 + dot(axis, m).abs()) / (1.0 - dot(axis, m).powi(2)).sqrt()).fold(0.0, f64::max);
+    let lipschitz = mates.iter().map(|&(m, _)| r * (1.0 + dot(axis, m).abs()) / (1.0 - dot(axis, m).det_powi(2)).sqrt()).fold(0.0, f64::max);
     let n = (TAU * lipschitz / tolerance).ceil() as usize;
     assert_eq!(out["segments"].as_u64(), Some(n as u64));
     let profile: Vec<[f64; 2]> = out["profile"].as_array().unwrap().iter().map(|p| [f(&p[0]), f(&p[1])]).collect();
@@ -9979,7 +10283,7 @@ fn check_cope(s: &Session, member: &str, out: &Value, stock: (f64, f64, f64), ma
             (0.1, solidcraft_kernel::PointClass::Inside),
         ] {
             let p = combine(&[(1.0, origin), (t + dt, axis), (1.0, at)]);
-            let got = body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap();
+            let got = body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap();
             assert_eq!(got, want, "{member} at {p:?}, {dt:+} mm from the cut");
         }
     }
@@ -10675,6 +10979,57 @@ fn saved_plate_planes_cannot_silently_ignore_a_wrapped_offset() {
     assert!(reopened.model.state().body("EndPlate").is_none());
 }
 
+/// #27426: a mounting plate on a flat face of a patterned (or re-patterned) copy of a frame
+/// member succeeds instead of failing with `plate support is no longer the selected frame member`,
+/// follows edits to the pattern, survives save/reopen, and fails cleanly if the copy disappears.
+#[test]
+fn a_mounting_plate_places_on_a_patterned_copy_of_a_frame_member() {
+    let mut s = plate_post();
+    // Pattern the frame member along +X at 200 mm spacing -> creates "Post (2)" centred at x = 400.
+    let pat1 = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200}))["feature"]
+        .as_u64()
+        .unwrap();
+    // Pattern the copy along +Y at 150 mm spacing -> creates "Post (2) (2)" centred at (400, 150).
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post (2)"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 150}));
+
+    let member_feature_before = s.doc.find_feature("MemberFeature").unwrap().clone();
+
+    // Mounting plate on the top face of the first patterned copy ("Post (2)").
+    let mut p1 = plate_pick(&s, "Post (2)", true);
+    p1.as_object_mut().unwrap().extend(json!({"width": 100, "height": 80, "thickness": 8, "body_name": "CopyPlate"}).as_object().unwrap().clone());
+    let id1 = run(&mut s, "frame.plate", p1)["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::FramePlate { member, .. } = &s.doc.feature(id1).unwrap().kind else { panic!("plate feature") };
+    assert!(member.is_none(), "patterned copy is not directly owned by the FrameMember feature");
+    assert_eq!(
+        s.doc.find_feature("MemberFeature").unwrap(),
+        &member_feature_before,
+        "placing a plate on a patterned copy leaves the source FrameMember untouched"
+    );
+    let copy_plate = bodies(&mut s).into_iter().find(|b| b.0 == "CopyPlate").unwrap();
+    assert!(near3(copy_plate.2, [350., -40., 300.]) && near3(copy_plate.3, [450., 40., 308.]), "{copy_plate:?}");
+
+    // Mounting plate on the top face of the twice-patterned copy ("Post (2) (2)").
+    let mut p2 = plate_pick(&s, "Post (2) (2)", true);
+    p2.as_object_mut().unwrap().extend(json!({"width": 100, "height": 80, "thickness": 8, "body_name": "CopyPlate2"}).as_object().unwrap().clone());
+    let id2 = run(&mut s, "frame.plate", p2)["feature"].as_u64().unwrap();
+    let copy_plate2 = bodies(&mut s).into_iter().find(|b| b.0 == "CopyPlate2").unwrap();
+    assert!(near3(copy_plate2.2, [350., 110., 300.]) && near3(copy_plate2.3, [450., 190., 308.]), "{copy_plate2:?}");
+
+    // Save/reopen preserves both plates.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_plate = bodies(&mut reopened).into_iter().find(|b| b.0 == "CopyPlate").unwrap();
+    assert!(near3(reopened_plate.2, copy_plate.2) && near3(reopened_plate.3, copy_plate.3));
+    let reopened_plate2 = bodies(&mut reopened).into_iter().find(|b| b.0 == "CopyPlate2").unwrap();
+    assert!(near3(reopened_plate2.2, copy_plate2.2) && near3(reopened_plate2.3, copy_plate2.3));
+
+    // Deleting the pattern removes the copied support bodies and fails both plates cleanly.
+    run(&mut s, "timeline.delete", json!({"features": [pat1]}));
+    assert!(s.model.result(id1).unwrap().error.is_some());
+    assert!(s.model.result(id2).unwrap().error.is_some());
+    assert!(s.model.state().body("CopyPlate").is_none());
+    assert!(s.model.state().body("CopyPlate2").is_none());
+}
+
 /// The last Frame Member's record of its members' ends ([`solidcraft_doc::ModelState::member_ends`]).
 fn member_ends(s: &Session) -> Vec<solidcraft_doc::frame_corners::MemberEnds> {
     let fid = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. })).unwrap().id;
@@ -10687,6 +11042,16 @@ fn plane_of(e: &solidcraft_doc::frame_corners::EndCut) -> ([f64; 3], [f64; 3]) {
         solidcraft_doc::frame_corners::EndCut::Plane { origin, normal } => ([origin.x, origin.y, origin.z], [normal.x, normal.y, normal.z]),
         other => panic!("not a plane end: {other:?}"),
     }
+}
+
+/// The side of the rectangle (0, 0)-(600, 400) ([`rectangle_frame`]) that body `name` runs along, by its centre of
+/// mass, apart from its end records: 0 bottom, 1 right, 2 top, 3 left. A tube's centre lies on its line, near the
+/// line's middle, (300, 0), (600, 200), (300, 400) or (0, 200).
+fn rectangle_side(s: &mut Session, name: &str) -> usize {
+    let c = measured(s, name).4;
+    let middles = [[300.0, 0.0], [600.0, 200.0], [300.0, 400.0], [0.0, 200.0]];
+    let far = |k: usize| (c[0] - middles[k][0]).det_hypot(c[1] - middles[k][1]);
+    (0..4).min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap()
 }
 
 /// Whether `a` and `b` are the same point or vector, to `tol` in each coordinate.
@@ -10728,12 +11093,11 @@ fn a_mitred_rectangle_records_each_end_on_its_corners_bisector() {
         assert_eq!(recorded, want, "one record per body");
         let mut matched = Vec::new();
         for e in &ends {
+            let m = rectangle_side(&mut s, &e.body);
             let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
-            let is = |m: usize, k: usize, (o, n): ([f64; 3], [f64; 3])| close3(o, origins[m][k], 1e-9) && close3(n, normals[m][k], 1e-12);
+            let is = |k: usize, (o, n): ([f64; 3], [f64; 3])| close3(o, origins[m][k], 1e-9) && close3(n, normals[m][k], 1e-12);
             // Either end may be the record's start: the rectangle's lines run either way round.
-            let m = (0..4)
-                .find(|&m| (is(m, 0, planes[0]) && is(m, 1, planes[1])) || (is(m, 1, planes[0]) && is(m, 0, planes[1])))
-                .unwrap_or_else(|| panic!("gap {gap}: {e:?}"));
+            assert!((is(0, planes[0]) && is(1, planes[1])) || (is(1, planes[0]) && is(0, planes[1])), "gap {gap}, side {m}: {e:?}");
             matched.push(m);
         }
         matched.sort();
@@ -10757,13 +11121,10 @@ fn a_butted_rectangle_records_square_plane_ends() {
         let planes = [plane_of(&e.ends[0]), plane_of(&e.ends[1])];
         let is = |(axis, at, normal): (usize, f64, [f64; 3]), (o, n): ([f64; 3], [f64; 3])| (o[axis] - at).abs() < 1e-9 && close3(n, normal, 1e-12);
         let pair = |w: [(usize, f64, [f64; 3]); 2]| (is(w[0], planes[0]) && is(w[1], planes[1])) || (is(w[1], planes[0]) && is(w[0], planes[1]));
-        kinds.push(if pair(long) {
-            "long"
-        } else if pair(short) {
-            "short"
-        } else {
-            panic!("{e:?}")
-        });
+        // The bottom and top are the 600s, the sides the 400s.
+        let (kind, want) = if rectangle_side(&mut s, &e.body).is_multiple_of(2) { ("long", long) } else { ("short", short) };
+        assert!(pair(want), "{kind}: {e:?}");
+        kinds.push(kind);
     }
     kinds.sort_unstable();
     assert_eq!(kinds, ["long", "long", "short", "short"]);
@@ -10790,12 +11151,17 @@ fn coped_auto_and_none_frames_record_coped_fitted_and_square_ends() {
         let through = |end: &EndCut| matches!(end, EndCut::Plane { normal, .. } if (normal.x.abs() - 1.0).abs() < 1e-12 && normal.y.abs() < 1e-12);
         let mut kinds = Vec::new();
         for e in &ends {
+            // The bottom and top are the 600s, the sides the 400s.
+            let long = rectangle_side(&mut s, &e.body).is_multiple_of(2);
             match short {
                 None => assert_eq!(e.ends, [EndCut::Square; 2], "{params}: {e:?}"),
-                Some(finish) if e.ends == [finish; 2] => kinds.push("short"),
-                Some(_) => {
+                Some(_) if long => {
                     assert!(e.ends.iter().all(through), "{params}: {e:?}");
                     kinds.push("long");
+                }
+                Some(finish) => {
+                    assert_eq!(e.ends, [finish; 2], "{params}: {e:?}");
+                    kinds.push("short");
                 }
             }
         }
@@ -10958,6 +11324,234 @@ fn an_angled_channel_brace_reaches_the_far_face_at_both_ends_fitted_in_its_frame
     }
 }
 
+/// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` of the 40 tube ([`tube`]),
+/// Butt and Fit Ends, its line from (500, 0) on the beam's, `degrees` off it, 400 long.
+fn tube_onto(beam: Value, degrees: f64) -> Session {
+    let end = [500.0 + 400.0 * degrees.to_radians().det_cos(), 400.0 * degrees.to_radians().det_sin()];
+    tubes_onto(beam, "XY", &[[[500.0, 0.0], end]])
+}
+
+/// An earlier Frame Member `Beam` of `beam` along X, (0, 0)…(1000, 0), and a later one `B` (bodies `B`, `B (2)`…) of
+/// the 40 tube ([`tube`]), Butt and Fit Ends, along `lines` in a sketch on `plane`.
+fn tubes_onto(beam: Value, plane: &str, lines: &[[[f64; 2]; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "profile": beam, "corner": "butt", "body_name": "Beam"}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "T"}));
+    for l in lines {
+        run(&mut s, "sketch.line", json!({"points": l}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "T", "profile": tube(), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    s
+}
+
+/// The face names of the 40 tube `B` on line `l1` of the fourth feature ([`tubes_onto`]) fitted at its start to
+/// `Beam`'s face `k` and left as it was drawn otherwise: its 16 sides' and far end's own names, and the fitted end's.
+/// Building an end on and cutting it back gives each side a `#[…]` mark.
+fn plain_fitted_names(k: usize) -> Vec<String> {
+    let mut want: Vec<String> = (0..=17).filter(|&k| k != 16).map(|k| format!("F4:l1:face:{k}")).collect();
+    want.push(format!("F4:l1:corner_start:Beam:face:{k}"));
+    want.sort();
+    want
+}
+
+/// A 100 x 50 I-beam (web 4.5: its faces at y ±2.25, flanges 7 thick at z ±43…±50).
+fn i_beam_100() -> Value {
+    json!({"kind": "i_beam", "height": 100, "width": 50, "web": 4.5, "flange": 7})
+}
+
+#[test]
+fn a_tube_fitted_at_an_angle_to_an_earlier_i_beam_butts_its_web_across_the_open_side() {
+    // The 40 tube at 50° to the I-beam, its line ending on the beam's (connector_test1's l5). Its end, square to it,
+    // trails 20 cos 50° = 12.9 off the beam's line, in the open side between the flanges: the end is built on across it
+    // and cut flat on the web face, y 2.25. Its outer side, 20 off its line, meets that face at
+    // x = 500 − 20 sin 50° − (20 cos 50° − 2.25) / tan 50°; before, only the square end was cut, its corner left at
+    // x = 500 − 20 sin 50°, 10.6 off the web.
+    let mut s = tube_onto(i_beam_100(), 50.0);
+    let (sn, c) = (50f64.to_radians().det_sin(), 50f64.to_radians().det_cos());
+    let b = measured(&mut s, "B");
+    let x = 500.0 - 20.0 * sn - (20.0 * c - 2.25) * c / sn;
+    assert!((b.2[1] - 2.25).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end is not all on the web (x {x}, y 2.25): {b:?}");
+    // The whole end on the web: the section times the length along the line from the web face.
+    let want = tube_area() * (400.0 - 2.25 / sn);
+    assert!(rel(b.1, want) < 1e-6, "B is not cut flat on the web: {b:?}, want volume {want}");
+    let faces = built(&mut s).1;
+    assert!(faces["B"].iter().any(|n| n.contains("corner_start:Beam:face:")), "B is not fitted to the beam: {:?}", faces["B"]);
+    let o = overlap_all(&mut s);
+    assert!(o < 1e-3, "the members overlap by {o} mm³");
+}
+
+#[test]
+fn a_tube_square_to_an_earlier_i_beam_is_fitted_flat_on_its_web_as_before() {
+    // The 40 tube square to the I-beam, its line ending on the beam's: its whole end, as drawn, lies in the web, so it
+    // is cut flat on the web face (y 2.25) without being built on, and its faces keep the names they had before an end
+    // into an open member could be built on: its 16 sides' and far end's own, and the fitted end's (building it on and
+    // cutting it back gave each side a `#[…]` mark).
+    let mut s = tube_onto(i_beam_100(), 90.0);
+    let b = measured(&mut s, "B");
+    assert!(near3(b.2, [480.0, 2.25, -20.0]) && near3(b.3, [520.0, 400.0, 20.0]), "{b:?}");
+    assert!(rel(b.1, tube_area() * (400.0 - 2.25)) < 1e-6, "{b:?}");
+    assert_eq!(built(&mut s).1["B"], plain_fitted_names(8));
+}
+
+#[test]
+fn a_post_square_on_an_earlier_i_beams_flange_keeps_its_faces_names() {
+    // A 40 post up Z from the I-beam's line at x 500 (on XZ a sketch's y is −Z), through its top flange: it is cut
+    // flat on the flange's top (z 50). Its end as drawn, at the beam's middle, lies partly in the open sides beside the
+    // web; built on through the beam it is cut back to that same shape, so it is left as drawn and keeps its names.
+    let mut s = tubes_onto(i_beam_100(), "XZ", &[[[500.0, 0.0], [500.0, -400.0]]]);
+    let b = measured(&mut s, "B");
+    assert!(near3(b.2, [480.0, -20.0, 50.0]) && near3(b.3, [520.0, 20.0, 400.0]), "{b:?}");
+    assert!(rel(b.1, tube_area() * 350.0) < 1e-6, "{b:?}");
+    // Its faces' names as main gave them (measured there): the fit cuts the part below the flange into pieces of their
+    // own, which marks the sides it splits.
+    assert_eq!(
+        built(&mut s).1["B"],
+        main_names(
+            "F4",
+            "corner_start:Beam:face:12",
+            &[
+                "corner_start:Beam:face:12",
+                "face:0#[{to},F4:l1:face:17]",
+                "face:1#[{to},F4:l1:face:17]",
+                "face:10#[{to},F4:l1:face:17]",
+                "face:11#[{to},F4:l1:face:17]",
+                "face:12#[{to},F4:l1:face:11,F4:l1:face:13,F4:l1:face:17]",
+                "face:13#[{to},F4:l1:face:17]",
+                "face:14#[{to},F4:l1:face:17]",
+                "face:15#[{to},F4:l1:face:17]",
+                "face:17",
+                "face:2#[{to},F4:l1:face:17]",
+                "face:3#[{to},F4:l1:face:17,F4:l1:face:2,F4:l1:face:4]",
+                "face:4#[{to},F4:l1:face:17]",
+                "face:5#[{to},F4:l1:face:17]",
+                "face:6#[{to},F4:l1:face:17]",
+                "face:7#[{to},F4:l1:face:0,F4:l1:face:17,F4:l1:face:6]",
+                "face:8#[{to},F4:l1:face:15,F4:l1:face:17,F4:l1:face:9]",
+                "face:9#[{to},F4:l1:face:17]",
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_tube_clear_of_an_earlier_open_member_is_left_as_drawn() {
+    // Tubes whose ends meet nothing, though they lie within the I-beam's reach (its section's farthest point, 55.9 from
+    // its line): one along Y from (1030, 0), past the beam's end (x 1000), and two square to it stopping 5 clear of
+    // its flange tips (y ±25). None is fitted or built on: each runs its whole drawn length.
+    let lines = [[[1030.0, 0.0], [1030.0, 400.0]], [[300.0, 30.0], [300.0, 400.0]], [[700.0, -30.0], [700.0, -400.0]]];
+    let mut s = tubes_onto(i_beam_100(), "XY", &lines);
+    let bs: Vec<Measured> = bodies(&mut s).into_iter().filter(|b| b.0 == "B" || b.0.starts_with("B (")).collect();
+    assert_eq!(bs.len(), 3, "{bs:?}");
+    for (lo, hi) in [(0.0, 400.0), (30.0, 400.0), (-400.0, -30.0)] {
+        let b = bs.iter().find(|b| (b.2[1] - lo).abs() < 1e-6 && (b.3[1] - hi).abs() < 1e-6);
+        assert!(b.is_some_and(|b| rel(b.1, tube_area() * (hi - lo)) < 1e-6), "no tube left y {lo}…{hi}: {bs:?}");
+    }
+}
+
+#[test]
+fn an_angled_tube_ending_in_an_i_beams_open_side_clear_of_it_is_left_as_drawn() {
+    // The 40 tube at 60° from (500, 30), 30 off the I-beam's line: its end lies within the beam's reach (55.9) and its
+    // low corner, 30 − 20 cos 60° = 20, dips into the open side between the flanges (y < 25, z ±20 against the flanges'
+    // ±43…±50), clear of the web (y 2.25). It touches nothing, though its box overlaps the beam's, so it is left as
+    // drawn: its whole length, as main left it.
+    let (sn, c) = (60f64.to_radians().det_sin(), 60f64.to_radians().det_cos());
+    let mut s = tubes_onto(i_beam_100(), "XY", &[[[500.0, 30.0], [500.0 + 400.0 * c, 30.0 + 400.0 * sn]]]);
+    let b = measured(&mut s, "B");
+    assert!((b.2[1] - 20.0).abs() < 1e-6 && (b.2[0] - (500.0 - 20.0 * sn)).abs() < 1e-6, "B's end moved: {b:?}");
+    assert!(rel(b.1, tube_area() * 400.0) < 1e-6, "B is not its whole drawn length: {b:?}");
+    // Not fitted at all: its 18 faces' own names, as main gave them (measured there).
+    let mut want: Vec<String> = (0..=17).map(|k| format!("F4:l1:face:{k}")).collect();
+    want.sort();
+    assert_eq!(built(&mut s).1["B"], want);
+}
+
+#[test]
+fn a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on() {
+    // A 25 wide, 60 tall tube along X (faces y ±12.5); the 40 tube at 40° from its line. The 40 tube's end trails
+    // 20 cos 40° = 15.3 off the line, past the near face: a closed tube meeting a closed tube is only cut, so that
+    // corner stays square where it was, x = 500 − 20 sin 40°, and its faces keep their names.
+    let mut s = tube_onto(box_25_60(), 40.0);
+    assert_box_tube_fit_as_on_main(&mut s, "F4");
+}
+
+#[test]
+fn a_tube_meeting_only_an_earlier_box_tube_beside_an_i_beam_is_not_built_on() {
+    // As the last test, with an earlier I-beam along X 45 off the box tube's line (y −70…−20): the 40 tube's end lies
+    // within the beam's reach (its section's farthest point, 55.9 from its line) but meets only the box tube, so it is
+    // only cut, as main cut it.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -45], [1000, -45]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l1"], "profile": box_25_60(), "corner": "butt", "body_name": "Beam"}));
+    run(&mut s, "frame.member", json!({"sketch": "S", "lines": ["l2"], "profile": i_beam_100(), "corner": "butt", "body_name": "IBeam"}));
+    let end = [500.0 + 400.0 * 40f64.to_radians().det_cos(), 400.0 * 40f64.to_radians().det_sin()];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, 0], end]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "T", "profile": tube(), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+    assert_box_tube_fit_as_on_main(&mut s, "F5");
+}
+
+/// A 25 wide, 60 tall box tube (2 wall).
+fn box_25_60() -> Value {
+    json!({"kind": "rect_tube", "width": 25, "height": 60, "wall": 2})
+}
+
+/// Tube `B` (feature `feature`'s line `l1`) as main fitted the 40 tube at 40° onto the 25 × 60 box tube `Beam`
+/// ([`a_tube_fitted_at_an_angle_to_an_earlier_tube_is_not_built_on`]): its trailing corner square where it was, at
+/// x = 500 − 20 sin 40°, and its volume and faces' names as main gave them (measured there, not worked out).
+fn assert_box_tube_fit_as_on_main(s: &mut Session, feature: &str) {
+    let b = measured(s, "B");
+    let x = 500.0 - 20.0 * 40f64.to_radians().det_sin();
+    assert!((b.2[1] - 12.5).abs() < 1e-6 && (b.2[0] - x).abs() < 1e-6, "B's end corner moved off (x {x}): {b:?}");
+    // Its volume and its faces' names as main built them (measured there, not worked out).
+    assert!(rel(b.1, 159_874.407_687_141_36) < 1e-9, "{b:?}");
+    assert_eq!(
+        built(s).1["B"],
+        main_names(
+            feature,
+            "corner_start:Beam:face:4",
+            &[
+                "corner_start:Beam:face:4",
+                "face:0#[{to},F4:l1:face:1,F4:l1:face:17]",
+                "face:1",
+                "face:10",
+                "face:11",
+                "face:12",
+                "face:13",
+                "face:14",
+                "face:15#[{to},F4:l1:face:14,F4:l1:face:17]",
+                "face:16#[{to},F4:l1:face:11,F4:l1:face:12,F4:l1:face:13,F4:l1:face:2,F4:l1:face:3,F4:l1:face:4]",
+                "face:17",
+                "face:2",
+                "face:3",
+                "face:4",
+                "face:5",
+                "face:6#[{to},F4:l1:face:17,F4:l1:face:5]",
+                "face:7#[{to},F4:l1:face:17]",
+                "face:8#[{to},F4:l1:face:17]",
+                "face:9#[{to},F4:l1:face:10,F4:l1:face:17]",
+            ]
+        )
+    );
+}
+
+/// Tube `B`'s face names as main gave them, sorted: `names` without their `<feature>:l1:` prefix, `{to}` standing for
+/// the fitted end's role `to`, and `F4` in them for `feature` (main's names were measured with B the fourth feature).
+fn main_names(feature: &str, to: &str, names: &[&str]) -> Vec<String> {
+    let to = format!("{feature}:l1:{to}");
+    let mut want: Vec<String> =
+        names.iter().map(|n| format!("{feature}:l1:{}", n.replace("F4:", &format!("{feature}:")).replace("{to}", &to))).collect();
+    want.sort();
+    want
+}
+
 /// A V of I-beams (Fit Ends) whose point lies on the bottom channel's line of a 600 x 400 channel
 /// frame, its arms ending on the top channel's. Where the arms meet inside the channel, their
 /// corner builds them on through it and out; with Fit Ends nothing is left outside the frame
@@ -11009,6 +11603,10 @@ fn a_tube_fitted_at_its_end_keeps_its_piece_past_an_earlier_tube_it_crosses() {
     // The piece past the diagonal runs on into the post between its flanges, to 5 mm short of its web (x = 547.75).
     let reach = tubes.iter().map(|b| b.3[0]).fold(f64::NEG_INFINITY, f64::max);
     assert!((reach - 542.75).abs() < 1e-6, "{reach}: {bs:?}");
+    // Its start, on the left channel's line in its open side, reaches 5 mm short of the inside of the channel's web
+    // (x = -19), as main built it (measured there).
+    let start = tubes.iter().map(|b| b.2[0]).fold(f64::INFINITY, f64::min);
+    assert!((start + 14.0).abs() < 1e-6, "{start}: {bs:?}");
 }
 
 /// The same frame with a 120 mm tube, deeper than the 100 mm channels and I-beams it is fitted to:
@@ -11266,6 +11864,21 @@ fn end_plate_inspect_lists_the_free_ends_that_fit() {
     assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
+/// The faces an end can be (what `fitting` tries, and the view picks through the frame while the
+/// Endplate Connector picks ends): a member's faces across its line, not those along it.
+#[test]
+fn member_end_faces_are_the_faces_across_each_members_line() {
+    let s = capped_post(tube());
+    let st = s.model.state();
+    let post = st.bodies.iter().position(|b| b.name == "Post").unwrap();
+    let index = |at: [f64; 3], n: [f64; 3]| face_pick(&s, "Post", at, n)["index"].as_u64().unwrap() as usize;
+    let mut want = vec![(post, index([18.5, 0.0, 300.0], [0.0, 0.0, 1.0])), (post, index([18.5, 0.0, 0.0], [0.0, 0.0, -1.0]))];
+    want.sort();
+    let mut got: Vec<(usize, usize)> = crate::cmd::member_end_faces(&s.doc, &st).map(|e| (e.body, e.index)).collect();
+    got.sort();
+    assert_eq!(got, want, "the post's top and bottom, not its sides");
+}
+
 #[test]
 fn an_end_another_type_has_is_refused() {
     let mut s = capped_post(tube());
@@ -11416,7 +12029,14 @@ fn inspect_lists_section_and_checks() {
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
     assert_eq!(r["mark"], "EP-1");
     assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
-    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1"}, {"number": 2, "body": "EP-1.2"}]));
+    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1", "face_body": null}, {"number": 2, "body": "EP-1.2", "face_body": null}]));
+    // With a face plate, an end names its body too.
+    let mut fp = capped_post(tube());
+    let face = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10});
+    let top_fp = face_pick(&fp, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let fid = run(&mut fp, "frame.end_plate", json!({"faces": [top_fp], "face_plate": face}))["feature"].clone();
+    let ends = run(&mut fp, "frame.end_plate.inspect", json!({"feature": fid}))["ends"].clone();
+    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}]));
     // The tube's outline and its hole, 40 across about the centre.
     let section = r["section"].as_array().unwrap();
     assert_eq!(section.len(), 2, "{r}");

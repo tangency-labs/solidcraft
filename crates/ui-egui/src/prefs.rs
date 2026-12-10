@@ -2,13 +2,14 @@
 //! restores the opening snapshot, Apply keeps editing, and Defaults affects the current page.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
@@ -22,6 +23,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+#[cfg(test)]
+#[path = "prefs_button_job_lists_tests.rs"]
+mod button_job_lists_tests;
 mod design;
 #[macro_use]
 mod fields;
@@ -220,6 +224,7 @@ impl NavKeys {
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
+    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     fn held(self, m: Modifiers) -> bool {
@@ -282,12 +287,17 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
         label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, right drag orbits",
+        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Middle, NavKeys::SHIFT, Orbit),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
         chord_release: None,
         middle_click_centres: false,
@@ -1012,6 +1022,9 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
+/// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
+pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
@@ -1143,7 +1156,7 @@ impl SketchExitView {
 /// Whether two cameras look the same way: pans and zooms move a camera without turning it.
 /// Half a degree absorbs rounding in the animation that turned the view to face the sketch.
 fn same_orientation(a: Camera, b: Camera) -> bool {
-    let near = 0.5_f64.to_radians().cos();
+    let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
@@ -1499,6 +1512,12 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
+/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
+/// outside the accepted range (a hand edit).
+pub fn hover_edge_width(p: &Prefs) -> f32 {
+    if accepted::hover_edge_width(p) { p.hover_edge_width } else { 2.0 }
+}
+
 /// The factor the origin planes' squares are drawn at, of the size they take on screen by default:
 /// the preference, or 1 when a saved value is outside the accepted range (a hand edit).
 pub fn origin_plane_scale(p: &Prefs) -> f64 {
@@ -1528,7 +1547,7 @@ pub(crate) fn follow_view_fov(app: &mut SolveApp) {
     }
     let old = std::mem::replace(&mut app.prefs_window.drawn_fov, fov);
     if old > 0.0 && old != fov {
-        let k = (old * 0.5).tan() / (fov * 0.5).tan();
+        let k = (old * 0.5).det_tan() / (fov * 0.5).det_tan();
         app.cam.distance *= k;
         if let Some(anim) = &mut app.cam_anim {
             anim.from.distance *= k;
@@ -2501,6 +2520,12 @@ pub fn apply_new_design(app: &mut SolveApp) {
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
+/// Apply new-design defaults (personal materials and preferred units) directly to `session`.
+pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Session, materials: &[solidcraft_engine::doc::UserMaterial], p: &Prefs) {
+    SolveApp::seed_personal_materials_on(materials, session);
+    apply_new_design_units_on(session, &p.default_units);
+}
+
 /// What `drawing.create` run from the app starts from when it names no template: the preferred
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
@@ -2533,12 +2558,17 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
 
 /// Explicit units for a new-design tile; the user's default preference stays unchanged.
 pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
-    if app.session.doc.features.is_empty() && app.session.doc.units != units {
-        let saved = !app.session.is_dirty();
-        if app.session.execute("document.units", &json!({ "units": units })).is_ok() {
-            app.session.undo.pop();
+    apply_new_design_units_on(&mut app.session, units);
+}
+
+/// Apply preferred units to an untouched `session` without creating an undo step.
+pub(crate) fn apply_new_design_units_on(session: &mut solidcraft_engine::Session, units: &str) {
+    if session.doc.features.is_empty() && session.doc.units != units {
+        let saved = !session.is_dirty();
+        if session.execute("document.units", &json!({ "units": units })).is_ok() {
+            session.undo.pop();
             if saved {
-                app.session.mark_saved();
+                session.mark_saved();
             }
         }
     }
@@ -2680,7 +2710,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         3 => "³",
         _ => "",
     };
-    let value = v * k.powi(power);
+    let value = v * k.det_powi(power);
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
@@ -2694,7 +2724,7 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
     let (_, unit) = unit_scale(&app.session.doc.units);
     let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
     let (scale, suffix) = unit_scale(secondary);
-    let value = v * scale.powi(power);
+    let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
     let sup = match power {
         2 => "²",
@@ -3367,8 +3397,10 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
-    // A measured device lists all its keys from the start, also those without a job yet.
-    numbers.extend(crate::space_mouse::known_buttons(&device));
+    // A measured device lists all its keys from the start, also those without a job yet, in
+    // printed order; any other button follows by number.
+    let known = crate::space_mouse::known_buttons(&device);
+    numbers.extend(known.iter().copied());
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3376,6 +3408,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
+    let numbers: Vec<u8> = known.iter().copied().chain(numbers.into_iter().filter(|number| !known.contains(number))).collect();
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
@@ -3395,6 +3428,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         columns.push(ui_kit::Column::new(tr!("ui.3d_mouse_buttons_held"), 2.0).flex());
     }
     let mut shown = Vec::new();
+    let job_lists = ButtonJobLists::default();
     ui_kit::table_fitted(ui, "space_mouse_buttons", &columns, tr!("ui.3d_mouse_buttons_hint"), |ui, table| {
         if !ui_kit::settings_search::suppress_chrome(ui) {
             table.headers(ui, |_, _| false);
@@ -3425,17 +3459,18 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let (mut choice, mut long_choice) = (None, None);
                 let response = table.row(ui, &number.to_string(), false, |row| {
                     row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
-                    choice = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, number, false, current.as_ref())));
+                    choice =
+                        row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, &job_lists, number, false, current.as_ref())));
                     if has_held {
                         long_choice = row.cell(|ui| {
                             ui_kit::named_control(ui, &long_name, |ui| {
                                 if locked {
-                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
+                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, &job_lists, number, true, None))
                                         .response
                                         .backing_on_disabled_hover_text(tr!("ui.3d_mouse_buttons_held_modifier"));
                                     None
                                 } else {
-                                    button_job_picker(app, ui, number, true, current_long.as_ref())
+                                    button_job_picker(app, ui, &job_lists, number, true, current_long.as_ref())
                                 }
                             })
                         });
@@ -3568,10 +3603,39 @@ fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOn
     entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
 }
 
+/// A button picker's jobs with each job's (value, label), as `button_job_entries` lists them.
+type ButtonJobList = (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>);
+
+#[cfg(test)]
+thread_local! {
+    /// How often a picker's rows were built, and how many pickers were drawn (the tests count both).
+    static BUTTON_JOB_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUTTON_JOB_PICKERS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pickers' rows for one Buttons table, built on first use and shared by all its pickers: one
+/// list for the press column and one for the held column, instead of one per picker each frame
+/// (#28119). The rows depend only on `long`, on `app`, which the table only reads while it draws,
+/// and on the fixed command list, so each picker gets the very rows it used to build itself.
+#[derive(Default)]
+struct ButtonJobLists {
+    press: std::cell::OnceCell<ButtonJobList>,
+    held: std::cell::OnceCell<ButtonJobList>,
+}
+
+impl ButtonJobLists {
+    fn get(&self, app: &SolveApp, long: bool) -> &ButtonJobList {
+        let cell = if long { &self.held } else { &self.press };
+        cell.get_or_init(|| button_job_entries(app, long))
+    }
+}
+
 /// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
 /// views, the keys, then any command), with each job's (value, label).
-fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
+fn button_job_entries(app: &SolveApp, long: bool) -> ButtonJobList {
     use crate::space_mouse::{ButtonJob, ButtonKey};
+    #[cfg(test)]
+    BUTTON_JOB_LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
         [ButtonKey::Esc, ButtonKey::Shift, ButtonKey::Ctrl, ButtonKey::Alt, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space]
@@ -3583,25 +3647,34 @@ fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mo
     (jobs, distinct_job_labels(app, entries))
 }
 
-/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
-/// the new job when one is picked.
+/// The job a picker's chosen `value` names: the first of `jobs` whose `button_job_value` it is,
+/// else `None`.
+fn picked_job(jobs: &[Option<crate::space_mouse::ButtonJob>], value: &str) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    jobs.iter().find(|job| button_job_value(job.as_ref()) == value).cloned()
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`, shared
+/// through `lists`. `Some` with the new job when one is picked.
 fn button_job_picker(
     app: &SolveApp,
     ui: &mut egui::Ui,
+    lists: &ButtonJobLists,
     number: u8,
     long: bool,
     current: Option<&crate::space_mouse::ButtonJob>,
 ) -> Option<Option<crate::space_mouse::ButtonJob>> {
-    let (jobs, entries) = button_job_entries(app, long);
+    #[cfg(test)]
+    BUTTON_JOB_PICKERS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let (jobs, entries) = lists.get(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let shown = picked_label(entries, &button_job_value(current), || button_job_label(app, long, current));
     let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
-    jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
+    picked_job(jobs, &chosen)
 }
 
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
@@ -4613,6 +4686,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::hover_edge_width(&p) {
+        p.hover_edge_width = Prefs::default().hover_edge_width;
+    }
     if !accepted::forms_cad_tolerance(&p) {
         p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
@@ -4621,6 +4697,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
+    }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
@@ -4739,15 +4818,13 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
-/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwg`, or an older
-/// `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
+/// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
+/// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
     const MAX_PATH_BYTES: usize = 4096;
-    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwg`.
-    let extension = std::path::Path::new(name).extension();
-    !name.trim().is_empty()
-        && name.len() <= MAX_PATH_BYTES
-        && extension.is_some_and(|e| e.eq_ignore_ascii_case("scdwg") || e.eq_ignore_ascii_case("json"))
+    // The path as saved and as `drawing.create` reads it: a trailing space is no `.scdwgt`.
+    let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    !name.trim().is_empty() && name.len() <= MAX_PATH_BYTES && (json || solidcraft_engine::io::is_template_path(name))
 }
 
 /// Whether the template for new drawings of a part or an assembly may be `name`: one of that kind's
@@ -4922,7 +4999,7 @@ fn prepare_preferences(
     {
         if !is_new_drawing_template(chosen, assembly) {
             let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -4933,6 +5010,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::hover_edge_width(&new) {
+        return Err("`hover_edge_width` must be 1…6".into());
     }
     if !accepted::forms_cad_tolerance(&new) {
         return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());
@@ -5218,6 +5298,18 @@ mod tests {
         match page {
             prefs_window::Page::Host(page) => page,
         }
+    }
+
+    /// The Encryption note wraps inside the window instead of running past its edge (#29070).
+    #[test]
+    fn the_encryption_note_stays_inside_the_preferences_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        super::control(&mut h.app, &serde_json::json!({"open": "Security"})).unwrap();
+        h.frames(5);
+        let window = crate::scenario::rect_of("prefs:window").unwrap();
+        let note = crate::scenario::rect_of("prefs:security:encryption_note").unwrap();
+        assert!(note.left() >= window.left() && note.right() <= window.right(), "{note:?} outside {window:?}");
     }
 
     #[test]
@@ -6497,6 +6589,23 @@ mod tests {
         }
     }
 
+    /// A long checkbox label on the General page wraps inside the page: it takes more than one
+    /// line and stays within the page's width (#29066).
+    #[test]
+    fn a_long_label_on_the_general_page_wraps_inside_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1000,"height":720}));
+        open_at(&mut h.app, PAGE_GENERAL);
+        h.frames(6);
+        reveal_preference(&mut h, "prefs:cadmpeg_import");
+        let rect = |handle: &str| crate::scenario::rect_of(handle).unwrap();
+        // "Export STEP and IGES with cadmpeg" below it has a label short enough for one line.
+        let (long, short, page) = (rect("prefs:cadmpeg_import"), rect("prefs:cadmpeg_export"), rect("dialog:page_body"));
+        assert!(long.left() >= page.left() && long.right() <= page.right() + 0.5, "the label stays inside the page: {long:?} in {page:?}");
+        assert!(long.height() > short.height() + 1.0, "the label takes a second line: {long:?}, one line is {short:?}");
+    }
+
     #[test]
     fn the_3d_mouse_section_stays_inside_720p_preferences_when_hovered() {
         for width in [1280, 1000, 900] {
@@ -7263,6 +7372,12 @@ mod tests {
         for key in ["V1", "V3", "1", "12"] {
             assert!(h.widget(key).is_some(), "smed: the row {key}");
         }
+        // In printed order, not by number: 11 and 12 (77, 78) right after 10, before Esc (23).
+        // The lowest widget with that text: the Buttons table ends the page, and a "1" or "11" can
+        // also be a value further up.
+        let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
+        let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
+        assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
         assert!(h.widget("Create Sketch").is_some(), "key 1's command");
         let h = space_mouse_buttons_page("hid 046d:c62b", None);
         assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
@@ -8202,6 +8317,7 @@ mod tests {
             ("browser_fold_other_components", json!(true), PAGE_LAYOUT),
             ("browser_rows_start_closed", json!(true), PAGE_LAYOUT),
             ("browser_hide_construction_folder", json!(true), PAGE_LAYOUT),
+            ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
@@ -12643,7 +12759,7 @@ mod tests {
         h.call("ui.start", json!({"command":"construct.plane.offset"}));
         h.step(&json!({"click":{"browser":"Front"}})).unwrap();
         let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone());
-        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }]));
+        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]));
         assert!(painted_texts(&mut h).iter().any(|t| t == "Front"), "the chip shows the plane's name");
         h.step(&json!({"widget":"OK"})).unwrap();
         h.frames(2);
@@ -13211,6 +13327,27 @@ mod tests {
         assert!(h.app.preferences.mark_orbit_point);
         h.call("ui.prefs", json!({"mark_orbit_point":false,"button":"apply"}));
         assert!(!h.app.preferences.mark_orbit_point);
+    }
+
+    #[test]
+    fn orbit_around_selection_is_off_by_default_and_can_be_turned_on() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
+        assert!(!old.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_around_selection");
+        assert!(h.app.preferences.orbit_around_selection);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.orbit_around_selection);
+        assert!(!old.orbit_keep_selection_centre, "Keep the orbit center is off by default");
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_keep_selection_centre");
+        assert!(h.app.preferences.orbit_keep_selection_centre);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.orbit_around_selection);
+        assert!(!h.app.preferences.orbit_keep_selection_centre);
     }
 
     /// An agent's slow commands compute off the window thread unless a person turned that off:
@@ -14185,6 +14322,24 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
+        // #26242
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": "fusion"})).unwrap();
+        let none = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { shift: true, ctrl: true, command: true, ..Default::default() };
+        let cmd_shift = Modifiers { shift: true, command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl_shift), Some(NavMode::Zoom));
+        assert_eq!(nav_mode(&app, NavButton::Middle, cmd_shift), Some(NavMode::Zoom), "Cmd on macOS");
+        assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, shift), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+    }
+
+    #[test]
     fn presets_map_the_mouse_and_prefs_round_trip() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let shift = Modifiers { shift: true, ..Default::default() };
@@ -14258,13 +14413,15 @@ mod tests {
         let scratch = Scratch(std::env::temp_dir().join(format!("solidcraft-template-pref-{}-{stamp}", std::process::id())));
         std::fs::create_dir(&scratch.0).unwrap();
         let dir = scratch.0.clone();
-        let file = dir.join("Shop A1.scdwg").to_string_lossy().into_owned();
+        let file = dir.join("Shop A1.scdwgt").to_string_lossy().into_owned();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
         app.run("drawing.create", json!({"template": "iso-a1-part"})).unwrap();
         app.run("drawing.template.save", json!({"path": file})).unwrap();
         app.run("drawing.close", json!({})).unwrap();
         assert!(set(&mut app, &json!({"part_drawing_template": dir.join("shop.pdf").to_string_lossy()})).is_err());
+        // A template saved as a .scdwg drawing file before templates had .scdwgt is still taken.
+        assert!(set(&mut app, &json!({"part_drawing_template": dir.join("Shop A2.scdwg").to_string_lossy()})).is_ok());
         set(&mut app, &json!({"part_drawing_template": file, "assembly_drawing_template": file})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
@@ -14276,10 +14433,10 @@ mod tests {
         let d = app.session.drawing("test").unwrap().clone();
         assert_eq!(d.sheets[0].sheet.size, SheetSize::Standard(PaperSize::A1), "from the file");
         app.run("drawing.close", json!({})).unwrap();
-        let gone = dir.join("gone.scdwg").to_string_lossy().into_owned();
+        let gone = dir.join("gone.scdwgt").to_string_lossy().into_owned();
         set(&mut app, &json!({"part_drawing_template": gone})).unwrap();
         let refused = app.run("drawing.create", json!({})).unwrap_err();
-        assert!(refused.contains("gone.scdwg"), "{refused}");
+        assert!(refused.contains("gone.scdwgt"), "{refused}");
         assert_eq!(lenient(&json!({"part_drawing_template": gone})).part_drawing_template, gone, "kept while it can't be read");
         assert!(set(&mut app, &json!({"part_drawing_template": format!("{file} ")})).is_err(), "as drawing.create would read it");
     }
@@ -14291,11 +14448,11 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));
-        let file = h.dir.join("Shop A3.scdwg").to_string_lossy().into_owned();
+        let file = h.dir.join("Shop A3.scdwgt").to_string_lossy().into_owned();
         let built_in = h.app.preferences.part_drawing_template.clone();
         for close in [Some("cancel"), Some("ok"), None] {
             h.call("ui.prefs", json!({"open": "Design"}));
@@ -14879,9 +15036,9 @@ mod tests {
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = solidcore_record::Vec3::new(5.0, -3.0, 2.0);
+        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(solidcore_record::Vec3::new(5.0, -3.0, 2.0)));
+        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.
@@ -15512,6 +15669,7 @@ mod graphics_preset_tests {
 #[cfg(test)]
 mod perspective_fov_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
 
     fn press(h: &mut crate::scenario::Harness, at: egui::Pos2, pressed: bool) {
@@ -15670,7 +15828,7 @@ mod perspective_fov_tests {
         h.app.cam_anim = Some(solidcraft_viewport::CameraAnim::new(h.app.cam, to, h.app.now));
         let from = h.app.cam;
         set(&mut h.app, &json!({"perspective_fov": 1.0})).unwrap();
-        let k = (0.6f64 * 0.5).tan() / 0.5f64.tan();
+        let k = (0.6f64 * 0.5).det_tan() / 0.5f64.det_tan();
         let anim = h.app.cam_anim.as_ref().expect("still animating");
         assert!((anim.to.distance - 300.0 * k).abs() < 1e-9 && (anim.from.distance - from.distance * k).abs() < 1e-9, "{:?}", (anim.from, anim.to));
     }
@@ -16245,6 +16403,7 @@ mod settings_search_tests {
                 ("Orbit around", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:View center"),
                 ("Under the cursor", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Under the cursor"),
                 ("Origin", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Origin"),
+                ("Orbit around the selection", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around_selection"),
                 ("View navigator", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Axes", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Turn Around button", crate::prefs::PAGE_NAVIGATION, "prefs:navigator_turn_around"),
@@ -16263,8 +16422,9 @@ mod settings_search_tests {
                 h.frames(5);
                 let (_, _, hits) = nav(&h.ctx);
                 let matching: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page).collect();
-                // Axes matches both the navigator's choice and the Turn Around checkbox's label.
-                let expected = if query == "Axes" { 2 } else { 1 };
+                // Axes matches both the navigator's choice and the Turn Around checkbox's label;
+                // Orbit around matches both its choice and the Orbit around the selection checkbox.
+                let expected = if matches!(query, "Axes" | "Orbit around") { 2 } else { 1 };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
                     assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));
@@ -16272,6 +16432,13 @@ mod settings_search_tests {
                         .iter()
                         .find(|(_, hit)| hit.label == tr!(h.app, "prefs.navigation.axes_signed"))
                         .expect("the signed-axes choice matches Axes")
+                        .0
+                } else if query == "Orbit around" {
+                    assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "nav.orbit_around_selection.label")));
+                    matching
+                        .iter()
+                        .find(|(_, hit)| hit.label != tr!(h.app, "nav.orbit_around_selection.label"))
+                        .expect("the Orbit around choice matches Orbit around")
                         .0
                 } else {
                     matching[0].0
@@ -16341,7 +16508,8 @@ mod settings_search_tests {
         let search = crate::scenario::handle_at("prefs:search").expect("search field");
         let hit = h.widget("Reverse zoom direction").expect("zoom row");
         let gap = hit[1] - f64::from(search.y);
-        assert!(gap < 520.0, "search results leave a {gap:.0}px gap under the field");
+        // The mouse-mapping legend's zoom rows come first: the wheel and Fusion's Ctrl+Shift+middle drag.
+        assert!(gap < 560.0, "search results leave a {gap:.0}px gap under the field");
         assert!(h.widget("Translation X").is_none(), "unmatched pages do not stack on the result");
         h.app.prefs_window.shell.filter = "extrude".into();
         h.frames(20);

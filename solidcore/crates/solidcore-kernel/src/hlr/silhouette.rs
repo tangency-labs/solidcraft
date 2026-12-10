@@ -306,7 +306,10 @@ pub(crate) fn silhouettes(
                 contour(s, trim, d)
             };
             for (curve, dev) in traced {
-                let acc = if dev == 0. && matches!(curve, C3::Arc { .. }) {
+                // An exact curve: a circle, or a revolution's profile turned onto its outline.
+                let acc = if dev == 0.
+                    && matches!(curve, C3::Arc { .. } | C3::Line { .. } | C3::Spline { .. })
+                {
                     CurveAccuracy::Analytic
                 } else {
                     CurveAccuracy::Sampled {

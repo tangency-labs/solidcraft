@@ -13,13 +13,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::whole;
+use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
     FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
     feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
@@ -51,6 +52,13 @@ pub struct BoxParams {
     /// How the box combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the box doesn't meet). Ignored when
     /// `participants` lists bodies.
@@ -109,7 +117,7 @@ pub struct FingerJointParams {
 pub struct ExtrudeParams {
     /// How far: the length one way; with `direction: symmetric`, the total thickness (per side
     /// with `convention: legacy_per_side`); with `distance2`, the first side's length. Required
-    /// unless `through_all` or `to` is given.
+    /// unless `through_all`, `to` or `to_next` is given.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
@@ -118,7 +126,8 @@ pub struct ExtrudeParams {
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
     /// Which of the sketch's profiles to extrude. Default: all of them.
-    /// Must be omitted when `face` is given. Not allowed with `thin`.
+    /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
+    /// with `curves`).
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -153,9 +162,13 @@ pub struct ExtrudeParams {
     /// Extrude through everything in the way.
     #[serde(default)]
     pub through_all: Option<bool>,
-    /// `"through_all"`, the same as `through_all: true`.
+    /// `"through_all"`, the same as `through_all: true`, or `"to_next"`, as `to_next: true`.
     #[serde(default)]
     pub extent: Option<ExtentKeyword>,
+    /// To Next: each part of the profile runs on, one way as `direction` says, until it first
+    /// meets a solid body's material, or, where it starts inside it, until it leaves it.
+    #[serde(default)]
+    pub to_next: Option<bool>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
@@ -232,6 +245,13 @@ pub struct ExtrudeParams {
     /// How the extrusion combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face:
     /// that body, and the body a Join To Object runs to.
     #[serde(default)]
@@ -251,12 +271,14 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
-    /// A thin wall along sketch curves instead of solid profiles.
+    /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
+    /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
+    /// with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.
@@ -268,6 +290,10 @@ pub struct ExtrudeParams {
     /// With `thin` and `side: two_sides`: the thickness outside.
     #[serde(default)]
     pub thickness2: Option<LengthExpr>,
+    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
+    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -302,6 +328,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_arcs: Option<bool>,
+    /// Turn the pieces of one spline or ellipse as one face. Default: `join_profile_arcs`. Set
+    /// false to keep the face per span of Revolve features saved before it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub join_profile_curves: Option<bool>,
     /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
     /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -339,6 +370,13 @@ pub struct RevolveParams {
     /// How the revolve combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face, or
     /// from a sketch on one: that body. Explicit `targets` or `participants` replace it.
     #[serde(default)]
@@ -413,6 +451,13 @@ pub struct CylinderParams {
     /// How the cylinder combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the cylinder doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -444,8 +489,69 @@ pub struct SphereParams {
     /// How the sphere combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the sphere doesn't meet).
+    /// Ignored when `participants` lists bodies.
+    #[serde(default)]
+    pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// Add a wedge primitive (#23228): the box `length` × `width` × `height` from `corner`, its face at
+/// y = `width` spanning x from `top_x_min` to `top_x_max` and z from `top_z_min` to `top_z_max`,
+/// measured from the corner. A span past the box flares that face outward; a span of no length
+/// collapses the face to an edge; both spans of no length is refused. Its corner is in world
+/// coordinates, also while a moved component is active: the wedge goes into that component. Its
+/// sizes and spans lie along the active component's own axes (the world's when it is not turned).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WedgeParams {
+    /// Size along the component's X axis.
+    pub length: LengthExpr,
+    /// Size along the component's Y axis: the face over the spans is at this distance from the corner.
+    pub width: LengthExpr,
+    /// Size along the component's Z axis.
+    pub height: LengthExpr,
+    /// Where the face over the spans starts along X, from the corner. May lie outside 0..`length`.
+    pub top_x_min: LengthExpr,
+    /// Where the face over the spans ends along X, from the corner; not below `top_x_min`.
+    pub top_x_max: LengthExpr,
+    /// Where the face over the spans starts along Z, from the corner. May lie outside 0..`height`.
+    pub top_z_min: LengthExpr,
+    /// Where the face over the spans ends along Z, from the corner; not below `top_z_min`.
+    pub top_z_max: LengthExpr,
+    /// The box's minimum corner. Default: the origin.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub corner: Option<PointExpr3>,
+    /// How the wedge combines with existing bodies. Default: new.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
+    /// What a join makes of pieces that share no face. Default: separate.
+    #[serde(default)]
+    pub touching: Option<TouchingParam>,
+    /// The bodies a join, cut or intersect works on. Default: every body in the active
+    /// component (an intersect removes those the wedge doesn't meet).
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
@@ -473,6 +579,13 @@ pub struct TorusParams {
     /// How the torus combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the torus doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -530,6 +643,13 @@ pub struct ConeParams {
     /// How the cone combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active
     /// component (an intersect removes those the cone doesn't meet).
     /// Ignored when `participants` lists bodies.
@@ -572,6 +692,13 @@ pub struct PipeParams {
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else every body in the active component (an intersect removes
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
@@ -640,6 +767,13 @@ pub struct SweepParams {
     /// How the sweep combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else for a join from a sketch on a body's face that body, else
     /// every body in the active component (an intersect removes those the sweep doesn't meet),
@@ -654,6 +788,11 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
+    /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
+    /// saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -704,6 +843,11 @@ pub struct SurfaceSweepParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
+    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// span, as surface sweeps saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -962,8 +1106,9 @@ pub struct CombineResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OffsetPlaneParams {
-    /// The plane it is parallel to.
-    pub base: PlaneOrFace,
+    /// The plane it is parallel to: a plane, a planar face (the plane's origin at its middle) or
+    /// a sketch (its plane, the origin at the middle of its geometry).
+    pub base: OffsetBase,
     /// How far from `base`, along its normal (negative: the other way). Required unless
     /// `through` is given; not with `through` (`null` counts as not given).
     #[serde(default)]
@@ -973,6 +1118,12 @@ pub struct OffsetPlaneParams {
     /// toroidal face. `null` counts as not given.
     #[serde(default)]
     pub through: Option<GeoRefParam>,
+    /// With a planar face as `base`: true (the default) puts the plane's origin at the face's
+    /// middle, which it follows as the face changes; false keeps it where the world origin falls
+    /// on the face, as Offset Planes made before had it, so an edit leaves such a plane where it
+    /// is. `null` counts as not given.
+    #[serde(default)]
+    pub centred: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }
@@ -1010,8 +1161,10 @@ pub struct PlaneAtAngleParams {
 }
 
 /// Copy features or bodies across a plane: the features replayed mirrored, or the bodies copied
-/// mirrored, each copy a body of its own unless `combine` joins it to its original. Give
-/// `features` or `bodies`: a call with neither is the handler's to refuse, with its message.
+/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or place
+/// whole components again as their mirror image (`components`, as `component.mirror` does). Give
+/// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
+/// message.
 /// Whether each name exists is the handler's to check.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1028,6 +1181,24 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
+    /// Whole components to mirror: occurrence or component names or ids, each as text (an id as
+    /// `"17"`). Not with `features`, `bodies` or what only those take. The plane is then read in the active component's frame.
+    #[serde(default)]
+    pub components: Option<StringList>,
+    /// With `components`: `instance` (the same part, the default) or `opposite_hand` (a new
+    /// `<name> (mirror)` part). See `component.mirror`.
+    #[serde(default, rename = "as", deserialize_with = "mirror_as", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorAsSchema")]
+    pub as_: Option<crate::cmd::MirrorAs>,
+    /// With `components`: the part's own mid-plane the placement reflects it in: auto (the
+    /// default), X, Y or Z.
+    #[serde(default, deserialize_with = "mirror_symmetry", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorSymmetrySchema")]
+    pub symmetry: Option<Option<usize>>,
+    /// With `components`: keep each mirrored occurrence at the mirror image of its source.
+    /// Default: true.
+    #[serde(default)]
+    pub follow: Option<bool>,
     /// The plane to mirror across. A picked planar face, construction plane or an explicit
     /// plane's origin given as length expressions is followed on rebuild.
     pub plane: PlaneOrFace,
@@ -1208,7 +1379,9 @@ pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
     pub edges: EdgeRefs,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
-    /// `distance2` or `angle` is given.
+    /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
+    /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs
+    /// from the circle of the thread's crests (the hole or the shaft as the thread left it).
     pub distance: LengthExpr,
     /// How far the bevel cuts back along the second face. Not with `angle`.
     #[serde(default)]
@@ -1468,7 +1641,7 @@ pub enum MoveResult {
 /// A pattern direction, as `features::pattern_rect` reads `dir1` and `dir2` (`params::vec3`):
 /// `[x, y, z]` or `{x, y, z}` of finite numbers, with the handler's message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PatternDir(pub solidcore_record::Vec3);
+pub struct PatternDir(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for PatternDir {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -2022,14 +2195,14 @@ pub struct DraftParams {
 const MAX_THREAD_FACES: usize = 1024;
 
 /// The handler's reading of one Thread face pick: a point, or an object with a `point`.
-fn thread_point(v: &Value) -> Option<solidcore_record::Vec3> {
+fn thread_point(v: &Value) -> Option<cad_values::Vec3> {
     crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3))
 }
 
 /// Thread's `face`: a point on a cylindrical face, `[x, y, z]`, `{x, y, z}` or `{point}`, read as
 /// the handler reads it, with its message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ThreadFacePoint(pub solidcore_record::Vec3);
+pub struct ThreadFacePoint(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for ThreadFacePoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -2139,7 +2312,7 @@ fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
         "enum": ["none", "start", "both", null]
     })
@@ -2193,6 +2366,10 @@ fn single_face_selection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>
 
 fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "continuous_flanks")
+}
+
+fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "cone_tip")
 }
 
 /// Thread's `starts`, a whole number from 1 to 8, with the handler's message. `null` is left out.
@@ -2386,6 +2563,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
+    /// False keeps the ring older designs cut their chamfered ends with, and so their faces; true
+    /// cuts them as a Chamfer of the threaded rim does. Default: true.
+    #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub cone_tip: Option<bool>,
     /// True: an automatic size keeps the rule of designs saved before a hole was sized by its
     /// nominal diameter (a 12 mm hole is M14). Set on those threads, so they stay as they were when
     /// edited. Ignored with a `designation`. Default: false.
@@ -2425,6 +2607,16 @@ pub struct ThreadFeatureResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What `solid.mirror` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MirrorResult {
+    /// With `features` or `bodies`: the Mirror feature.
+    Feature(Box<FeatureResult>),
+    /// With `components`: the mirrored occurrences.
+    Components(MirrorComponentsResult),
+}
+
 /// What a feature command returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FeatureResult {
@@ -2443,13 +2635,17 @@ pub struct FeatureResult {
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
     /// elsewhere), or `null`.
     pub warning: Option<String>,
+    /// The component a feature made with `operation: new_component`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<u64>,
     /// A join that split pieces into bodies of their own because they touch the others only along
     /// an edge or at a point (its `touching: separate`): what to tell the user, and the edit that
     /// makes them one body instead. Left out otherwise, also when the join kept pieces that touch
     /// nothing in one body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<FeatureNotice>,
-    /// An informational message when a hole's start moved to the first face.
+    /// An informational message: a hole's start moved to the first face, or a cut or intersect
+    /// split a body into pieces (each with its volume; the first keeps the body's name, #29302).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.

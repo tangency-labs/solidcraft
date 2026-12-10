@@ -1,18 +1,20 @@
 //! The snapshot contract: shapes, materials, parameters, determinism, the tagged 3MF, JSON and
 //! hostile input.
 
+use cad_geom::det::DetMath;
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use cad_values::Vec3;
 use common::*;
 use solidcraft_doc::{Document, FeatureKind, Model, Operation, UserMaterial, dir_expr, point_expr};
 use solidcraft_exchange::{
     BodyName, Elasticity, Error, FaceName, Grams, MaterialAxes, Mm, Mm2, Mm3, Options, Override, ParameterValue, Point, Property, Quantity, Radians,
     Snapshot, Surface, Tolerance, from_json, open, to_json,
 };
-use solidcraft_kernel::api::record::Vec3;
 
 fn face_names(s: &Snapshot) -> BTreeSet<FaceName> {
     s.bodies.iter().flat_map(|b| b.faces.iter().map(|f| f.name.clone())).collect()
@@ -63,7 +65,7 @@ fn a_hole_is_a_cylinder_face_with_its_axis_and_radius() {
         assert!((origin[0] - 10.0).abs() < 1e-9 && (origin[1] - 10.0).abs() < 1e-9, "{origin:?}");
         for v in f.triangles.iter().flatten() {
             let p = at(b, *v);
-            assert!(((p[0] - 10.0).hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
+            assert!(((p[0] - 10.0).det_hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
         }
     }
     assert!(cylinders > 0);
@@ -114,7 +116,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
     assert_eq!((cones.len(), planes, b.faces.len()), (1, 2, 3), "{:?}", b.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
     let Surface::Cone { apex: Point(apex), half_angle: Radians(half), .. } = cones[0].surface else { unreachable!() };
     // The side narrows 5 mm over 10: its apex is 20 mm up the axis.
-    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.atan()).abs() < 1e-9, "{apex:?} {half}");
+    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.det_atan()).abs() < 1e-9, "{apex:?} {half}");
 }
 
 #[test]
@@ -337,7 +339,7 @@ fn hostile_input_is_refused_without_panicking() {
     assert!(matches!(open(b"not a design"), Err(Error::Read(_))));
     assert!(matches!(open(&[0xff, 0xfe, 0x00]), Err(Error::Read(_))));
     let mut doc = box_doc("20 mm");
-    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new() });
+    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new(), built: false });
     let design = open(&bytes(&doc)).unwrap();
     let with = |name: &str, value: Override| design.snapshot(&Options::default().with_override(name, value));
     let length = |v: f64| Override::Value(Quantity::Length(Mm(v)));

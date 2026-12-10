@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 use super::check::whole;
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
@@ -1169,10 +1169,6 @@ pub struct RenderStageResult {
 fn stage_required(schema: &mut Schema) {
     require(schema, "stage");
 }
-
-#[cfg(test)]
-#[path = "view_navigation_tests.rs"]
-mod tests;
 
 /// Select a ground-shadow style, or retain the existing on/off/toggle request.
 #[derive(Debug, Deserialize, JsonSchema)]

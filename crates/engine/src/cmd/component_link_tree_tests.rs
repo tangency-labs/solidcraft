@@ -17,7 +17,10 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-link-tree-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+    // it names its links by their real path; the folder's own real path keeps the two alike.
+    // (Windows' real path is a `\\?\` path, so only macOS.)
+    if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
 }
 
 fn open(path: &Path) -> Session {
@@ -81,6 +84,124 @@ fn mm(boxes: &[[i64; 6]]) -> Vec<[i64; 6]> {
     let mut out: Vec<[i64; 6]> = boxes.iter().map(|b| b.map(|v| v * 1000)).collect();
     out.sort_unstable();
     out
+}
+
+/// The same wrapper file and occurrence IDs can read different bodies from a dependency it
+/// left out. A coordinate saved on the old linked part must not appear healthy after that read.
+#[test]
+fn a_route_anchor_refuses_replacement_through_an_unchanged_link_file() {
+    let dir = scratch("route-transitive");
+    let leaf = dir.join("Leaf.sc");
+    let wrapper = dir.join("Wrapper.sc");
+    let make_leaf = |x: i32, width: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [x, 0, 0], "length": width, "width": 4, "height": 6}));
+        run(&mut source, "file.save", json!({"path": leaf}));
+    };
+    make_leaf(0, 20);
+    let mut source = Session::default();
+    run(&mut source, "component.insert_design", json!({"path": leaf, "name": "Leaf"}));
+    run(&mut source, "file.save", json!({"path": wrapper, "linked_bodies": false}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": wrapper, "name": "Wrapper", "structure": true}));
+    let link = linked["component"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "Leaf:1", "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    let before = host.doc.cable_routes[0].anchors[0].clone();
+    let digest = host.doc.links[&link].file_sha256.clone();
+    assert_eq!(boxes(&host), mm(&[[0, 0, 0, 20, 4, 6]]));
+    run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "a no-op read does not break the route");
+
+    make_leaf(50, 30);
+    let reread = run(&mut host, "component.relink", json!({"component": link, "path": wrapper}));
+    assert_eq!(reread["geometry_changed"], true, "{reread}");
+    assert_eq!(boxes(&host), mm(&[[50, 0, 0, 80, 4, 6]]));
+    assert_eq!(host.doc.links[&link].file_sha256, digest);
+    assert_eq!(host.occurrence_placement(&before.occurrence).unwrap().component, before.component);
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+}
+
+/// Switching the selected source configuration is a rebind, even if the two rows happen
+/// to produce identical bodies. Ordinary reopening must leave that binding intact.
+#[test]
+fn a_route_anchor_pins_the_selected_link_configuration() {
+    let dir = scratch("route-configuration");
+    let part = dir.join("Part.sc");
+    let assembly = dir.join("Assembly.sc");
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut source, "solid.box", json!({"length": "L", "width": 4, "height": 6}));
+    run(&mut source, "config.configure", json!({"params": ["L"]}));
+    run(&mut source, "config.row", json!({"name": "Alternative", "values": {"L": "20 mm"}}));
+    run(&mut source, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let linked = run(&mut host, "component.insert_design", json!({"path": part, "configuration": "Default"}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [20, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    run(&mut host, "file.save", json!({"path": assembly}));
+    let mut host = open(&assembly);
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    let changed = run(&mut host, "component.relink", json!({"component": component, "path": part, "configuration": "Alternative"}));
+    assert_eq!(changed["geometry_changed"], false, "the rows have identical bodies: {changed}");
+    let listed = run(&mut host, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"][0]["reason"], "source", "{listed}");
+}
+
+/// A STEP file linked by Insert STEP keeps its payload as the link's own text: the file's
+/// fingerprint pins source and payload together, so an anchor on it is made, kept and broken
+/// like any other linked source, instead of being refused for a records digest it cannot have.
+#[test]
+fn a_route_anchor_pins_a_directly_linked_step_file_by_its_own_fingerprint() {
+    let dir = scratch("route-step");
+    let step = dir.join("bracket.step");
+    let make_bracket = |corner: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [corner, 0, 0], "length": 20, "width": 4, "height": 6}));
+        run(&mut source, "file.export", json!({"path": step}));
+    };
+    make_bracket(0);
+    let mut host = Session::default();
+    let linked = run(&mut host, "file.insert_step", json!({"path": step}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    assert!(host.doc.links[&component].file_sha256.is_some(), "the STEP link keeps its file fingerprint");
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [10, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    run(&mut host, "component.update_links", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "an unchanged read keeps the route");
+
+    // The same file path with other contents: a re-sourced link, and the anchor breaks
+    // rather than standing on a part the anchor was not made against.
+    make_bracket(50);
+    run(&mut host, "component.update_links", json!({}));
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
 }
 
 /// A bill of materials as (part number, count), in its order.
@@ -1518,6 +1639,31 @@ fn a_previewed_study_shows_a_flexible_occurrences_parts_without_changing_the_des
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `motion.play` with `preview` shows a flexible occurrence's parts the same way: the arm turns
+/// by the copy's poses, which counts as moving, while the design and its history stay. Applying
+/// a step ends the preview's poses with it.
+#[test]
+fn motion_play_preview_shows_a_flexible_occurrences_parts_without_changing_the_design() {
+    let dir = scratch("play-preview-poses");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    let saved = mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]);
+    let up = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    let at_rest = together(shifted(&saved, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    let turned = together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": name, "points": [[0, 0], [10, 90]]}]}));
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    let r = run(&mut s, "motion.play", json!({"study": "Swing", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "a turned pose is a move: {r}");
+    assert_eq!(boxes(&s), turned, "the arm is shown turned");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "the design and its history stay");
+    assert!(s.play_preview.as_ref().is_some_and(|p| p.poses) && s.pending_poses.is_some());
+    run(&mut s, "motion.play", json!({"study": "Swing", "step": 0}));
+    assert!(s.play_preview.is_none() && s.pending_poses.is_none(), "applying a step ends the preview's poses");
+    assert_eq!(boxes(&s), at_rest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A feature reads every part where the design has it, and the world shows the parts of a
 /// flexible occurrence where its joints stand. A reference picked on a part that stands in a
 /// pose would be looked for where the part is not shown, so the command is refused and says how
@@ -2599,5 +2745,53 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     assert_eq!(wing_groups[0].name, "Framing");
     assert_eq!(wing_groups[0].item_keys().collect::<Vec<_>>(), vec!["Beam"]);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29358: with `structure`, a linked assembly shows each placement as it saved it. A hidden copy
+/// of its part stays hidden, a hidden first placement hides that one only, and either comes as
+/// a hidden placement, which its own eye shows again.
+#[test]
+fn a_linked_assembly_shows_each_placement_as_it_saved_it() {
+    let dir = scratch("hidden-placements");
+    let shown = |s: &Session| -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut out: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| s.body_visible(&b.name))
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z, x.max.x, x.max.y, x.max.z].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut unit = Session::default();
+    run(&mut unit, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let first = run(&mut unit, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+    run(&mut unit, "solid.box", json!({"length": 4, "width": 6, "height": 10, "corner": [5, 5, 5], "body_name": "Pin"}));
+    run(&mut unit, "component.activate", json!({"component": 0}));
+    let second = run(&mut unit, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let all = mm(&[[0, 0, 0, 40, 20, 5], [5, 5, 5, 9, 11, 15], [25, 5, 5, 29, 11, 15]]);
+    for hidden in [second, first] {
+        let path = dir.join(format!("unit-{hidden}.sc"));
+        run(&mut unit, "browser.visibility", json!({"visible": false, "paths": [[hidden]]}));
+        run(&mut unit, "file.save_as", json!({"path": path}));
+        run(&mut unit, "browser.visibility", json!({"visible": true, "paths": [[hidden]]}));
+        let saved = shown(&open(&path));
+        assert_eq!(saved.len(), 2, "the plate and one pin: {saved:?}");
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": path, "translate": [100, 0, 0], "structure": true}))["occurrence"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(shown(&s), shifted(&saved, [100, 0, 0]), "placement {hidden} hidden in the design");
+        let placement = s.visibility.hidden_occurrences.clone();
+        assert!(placement.len() == 1 && placement[0].len() == 2 && placement[0][0] == top, "{placement:?}");
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.visibility", json!({"visible": true, "paths": placement}));
+        assert_eq!(shown(&s), shifted(&all, [100, 0, 0]));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

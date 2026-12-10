@@ -12,6 +12,8 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Format | Read | Write |
 |---|---|---|
 | `.sc` (versioned container or JSON design; `.solidcraft` files from earlier releases still open) | yes | yes |
+| `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
+| `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
@@ -89,6 +91,8 @@ To export a [sketch](sketching.md) with real circles, arcs, and lines, right-cli
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
+A sketch with nothing else to write is not saved: the export says so instead of making an
+empty file.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -258,6 +262,41 @@ is started on its own first, SolidCraft waits up to ten seconds for it to be rea
 file. If the version can't be read, the command decides: the `slic3r-app-launcher` launcher is
 treated as PrusaSlicer 3, and any other entry is left as it is.
 
+### Send to App
+
+**Insert → Files → Send to App** sends the
+design to any program you add, in a format that program takes. Unlike Send to Slicer, the list is
+yours: choose **Add app…**, pick the program, give it a name, and say which formats it takes (3MF,
+3MF with face tags, STEP, STL, or **SolidCraft design (.sc)**, a copy of the whole design) and which
+is the default. The window shows the command with sample values before you add it, and every send
+shows the real command in the status line. **Remove** takes an app off the list and leaves the program
+alone. The desktop app only: a browser can't start a program, so there Send to App says so and you
+download the file instead.
+
+The **Arguments** are a list, one per line, not a command line. Each may contain `{file}` (the
+absolute path of the file sent), `{name}` (the design's name as a safe file name), `{dir}` (the
+folder that holds the file) and `{format}` (such as `step`); the default is just `{file}`. They are
+replaced inside the argument and never split, so a name with spaces stays one argument, and no
+shell is ever started. An argument may not start with `{name}`, so a design called `-rf` can never
+become an option: write a value after an option joined to it, `--title={name}`. A shell, a script
+interpreter or a `.bat`, `.cmd`, `.ps1` file can't be added. The program runs in the folder that holds
+the file, with no input.
+
+Files go where Send to Slicer's go (the private send folder, or **Keep in a folder** with the next
+free `-v<N>` and **Replace file**). A `.sc` copy is never replaced by a later send: each send is a
+new `-v<N>` file, and the design you have open is never written. If the program ends within a few
+seconds with an error, the status line says so with its exit code; one that keeps running is left
+running.
+
+Scripts and agents use `file.apps` (the apps you added, and whether each program was found) and
+`file.send_to_app` (`target`, `format?`, `bodies?`, `name?`, `copy_to?`, `copy_overwrite?`, `wait?` in
+milliseconds). The optional `name` sets the file name without extension, with the same validation
+as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
+They can start only an app you added: there is no command that adds a program, and a
+program path is refused as `target`. The reply carries the `command` that was started with its
+real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
+command the app would start.
+
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
@@ -283,6 +322,12 @@ converts each mesh body using the same rules as `mesh.convert`, then writes a ST
 Coordinates are millimetres by default; `units` can specify `mm`, `cm`, `m`, `in` or `ft`, and
 `tolerance` defaults to `0.05 mm`. The input must be a closed mesh that can be converted; an
 import or conversion failure leaves the open design and output file unchanged.
+
+To see how a mesh body is triangulated, right-click it and choose **Show Triangle Edges**. Each
+side of its triangles is drawn as a faint, thin line under its outlines, in every visual style and
+even with its edge lines hidden, and the setting is saved with the design. **Hide Triangle Edges** turns it off.
+Other bodies keep their look. Meshes of more than 400,000 triangles draw only their outlines.
+Scripts call `body.triangle_edges` with `body` (or `bodies`) and `show`.
 
 Use **Surface → Mesh → Reduce Mesh** to create a separate, simpler mesh without changing the
 original. Select the mesh body and choose either a retained percentage (greater than 0 and less
@@ -416,6 +461,29 @@ points up (+Z), a positive angle lowers the leading edge: the usual washout at t
   {"command": "solid.loft", "params": {"sections": [{"sketch": "Root"}, {"sketch": "Tip"}], "body_name": "Wing"}}
 ]}
 ```
+
+## Unified design and Linked design
+
+There are two ways of working, and they mix freely:
+
+- **Unified design:** one `.sc` file holds everything, its parts, assemblies and drawings. This is
+  the default, and how SolidCraft has always saved.
+- **Linked design:** parts, assemblies and drawings are files of their own that link each other. A
+  part is saved as `.scprt`, an assembly as `.scasm`, and a drawing as `.scdwg`.
+
+The extension is only a label and a starting point. A `.scprt` and a `.scasm` are the same design
+file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
+`.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
+offers all three; it starts on the type of the file open.
+
+A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
+relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
+bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
+is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
+`.scdwg`, not into the design's own file. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
+file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
+its design.
 
 ## Opening a file while SolidCraft runs
 
@@ -627,15 +695,18 @@ design with imports, keep the `.sc` container and set up textconv as below. The 
 `.json` design written by an earlier version puts its short lists of numbers on one line, so commit
 that save on its own.
 
-A `.sc` design or a `.scdwg` drawing is a container (a ZIP file), which Git shows only as changed
-binary data. To see its changes as text in `git diff`, `git log -p` and `git show`, have Git run
-`solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
+A `.sc` design, a `.scdwg` drawing or a `.scdwgt` drawing template is a container (a ZIP file),
+which Git shows only as changed binary data. To see its changes as text in `git diff`,
+`git log -p` and `git show`, have Git run `solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
 them.
 
 ```text
 *.sc diff=solidcraft
+*.scprt diff=solidcraft
+*.scasm diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
+*.scdwgt diff=solidcraft
 ```
 
 Then run this once on each computer.
@@ -700,12 +771,21 @@ or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its 
 
 ## Canvas to Sketch: selected regions and shared tolerance
 
-Open **Trace Region** from a canvas context menu. Click a shape, then Ctrl-click
-additional shapes. A plain click starts a new selection, as before.
+Open **Trace Region** from a canvas context menu. Click a shape to select its region.
+A plain click replaces the selection. Ctrl-click (Cmd-click on macOS) adds an
+unselected region or removes a selected one without making a duplicate row.
+Shift-click follows the shared selection setting: when Shift is set to add only,
+it adds an unselected region and leaves a selected region in the list.
 
-The tolerance slider adjusts all selected regions together. Additional Ctrl-clicked
-regions inherit the current tolerance. Selecting a numbered row highlights that
+The tolerance slider adjusts all selected regions together. Newly added
+regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
 region without changing the tolerance or the slider's shared scope.
+To adjust the shared tolerance from the image, tick **Adjust tolerance with
+Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
+slowly for 0.01 percentage-point steps, or faster for larger changes. The
+setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
+Ordinary wheel input still zooms when the option is on.
+
 **Remove** removes that region from the pending trace. **Trace** creates one sketch
 from the union of the selected regions. Cancel closes the card without tracing.
 

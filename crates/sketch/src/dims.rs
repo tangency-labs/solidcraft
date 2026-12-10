@@ -9,9 +9,10 @@
 //!
 //! [`Constraint::text`]: crate::Constraint::text
 
+use cad_geom::det::DetMath;
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap};
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, TwoCircles};
 use crate::union_find::{find, union};
@@ -112,6 +113,10 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let (p0, p1) = sk.offset_dimension_points(output)?;
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, Vec2::X) }
         }
+        PatternSpacing { ref pattern, second, .. } => {
+            let (p0, p1) = sk.pattern_spacing_points(pattern, second)?;
+            DimFrame::Linear { p0, p1, dir: unit(p1 - p0, Vec2::X) }
+        }
         Distance { p, q, .. } => {
             let (a, b) = (sk.point(p)?, sk.point(q)?);
             DimFrame::Linear { p0: a, p1: b, dir: unit(b - a, Vec2::X) }
@@ -132,9 +137,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             }
         }
         ArcSweep { c, .. } => match sk.segs(c).first()? {
-            solidcraft_kernel::api::record::Seg2::Arc { center, start, sweep, .. } => {
-                DimFrame::Angular { vertex: *center, d0: Vec2::from_angle(*start), sweep: *sweep }
-            }
+            cad_values::Seg2::Arc { center, start, sweep, .. } => DimFrame::Angular { vertex: *center, d0: Vec2::from_angle(*start), sweep: *sweep },
             _ => return None,
         },
         SlotOverallLength { a, b, .. } => {
@@ -189,7 +192,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let (radius, arc) = match sk.curves.get(c)?.kind {
                 CurveKind::Ellipse { r, .. } => (r, None),
                 CurveKind::Arc { .. } => match sk.segs(c).first()? {
-                    solidcraft_kernel::api::record::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
+                    cad_values::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
                     _ => return None,
                 },
                 _ => (sk.radius(c)?, None),
@@ -197,7 +200,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             DimFrame::Radial { center: sk.center(c)?, radius, diameter: matches!(k, Diameter { .. }), arc }
         }
         ArcLength { c, .. } => match sk.segs(c).first()? {
-            solidcraft_kernel::api::record::Seg2::Arc { center, radius, start, sweep } => {
+            cad_values::Seg2::Arc { center, radius, start, sweep } => {
                 DimFrame::ArcLength { center: *center, radius: *radius, start: *start, sweep: *sweep }
             }
             _ => return None,
@@ -217,7 +220,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let score = |s: f64| (ma - vertex).dot(da * s) + (mb - vertex).dot(db * s);
             let s = if score(1.0) >= score(-1.0) { 1.0 } else { -1.0 };
             let (d0, d1) = (da * s, db * s);
-            DimFrame::Angular { vertex, d0, sweep: d0.cross(d1).atan2(d0.dot(d1)).rem_euclid(std::f64::consts::TAU) }
+            DimFrame::Angular { vertex, d0, sweep: d0.cross(d1).det_atan2(d0.dot(d1)).rem_euclid(std::f64::consts::TAU) }
         }
         _ => return None,
     })
@@ -472,7 +475,7 @@ pub fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2], gap: f64) -> V
 /// line on paper, on the view's own axes.
 pub fn turned_back(seg: &Seg2, sin: f64, cos: f64) -> Seg2 {
     let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
-    seg.mapped(back, ArcMap::turn(-sin.atan2(cos), false))
+    seg.mapped(back, ArcMap::turn(-sin.det_atan2(cos), false))
 }
 
 /// The point of segment `s` nearest `q`.
