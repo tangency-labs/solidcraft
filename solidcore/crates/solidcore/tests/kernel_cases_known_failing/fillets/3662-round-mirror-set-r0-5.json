@@ -1,5 +1,0 @@
-{
-  "issue": "tangency-labs/solidcore#3662",
-  "reason": "the overflow trim keeps an off-face run of the cut rail only where its midpoint is in material; that midpoint lies in the plane of an end face, the first classification ray (+x) reaches an edge of that face along the face, and the edge's forced sectoring reads the void, so no extension is made and the flood takes 85 faces",
-  "fails": "call 2 (blend_dropping) refused: the blend failed (status 1001): failed: a blend past its faces would take off part of the body beyond its sheet (its creases and rails do not cut the body there): a blend past its faces would take off part of the body beyond its sheet (its creases and rails do not cut the body there)"
-}
