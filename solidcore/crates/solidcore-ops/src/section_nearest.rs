@@ -4,7 +4,7 @@
 //! ([`Body::closest_to_point`]) and outward normal ([`Body::face_normal_at_point`]). Ops picks
 //! the faces and converts the arrays; the kernel decides.
 
-use solidcore::math::nearest_in_plane;
+use solidcore::math::{nearest_in_plane, NearestInPlane};
 use solidcore::Vec3;
 
 use crate::body::Body;
@@ -22,20 +22,40 @@ pub struct SectionFace<'a> {
     pub face: usize,
 }
 
-/// The nearest points of the two `faces` held to the plane through `origin` square to `along`,
-/// and their distance, as [`nearest_in_plane`] takes them at tolerance `tol`. `None` where a
-/// face has no nearest point, or no normal at one (a point off the face, a pole, an apex).
+/// What [`faces_nearest_in_section`] finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SectionNearest {
+    /// Each face's point in the section, within `tol` of its plane, and their distance, settled
+    /// to `tol` (what the points still have to go, at the rate they slow, is no more than `tol`).
+    Found {
+        /// The first face's point, then the second's.
+        points: [[f64; 3]; 2],
+        /// Their distance.
+        gap: f64,
+    },
+    /// A face with no nearest point, or no normal at one (a point off the face).
+    NoAnswer,
+    /// A face that does not reach the section: parallel to it off it, or trimmed short of it.
+    OffSection,
+    /// The points not settled when the kernel's turns ran out: the distance is not established.
+    Unsettled,
+}
+
+/// The nearest points of the two `faces` held to the plane through `origin` square to `along`
+/// (any length but zero), and their distance, as [`nearest_in_plane`] takes them at tolerance
+/// `tol`.
 ///
 /// # Errors
-/// Those of [`Body::closest_to_point`]: [`Error::Argument`] for an index past a body's faces or
-/// a coordinate that is not finite; the kernel's refusal of a normal ([`Error::Degenerate`], a
-/// face with no side that faces out).
+/// [`Error::Argument`] for an `origin` or `along` that is not finite, a zero `along`, a `tol`
+/// that is not finite and positive (all read before any face), an index past a body's faces;
+/// those of [`Body::closest_to_point`]; the kernel's refusal of a normal where the face has one
+/// in no direction (a pole, an apex: [`Error::Degenerate`]) or no side that faces out.
 pub fn faces_nearest_in_section(
     faces: [SectionFace<'_>; 2],
     origin: [f64; 3],
     along: [f64; 3],
     tol: f64,
-) -> Result<Option<([[f64; 3]; 2], f64)>> {
+) -> Result<SectionNearest> {
     let [first, second] = faces;
     let face = |k: usize| if k == 0 { first } else { second };
     let nearest = |k: usize, p: Vec3| -> Result<Option<Vec3>> {
@@ -51,9 +71,23 @@ pub fn faces_nearest_in_section(
             Ok(n) => Ok(n.map(|n| Vec3::from(n.value))),
             // an index past the faces or a point that is not finite: no normal there
             Err(Error::Argument) => Ok(None),
+            // a pole or an apex (`Degenerate`), no side out: the caller's error, as the face's own
             Err(e) => Err(e),
         }
     };
-    let found = nearest_in_plane(Vec3::from(origin), Vec3::from(along), tol, nearest, normal)?;
-    Ok(found.map(|([a, b], gap)| ([a.to_array(), b.to_array()], gap)))
+    Ok(
+        match nearest_in_plane(Vec3::from(origin), Vec3::from(along), tol, nearest, normal)? {
+            NearestInPlane::Found {
+                points: [a, b],
+                gap,
+            } => SectionNearest::Found {
+                points: [a.to_array(), b.to_array()],
+                gap,
+            },
+            NearestInPlane::NoAnswer => SectionNearest::NoAnswer,
+            NearestInPlane::OffPlane => SectionNearest::OffSection,
+            NearestInPlane::Unsettled => SectionNearest::Unsettled,
+            NearestInPlane::Invalid => return Err(Error::Argument),
+        },
+    )
 }

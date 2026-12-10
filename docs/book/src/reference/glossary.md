@@ -629,6 +629,20 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### line group
+
+The set of line widths a drawing's lines are drawn in, named by the width of its wide line.
+
+A visible edge is a wide line; a hidden edge, a centre line and a thin line are narrow lines, half
+as wide (ISO 128). A drawing has one, and a sheet or a view may choose another.
+
+- **In SolidCraft:** `line_group` of `drawing.create`, `drawing.set`, `drawing.sheet.add`,
+  `drawing.sheet.set` and `drawing.view.edit`, one of `0.25`, `0.35`, `0.5`, `0.7`, `1`, `1.4` or
+  `2`; the Drawing Settings window's Line group row.
+- **Don't use:** line weight, pen, line thickness.
+- **Elsewhere:** line group, line width group.
+- **For translators:** a set of widths named by one number; not a group of lines on the sheet.
+
 ### Linked design
 
 A way of working where parts, assemblies and drawings are files of their own that link each other:
@@ -1230,6 +1244,18 @@ the profile's sketch plane.
 - **Elsewhere:** point end condition, sharp or tangent point, domed end.
 - **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
   geometric relation, as in a tangent constraint.
+
+### triangle edges (of a mesh body)
+
+The sides of a mesh body's triangles, drawn as faint lines on that body to show how it is
+triangulated.
+
+- **In SolidCraft:** `body.triangle_edges {body | bodies, show}`, the mesh body menu's Show
+  Triangle Edges and Hide Triangle Edges, and the design file's `triangle_edge_bodies` (by body
+  name). Off unless set on the body.
+- **Don't use:** wireframe (that is a visual style for every body), mesh lines, facet lines.
+- **Elsewhere:** facet edges, mesh edges, show mesh.
+- **For translators:** not the body's edge lines (its outlines), and not a solid's edges.
 
 ### turn (of two rounds)
 

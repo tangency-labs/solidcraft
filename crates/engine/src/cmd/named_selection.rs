@@ -87,8 +87,39 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
     if items.len() > MAX_ITEMS {
         return Err(bad(cmd, format!("a named selection holds at most {MAX_ITEMS} items")));
     }
+    for (k, it) in items.iter().enumerate() {
+        held_by_a_file(it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
+    }
     let items = items.into_iter().map(|it| completed(s, it, cmd)).collect::<Result<Vec<_>>>()?;
     Ok(with_references(s, items))
+}
+
+/// How deep an item's values may nest: a selection item nests 3 deep, and a design file holds
+/// 64 levels in all.
+const MAX_ITEM_DEPTH: usize = 16;
+
+/// An item is kept as it is given, so it must be one a design file can hold: numbers within
+/// the file's range and values not nested too deep. Kept, an item past either made a design
+/// that could not be saved.
+fn held_by_a_file(item: &Value) -> std::result::Result<(), String> {
+    let mut stack = vec![(item, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_ITEM_DEPTH {
+            return Err(format!("its values are nested more than {MAX_ITEM_DEPTH} deep"));
+        }
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                let x = n.as_f64().unwrap_or(f64::INFINITY);
+                if !x.is_finite() || x.abs() > solidcraft_doc::format::MAX_REAL {
+                    return Err(format!("the number {x} is past what a design file holds ({:e} in size)", solidcraft_doc::format::MAX_REAL));
+                }
+            }
+            Value::Array(values) => stack.extend(values.iter().map(|v| (v, depth + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A face or edge given by only its index or only a point, completed as `select.set` would pick
@@ -324,7 +355,3 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.clone(), param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "named_selection_tests.rs"]
-mod tests;

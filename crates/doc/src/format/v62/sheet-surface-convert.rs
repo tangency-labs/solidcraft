@@ -43,7 +43,7 @@ pub fn step(v: &mut Value) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use serde_json::json;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn a_plate_conversion_is_recognize_of_the_plate_and_one_with_bend_edges_stays() {

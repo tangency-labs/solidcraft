@@ -470,7 +470,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             },
             starts: t.starts,
             axis_point: t.axis_point.into(),
-            axis: solidcore_record::Vec3::from(t.axis).into(),
+            axis: cad_values::Vec3::from(t.axis).into(),
             start: t.start,
             end: t.end,
         }
@@ -1260,10 +1260,10 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces or vertices of a solid
-    /// or surface body is approximate, measured on the display mesh because the kernel's exact
-    /// solve gave no answer for them (`closest_note` says why). Absent where it is exact, and for
-    /// mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
+    /// bodies of a solid or surface body is approximate, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
+    /// it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -1524,8 +1524,8 @@ pub struct SketchPlaneReply {
     pub y_dir: [f64; 3],
 }
 
-impl From<solidcore_record::Plane> for SketchPlaneReply {
-    fn from(plane: solidcore_record::Plane) -> Self {
+impl From<cad_values::Plane> for SketchPlaneReply {
+    fn from(plane: cad_values::Plane) -> Self {
         Self { origin: plane.origin.into(), x_dir: plane.x.into(), y_dir: plane.y.into() }
     }
 }
@@ -1546,7 +1546,8 @@ pub struct SketchInspected {
     /// Its remaining degrees of freedom (0: fully constrained).
     pub dof: usize,
     pub fully_constrained: bool,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// The constraints still violated after a failed solve.
     pub failing: Vec<String>,

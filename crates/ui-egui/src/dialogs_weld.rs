@@ -85,6 +85,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "both_sides":p.both_sides,
         "staggered":p.staggered,
         "sharp_mitre":p.sharp_mitre,
+        // the toggle shows for edge welds only: no other weld takes it from a hidden panel
+        "wrap_corners":p.wrap_corners && p.weld_type == crate::weld_panel::WeldType::Edge,
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
         "field_weld":p.field_weld,

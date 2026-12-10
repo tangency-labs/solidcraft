@@ -199,8 +199,13 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
                     break;
                 }
                 let mut pc = PointClassification::new(face_zone_tol);
+                // Not upstream: a vertex use whose trims meet on a singular side of the surface
+                // (a pole, an apex) is classified at its edge use's trim end, a point of the
+                // face; its foot on the surface may lie outside the face's parameter range
+                // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
+                let on_side = tvu::uv_on_singular_side(k, b, vu)?;
                 // side effect: builds the UV trim curve
-                match tvu::compute_uv_point(k, b, vu, true) {
+                match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
                     Ok(uv) => {
                         crate::error::ignored(point_classify_indexed(
                             k,

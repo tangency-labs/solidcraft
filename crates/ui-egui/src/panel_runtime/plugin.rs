@@ -12,6 +12,10 @@ use super::*;
 
 pub(super) const PREFIX: &str = "plugin.";
 const MAX_ACTIONS: usize = 16;
+/// The height a plugin panel opens at when its manifest names none.
+const DEFAULT_HEIGHT: f32 = 320.0;
+/// The tallest opening height a manifest may ask for; a taller request opens at this height.
+pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 
 #[derive(Default)]
 struct Snapshot {
@@ -137,14 +141,15 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
             model::DockZone::Bottom => Zone::Bottom,
         })
         .ok_or_else(|| error(Rule::Placement, "plugin panel requires a dock zone"))?;
+    let min_height = solidcraft_theme::Tokens::get().control_height;
     Ok(PanelSpec {
         kind: PanelKind::new(instance_for(plugin, panel)?.0)?,
         title_key: "ui.plugin_panel_badge".into(),
         icon: crate::plugin_images::GENERIC.into(),
         allowed_zones,
         default_zone,
-        min_size: Size { width: 240.0, height: solidcraft_theme::Tokens::get().control_height },
-        default_size: Size { width: crate::prefs::DEFAULT_BROWSER_WIDTH, height: 320.0 },
+        min_size: Size { width: 240.0, height: min_height },
+        default_size: Size { width: crate::prefs::DEFAULT_BROWSER_WIDTH, height: default_height(panel.default_height, min_height) },
         max_size: Size { width: MAX_LOGICAL, height: MAX_LOGICAL },
         edge_rule: EdgeRule::None,
         surface: PanelSurface::Translucent,
@@ -155,6 +160,16 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
         header_actions: Vec::new(),
         text_heavy: true,
     })
+}
+
+/// The height a panel opens at: the manifest's request kept between the panel's smallest height
+/// and [`MAX_DEFAULT_HEIGHT`], or [`DEFAULT_HEIGHT`] without a usable request.
+fn default_height(requested: Option<f32>, min_height: f32) -> f32 {
+    match requested.filter(|height| height.is_finite()) {
+        // `max`/`min` rather than `clamp`, which panics when the bounds cross.
+        Some(height) => height.max(min_height).min(MAX_DEFAULT_HEIGHT.max(min_height)),
+        None => DEFAULT_HEIGHT,
+    }
 }
 
 /// Merge writes and capture data once per egui frame. No plugin code runs here.

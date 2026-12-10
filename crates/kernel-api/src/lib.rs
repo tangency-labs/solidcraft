@@ -13,8 +13,9 @@
 //! [`Backend`], its inputs and its [`OpKind`]s, solidcore's adapter for it in
 //! `crates/kernel/src/backend/<family>.rs`, and the router's entry points in
 //! `crates/kernel/src/route/<family>.rs`.
-//! It computes nothing. Bodies cross it as the record (`solidcore_record::brep::Brep`), the body
-//! format, with the operation's history in the record's indices.
+//! It computes nothing but plain reads of the record every kernel and a stub build make the same
+//! way: its exact NURBS forms ([`forms`]) and the surface a face lies on ([`brep_values`]). Bodies cross it as the record (`solidcore_record::brep::Brep`),
+//! the body format, with the operation's history in the record's indices.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,15 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
+/// kernel; [`held::HeldBody::display_plan`]).
+pub use cad_mesh::DisplayPlan;
+/// A body's display plan as plain data: what a kernel's display plan hands the application, which
+/// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
+pub use cad_mesh::TessPlan;
+/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
+/// with no kernel crate has them.
+pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -31,16 +41,30 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod asked;
+pub mod assembly;
+pub mod body_values;
+pub mod brep_values;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
+pub mod error;
+pub mod eval;
 pub mod exact;
 pub mod exchange;
+pub mod face_sources;
+pub mod face_surface;
 pub mod faces;
+pub mod fit;
 pub mod foot_blend;
+pub mod forms;
 pub mod hatch;
 pub mod held;
+pub mod history;
 pub mod lines;
+pub mod look;
+pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
 pub mod planar;
@@ -49,30 +73,37 @@ pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
+pub mod refusals;
 pub mod regions;
+pub mod route;
 pub mod runtime;
 pub mod sections;
 pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod validation;
+pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
-pub use curves::{CurveRefused, CurveSample, Curves};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
+pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane,
-    HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
+    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
+pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
-    Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool,
+    SweptCurve, Taper, TrimKeep,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
@@ -81,10 +112,11 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
-pub use runtime::{ErrorClass, FailureCode, Runtime};
+pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
@@ -114,6 +146,8 @@ pub enum OpKind {
     Sphere,
     /// A torus ([`Primitive::Torus`]).
     Torus,
+    /// A wedge ([`Primitive::Wedge`]).
+    Wedge,
     /// Planar regions extruded along their plane's normal ([`Modelling::extrude`]).
     Extrude,
     /// Planar regions turned about an axis ([`Modelling::revolve`]).
@@ -178,6 +212,10 @@ pub enum OpKind {
     Profiles,
     /// A face's control net read for a client to show ([`ControlNets`]).
     ControlNets,
+    /// A body built face by face from a record taken apart ([`assembly`]).
+    Assemble,
+    /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
+    MeshFit,
 }
 
 impl OpKind {
@@ -187,6 +225,7 @@ impl OpKind {
         OpKind::Cylinder,
         OpKind::Sphere,
         OpKind::Torus,
+        OpKind::Wedge,
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
@@ -216,6 +255,8 @@ impl OpKind {
         OpKind::Runtime,
         OpKind::Profiles,
         OpKind::ControlNets,
+        OpKind::Assemble,
+        OpKind::MeshFit,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -225,6 +266,7 @@ impl OpKind {
             OpKind::Cylinder => "cylinder",
             OpKind::Sphere => "sphere",
             OpKind::Torus => "torus",
+            OpKind::Wedge => "wedge",
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
@@ -254,6 +296,8 @@ impl OpKind {
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
+            OpKind::Assemble => "assemble",
+            OpKind::MeshFit => "mesh_fit",
         }
     }
 
@@ -264,6 +308,7 @@ impl OpKind {
             Primitive::Cylinder { .. } => OpKind::Cylinder,
             Primitive::Sphere { .. } => OpKind::Sphere,
             Primitive::Torus { .. } => OpKind::Torus,
+            Primitive::Wedge { .. } => OpKind::Wedge,
         }
     }
 }
@@ -416,6 +461,7 @@ mod tests {
         assert_eq!(OpKind::of_primitive(&Primitive::Sphere { center: o, radius: 1.0 }), OpKind::Sphere);
         assert_eq!(OpKind::of_primitive(&Primitive::Torus { center: o, major: 2.0, minor: 1.0 }), OpKind::Torus);
         assert_eq!(OpKind::of_primitive(&Primitive::Cylinder { base: o, axis: o, radius: 1.0, height: 1.0 }), OpKind::Cylinder);
+        assert_eq!(OpKind::of_primitive(&Primitive::Wedge { corner: o, size: o, top_x: [0.0; 2], top_z: [0.0, 1.0] }), OpKind::Wedge);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -152,7 +152,7 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
     if !sk.links.is_empty()
         || !sk.patterns.is_empty()
         || !sk.offsets.is_empty()
-        || !sk.freeform_offsets.is_empty()
+        || sk.has_freeform_offsets()
         || !sk.wires.is_empty()
         || !sk.equations.is_empty()
     {

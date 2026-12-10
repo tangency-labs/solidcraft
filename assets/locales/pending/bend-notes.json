@@ -1,0 +1,44 @@
+{
+  "en": {
+    "cmd.bend_note.delete": "Delete Bend Note",
+    "cmd.bend_note.list": "List Bend Notes",
+    "cmd.bend_note.place": "Move Bend Note",
+    "cmd.sheet.bend_notes.add": "Bend Notes"
+  },
+  "ar": {
+    "cmd.bend_note.delete": "حذف ملاحظة الثني",
+    "cmd.bend_note.list": "عرض ملاحظات الثني",
+    "cmd.bend_note.place": "نقل ملاحظة الثني",
+    "cmd.sheet.bend_notes.add": "ملاحظات الثني"
+  },
+  "de": {
+    "cmd.bend_note.delete": "Biegehinweis löschen",
+    "cmd.bend_note.list": "Biegehinweise auflisten",
+    "cmd.bend_note.place": "Biegehinweis verschieben",
+    "cmd.sheet.bend_notes.add": "Biegehinweise"
+  },
+  "he": {
+    "cmd.bend_note.delete": "מחיקת הערת כיפוף",
+    "cmd.bend_note.list": "רשימת הערות כיפוף",
+    "cmd.bend_note.place": "הזזת הערת כיפוף",
+    "cmd.sheet.bend_notes.add": "הערות כיפוף"
+  },
+  "ja": {
+    "cmd.bend_note.delete": "曲げ注記を削除",
+    "cmd.bend_note.list": "曲げ注記の一覧",
+    "cmd.bend_note.place": "曲げ注記を移動",
+    "cmd.sheet.bend_notes.add": "曲げ注記"
+  },
+  "vi": {
+    "cmd.bend_note.delete": "Xóa ghi chú uốn",
+    "cmd.bend_note.list": "Liệt kê ghi chú uốn",
+    "cmd.bend_note.place": "Di chuyển ghi chú uốn",
+    "cmd.sheet.bend_notes.add": "Ghi chú uốn"
+  },
+  "zh": {
+    "cmd.bend_note.delete": "删除折弯注释",
+    "cmd.bend_note.list": "列出折弯注释",
+    "cmd.bend_note.place": "移动折弯注释",
+    "cmd.sheet.bend_notes.add": "折弯注释"
+  }
+}

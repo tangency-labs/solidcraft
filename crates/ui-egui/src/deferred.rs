@@ -12,7 +12,8 @@
 //! again. Commands asked for meanwhile wait their turn; a marker moved again
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
-//! configurations table compute the same way (#6777).
+//! configurations table compute the same way (#6777), and so does a dimension's value typed in
+//! its box, which waits closed for the outcome (#29138).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -175,7 +176,24 @@ pub struct DocJobs {
     queue: Vec<(String, Value, u64)>,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
+    dim_waiting: Vec<crate::dim_view::Waiting>,
     pub(crate) chat_jobs: ChatJobs,
+}
+
+impl DocJobs {
+    /// Whether this tab has no queued or in-flight background work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.deferred.is_none()
+            && self.queue.is_empty()
+            && self.start_after_roll.is_none()
+            && self.delete_check.is_none()
+            && !self.chat_jobs.is_busy()
+            && !self.chat_jobs.has_chat_work()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
 }
 
 /// How a command asked to run off the window thread goes.
@@ -281,6 +299,7 @@ impl SolveApp {
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
+            dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
     }
@@ -324,7 +343,7 @@ impl SolveApp {
     }
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
-    fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+    pub(crate) fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         crate::sketch_view::sync(self)?;
         crate::workspace::command_receiver(self, id, &params)?;
         if id == "timeline.play" {
@@ -359,6 +378,12 @@ impl SolveApp {
                 r
             }
         }
+    }
+
+    /// Whether the operation `serial` ([`Self::run_heavy_as`]) is computing off the window thread
+    /// or waiting its turn.
+    pub(crate) fn heavy_waiting(&self, serial: u64) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.serial == serial) || self.deferred_queue.iter().any(|(_, _, s)| *s == serial)
     }
 
     /// Run a command for real, taking the features `evaluated` computed for it ahead, and any
@@ -481,6 +506,7 @@ impl SolveApp {
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
+        crate::dim_view::forget_dropped(self);
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -492,7 +518,10 @@ impl SolveApp {
                 let key = format!("history:{}", job.serial);
                 if job.revision != self.session.revision {
                     // The design changed meanwhile: computed again for the design as it is now.
-                    let _ = self.run_heavy_as(&id, params, job.serial);
+                    let r = self.run_heavy_as(&id, params, job.serial);
+                    if !self.heavy_waiting(job.serial) {
+                        crate::dim_view::heavy_finished(self, job.serial, &r);
+                    }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
                     let playback = self.timeline_playback.take();
@@ -502,6 +531,7 @@ impl SolveApp {
                     if let Some(params) = param_changes {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
+                    crate::dim_view::heavy_finished(self, job.serial, &r);
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -526,6 +556,9 @@ impl SolveApp {
                 && self.deferred.is_none()
             {
                 crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+            }
+            if !self.heavy_waiting(serial) {
+                crate::dim_view::heavy_finished(self, serial, &r);
             }
         }
         if self.deferred.is_none()
