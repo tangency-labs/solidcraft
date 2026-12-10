@@ -37,7 +37,7 @@ use crate::blend::fillet_executive::{p3::FitKind, session::SolverObject};
 use crate::blend::fillet_geom::p1::{
     CornerLookup, FilletBrep, FilletCornerId, FilletEdgeType, FilletSolverId, FilletVertexType,
 };
-use crate::blend::fillet_solver::p1::FilletSolver;
+use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
 use crate::error::blend::CornerShape;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::intersect::point_class::PointClassType;
@@ -656,6 +656,504 @@ fn rolled_sides(
     Ok(out)
 }
 
+/// A blend's section where its foot crosses a seam (`setback_seam_sides`): its feet in rail
+/// order, the rail on the seam's face, the sine of the angle between that foot's path and the
+/// seam, and the other foot's speed along the edge over that one's (`|per_s|`). A built end
+/// within the tolerance of its station shifts its seam crossing by up to tol / sine along the
+/// seam, which moves the station by that over the seam foot's speed and so the other foot by
+/// up to ratio * tol / sine.
+#[derive(Debug, Clone, Copy)]
+struct Crossing {
+    feet: [crate::math::Point3; 2],
+    rail: usize,
+    sine: f64,
+    ratio: f64,
+}
+
+/// Not the fork's (#13710): two chamfers of setbacks continuing each other at a smooth
+/// vertex V, on a side where the one edge between them (`between`) is a smooth seam between
+/// their faces there (`side`; tangent across, [`test_manifold_tangent_rollover`]). The edges
+/// are tangent at V, so the two chamfers' station planes there are one, the plane through V
+/// square to the edges. Each blend's foot on this side at V is its exact station at V's
+/// parameter on its edge (`SetbackFs::station` on its own supports, the solver's faces at
+/// offset 0 as set up, extended as the trace extends them: no extension of the trace to its
+/// rails has run yet). Where today's Join on the seam would not close (each blend's section
+/// where its foot crosses the seam, by Newton and not certified, farther from the other's
+/// than three times the solvers' 3D tolerance: the join check's refusal, with the margin of
+/// the built ends' certified bounds), and exactly one blend is native there: its foot
+/// dropped on its own support classified inside its face (`point_classify`), and the other
+/// blend's foot dropped on that same support inside it too (beyond the seam from the other's
+/// own face; a point outside, on a boundary or not classified is no evidence), the Join
+/// ends on V's station plane on this side: the side's edge is taken out of `between` and
+/// the native blend's face returned for it, and the Join is deferred (its vertices and
+/// edges after the classification, whose roll-over makes the other blend's piece on the face
+/// beyond). Anywhere else (a foot on a face's boundary, as where the seam lies in the
+/// station plane; sections within the margin; neither or both blends native; a station or a crossing not
+/// found or any step's ordinary failure) nothing is decided and the side keeps today's end;
+/// only a cancellation or an unported step is passed on.
+///
+/// # Errors
+/// A reviewed `Defect` without a live solver; those of the topology queries, the tangency
+/// test, the drops and the classification.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn setback_seam_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    solvers: &[Option<SolverObject>],
+    ids: &[Option<FilletSolverId>],
+    solver_eus: &[EdgeuseId],
+    vertex: Option<crate::topology::VertexId>,
+    side: &[[Option<FaceId>; 2]; 2],
+    between: &mut [Vec<EdgeuseId>; 2],
+) -> Result<[Option<FaceId>; 2]> {
+    use crate::blend::fillet_custom_solver::surface_global_point_solve;
+    use crate::blend::fillet_standard_solver::p1::SolverRails;
+    use crate::intersect::point_class::PointClassification;
+    use crate::query::face::p2::{point_classify, PointClassifyOptions};
+    use crate::surface::surface::Surface;
+    use crate::topology::edge;
+    let mut out = [None, None];
+    let (Some(vertex), [Some(id0), Some(id1)], [_, _]) = (vertex, ids, solver_eus) else {
+        return Ok(out);
+    };
+    let setback = |id: &FilletSolverId| match solvers.get(id.0 as usize) {
+        Some(Some(SolverObject::Setback(fs))) => Some(fs.as_ref().clone()),
+        _ => None,
+    };
+    let (Some(fs0), Some(fs1)) = (setback(id0), setback(id1)) else {
+        return Ok(out);
+    };
+    let tangency = live(solvers, Some(*id0))?.tangency_tolerance;
+    let vertex_point = target.vertex(vertex)?.point;
+    // an ordinary failure of a step below leaves the side undecided (today's Join); a
+    // cancellation or an unported step stops here
+    let soft = |r: Result<bool>| -> Result<bool> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(false),
+        }
+    };
+    // whether `point` drops onto the support of blend `fs` on face `face` inside the face
+    // (`PointClassType::Face`; outside, on its boundary or not classified: `false`)
+    let inside = |target: &mut Brep,
+                  fs: &crate::blend::fillet_standard_solver::setback::SetbackFs,
+                  face: FaceId,
+                  point: crate::math::Point3|
+     -> Result<bool> {
+        let rail = fs
+            .curve_based
+            .solver
+            .find_index_of_rail_on_face(target, Some(face))?;
+        let domains = fs.trace_domains(k)?;
+        let Some(domain) = domains.get(rail) else {
+            return Ok(false);
+        };
+        let support = Surface::from(fs.curve_based.solver.rail(rail)?.surface.clone());
+        let found =
+            surface_global_point_solve(k, &support, None, domain, point, crate::math::EFF_ZERO_SQ)?;
+        let Some(&uv) = found.first() else {
+            return Ok(false);
+        };
+        let mut pc = PointClassification::new(fs.curve_based.solver.approx_tol_3d);
+        point_classify(
+            k,
+            target,
+            face,
+            uv,
+            &mut pc,
+            PointClassifyOptions::default(),
+        )?;
+        Ok(pc.point_class() == PointClassType::Face)
+    };
+    // blend `fs`'s foot at V on its face `face`: its exact station at V's parameter on the
+    // blend's edge, on its own supports; `None` where it is not found
+    let foot = |target: &mut Brep,
+                fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                face: FaceId|
+     -> Result<Option<crate::math::Point3>> {
+        // V's parameter on the solver's edge curve (an edge's interval need not be its
+        // curve's parameter: a chain's edges carry their own)
+        let s = fs.station_of(k, vertex_point)?;
+        let domains = fs.trace_domains(k)?;
+        let mut uvs = [crate::math::Point2::new(0.0, 0.0); 2];
+        for (rail, slot) in uvs.iter_mut().enumerate() {
+            let support = Surface::from(fs.curve_based.solver.rail(rail)?.surface.clone());
+            let Some(domain) = domains.get(rail) else {
+                return Ok(None);
+            };
+            let found = surface_global_point_solve(
+                k,
+                &support,
+                None,
+                domain,
+                vertex_point,
+                crate::math::EFF_ZERO_SQ,
+            )?;
+            let Some(&uv) = found.first() else {
+                return Ok(None);
+            };
+            *slot = uv;
+        }
+        let Some(station) = fs.station(k, s, uvs, &domains)? else {
+            return Ok(None);
+        };
+        let rail = fs
+            .curve_based
+            .solver
+            .find_index_of_rail_on_face(target, Some(face))?;
+        Ok(station.feet.get(rail).map(|f| f.point))
+    };
+    let soft_foot = |target: &mut Brep,
+                     fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                     face: FaceId|
+     -> Result<Option<crate::math::Point3>> {
+        match foot(target, fs, face) {
+            Ok(p) => Ok(p),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    // blend `fs`'s section where its foot on its face `face` crosses the seam edge `seam`:
+    // the station s* on its own edge where that foot lies on the seam, E(t) for the seam's
+    // curve E, by Newton on |E(t) - C(s)|^2 = d^2, (E(t) - C(s)) . C'(s) = 0 from the foot
+    // at V (`from`, dropped on the seam for t) and V's s; the station's feet at s*, in rail
+    // order, with that face's rail and the sine of the angle the foot's path makes with the
+    // seam there. `None` where the solve does not converge, t* lies outside the seam edge, or
+    // the station's foot there is not E(t*) (within 1e-9 of the coordinates' size): nothing is
+    // decided by it. The root is not certified: s* is Newton's, as today's Join's crossings
+    // are the traced rails'.
+    let crossing = |target: &mut Brep,
+                    fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                    face: FaceId,
+                    seam: crate::topology::EdgeId,
+                    from: crate::math::Point3|
+     -> Result<Option<Crossing>> {
+        let rail = fs
+            .curve_based
+            .solver
+            .find_index_of_rail_on_face(target, Some(face))?;
+        let Some(&d) = fs.setbacks.get(rail) else {
+            return Ok(None);
+        };
+        let Some(curve) = target.edge(seam)?.curve.clone() else {
+            return Ok(None);
+        };
+        let mut t = crate::query::api_queries::edge_closest_point(k, target, seam, from)?.parameter;
+        let mut s = fs.station_of(k, vertex_point)?;
+        // A safeguarded Newton. s stays within the stations the trace covers: the edge, and
+        // past its ends the trace's own extension (foot 0 moves at most
+        // STATION_EXTENSION_FACTOR stand-offs, as `do_law_intersection_with` steps it; the
+        // edge's speed at its ends turns that into s), to which the solver's edge is
+        // extended here as the trace extends it, never farther. t stays within the seam edge
+        // (a closed seam's taken round its period). A step that leaves its bracket goes half
+        // way to the bracket's end instead. An extension or evaluation that fails is an
+        // ordinary failure of the solve: the sections decide nothing (`soft_crossing`).
+        let s_ivl = fs.reach_interval(k)?;
+        let t_ivl = edge::interval(target, seam)?;
+        let t_closed = edge::is_closed(target, seam)?;
+        let bracketed = |x: f64, from: f64, lo: f64, hi: f64| {
+            if x < lo {
+                0.5 * (from + lo)
+            } else if x > hi {
+                0.5 * (from + hi)
+            } else {
+                x
+            }
+        };
+        let wrap = |x: f64| {
+            let period = t_ivl.max() - t_ivl.min();
+            if t_closed && period > 0.0 && x.is_finite() {
+                t_ivl.min() + (x - t_ivl.min()).rem_euclid(period)
+            } else {
+                x
+            }
+        };
+        if !s.is_finite() {
+            return Ok(None);
+        }
+        s = s.max(s_ivl.min()).min(s_ivl.max());
+        let mut converged = false;
+        for _ in 0..crate::geom::krawczyk::NEWTON_STEPS {
+            let pv = curve.evaluate(k, t, 1, false, false)?;
+            let (Some(&e), Some(&e1)) = (pv.first(), pv.get(1)) else {
+                return Ok(None);
+            };
+            let jet = fs.jet(k, s)?;
+            let g = e - jet.point;
+            let f = [g.dot(g) - d * d, g.dot(jet.d1)];
+            let j = [
+                [2.0 * g.dot(e1), -2.0 * g.dot(jet.d1)],
+                [e1.dot(jet.d1), g.dot(jet.d2) - jet.d1.dot(jet.d1)],
+            ];
+            let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+            if !(det.is_finite() && det != 0.0) {
+                return Ok(None);
+            }
+            let dt = (f[0] * j[1][1] - f[1] * j[0][1]) / det;
+            let ds = (j[0][0] * f[1] - j[1][0] * f[0]) / det;
+            if !(dt.is_finite() && ds.is_finite()) {
+                return Ok(None);
+            }
+            let t_next = if t_closed {
+                wrap(t - dt)
+            } else {
+                bracketed(t - dt, t, t_ivl.min(), t_ivl.max())
+            };
+            let s_next = bracketed(s - ds, s, s_ivl.min(), s_ivl.max());
+            let (dt, ds) = (t_next - t, s_next - s);
+            (t, s) = (t_next, s_next);
+            if dt.abs() <= crate::blend::fillet_section::station::STATION_STEP * (1.0 + t.abs())
+                && ds.abs() <= crate::blend::fillet_section::station::STATION_STEP * (1.0 + s.abs())
+            {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Ok(None);
+        }
+        let seam_ivl = edge::interval(target, seam)?;
+        let room = 1e-9 * (seam_ivl.max() - seam_ivl.min()).abs();
+        // a closed seam's crossing is the one in its period
+        if edge::is_closed(target, seam)? {
+            let (lo, period) = (seam_ivl.min(), seam_ivl.max() - seam_ivl.min());
+            if period > 0.0 && t.is_finite() {
+                t = lo + (t - lo).rem_euclid(period);
+            }
+        }
+        if !(t >= seam_ivl.min() - room && t <= seam_ivl.max() + room) {
+            return Ok(None);
+        }
+        let pv = curve.evaluate(k, t, 1, false, false)?;
+        let (Some(&on_seam), Some(&along)) = (pv.first(), pv.get(1)) else {
+            return Ok(None);
+        };
+        let jet = fs.jet(k, s)?;
+        let domains = fs.trace_domains(k)?;
+        let mut uvs = [crate::math::Point2::new(0.0, 0.0); 2];
+        for (r, slot) in uvs.iter_mut().enumerate() {
+            let support = Surface::from(fs.curve_based.solver.rail(r)?.surface.clone());
+            let Some(domain) = domains.get(r) else {
+                return Ok(None);
+            };
+            let found = surface_global_point_solve(
+                k,
+                &support,
+                None,
+                domain,
+                jet.point,
+                crate::math::EFF_ZERO_SQ,
+            )?;
+            let Some(&uv) = found.first() else {
+                return Ok(None);
+            };
+            *slot = uv;
+        }
+        let Some(station) = fs.station(k, s, uvs, &domains)? else {
+            return Ok(None);
+        };
+        let feet = [station.feet[0].point, station.feet[1].point];
+        // the station's foot on this face is the seam point (to the coordinates' rounding),
+        // else another root was found
+        let size = 1.0 + d + on_seam.x.abs().max(on_seam.y.abs()).max(on_seam.z.abs());
+        let (Some(p), Some(foot)) = (feet.get(rail), station.feet.get(rail)) else {
+            return Ok(None);
+        };
+        let off = p.distance(on_seam);
+        if off.is_nan() || off > 1e-9 * size {
+            return Ok(None);
+        }
+        let path = foot.per_s;
+        let sine = path.cross(along).length() / (path.length() * along.length());
+        let other = station.feet.get(1 - rail.min(1)).map(|f| f.per_s.length());
+        let ratio = other.map(|o| o / path.length());
+        Ok(match ratio {
+            Some(ratio) if sine.is_finite() && ratio.is_finite() => Some(Crossing {
+                feet,
+                rail,
+                sine,
+                ratio,
+            }),
+            _ => None,
+        })
+    };
+    let soft_crossing = |target: &mut Brep,
+                         fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                         face: FaceId,
+                         seam: crate::topology::EdgeId,
+                         from: crate::math::Point3|
+     -> Result<Option<Crossing>> {
+        match crossing(target, fs, face, seam, from) {
+            Ok(c) => Ok(c),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    // whether blend `fs`'s foot `near` at V on its face `own`, past the seam, lies on face
+    // `onto` as the trace finds it there
+    let rolls_onto = |target: &mut Brep,
+                      fs: &mut crate::blend::fillet_standard_solver::setback::SetbackFs,
+                      own: FaceId,
+                      onto: FaceId,
+                      near: crate::math::Point3|
+     -> Result<bool> {
+        let rail = fs
+            .curve_based
+            .solver
+            .find_index_of_rail_on_face(target, Some(own))?;
+        let Some(&d) = fs.setbacks.get(rail) else {
+            return Ok(false);
+        };
+        let s = fs.station_of(k, vertex_point)?;
+        let jet = fs.jet(k, s)?;
+        let tol = fs.curve_based.solver.approx_tol_3d;
+        crate::blend::fillet_executive::session::two_offsets::setback_foot_on(
+            k, target, onto, near, &jet, d, tol,
+        )
+    };
+    let (mut fs0, mut fs1) = (fs0, fs1);
+    let tol = fs0
+        .curve_based
+        .solver
+        .approx_tol_3d
+        .max(fs1.curve_based.solver.approx_tol_3d);
+    for (s, (slot, faces)) in out.iter_mut().zip(side).enumerate() {
+        let Some([only]) = between.get(s).map(Vec::as_slice) else {
+            continue;
+        };
+        let only = *only;
+        let [Some(fa), Some(fb)] = *faces else {
+            continue;
+        };
+        let Some(seam) = eu1::edge(target, only)? else {
+            continue;
+        };
+        let bounds = edge::faces(target, seam, None)?;
+        if fa == fb
+            || !bounds.contains(&fa)
+            || !bounds.contains(&fb)
+            || !soft(test_manifold_tangent_rollover(k, target, seam, tangency).map(|t| t.0))?
+        {
+            continue;
+        }
+        let (Some(pa), Some(pb)) = (
+            soft_foot(target, &mut fs0, fa)?,
+            soft_foot(target, &mut fs1, fb)?,
+        ) else {
+            continue;
+        };
+        // Today's Join ends on the seam, on each blend's section where its foot crosses it
+        // (the traced rails' crossings), and the join check (`examine_n_fix_fillet_geoms`)
+        // compares the built surfaces' end rows with the Join's vertices there. It cannot be
+        // asked here: none of those exist before the trace. What holds is a prediction of the
+        // same sections from the exact stations at the crossings (the cut bar of #21518:
+        // 3.0189e-3 predicted, 3.02e-3 measured). Each built end lies within the rails'
+        // certified bound, at most the tolerance, of its station. Along the seam that moves
+        // its crossing by up to tol / sin (sin: the angle between the seam foot's path and the
+        // seam), so the built seam feet are within tol / sin_a + tol / sin_b of the predicted
+        // ones' gap. The shared foot moves with the station: tol of its own plus its speed
+        // over the seam foot's times tol / sin (`Crossing`), for each blend; a plane against a
+        // plane at equal speeds, square to the seam, is 2 tol each. A side is deferred where
+        // either predicted gap is above the tolerance plus those two errors: there the built
+        // sections are farther apart than the tolerance.
+        // itself (the check copies one surface's end row onto the other where that one fits
+        // the vertices, and passes analytic and low-degree surfaces by): that no Join that
+        // builds today is deferred is measured, on the goldens, the rig and the suites, not
+        // proved. B2a's rule stands beside it, so its decisions never weaken: a side is also
+        // deferred where the two feet at V are farther apart than the tolerance (the support's
+        // sag off the face beyond; on the plane-cylinder-plane family B2a measured, today's gap
+        // is then at least about 1.41 times the sag). Where a crossing is not found, or a path
+        // runs within 1e-3 radians of the seam, the sections decide nothing and only that rule
+        // does.
+        let crossings = (
+            soft_crossing(target, &mut fs0, fa, seam, pa)?,
+            soft_crossing(target, &mut fs1, fb, seam, pb)?,
+        );
+        let pick = |feet: &[crate::math::Point3; 2], rail: usize| {
+            (feet.get(rail).copied(), feet.get(1 - rail.min(1)).copied())
+        };
+        let gap_decides = match crossings {
+            (Some(a), Some(b)) if a.sine.min(b.sine) >= 1e-3 => {
+                match (pick(&a.feet, a.rail), pick(&b.feet, b.rail)) {
+                    ((Some(seam_a), Some(shared_a)), (Some(seam_b), Some(shared_b))) => {
+                        // each built seam foot within tol / sin along the seam of its
+                        // prediction; each built shared foot within its own bound, tol, plus
+                        // its motion over the station's shift, ratio tol / sin (`Crossing`)
+                        let seam_room = tol + tol / a.sine + tol / b.sine;
+                        let shared_room =
+                            tol + (tol + a.ratio * tol / a.sine) + (tol + b.ratio * tol / b.sine);
+                        Some(
+                            seam_a.distance(seam_b) > seam_room
+                                || shared_a.distance(shared_b) > shared_room,
+                        )
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let defer = gap_decides.unwrap_or(false) || pa.distance(pb) > tol;
+        if !defer {
+            continue;
+        }
+        // each blend's own foot inside its own face, and the other's, rolled over the seam,
+        // on that face as the trace finds it there (`setback_foot_on`: the one classification
+        // of a foot past its own face)
+        let a_native =
+            soft(inside(target, &fs0, fa, pa))? && soft(rolls_onto(target, &mut fs1, fb, fa, pb))?;
+        let b_native =
+            soft(inside(target, &fs1, fb, pb))? && soft(rolls_onto(target, &mut fs0, fa, fb, pa))?;
+        let native = match (a_native, b_native) {
+            (true, false) => fa,
+            (false, true) => fb,
+            _ => continue,
+        };
+        // the piece the other blend rolls onto the native's face meets the native's section
+        // at V only where the two stand off the section's faces alike: each blend's setbacks
+        // on the face they share, then on its face on the seam's side (the native's own, the
+        // other's that its piece leaves for the native's)
+        let setbacks = |fs: &crate::blend::fillet_standard_solver::setback::SetbackFs,
+                        target: &Brep,
+                        face: FaceId|
+         -> Result<[f64; 2]> {
+            let seam_rail = fs
+                .curve_based
+                .solver
+                .find_index_of_rail_on_face(target, Some(face))?;
+            let shared = fs.setbacks.get(1usize.saturating_sub(seam_rail));
+            let own = fs.setbacks.get(seam_rail);
+            match (shared, own) {
+                (Some(&shared), Some(&own)) if seam_rail <= 1 => Ok([shared, own]),
+                _ => Err(SolidError::invalid_input(
+                    OP,
+                    "a setback solver's rail index",
+                )),
+            }
+        };
+        let (a, b) = (setbacks(&fs0, &*target, fa)?, setbacks(&fs1, &*target, fb)?);
+        let (native_setbacks, other_setbacks) = if native == fa { (a, b) } else { (b, a) };
+        if native_setbacks
+            .iter()
+            .zip(&other_setbacks)
+            .any(|(n, o)| (n - o).abs() > tol)
+        {
+            return Err(SolidError::blend(
+                OP,
+                crate::error::blend::BlendFailure::DeferredJoinSetbacksDiffer {
+                    native: native_setbacks,
+                    other: other_setbacks,
+                },
+            ));
+        }
+        *slot = Some(native);
+        if let Some(b) = between.get_mut(s) {
+            b.clear();
+        }
+    }
+    Ok(out)
+}
+
 /// Not the fork's (tangency-labs/solidcraft#21940): on the closed blend's side whose one edge
 /// between its ends is a seam of a sphere face F there (both its edge uses on F) that runs
 /// from the corner's `vertex` into F and ends at a vertex no other edge reaches (the sphere's
@@ -965,7 +1463,25 @@ impl FilletCorner {
             &mut between,
             crate::math::rad_to_deg(self.tangency_tol_radians),
         )?;
-        let rolled = [rolled[0].or(cusp[0]), rolled[1].or(cusp[1])];
+        let mut rolled = [rolled[0].or(cusp[0]), rolled[1].or(cusp[1])];
+        // (#13710) chamfers of setbacks at a smooth seam: their shared section in the
+        // vertex's station plane, their edges after the rails' classification
+        let seams = setback_seam_sides(
+            k,
+            target,
+            solvers,
+            &solver_eu_solvers,
+            &solver_eus,
+            self.filleted_vertex(),
+            &side,
+            &mut between,
+        )?;
+        if seams.iter().any(Option::is_some) {
+            self.deferred_join = true;
+        }
+        for (slot, seam) in rolled.iter_mut().zip(seams) {
+            *slot = slot.or(seam);
+        }
         self.seam_short_of_rails = seams_short_of_rails(
             k,
             target,

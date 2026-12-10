@@ -584,9 +584,13 @@ pub fn recertify_with_thumbweight(
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    recertify_in_frame(k, &local, pb.bound(), shift, reach)?.ok_or_else(|| {
+    let proved = recertify_in_frame(k, &local, pb.bound(), shift, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
-    })
+    })?;
+    // a chamfer of setbacks: its feet first crossings and its stations not crossing, as its
+    // build proved them (nothing for any other definition)
+    super::setback_enclose::prove_setback_feet(k, pb)?;
+    Ok(proved)
 }
 
 /// The bound of a blend whose net was edited after it was built (#17015: a fillet's join
@@ -675,7 +679,7 @@ fn recertify_in_frame(
             let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
-        None => d.offsets,
+        None => super::section::station_r(d.offsets, d.chamfer),
     };
     let tr = Trunc::new(
         if d.law.is_some() { 2 } else { 1 },
@@ -1188,7 +1192,7 @@ fn spans_of_definition(
             let r0 = curve.evaluate_point(first)?.x;
             [r0, r0]
         }
-        None => d.offsets,
+        None => super::section::station_r(d.offsets, d.chamfer),
     };
     let tr = Trunc::new(
         if d.law.is_some() { 2 } else { 1 },

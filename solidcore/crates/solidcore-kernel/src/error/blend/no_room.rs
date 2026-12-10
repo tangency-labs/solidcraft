@@ -68,6 +68,10 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         R::RailPastAxis => ErrorKind::RailPastAxis,
         R::RailRunsPastFaceIntoMaterial => ErrorKind::RunsIntoMaterial,
         R::RoundIntoMaterial => ErrorKind::RunsIntoMaterial,
+        // a chamfer of setbacks too large where its foot's section touches the setback's circle
+        R::SetbackFootTangent => ErrorKind::BallDoesNotFit,
+        R::SetbacksChordIntoSupport => ErrorKind::RunsIntoMaterial,
+        R::SetbacksCross => ErrorKind::BallsFold,
         R::StripBelowResolution => ErrorKind::StripBelowResolution,
         R::TangentContinuationEndUnsupported => ErrorKind::TangentContinuationEnd,
     }
@@ -239,6 +243,20 @@ pub enum NoRoomReason {
     /// A round or curvature-continuous blend whose rail leaves its face into the body's
     /// material, beyond a wall (WR-631).
     RoundIntoMaterial,
+    /// A chamfer of setbacks held at every station whose foot's system is singular: the
+    /// support's section touches the circle of the setback about the edge point (#13710,
+    /// `blend::fillet_section::setback_station`'s foot), so the foot does not move
+    /// regularly with the edge and the asked chamfer does not fit there.
+    SetbackFootTangent,
+    /// A chamfer of setbacks held at every station whose section's chord runs into a support
+    /// at its foot (#13710, `SetbackFs::check_chord_leaves_supports`): across a convex support
+    /// past where the chord is tangent to it, so the chamfer would gouge that support.
+    SetbacksChordIntoSupport,
+    /// A chamfer of setbacks held at every station whose stations cross: a foot past the
+    /// edge's polar line, `1/κ` from it along its principal normal (#13710,
+    /// `blend::fillet_section::setback_station`), so neighbouring stations' planes meet
+    /// inside the chamfer.
+    SetbacksCross,
     /// A blend past its faces would leave a strip of the body, along an edge of the body,
     /// thinner than the part resolves: the edge lies off the blend by less than the trim's
     /// tolerance and the body's together, within which the strip's vertices are one. The

@@ -119,7 +119,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
-mod two_offsets;
+pub(crate) mod two_offsets;
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
 const OP: &str = "blend::fillet_executive::session";
@@ -351,6 +351,8 @@ pub enum SolverObject {
     VariableRadius(Box<VariableRadiusFs>),
     /// `SmSurfaceSurfaceFS`.
     SurfaceSurface(Box<SurfaceSurfaceFs>),
+    /// Not upstream (#13710): a chamfer of setbacks held at every station.
+    Setback(Box<crate::blend::fillet_standard_solver::setback::SetbackFs>),
 }
 
 impl SolverObject {
@@ -362,6 +364,7 @@ impl SolverObject {
             Self::ConstantDistance(solver) => &solver.solver,
             Self::VariableRadius(solver) => &solver.curve_based.solver,
             Self::SurfaceSurface(solver) => &solver.base.solver,
+            Self::Setback(solver) => &solver.curve_based.solver,
         }
     }
 
@@ -375,6 +378,7 @@ impl SolverObject {
             Self::ConstantDistance(solver) => FilletSolverOps::solver_type(solver.as_ref()),
             Self::VariableRadius(solver) => FilletSolverOps::solver_type(solver.as_ref()),
             Self::SurfaceSurface(solver) => FilletSolverOps::solver_type(solver.as_ref()),
+            Self::Setback(solver) => FilletSolverOps::solver_type(solver.as_ref()),
         }
     }
 
@@ -389,7 +393,7 @@ impl SolverObject {
         match self {
             Self::ConstantRadius(solver) => Ok(Some(solver.oriented_offsets()?)),
             Self::SurfaceSurface(solver) => Ok(Some(solver.base.oriented_offsets()?)),
-            Self::ConstantDistance(_) | Self::VariableRadius(_) => Ok(None),
+            Self::ConstantDistance(_) | Self::VariableRadius(_) | Self::Setback(_) => Ok(None),
         }
     }
 
@@ -400,6 +404,7 @@ impl SolverObject {
             Self::ConstantDistance(solver) => &mut solver.solver,
             Self::VariableRadius(solver) => &mut solver.curve_based.solver,
             Self::SurfaceSurface(solver) => &mut solver.base.solver,
+            Self::Setback(solver) => &mut solver.curve_based.solver,
         }
     }
 }
@@ -489,6 +494,15 @@ struct SessionObjects<'target> {
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
     narrowing_vertex: Option<crate::math::Point3>,
+    /// Not upstream (#13710): the chamfer chains of two distances the routing kept as today's
+    /// offsets up front, each by one of its edges, with why.
+    setbacks_kept: Vec<(
+        EdgeId,
+        crate::surface::procedural_blend::chamfer::SetbacksKept,
+    )>,
+    /// Not upstream (#13710): the chamfer chains of two distances the routing sent through
+    /// setbacks, each its edges.
+    setbacks_routed: Vec<Vec<EdgeId>>,
     /// Not upstream (T-5606): the corners step asked the blend corner for a swept Turn where
     /// the choice was Auto ([`FilletSession::auto_turn_asked`]).
     auto_turn_asked: bool,
@@ -873,6 +887,15 @@ impl SessionObjects<'_> {
                 &mut context,
                 note,
             ),
+            // (#13710) a chamfer of setbacks inherits `SmFilletSolver::CalcFilletGeom` too
+            SolverObject::Setback(solver) => FilletSolver::calc_fillet_geom_with_context(
+                solver.as_mut(),
+                k,
+                self.target,
+                &mut self.pseudo,
+                &mut context,
+                note,
+            ),
             // SmSurfaceSurfaceFS::CalcFilletGeom
             SolverObject::SurfaceSurface(solver) => solver.calc_fillet_geom_with_context(
                 k,
@@ -896,6 +919,7 @@ fn live_solver_ops(solver: &mut SolverObject) -> &mut dyn FilletSolverOps {
         SolverObject::VariableRadius(solver) => solver.as_mut(),
         SolverObject::ConstantDistance(solver) => solver.as_mut(),
         SolverObject::SurfaceSurface(solver) => solver.as_mut(),
+        SolverObject::Setback(solver) => solver.as_mut(),
     }
 }
 
@@ -957,6 +981,7 @@ impl crate::blend::blend_corner::swept::SweptSolvers for SweptSessionSolvers<'_>
             SolverObject::VariableRadius(s) => FilletSolverOps::offset_radii_can_change(&**s),
             SolverObject::ConstantDistance(s) => FilletSolverOps::offset_radii_can_change(&**s),
             SolverObject::SurfaceSurface(s) => FilletSolverOps::offset_radii_can_change(&**s),
+            SolverObject::Setback(s) => FilletSolverOps::offset_radii_can_change(&**s),
         }
     }
     fn solver(&self, id: FilletSolverId) -> Result<&FilletSolver> {
@@ -1008,6 +1033,7 @@ impl crate::blend::blend_corner::ball::BallSolvers for SweptSessionSolvers<'_> {
             SolverObject::VariableRadius(s) => FilletSolverOps::offset_radii_can_change(&**s),
             SolverObject::ConstantDistance(s) => FilletSolverOps::offset_radii_can_change(&**s),
             SolverObject::SurfaceSurface(s) => FilletSolverOps::offset_radii_can_change(&**s),
+            SolverObject::Setback(s) => FilletSolverOps::offset_radii_can_change(&**s),
         }
     }
 }
@@ -1765,12 +1791,19 @@ impl Nx2AdjustContext for SessionNx2Adjust<'_> {
         )
     }
     fn adjust_concave_corner_topology(&mut self, corner: &mut FilletCorner) -> Result<()> {
+        let solvers = &*self.solvers;
         corner.adjust_concave_corner_topology_with(
             self.k,
             self.target,
             self.pseudo,
             Some(self.corner),
             self.extended_surfaces,
+            &|id| {
+                solvers
+                    .get(id.0 as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| crate::blend::fillet_corner::p2::chamfer_of_setbacks(s.base()))
+            },
         )
     }
 }
@@ -2191,6 +2224,8 @@ impl<'target> FilletSession<'target> {
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
+                setbacks_kept: Vec::new(),
+                setbacks_routed: Vec::new(),
                 auto_turn_asked: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -2849,6 +2884,9 @@ impl<'target> FilletSession<'target> {
                                         FilletSolverOps::offset_radii_can_change(&**s)
                                     }
                                     SolverObject::SurfaceSurface(s) => {
+                                        FilletSolverOps::offset_radii_can_change(&**s)
+                                    }
+                                    SolverObject::Setback(s) => {
                                         FilletSolverOps::offset_radii_can_change(&**s)
                                     }
                                 };
@@ -4036,6 +4074,30 @@ impl<'target> FilletSession<'target> {
         )
     }
 
+    /// Not upstream (#13710): a chamfer of setbacks' solver on `edgeuse`'s edge, `setbacks`
+    /// along its face and its radial's.
+    ///
+    /// # Errors
+    /// Those of [`crate::blend::fillet_standard_solver::setback::SetbackFs::from_edgeuse`].
+    pub fn new_setback_solver(
+        &mut self,
+        k: &Kernel,
+        edgeuse: EdgeuseId,
+        setbacks: [f64; 2],
+        approx_tol: f64,
+        ang_tol_rad: f64,
+        tan_tol_rad: f64,
+    ) -> Result<FilletSolverId> {
+        self.objects.allocate_setback_solver(
+            k,
+            edgeuse,
+            setbacks,
+            approx_tol,
+            ang_tol_rad,
+            tan_tol_rad,
+        )
+    }
+
     /// `GetFilletCorners`: the executive's corners in creation order.
     ///
     /// # Errors
@@ -4130,6 +4192,17 @@ impl<'target> FilletSession<'target> {
 const OP_NOTE_OPEN_END: &str = "blend::fillet_executive::session::note_open_end";
 
 impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
+    /// (#13710) A Join of chamfers of setbacks at a smooth seam (`FilletCorner::deferred_join`).
+    fn edges_deferred(&self, corner: FilletObject) -> Result<bool> {
+        let FilletObject::Corner(id) = corner else {
+            return Ok(false);
+        };
+        Ok(self
+            .corners
+            .get(id.0 as usize)
+            .is_some_and(|c| c.deferred_join))
+    }
+
     fn edges_adjust_tangent(
         &mut self,
         _k: &mut Kernel,
@@ -9315,6 +9388,40 @@ impl SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("lost solver slot"))? =
             Some(SolverObject::ConstantDistance(Box::new(solver)));
+        Ok(id)
+    }
+    /// Not upstream (#13710): a chamfer of setbacks' solver
+    /// ([`crate::blend::fillet_standard_solver::setback::SetbackFs::from_edgeuse`]).
+    fn allocate_setback_solver(
+        &mut self,
+        k: &Kernel,
+        edgeuse: EdgeuseId,
+        setbacks: [f64; 2],
+        approx_tol: f64,
+        ang_tol_rad: f64,
+        tan_tol_rad: f64,
+    ) -> Result<FilletSolverId> {
+        let id = FilletSolverId(
+            u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
+        );
+        // As for the constant-radius solver: reserve the identity first.
+        self.solvers.push(None);
+        let solver = crate::blend::fillet_standard_solver::setback::SetbackFs::from_edgeuse(
+            k,
+            self.target,
+            &mut self.pseudo,
+            id,
+            approx_tol,
+            ang_tol_rad,
+            tan_tol_rad,
+            edgeuse,
+            setbacks,
+        )?;
+        *self
+            .solvers
+            .get_mut(id.0 as usize)
+            .ok_or_else(|| invalid("lost solver slot"))? =
+            Some(SolverObject::Setback(Box::new(solver)));
         Ok(id)
     }
     fn allocate_law(&mut self, law: FilletLaw) -> Result<FilletObject> {
