@@ -2161,6 +2161,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         let mut pts: Vec<Option<usize>> = args.iter().map(PArg::idx).collect();
         let mut curves = Vec::new();
         let mut cons = Vec::new();
+        let mut lines = if infer || segs < 2 { LineSink::OneByOne(&mut *sk) } else { LineSink::Batch(sk.batch()) };
         for i in 0..segs {
             let j = (i + 1) % n;
             let (Some(a), Some(b)) = (args.get(i), args.get(j)) else { continue };
@@ -2169,8 +2170,8 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "zero-length line"));
             }
             let id = ids.get(i).map(String::as_str);
-            let c = sk.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
-            if let Some(CurveKind::Line { a: pa, b: pb }) = sk.curves.get(c).map(|c| c.kind.clone()) {
+            let c = lines.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
+            if let Some(CurveKind::Line { a: pa, b: pb }) = lines.sketch().curves.get(c).map(|c| c.kind.clone()) {
                 if let Some(slot) = pts.get_mut(i) {
                     *slot = Some(pa);
                 }
@@ -2178,7 +2179,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                     *slot = Some(pb);
                 }
             }
-            if infer {
+            if infer && let LineSink::OneByOne(sk) = &mut lines {
                 let d = b.pos() - a.pos();
                 let axis = if d.y.abs() <= d.len() * 1e-9 {
                     cons.push(add_c(sk, ConstraintKind::Horizontal { l: c })?);
@@ -2199,6 +2200,32 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((ids_of(sk, &curves), cons))
     })?;
     draw_reply((curves, cons), info)
+}
+
+/// Where `sketch.line` adds its segments. Without `infer` a batch indexes the sketch's ids once,
+/// so each segment's ids cost a lookup instead of several searches of the whole sketch (#28864),
+/// with the same ids, reused points and errors as [`Sketch::add_line`]. `infer` adds constraints
+/// between segments, which the batch's index would miss, so it adds them one by one as before,
+/// as does a single segment, which an index would not save a search.
+enum LineSink<'a> {
+    OneByOne(&'a mut Sketch),
+    Batch(solidcraft_sketch::SketchBatch<'a>),
+}
+
+impl LineSink<'_> {
+    fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        Ok(match self {
+            Self::OneByOne(sk) => sk.add_line(p0, p1, a, b, id)?,
+            Self::Batch(batch) => batch.add_line(p0, p1, a, b, id)?,
+        })
+    }
+
+    fn sketch(&self) -> &Sketch {
+        match self {
+            Self::OneByOne(sk) => sk,
+            Self::Batch(batch) => batch.sketch(),
+        }
+    }
 }
 
 /// A relation the new line `c` has with the curve it starts from (drawn exactly so): tangent
