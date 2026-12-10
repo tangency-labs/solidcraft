@@ -4,6 +4,7 @@
 
 use super::Vec2;
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -393,6 +394,113 @@ fn stale_then_lost_keeps_the_updated_geometry_and_repair_reconnects() {
     }
 }
 
+/// Where the one point of vertex link `link` is in the evaluated sketch.
+fn vertex_at(s: &Session, sketch: u64, link: &str) -> Vec2 {
+    let st = s.model.state();
+    let sk = &st.sketch(sketch).unwrap().sketch;
+    let points = sk.link_points(link);
+    assert_eq!(points.len(), 1, "a vertex is one point");
+    sk.point(points[0]).unwrap()
+}
+
+/// A projected vertex repaired onto another vertex of the same body is that vertex from then on:
+/// it stays there when the sketch is evaluated, and follows it when the body is resized.
+#[test]
+fn a_repaired_vertex_follows_its_new_vertex() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"w","expression":"30 mm"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":"w","height":10,"body_name":"Plate"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"vertex":[40,0,10],"body":"Plate"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.repair_link", json!({"link":link,"ref":{"vertex":[40,30,10],"body":"Plate"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!((vertex_at(&s, sketch, &link) - Vec2::new(40.0, 30.0)).len() < 1e-6, "{:?}", vertex_at(&s, sketch, &link));
+    run(&mut s, "parameters.change", json!({"name":"w","expression":"50 mm"}));
+    assert!((vertex_at(&s, sketch, &link) - Vec2::new(40.0, 50.0)).len() < 1e-6, "{:?}", vertex_at(&s, sketch, &link));
+}
+
+/// A projected vertex whose body is gone, repaired onto a vertex of another body, no longer looks
+/// for the old one: the sketch builds again.
+#[test]
+fn a_lost_vertex_repaired_onto_another_body_is_found_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Old","name":"OldBox"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":5,"body_name":"New"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"vertex":[40,30,10],"body":"Old"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.delete", json!({"features":["OldBox"]}));
+    assert!(s.model.result(sketch).unwrap().error.is_some(), "premise: the projection is lost");
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    run(&mut s, "sketch.repair_link", json!({"link":link,"ref":{"vertex":[20,20,5],"body":"New"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.result(sketch).unwrap().error, None);
+    assert!((vertex_at(&s, sketch, &link) - Vec2::new(20.0, 20.0)).len() < 1e-6);
+}
+
+/// Two plates with one hole each, the second hole much larger for its plate: the outlines have the
+/// same curves but can't be told to be the same boundary. Picking the second plate's face on
+/// purpose takes it all the same: a dimension to the left side stays on the left side, and the
+/// link follows the new face from then on.
+#[test]
+fn a_face_is_repaired_onto_one_whose_hole_has_other_proportions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"15 mm"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Small"}));
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[20,20,0],"operation":"cut","targets":["Small"]}));
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"corner":[100,0,0],"body_name":"Large"}));
+    run(&mut s, "solid.cylinder", json!({"radius":"r","height":20,"base":[120,20,0],"operation":"cut","targets":["Large"]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"face":[2,2,10],"body":"Small"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    assert!((hole_radius(s.doc.sketch(sketch).unwrap(), &link).unwrap() - 5.0).abs() < 1e-6, "premise");
+    let left = on_x(&link_lines(&s, sketch, &link, true), 0.0).unwrap();
+    let circle = run(&mut s, "sketch.circle.center", json!({"center":[4,34],"radius":1}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities":[format!("{circle}.center"),left],"value":4}));
+    let r = run(&mut s, "sketch.repair_link", json!({"link":link,"ref":{"face":[102,2,20],"body":"Large"}}));
+    assert_eq!(r["dropped_constraints"], json!([]), "{r}");
+    assert_eq!(on_x(&link_lines(&s, sketch, &link, true), 100.0), Some(left), "the left side is still the left side");
+    run(&mut s, "sketch.finish", json!({}));
+    let evaluated = |s: &Session| s.model.state().sketch(sketch).unwrap().sketch.clone();
+    assert!(!evaluated(&s).link(&link).unwrap().lost);
+    assert_eq!(shape(&s, sketch, &link), (4, 1));
+    assert!((hole_radius(&evaluated(&s), &link).unwrap() - 15.0).abs() < 1e-6);
+    assert!((hole_centre(&s, sketch, &link) - Vec2::new(120.0, 20.0)).len() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"r","expression":"12 mm"}));
+    assert!((hole_radius(&evaluated(&s), &link).unwrap() - 12.0).abs() < 1e-6, "it follows the new face");
+}
+
+/// Two square frames, the second one's hole exactly as large as the first one's outline and at the
+/// same place: a dimension to the outer left side goes to the new outer left side, not to the side
+/// of the hole that lies where the old outer side was. A constraint on the hole is reported.
+#[test]
+fn a_face_repaired_onto_a_larger_frame_keeps_its_outer_sides_outside() {
+    let mut s = Session::default();
+    let frame = |s: &mut Session, name: &str, outer: f64, hole: f64, height: f64| {
+        run(s, "solid.box", json!({"length":2.0*outer,"width":2.0*outer,"height":height,"corner":[-outer,-outer,0],"body_name":name}));
+        run(s, "solid.box", json!({"length":2.0*hole,"width":2.0*hole,"height":height,"corner":[-hole,-hole,0],"operation":"cut","targets":[name]}));
+    };
+    frame(&mut s, "Small", 10.0, 2.0, 10.0);
+    frame(&mut s, "Large", 20.0, 10.0, 20.0);
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"face":[5,5,10],"body":"Small"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let left = on_x(&link_lines(&s, sketch, &link, true), -10.0).unwrap();
+    let circle = run(&mut s, "sketch.circle.center", json!({"center":[-6,5],"radius":1}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities":[format!("{circle}.center"),left],"value":4}));
+    // A line held parallel to the hole's left side, which is too far from where it was to be matched.
+    let hole = on_x(&link_lines(&s, sketch, &link, true), -2.0).unwrap();
+    let own = run(&mut s, "sketch.line", json!({"points":[[-30,0],[-30,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.parallel", json!({"a":own,"b":hole}));
+    let r = run(&mut s, "sketch.repair_link", json!({"link":link,"ref":{"face":[15,15,20],"body":"Large"}}));
+    assert_eq!(r["dropped_constraints"].as_array().unwrap().len(), 1, "only the one on the hole: {r}");
+    let lines = link_lines(&s, sketch, &link, true);
+    assert_eq!(on_x(&lines, -20.0), Some(left.clone()), "the outer left side is still the outer left side");
+    assert_ne!(on_x(&lines, -10.0), Some(left), "and not the hole's");
+}
+
 #[test]
 fn update_with_files_reports_an_unavailable_design_and_keeps_geometry() {
     let dir = std::env::temp_dir().join(format!("solidcraft-placed-link-{}", std::process::id()));
@@ -479,7 +587,7 @@ fn a_turned_source_keeps_its_face_projection_and_ids() {
     run(&mut s, "sketch.finish", json!({}));
     // A:2 turned 30 degrees about its corner at (100, 0): the hole centre (120, 20) turns with it.
     run(&mut s, "occurrence.move", json!({"occurrence":a2,"space":"world","axis":[0,0,1],"angle":"30 deg","origin":[100,0,0]}));
-    let (c, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     let turned = Vec2::new(100.0 + 20.0 * c - 20.0 * n, 20.0 * n + 20.0 * c);
     assert!(!s.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
     assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-6, "{:?}", hole_centre(&s, sketch, &face));
@@ -698,7 +806,7 @@ fn a_freshly_projected_hole_is_one_circle_and_stays_deleted_through_a_resize() {
 #[test]
 fn only_arcs_on_the_circle_that_close_the_turn_are_all_of_it() {
     let mut sk = Sketch::new();
-    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * 5.0;
+    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().det_cos(), deg.to_radians().det_sin()) * 5.0;
     let mut arc = |centre: Vec2, from: f64, to: f64| sk.add_arc(centre, at(centre, from), at(centre, to), [None; 3], None).unwrap();
     let near_full = arc(Vec2::ZERO, 27.5, 17.5);
     let across = arc(Vec2::ZERO, 300.0, 60.0);

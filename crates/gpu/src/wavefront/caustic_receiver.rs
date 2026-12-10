@@ -4,6 +4,7 @@
 use super::{ImageRequest, JobOptions, ProductScene, Result, bounded, core, invalid, scene_error};
 use cad_geom::mesh_qualification::{Axis3, BoxCertificateError, certify_box_front};
 use sha2::{Digest, Sha256};
+use solidcraft_render::ProductMesh;
 
 pub(super) const CENTRE_X: f64 = 14.34129;
 pub(super) const SIDE: f64 = 0.42;
@@ -388,6 +389,11 @@ impl Fixture {
         {
             return Err(scene_error("optical fixture requires its single matte receiver and a front-side camera"));
         }
+        self.front_triangles(body).map(|_| ())
+    }
+
+    fn front_triangles(&self, body: &ProductMesh) -> Result<[usize; 2]> {
+        let opus = !matches!(self.screen, Screen::LegacyX);
         // Check the Cartesian box corners and all six literal, outward,
         // two-triangle faces, including orientation and diagonal coverage.
         let (min, max) = if opus {
@@ -399,9 +405,8 @@ impl Fixture {
             ([CENTRE_X, -SIDE / 2.0, -SIDE / 2.0], [CENTRE_X + THICKNESS, SIDE / 2.0, SIDE / 2.0])
         };
         let front = if opus { Axis3::Y } else { Axis3::X };
-        certify_box_front(body.mesh.positions.iter().map(|p| [p.x, p.y, p.z]), body.mesh.triangle_indices(), min, max, TOLERANCE, front)
-            .map(|_| ())
-            .map_err(|error| {
+        certify_box_front(body.mesh.positions.iter().map(|p| [p.x, p.y, p.z]), body.mesh.triangle_indices(), min, max, TOLERANCE, front).map_err(
+            |error| {
                 scene_error(match error {
                     BoxCertificateError::InvalidBounds | BoxCertificateError::InvalidCorner => {
                         "optical fixture receiver moved or is not the certified box"
@@ -413,7 +418,23 @@ impl Fixture {
                     BoxCertificateError::IncompleteFace => "receiver box face is incomplete",
                     BoxCertificateError::NotDiagonal => "receiver face triangles do not share a diagonal",
                 })
-            })
+            },
+        )
+    }
+
+    pub(super) fn mark_front_triangles(&self, scene: &ProductScene, triangles: &mut [core::Triangle]) -> Result<()> {
+        // Admission establishes that the receiver is the first body. Lowering
+        // preserves submitted triangle order before the BVH permutes records.
+        let receiver = scene.meshes.first().ok_or_else(|| scene_error("missing optical fixture receiver"))?;
+        let front = self.front_triangles(receiver)?;
+        for index in front {
+            let triangle = triangles.get_mut(index).ok_or_else(|| scene_error("missing lowered optical receiver front triangle"))?;
+            if triangle.occurrence != 1 {
+                return Err(scene_error("lowered optical receiver front triangle belongs to another body"));
+            }
+            triangle.caustic_receiver_front = true;
+        }
+        Ok(())
     }
 
     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {

@@ -4,6 +4,7 @@
 //! the centre of a circle or arc). A dashed guide and a label show it; placing the point adds
 //! the matching constraint.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -136,7 +137,7 @@ pub fn tangent(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference>
         }
         // The two tangent points seen from `prev`.
         let base = (prev - o).angle();
-        let half = (r / d).acos();
+        let half = (r / d).det_acos();
         for s in [-1.0, 1.0] {
             let t = o + Vec2::from_angle(base + s * half) * r;
             let on_arc = sk.shape(i).is_none_or(|sh| sh.dist(t) < 1e-6);
@@ -471,8 +472,10 @@ pub(crate) struct Tracking {
 }
 
 impl Tracking {
-    fn reference(sk: &Sketch, index: usize) -> Option<Vec2> {
-        if !solidcraft_engine::view::sketch_curve_visible(sk, index) {
+    /// `shown` is [`solidcraft_engine::view::sketch_curves_visible`] of `sk`, found once by the
+    /// caller, so a loop over the curves does not scan the sketch for each.
+    fn reference(sk: &Sketch, index: usize, shown: &[bool]) -> Option<Vec2> {
+        if !shown.get(index).copied().unwrap_or(false) {
             return None;
         }
         match sk.curves.get(index)?.kind {
@@ -488,8 +491,9 @@ impl Tracking {
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
         let mut used = vec![false; sk.points.len()];
         let mut shown = vec![false; sk.points.len()];
+        let shown_curves = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let on = solidcraft_engine::view::sketch_curve_visible(sk, index);
+            let on = shown_curves.get(index).copied().unwrap_or(false);
             for p in curve.kind.point_ids() {
                 if let Some(u) = used.get_mut(p) {
                     *u = true;
@@ -508,7 +512,7 @@ impl Tracking {
 
     fn point_of(sk: &Sketch, reference: &TrackRef) -> Option<Vec2> {
         match reference {
-            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?),
+            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?, &solidcraft_engine::view::sketch_curves_visible(sk)),
             TrackRef::Point(id) => {
                 let index = sk.point_index(id)?;
                 Self::point_references(sk).get(index).copied().unwrap_or(false).then(|| sk.point(index)).flatten()
@@ -519,6 +523,7 @@ impl Tracking {
     /// The straight edges whose midpoint guides are live, with those midpoints, so a point placed
     /// on such a guide can stay lined up with it (#13413).
     pub(crate) fn line_midpoints(&self, sk: &Sketch) -> Vec<(String, Vec2)> {
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         [&self.anchor, &self.previous]
             .into_iter()
             .flatten()
@@ -526,7 +531,7 @@ impl Tracking {
                 let TrackRef::Curve(id) = reference else { return None };
                 let index = sk.curve_index(id)?;
                 matches!(sk.curves.get(index)?.kind, CurveKind::Line { .. }).then_some(())?;
-                Some((id.clone(), Self::reference(sk, index)?))
+                Some((id.clone(), Self::reference(sk, index, &shown)?))
             })
             .collect()
     }
@@ -654,8 +659,9 @@ impl Tracking {
         // Centres and midpoints come first, so a point on one of them names the curve.
         let mut nearest = 8.0;
         let mut nearest_ref = None;
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let Some(p) = Self::reference(sk, index).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
+            let Some(p) = Self::reference(sk, index, &shown).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
             let distance = cursor.distance(p);
             if distance < nearest {
                 nearest = distance;
@@ -759,6 +765,7 @@ pub(crate) fn track_and_show(app: &mut SolveApp, painter: &egui::Painter, proj: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn sk() -> Sketch {
         let mut s = Sketch::new();
@@ -934,7 +941,7 @@ mod tests {
         let s = sk();
         let prev = Vec2::new(30.0, 20.0);
         // Tangent points from (30, 20) to the circle at (30, 0) r 5.
-        let half = (5.0f64 / 20.0).acos();
+        let half = (5.0f64 / 20.0).det_acos();
         let t = Vec2::new(30.0, 0.0) + Vec2::from_angle(std::f64::consts::FRAC_PI_2 + half) * 5.0;
         let i = tangent(&s, prev, t + Vec2::new(0.2, 0.1), 0.5).expect("tangent");
         assert_eq!(i.kind, Kind::Tangent);

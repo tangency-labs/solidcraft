@@ -87,6 +87,52 @@ pub fn output_schema_for<T: JsonSchema>() -> Schema {
     Schema::try_from(value).unwrap_or(schema)
 }
 
+/// The output schema the command `id` publishes: its reply type's (`output`), and for a
+/// `sketch.*` command also `created`, the ids it added, which `Session::with_created` puts in
+/// every such reply that is an object, whether or not the reply type describes it. A reply type
+/// that describes `created` itself keeps its own description.
+pub fn published_output_schema(id: &str, output: crate::cmd::SchemaFn) -> Value {
+    let mut value = output().to_value();
+    if !id.starts_with("sketch.") {
+        return value;
+    }
+    let mut created = output_schema_for::<super::sketch_shapes::Created>().to_value();
+    if let Some(o) = created.as_object_mut() {
+        o.retain(|key, _| !matches!(key.as_str(), "$schema" | "title"));
+        if let Some(properties) = o.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.remove("finished_sketch");
+        }
+        o.insert("description".into(), json!("What the command added to its sketch: the ids the sketch has now and did not before."));
+    }
+    // A reply object: the root, a branch of it, or a type a branch names by `$ref`.
+    fn add(node: &mut Value, created: &Value, refs: &mut Vec<String>) {
+        let Some(object) = node.as_object_mut() else { return };
+        if let Some(name) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+            refs.push(name.to_string());
+        }
+        if (object.get("type").and_then(Value::as_str) == Some("object") || object.contains_key("properties"))
+            && let Some(properties) = object.entry("properties").or_insert_with(|| json!({})).as_object_mut()
+        {
+            properties.entry("created").or_insert_with(|| created.clone());
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = object.get_mut(key).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    add(branch, created, refs);
+                }
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    add(&mut value, &created, &mut refs);
+    for name in refs {
+        if let Some(definition) = value.get_mut("$defs").and_then(|d| d.get_mut(&name)) {
+            add(definition, &created, &mut Vec::new());
+        }
+    }
+    value
+}
+
 /// One way a call breaks a contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Issue {
@@ -154,7 +200,8 @@ impl<P: DeserializeOwned + JsonSchema + 'static> Contract for TypedContract<P> {
 }
 
 /// The most keys of one call that are looked at, and the longest key given a suggestion.
-pub(crate) const MAX_KEYS: usize = 64;
+#[doc(hidden)]
+pub const MAX_KEYS: usize = 64;
 const MAX_KEY_LEN: usize = 64;
 const MAX_MESSAGE_LEN: usize = 300;
 const MAX_WHOLE_LEN: usize = 4096;

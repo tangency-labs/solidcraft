@@ -2,6 +2,7 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
@@ -478,7 +479,7 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
     if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.powf((minor.log10() + 1e-9).floor());
+    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
     let mantissa = (minor / p).round();
     // The neighbouring steps of the 1, 2, 5 sequence.
     let (finer, coarser) = if mantissa < 1.5 {
@@ -489,17 +490,17 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
         (minor * 0.4, minor * 2.0)
     };
     let half = GRID_LEVEL_BLEND * 0.5;
-    let l = raw.log10();
+    let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
-    let (lo, hi) = if coarser.log10() - l < half {
+    let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
         (finer, minor)
     } else {
         return None;
     };
-    let s = ((l - hi.log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
+    let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
     // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
     // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
     // same zooms as before; its two halves are each as long as half a nested cross-fade.
@@ -896,8 +897,9 @@ fn sketch_lines_in(
     // While a group is open for editing its contents, they take the group's colour and the rest
     // of the sketch the colour of a sketch not being edited.
     let open = if active { sk.open_contents().map(|(_, curves)| curves) } else { None };
+    let shown = sketch_curves_visible(sk);
     for (i, c) in sk.curves.iter().enumerate() {
-        if !sketch_curve_visible(sk, i) {
+        if !shown.get(i).copied().unwrap_or(false) {
             continue;
         }
         let determined_now = determined.get(i).copied().unwrap_or(false);
@@ -973,8 +975,23 @@ fn sketch_lines_in(
 /// Drawing and picking share this one answer so they cannot drift: geometry that is not on
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
+    curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
+/// once for the whole sketch, for a loop over its curves.
+pub fn sketch_curves_visible(sk: &Sketch) -> Vec<bool> {
+    let sources = sk.cut_sources();
+    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || sources.get(i).copied().unwrap_or(false))).collect()
+}
+
+fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) -> bool {
     let Some(c) = sk.curves.get(i) else { return false };
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
+        return false;
+    }
+    // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
+    if c.link.is_some() && c.construction && cut_source() {
         return false;
     }
     if c.link.is_some() && !sk.is_text_curve(i) {
@@ -1073,6 +1090,28 @@ impl<'a> SketchPointVisibility<'a> {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
+        }
+        // The points of a projected curve that pieces were cut from (#8979), where no other curve
+        // uses them: the trimmed-away end of a projected edge is not there to snap to.
+        let sources = sk.cut_sources();
+        if sources.contains(&true) {
+            let mut shown = vec![false; sk.points.len()];
+            let mut cut = vec![false; sk.points.len()];
+            for (i, curve) in sk.curves.iter().enumerate() {
+                let flags = if sources.get(i).copied().unwrap_or(false) { &mut cut } else { &mut shown };
+                for p in curve.kind.point_ids() {
+                    if let Some(f) = flags.get_mut(p) {
+                        *f = true;
+                    }
+                }
+            }
+            hidden.extend(
+                sk.points
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| cut.get(*i).copied().unwrap_or(false) && !shown.get(*i).copied().unwrap_or(true))
+                    .map(|(_, p)| p.id.as_str()),
+            );
         }
         for handle in sk.curves.iter().flat_map(|curve| match &curve.kind {
             CurveKind::Spline { handles, .. } => handles.as_slice(),
