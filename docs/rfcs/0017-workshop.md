@@ -58,7 +58,7 @@ SolidCraft starts with three kinds: plugins, generators and themes. Code runs in
 | Kind | What it is | Runs code | Exists today |
 |---|---|---|---|
 | **Plugin** | Commands, importers, exporters, panels, workspaces: a sandboxed WebAssembly component with a `runtime` in its manifest (RFC 0002, RFC 0015) | Yes | Yes, in `crates/craft-plugin` |
-| **Theme** | Data only: colour themes and the view backgrounds and tints that go with them | No | Yes (`themes@0.1`, `shaders@0.2`, a package with no runtime) |
+| **Theme** | Data only: colour themes and the view backgrounds and tints that go with them, and view navigators (Amendment 1) | No | Yes (`themes@0.1`, `shaders@0.2`, a package with no runtime) |
 | **Part generator** | Builds a part from a vendor ordering code or from parameters (section 2.3) | Yes (a plugin with a `generators` declaration) | No |
 
 A package may be more than one thing, as a plugin that ships its own theme already may. The Workshop shows its **primary kind** (the first that applies in the order generator, plugin, theme, so a plugin that declares `generators` is shown as a generator) and lists the rest as contents.
@@ -69,12 +69,13 @@ No change to the package. The Workshop adds a listing around it (section 4.2). A
 
 ### 2.2 Themes
 
-A theme is a package whose manifest has no `runtime` and one or both of two data sections, each behind a capability the host already serves:
+A theme is a package whose manifest has no `runtime` and one or more of these data sections, each behind its own capability:
 
 | Section | Capability | Contents |
 |---|---|---|
 | `themes` | `themes@0.1` (exists) | Colour themes for the theme picker |
 | `shaders` | `shaders@0.2` (exists) | View backgrounds and tints, shown with the theme |
+| `navigators` | `navigators@0.1` (proposed in Amendment 1) | View navigators for the navigator picker |
 
 A theme is data: no code, no network, nothing to grant. Its approval screen is short: name, publisher, licence, what it adds, and nothing to grant. A host that predates a section refuses the package with a clear reason ("needs a newer SolidCraft"), because the manifest keeps its strict field set (`deny_unknown_fields`) and an unserved capability is refused before anything is used; the index records each release's required capabilities and `min_host_version`, so the Workshop does not offer such a package to an older host in the first place.
 
@@ -529,7 +530,7 @@ A package declares at most 8 navigators. A `.json` file is at most 1 MiB and a `
 | `format` | `solidcraft-navigator/1` |
 | `name` | What the navigator list shows, at most 80 characters on one line |
 | `body` | The snapshot the Custom navigator already stores: its points, triangles, the face each triangle belongs to, its edges, its colour and its face colours. The same reader reads it, with the same limits: at most 10,000 triangles, and its thinnest width at least a fifth of its widest. |
-| `texture` | Optional, `modeled` (the default: the body's own colours, the point of a shared navigator) or `themed` (the theme's navigator colours). The person's own texture choice overrides it. |
+| `texture` | Optional, `modeled` (the default: the body's own colours, the point of a shared navigator) or `themed` (the theme's navigator colours). It is applied once, when the person chooses the navigator (in Preferences, the navigator's menu, `view.navigator` or the offer): choosing it sets `navigator_texture` to this value, as if the person had picked it in the same step. After that the person's own texture choice stands, and the package's value is not read again, so no extra preference is needed to tell an untouched setting from a chosen one. |
 | `views` | Optional. A face (by its number in the snapshot) mapped to the direction a click on it looks along, `look`, and optionally which way is up, `up`, both in the body's own axes. A face not listed looks straight at itself, as the Custom navigator does today. This lets a curved face, or letters standing on a face, choose a view. |
 | `anchors` | Optional, at most 16 named points in the body's own coordinates, such as a perch or a doorway. Names are 1 to 32 lowercase letters, digits, `-` and `_`. This amendment only keeps and lists them; a later amendment to [RFC 0015](0015-plugin-ui-workspaces.md) can hand their on-screen positions to the same package's overlay, so a view overlay can play on the navigator. |
 
@@ -565,7 +566,7 @@ Navigators are drawn only in a window. In the CLI, over MCP and in tests nothing
 1. A package with one navigator lists it in Preferences and in the navigator's menu while it is on, and not while it is off.
 2. Turning on a package with no `offer` leaves the person's navigator as it was. A package with `offer` shows the offer once in a window: **Use this navigator** chooses it, **Not now** leaves the navigator as it was, and neither is asked again, also after an update; a headless install never offers.
 3. Choosing it draws the body with its face colours; a click on a face listed in `views` looks along that face's `look` with its `up`, and a face not listed looks straight at itself.
-4. A file over 10,000 triangles, too thin, over 1 MiB, or with a `views` face the snapshot doesn't have, an anchor name that breaks the rules, or more than 16 anchors, is not offered, and `plugin check` names the reason.
+4. A navigator over 10,000 triangles, too thin, from a `.json` file over 1 MiB or a `.sc` design over 16 MiB, or with a `views` face the snapshot doesn't have, an anchor name that breaks the rules, or more than 16 anchors, is not offered, and `plugin check` names the reason.
 5. Turning the package off draws the signed axes and says so once; turning it back on lists it without choosing it.
 6. A settings profile naming a package navigator loads as signed axes on a machine without the package.
 7. `view.navigator_export` writes a file from a body that the Custom navigator accepts, refuses one it refuses, and the written file reads back to the same drawing.
