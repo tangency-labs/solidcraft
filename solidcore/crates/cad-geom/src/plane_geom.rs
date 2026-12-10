@@ -138,6 +138,7 @@ impl FlatOutline {
     }
 
     /// The outline moved by `by`.
+    #[must_use]
     pub fn moved(&self, by: Vec3) -> FlatOutline {
         FlatOutline {
             normal: self.normal,
@@ -173,7 +174,9 @@ impl FlatOutline {
 /// and the box its outline covers in it ([`FlatOutline::flush_target`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlushTarget {
+    /// The face's plane, its normal the face's outward normal.
     pub plane: Plane,
+    /// The box the face's outline covers in that plane.
     pub shadow: Aabb2,
 }
 
