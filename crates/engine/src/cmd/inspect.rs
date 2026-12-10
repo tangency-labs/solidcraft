@@ -1102,7 +1102,7 @@ fn describe(s: &mut Session, p: &Value) -> Result<Value> {
         state: super::state::command_state(s, &super::state::StateOverlay::default(), spec.id),
         params: spec.params.to_string(),
         input: spec.contract.map(|c| c.input_schema().to_value()),
-        output: spec.output.map(|f| f().to_value()),
+        output: spec.output.map(|f| crate::schema::published_output_schema(spec.id, f)),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
