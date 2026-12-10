@@ -1350,6 +1350,8 @@ fn scene_key_base(app: &SolveApp) -> u64 {
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The renderer keeps the picture of a closed design, whose addresses another may have.
+    app.session.uid.hash(&mut h);
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
     app.session.surface_types.hash(&mut h);
@@ -11047,6 +11049,43 @@ impl ViewportState {
         self.sketch_hold.stale = false;
         self.drag = None;
         self.scene_world = None;
+    }
+
+    /// Let go of the closed design drawn last: its model states, meshes and scenes, gigabytes of a
+    /// large one. The design drawn next replaces those its first frames ask for, but not the others,
+    /// and behind the start page no design is drawn: it stayed in memory.
+    pub(crate) fn forget_design(&mut self) {
+        ViewScenes::default().swap(self);
+        self.lod_patch = None;
+        self.pick_bounds = Default::default();
+        self.body_tree = Default::default();
+        self.lod_bodies = Default::default();
+        self.sketch_bounds = Default::default();
+        self.plane_faces = Default::default();
+        self.feature_names = Default::default();
+        self.active_bodies = Default::default();
+        self.sketch_hosts = Default::default();
+        self.blocks = Default::default();
+        self.instanced_tris = Default::default();
+        self.look_parts = Default::default();
+        self.instanced_edges = Default::default();
+        self.simplified_edges = Default::default();
+        self.repeated = Default::default();
+        self.member_ends = Default::default();
+        self.mesh_bounds = Default::default();
+        self.section_index = Default::default();
+        self.pick_index = Default::default();
+        self.cloud_pick_index = Default::default();
+        self.shadow = Default::default();
+        self.display = Default::default();
+        self.hover_block = Default::default();
+        self.joint_handles = None;
+        // Keyed by the document's address, which another's may have once this one is freed.
+        self.appearance = Default::default();
+        // Emptied first: a worker under way has the same map, and would go on with the meshes
+        // waiting in it.
+        self.mesh_lods.retain(&Default::default());
+        self.mesh_lods = Default::default();
     }
 }
 

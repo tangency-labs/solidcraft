@@ -6131,6 +6131,11 @@ impl SolveApp {
         }
         let mut slots = documents::live_view_picture_slots(self);
         slots.extend(view_windows::retain_picture_slots(self));
+        // The last design's picture goes with it: the blank design has the same slot, but behind
+        // the start page its view draws nothing to replace it.
+        if std::mem::take(&mut self.docs.last_closed) {
+            slots.clear();
+        }
         if let Some(state) = state
             && let Some(renderer) = state.renderer.write().callback_resources.get_mut::<solidcraft_viewport_gpu::view::Renderer>()
         {

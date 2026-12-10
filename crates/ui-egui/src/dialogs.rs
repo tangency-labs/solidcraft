@@ -4287,7 +4287,7 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     let key = (body.to_string(), face);
     let known = FACE_PLANES.with(|c| {
         let c = c.borrow();
-        c.0.as_ref().filter(|k| std::sync::Arc::ptr_eq(k, &st)).and_then(|_| c.1.get(&key).copied())
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).copied() } else { None }
     });
     if let Some(found) = known {
         return found;
@@ -4295,8 +4295,8 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     let found = st.body(body).and_then(|b| face_plane(b, face));
     FACE_PLANES.with(|c| {
         let mut c = c.borrow_mut();
-        if !c.0.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &st)) {
-            *c = (Some(st.clone()), std::collections::HashMap::new());
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::HashMap::new());
         }
         c.1.insert(key, found);
     });
@@ -4343,7 +4343,7 @@ pub(crate) fn sketch_plane_face(s: &Session, body: &str, face: usize) -> Option<
     let key = (body.to_string(), face);
     let known = SKETCH_PLANES.with(|c| {
         let c = c.borrow();
-        c.0.as_ref().filter(|k| std::sync::Arc::ptr_eq(k, &st)).and_then(|_| c.1.get(&key).copied())
+        if std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) { c.1.get(&key).copied() } else { None }
     });
     if let Some(found) = known {
         return found;
@@ -4352,8 +4352,8 @@ pub(crate) fn sketch_plane_face(s: &Session, body: &str, face: usize) -> Option<
     let found = st.body(body).map_or(Some(None), |b| sketch_plane(b, face))?;
     SKETCH_PLANES.with(|c| {
         let mut c = c.borrow_mut();
-        if !c.0.as_ref().is_some_and(|k| std::sync::Arc::ptr_eq(k, &st)) {
-            *c = (Some(st.clone()), std::collections::HashMap::new());
+        if !std::ptr::eq(c.0.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *c = (std::sync::Arc::downgrade(&st), std::collections::HashMap::new());
         }
         c.1.insert(key, found);
     });
@@ -4384,21 +4384,21 @@ pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
 }
 
 thread_local! {
-    /// The faces looked up in one model state, with that state (kept, so the pointer stays its
-    /// own). A B-spline face's flatness is a kernel query, and an open Section Analysis on a
-    /// face asks for its plane several times a frame.
+    /// The faces looked up in one model state, with that state (held weakly: its pointer stays
+    /// its own, and a closed design's model is freed). A B-spline face's flatness is a kernel
+    /// query, and an open Section Analysis on a face asks for its plane several times a frame.
     #[allow(clippy::type_complexity)]
     static FACE_PLANES: std::cell::RefCell<(
-        Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+        std::sync::Weak<solidcraft_engine::doc::ModelState>,
         std::collections::HashMap<(String, usize), Option<(Vec3, Vec3)>>,
-    )> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    )> = std::cell::RefCell::new((std::sync::Weak::new(), std::collections::HashMap::new()));
     /// [`sketch_plane_face`]'s faces, kept apart from [`FACE_PLANES`]: the two answer a blend or
     /// revolution differently.
     #[allow(clippy::type_complexity)]
     static SKETCH_PLANES: std::cell::RefCell<(
-        Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+        std::sync::Weak<solidcraft_engine::doc::ModelState>,
         std::collections::HashMap<(String, usize), Option<(Vec3, Vec3)>>,
-    )> = std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    )> = std::cell::RefCell::new((std::sync::Weak::new(), std::collections::HashMap::new()));
 }
 
 /// A plane input as a command parameter: an origin/construction plane name or a face plane.

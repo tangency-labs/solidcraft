@@ -13,12 +13,13 @@
 //!   them all; they stay out of the way while a sketch is edited.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::{FontId, Stroke, vec2};
 use solidcraft_engine::doc::weld::WeldRecord;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
 
@@ -49,8 +50,9 @@ pub(crate) struct Shown {
 }
 
 thread_local! {
-    /// The welds as last worked out, keyed by the design and the model they were worked out on.
-    static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
+    /// The welds as last worked out, keyed by the design and the model they were worked out on
+    /// (held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
     /// Where each symbol was drawn last (screen): its id and the ink's box, for tests and scripts.
     static DRAWN: RefCell<Vec<(u64, egui::Rect)>> = const { RefCell::new(Vec::new()) };
 }
@@ -71,8 +73,8 @@ fn convention(record: &WeldRecord) -> weld::Convention {
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
     let shown: Vec<Shown> = doc

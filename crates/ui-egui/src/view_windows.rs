@@ -2127,6 +2127,10 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
     }
     let root_focus = returned_focus_tab;
     documents::select_tab(app, root_focus.unwrap_or(root));
+    // Closed from one of its windows, whose view was in place of the main window's.
+    if !app.docs.tab_open(root) {
+        documents::forget_closed(app);
+    }
     app.home.open = root_focus.is_none() && root_home;
     crate::view_window_drag::show_native_preview(app, ctx);
     for host in old {
