@@ -1377,6 +1377,36 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// RFC 0025 §4.6: dragging a weld's symbol moves its elbow with the shared drag, on the plane of
+/// the joint's frame that faces the screen, and saves the place in that frame
+/// (`weld.symbol.place {offset}`): one undo step for the whole drag, and the symbol is drawn where
+/// it was dropped.
+#[test]
+fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    let before = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    let (from, to) = (before.center(), before.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    // The point's frame: along x, toward the side (up, z), across both (-y, toward the viewer).
+    let offset = h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).expect("the drag saved a place");
+    assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2] == 0.0, "moved on the face-on plane, right and still above: {offset:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn");
+    assert!((after.center().x - to.x).abs() < 4.0 && (after.center().y - to.y).abs() < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.
