@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use cad_geom::det::DetMath;
+
 use solidcraft_doc::{Document, FabricationMode, IntentSetup, IntentValue, ModelBody};
 use solidcraft_feature_print_bridges::{Finding, Kind};
 use solidcraft_io::Format;
@@ -279,7 +281,7 @@ fn slabs(floor: &Floor, body: Option<&ModelBody>, style: Style, direction: [f64;
     let r = floor.finding.radius;
     let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
     let w = (big * big - r * r).max(0.0).sqrt();
-    let theta = (r / big).clamp(-1.0, 1.0).asin();
+    let theta = (r / big).clamp(-1.0, 1.0).det_asin();
     let sweep = std::f64::consts::PI - 2.0 * theta;
     // The two half-moons either side of a slot 2 r wide along the plane's x.
     let pad = |sign: f64| {
@@ -334,7 +336,7 @@ fn ring(floor: &Floor, n: [f64; 3], offset: f64, outline: f64) -> Vec<[f64; 3]> 
         Kind::Step => (0..RING)
             .map(|k| {
                 let a = std::f64::consts::TAU * k as f64 / RING as f64;
-                at(outline * a.cos(), outline * a.sin())
+                at(outline * a.det_cos(), outline * a.det_sin())
             })
             .collect(),
         Kind::Roof => {

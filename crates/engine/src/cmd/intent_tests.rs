@@ -3,6 +3,7 @@
 //! a setup adds (File > Export adds nothing). The expected values are derived by hand from each
 //! fixture's geometry.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use solidcraft_doc::FabricationMode;
@@ -715,7 +716,7 @@ fn a_floor_fills_one_whole_layer_on_the_grid() {
 fn a_criss_cross_bridge_has_the_slot_and_the_square_openings() {
     let (big, small, layer) = (5.5_f64, 3.0_f64, 0.2);
     let disc = std::f64::consts::PI * big * big;
-    let slot = 2.0 * (small * (big * big - small * small).sqrt() + big * big * (small / big).asin());
+    let slot = 2.0 * (small * (big * big - small * small).sqrt() + big * big * (small / big).det_asin());
     let first = disc - slot;
     let second = disc - 4.0 * small * small;
     // The default for a hole this wide (6 mm, at least two 0.45 mm lines across) is criss-cross.
@@ -785,7 +786,7 @@ fn plate_volume(s: &Session) -> f64 {
 /// wider than the hole, each less the bore's disc.
 fn layers_volume(rc: f64, r: f64, layer: f64) -> f64 {
     let q = r + 0.01;
-    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).asin());
+    let slot = 2.0 * (q * (rc * rc - q * q).sqrt() + rc * rc * (q / rc).det_asin());
     layer * (slot - std::f64::consts::PI * r * r) + layer * (4.0 * q * q - std::f64::consts::PI * r * r)
 }
 
