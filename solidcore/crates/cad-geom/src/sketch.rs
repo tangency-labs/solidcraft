@@ -646,12 +646,18 @@ mod tests {
     #[test]
     fn a_typed_width_corners_and_reads_across_the_first_edge() {
         let v = Vec2::new;
-        assert_eq!(corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, 3.0), 5.0), v(4.0, 5.0));
+        assert_eq!(
+            corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, 3.0), 5.0),
+            v(4.0, 5.0)
+        );
         assert_eq!(
             corner_at_width(v(0.0, 0.0), v(10.0, 0.0), v(4.0, -3.0), 5.0),
             v(4.0, -5.0)
         );
-        assert_eq!(corner_at_width(v(2.0, 2.0), v(2.0, 2.0), v(5.0, 4.0), 5.0), v(5.0, 7.0));
+        assert_eq!(
+            corner_at_width(v(2.0, 2.0), v(2.0, 2.0), v(5.0, 4.0), 5.0),
+            v(5.0, 7.0)
+        );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
     }
