@@ -29095,9 +29095,6 @@ fn world_state_placed(
             let mut placed = if !placed_apart(b, &bm) {
                 let mut placed = b.clone();
                 placed.name = names.name(&b.name, comp, &path);
-                if !path.is_empty() {
-                    placed.lattice = None;
-                }
                 placed
             } else {
                 // The same order as the jobs: this body's, made above.

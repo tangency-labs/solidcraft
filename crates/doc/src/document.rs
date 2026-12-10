@@ -3924,8 +3924,8 @@ pub enum FeatureKind {
     /// A lattice body (#18155): a strut lattice or a network gyroid filling a box, as a closed mesh
     /// within a proved distance of the exact surface, with a proved volume
     /// (`solidcraft_feature_lattice`). STL and 3MF preserve the unchanged mesh in its build
-    /// placement. Placed or moved occurrences, body transfers, native links and geometry edits
-    /// export as ordinary meshes.
+    /// placement, including an occurrence at identity placement. Moved occurrences, body
+    /// transfers, native links and geometry edits export as ordinary meshes.
     Lattice {
         spec: solidcraft_feature_lattice::LatticeSpec,
     },

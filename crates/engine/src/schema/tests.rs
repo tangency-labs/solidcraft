@@ -683,6 +683,14 @@ pub(crate) fn conforms(root: &Value, node: &Value, v: &Value) -> bool {
     if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
         return root.get("$defs").and_then(|d| d.get(name)).is_some_and(|t| conforms(root, t, v));
     }
+    if node.get("const").is_some_and(|expected| expected != v) {
+        return false;
+    }
+    if let Some(branches) = node.get("oneOf").and_then(Value::as_array)
+        && branches.iter().filter(|branch| conforms(root, branch, v)).take(2).count() != 1
+    {
+        return false;
+    }
     if let Some(branches) = node.get("anyOf").and_then(Value::as_array)
         && !branches.iter().any(|b| conforms(root, b, v))
     {

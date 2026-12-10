@@ -4588,7 +4588,7 @@ fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solid
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
     let (bytes, notes) = solidcraft_io::export_stl_face_solids(&state, bodies, quality)?;
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     let mut warnings = laid.warnings;
     warnings.extend(notes);
     let skipped = skipped_from_warnings(&warnings);
@@ -5885,6 +5885,43 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(names, want, "six blocks, named by the faces' persistent names");
         assert_eq!(faced.matches("endsolid ").count(), 6);
         assert_eq!(faced.matches("facet normal").count(), plain.matches("facet normal").count(), "the triangles are the plain export's");
+    }
+
+    #[test]
+    fn face_grouped_stl_cancelled_after_meshing_leaves_the_file_alone() {
+        use solidcraft_doc::progress::{self, Progress};
+        use solidcraft_kernel::watch::{self, Watch};
+        use std::sync::Arc;
+
+        struct CancelAfterMeshing(Arc<Progress>);
+
+        impl Watch for CancelAfterMeshing {
+            fn cancelled(&self) -> bool {
+                false
+            }
+
+            fn progress(&self, stage: &'static str, done: usize, total: usize) {
+                if stage == "mesh_export" && done > 0 && done == total {
+                    self.0.cancel();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.stl");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        for (cmd, params) in [
+            ("file.export", json!({"path": path, "format": "stla", "solids": "face"})),
+            ("file.export_stl", json!({"path": path, "ascii": true, "solids": "face"})),
+        ] {
+            std::fs::write(&path, b"prior contents").unwrap();
+            let progress = Arc::new(Progress::default());
+            let watch = Arc::new(CancelAfterMeshing(progress.clone()));
+            let result = progress::watch(progress, || watch::watching(watch, || s.execute(cmd, &params)));
+            assert!(matches!(result, Err(EngineError::Cancelled(_))), "{result:?}");
+            assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"prior contents");
+        }
     }
 
     /// Per-face solids need ASCII: binary STL, other formats and other values are refused.

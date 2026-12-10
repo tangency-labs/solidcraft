@@ -53,6 +53,30 @@ fn small_cell_clip() -> Value {
     json!({"fill": "cubic", "size": 0.01, "radius": 0.004, "min": [1, 0, 0], "max": [1.0001, 0.0001, 0.0001], "tolerance": 0.0001})
 }
 
+#[test]
+fn reported_deviation_covers_exported_vertices_outside_the_exact_box() {
+    let mut s = Session::default();
+    let reply = run(&mut s, small_cell_clip());
+    let deviation = reply["deviation"].as_f64().unwrap();
+    let state = s.world_state().unwrap();
+    let bytes = solidcraft_io::export(&state, &[], solidcraft_io::Format::StlBinary, "Clip").unwrap();
+    // Every point in the box is within sqrt(2) × 0.0001 mm of the strut on its z edge,
+    // inside the 0.004 mm radius, so the exact clipped solid is the whole cuboid.
+    let lo = [1.0, 0.0, 0.0];
+    let hi = [1.0001, 0.0001, 0.0001];
+    let lower_bound = solidcraft_io::read_stl(&bytes)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|vertex| {
+            let v = vertex.map(f64::from);
+            let outside = |i: usize| (lo[i] - v[i]).max(v[i] - hi[i]).max(0.0);
+            outside(0).hypot(outside(1)).hypot(outside(2))
+        })
+        .fold(0.0, f64::max);
+    assert!(lower_bound > 0.0 && deviation >= lower_bound, "box-surface distance is at least {lower_bound}, reported deviation is {deviation}");
+}
+
 fn ascii_stl_coordinates(bytes: &[u8], prefix: &str) -> Vec<f64> {
     std::str::from_utf8(bytes)
         .unwrap()
@@ -263,13 +287,17 @@ fn assert_ordinary_mesh_exports(state: &solidcraft_doc::ModelState, name: &str) 
 }
 
 #[test]
-fn placed_moved_and_transferred_lattices_export_as_ordinary_meshes() {
+fn identity_placement_keeps_the_proof_until_move_or_transfer() {
     let mut s = Session::default();
     let part = s.execute("component.create", &json!({"name": "Part"})).unwrap();
     run(&mut s, one_cell());
     assert!(s.model.state().body("Lattice").unwrap().lattice_certificate().is_some());
 
-    assert_ordinary_mesh_exports(&s.world_state().unwrap(), "Lattice");
+    let world = s.world_state().unwrap();
+    let certificate = world.body("Lattice").unwrap().lattice_certificate().unwrap();
+    let (objects, _) = solidcraft_io::read_3mf(&solidcraft_io::export(&world, &[], solidcraft_io::Format::ThreeMf, "Cell").unwrap()).unwrap();
+    assert_eq!(objects[0].positions, certificate.points());
+    assert_eq!(objects[0].triangles, certificate.indices());
     s.execute("occurrence.move", &json!({"occurrence": part["occurrence"], "translate": [24, 0, 0], "move_grounded": true})).unwrap();
     let moved = s.world_state().unwrap();
     assert_ordinary_mesh_exports(&moved, "Lattice");
@@ -330,34 +358,44 @@ fn simulator_writers_export_lattices_as_ordinary_meshes() {
 
 #[test]
 fn parallel_turned_components_accept_lattice_move_and_paste() {
-    let mut s = Session::default();
-    let a = s.execute("component.create", &json!({"name": "A"})).unwrap();
-    let mut p = one_cell();
-    p["name"] = json!("Core");
-    p["grade"] = json!({"from": [0, 0, 1], "to": [0, 0, 3], "end": 0.6});
-    run(&mut s, p);
-    let b = s.execute("component.create", &json!({"name": "B", "parent": 0, "activate": false})).unwrap();
-    for (part, z) in [(&a, 0), (&b, 20)] {
-        s.execute(
-            "occurrence.move",
-            &json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "8 deg", "translate": [0, 0, z], "move_grounded": true}),
-        )
-        .unwrap();
-    }
-    s.execute("timeline.copy", &json!({"features": ["Core"]})).unwrap();
-    let pasted = s.execute("timeline.paste", &json!({"component": b["component"]})).unwrap();
-    let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
-    s.execute("component.move_features", &json!({"features": ["Core"], "component": b["component"]})).unwrap();
-    for f in [s.doc.find_feature("Core").unwrap(), s.doc.feature(pasted_id).unwrap()] {
-        let solidcraft_doc::FeatureKind::Lattice { spec } = f.kind else { panic!("expected a lattice") };
-        assert_eq!(f.component, b["component"].as_u64().unwrap());
-        assert!(s.model.result(f.id).unwrap().error.is_none());
-        assert!((spec.min.z + 20.0).abs() < 1e-9);
-        assert!((spec.max.z + 16.0).abs() < 1e-9);
-        let solidcraft_feature_lattice::Fill::Struts { radius: solidcraft_feature_lattice::Grade::Linear { from, to, .. }, .. } = spec.fill else {
-            panic!("expected a graded lattice")
-        };
-        assert!((from.z + 19.0).abs() < 1e-9 && (to.z + 17.0).abs() < 1e-9);
+    for composed in [false, true] {
+        let mut s = Session::default();
+        let a = s.execute("component.create", &json!({"name": "A"})).unwrap();
+        let child = composed.then(|| s.execute("component.create", &json!({"name": "Child", "parent": a["component"]})).unwrap());
+        let mut p = one_cell();
+        p["name"] = json!("Core");
+        p["grade"] = json!({"from": [0, 0, 1], "to": [0, 0, 3], "end": 0.6});
+        run(&mut s, p);
+        let b = s.execute("component.create", &json!({"name": "B", "parent": 0, "activate": false})).unwrap();
+        let angle = if composed { "90 deg" } else { "8 deg" };
+        let source_angle = if composed { "45 deg" } else { angle };
+        let mut rotations = vec![(&a, source_angle, 0), (&b, angle, 20)];
+        if let Some(child) = &child {
+            rotations.push((child, source_angle, 0));
+        }
+        for (part, angle, z) in rotations {
+            s.execute(
+                "occurrence.move",
+                &json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": angle, "translate": [0, 0, z], "move_grounded": true}),
+            )
+            .unwrap();
+        }
+        s.execute("timeline.copy", &json!({"features": ["Core"]})).unwrap();
+        let pasted = s.execute("timeline.paste", &json!({"component": b["component"]})).unwrap();
+        let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
+        s.execute("component.move_features", &json!({"features": ["Core"], "component": b["component"]})).unwrap();
+        for f in [s.doc.find_feature("Core").unwrap(), s.doc.feature(pasted_id).unwrap()] {
+            let solidcraft_doc::FeatureKind::Lattice { spec } = f.kind else { panic!("expected a lattice") };
+            assert_eq!(f.component, b["component"].as_u64().unwrap());
+            assert!(s.model.result(f.id).unwrap().error.is_none());
+            assert!((spec.min.z + 20.0).abs() < 1e-9);
+            assert!((spec.max.z + 16.0).abs() < 1e-9);
+            let solidcraft_feature_lattice::Fill::Struts { radius: solidcraft_feature_lattice::Grade::Linear { from, to, .. }, .. } = spec.fill
+            else {
+                panic!("expected a graded lattice")
+            };
+            assert!((from.z + 19.0).abs() < 1e-9 && (to.z + 17.0).abs() < 1e-9);
+        }
     }
 }
 

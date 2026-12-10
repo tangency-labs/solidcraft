@@ -32,9 +32,9 @@ fn the_input_schema_takes_what_the_command_takes() {
         (json!({"fill": "cubic", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5, "level": null}), false),
         (json!({"fill": "gyroid", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1]}), true),
         (json!({"fill": "octet", "radius": 0.5, "min": [0, 0, 0], "max": [1, 1, 1]}), false),
-        (json!({"fill": "octet", "size": 5, "min": [0, 0], "max": [1, 1, 1]}), false),
-        (json!({"fill": "octet", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "colour": "red"}), false),
-        (json!({"fill": "octet", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "grade": {"from": [0, 0, 0], "end": 1}}), false),
+        (json!({"fill": "octet", "size": 5, "radius": 0.5, "min": [0, 0], "max": [1, 1, 1]}), false),
+        (json!({"fill": "octet", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5, "colour": "red"}), false),
+        (json!({"fill": "octet", "size": 5, "min": [0, 0, 0], "max": [1, 1, 1], "radius": 0.5, "grade": {"from": [0, 0, 0], "end": 1}}), false),
     ] {
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
     }
@@ -68,6 +68,10 @@ fn every_parameter_mode_rejects_extra_keys_and_nulls() {
     let schema = schema.as_value();
     for mode in ParamCheck::ALL {
         let mut s = Session { param_check: mode, ..Session::default() };
+        let mut misspelled = params();
+        misspelled["fill"] = json!("body_centered");
+        let error = s.execute("solid.lattice", &misspelled).unwrap_err().to_string();
+        assert!(error.contains("body_centered"), "{error}");
         for (key, value) in
             [("body_name", json!("Altered")), ("body_names", json!(["Altered"])), ("participants", json!(["*"])), ("touching", json!("one_body"))]
         {

@@ -697,18 +697,21 @@ impl FeatureKind {
         }
         if let FeatureKind::Lattice { spec } = self {
             use solidcraft_feature_lattice::{Fill, Grade};
-            if m[..3] != IDENTITY[..3] || m[3][3] != 1.0 {
+            let mut basis = *m;
+            basis[3][..3].fill(0.0);
+            if !is_identity(&basis) {
                 return Err(crate::DocError::LatticeReframe);
             }
-            spec.min = apply_point(m, spec.min);
-            spec.max = apply_point(m, spec.max);
+            let translation = Vec3::new(m[3][0], m[3][1], m[3][2]);
+            spec.min += translation;
+            spec.max += translation;
             let grade = match &mut spec.fill {
                 Fill::Struts { radius, .. } => radius,
                 Fill::Gyroid { level, .. } => level,
             };
             if let Grade::Linear { from, to, .. } = grade {
-                *from = apply_point(m, *from);
-                *to = apply_point(m, *to);
+                *from += translation;
+                *to += translation;
             }
             return Ok(());
         }

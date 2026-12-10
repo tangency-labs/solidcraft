@@ -989,7 +989,7 @@ struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<
 
 impl SavedModel {
     /// Whether these cache records can hold lattice geometry without its certificate.
-    pub fn has_lattice_mesh_records(&self, doc: &Document) -> bool {
+    fn has_lattice_mesh_records(&self, doc: &Document) -> bool {
         let ids: std::collections::HashSet<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Lattice { .. })).map(|f| f.id).collect();
         !ids.is_empty()
             && self.records.get("model_bodies").and_then(Json::as_array).into_iter().flatten().any(|record| {
