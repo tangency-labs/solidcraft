@@ -3075,7 +3075,8 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
             };
             let Some(joint) = joint else { continue };
             let Some((p0, p1)) = ends else { continue };
-            if !out.tried.iter().any(|(_, x, y)| (*x, *y) == (ia, ib) || (*x, *y) == (ib, ia)) {
+            // Only the survey reads the meetings tried ([`flat_joints`]); a build does not keep them.
+            if survey && !out.tried.iter().any(|(_, x, y)| (*x, *y) == (ia, ib) || (*x, *y) == (ib, ia)) {
                 out.tried.push((joint, ia, ib));
             }
             for (owner_index, other, plane) in [(ia, ib, &pa.mid), (ib, ia, &pb.mid)] {
