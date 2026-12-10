@@ -169,7 +169,11 @@ fn smooth_joints(rows: &mut [Vec<CPoint>], knots: &[f64], degree: usize, limit: 
     let clamped = |r: Option<&(usize, f64, usize)>| r.is_some_and(|&(_, _, n)| n == degree + 1);
     if count > 3 && clamped(runs.first()) && clamped(runs.last()) && rows.first() == rows.last() {
         let next = runs.get(1).map(|&(_, x, _)| x);
-        let last = runs.len().checked_sub(2).and_then(|j| runs.get(j)).map(|&(_, x, _)| x);
+        let last = runs
+            .len()
+            .checked_sub(2)
+            .and_then(|j| runs.get(j))
+            .map(|&(_, x, _)| x);
         if let (Some(next), Some(last)) = (next, last) {
             joints.push((count - 2, vec![0, count - 1], 1, hi - last, next - lo));
         }
@@ -868,13 +872,17 @@ mod tests {
         for (i, y) in [(2, -h / 6.0), (3, h / 3.0), (4, 5.0 * h / 6.0)] {
             for (c, z) in [(0, 0.0), (1, 10.0)] {
                 let p = rows[i][c];
-                assert!((p.y - y).abs() <= 1e-20, "point {i}, column {c}: {} vs {y}", p.y);
+                assert!(
+                    (p.y - y).abs() <= 1e-20,
+                    "point {i}, column {c}: {} vs {y}",
+                    p.y
+                );
                 assert_eq!((p.x, p.z), (net(h)[i][c].x, z));
             }
         }
-        for c in 0..2 {
-            let mid = 0.5 * (rows[2][c].y + rows[4][c].y);
-            assert!((rows[3][c].y - mid).abs() <= 1e-20);
+        for ((before, at), after) in rows[2].iter().zip(&rows[3]).zip(&rows[4]) {
+            let mid = 0.5 * (before.y + after.y);
+            assert!((at.y - mid).abs() <= 1e-20);
         }
         // the other points, off the joint, are untouched
         for i in [0, 1, 5, 6] {
