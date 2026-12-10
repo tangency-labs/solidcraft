@@ -1083,7 +1083,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         params,
         features,
         marker,
-        next_id,
+        // `next_id` only hands out ids: every field whose values it numbers is compared here,
+        // so a placement that takes an id leaves every evaluation input as it was (#1147).
+        next_id: _,
         reserved_body_names,
         components,
         occurrences: _,
@@ -1163,7 +1165,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
-        && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
@@ -1229,6 +1230,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         participants,
         touching,
+        keep_removed,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
@@ -1254,6 +1256,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *plain_face_names == b.plain_face_names
         && *participants == b.participants
         && *touching == b.touching
+        && *keep_removed == b.keep_removed
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order

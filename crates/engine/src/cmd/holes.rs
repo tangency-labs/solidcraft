@@ -406,13 +406,13 @@ fn one_hole(
     let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
     let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
-    let counterbore = segments
-        .iter()
-        .filter(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && run(s)[0].abs() <= COAXIAL_MM)
-        .max_by(|a, c| a.d.total_cmp(&c.d))
-        .map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
-    let countersink =
-        countersink_at(b, faces, entry, into, entry_r).map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    let bored = segments.iter().filter(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
+    let counterbore = bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
+    // A countersink with head clearance opens out of the floor of its pocket, which reads as a
+    // counterbore as wide as the countersink's rim: it is looked for there too.
+    let countersink = countersink_at(b, faces, entry, into, entry_r)
+        .or_else(|| bored.and_then(|s| countersink_at(b, faces, entry + into * run(s)[1], into, dmin * 0.5)))
+        .map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
     // The face the hole starts on reaches out to the widest part at the entry.
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()

@@ -1668,6 +1668,41 @@ fn an_edit_that_sets_another_to_point_or_clears_the_plane_ends_at_the_point() {
     }
 }
 
+/// An extrude kept on its old start at a slanted From face's level (`from_level`, as a design
+/// saved before From followed a slanted face) leaves that start once an edit moves From to a
+/// construction point, even one that lies on the same face: a reference is no face. Picking the
+/// face again is then a new pick, so it starts on the face, as a new extrude does (#8527). The
+/// wedge's top is z = 20 + x / 2; the post over x 5 to 15 starts on it at z 22.5, at its level
+/// through the middle of the profile at z 25, and at the point (4, 5, 22) at z 22.
+#[test]
+fn a_from_face_picked_again_after_a_construction_point_starts_on_the_face() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "body_name": "Wedge"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "Lid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 4, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 5, "name": "PY"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "Slope", "name": "OnSlope"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 2], "p1": [15, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_face = json!({"sketch": "Top", "from": [10, 5, 25], "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", on_face.clone())["feature"].clone();
+    let bottom = |s: &mut Session| volume_and_z(s, "Post").1;
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"from_level": true}}}));
+    assert!((bottom(&mut s) - 25.0).abs() < 1e-6, "{}", bottom(&mut s));
+    let on_point = json!({"sketch": "Top", "from": {"construct_point": "OnSlope"}, "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_point}));
+    assert!((bottom(&mut s) - 22.0).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_face}));
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+}
+
 /// The run between a slanted To plane and the start has no second side: two sides are refused,
 /// not dropped (#8527).
 #[test]

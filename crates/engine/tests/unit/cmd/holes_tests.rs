@@ -194,6 +194,33 @@ fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
     assert!(sunk.get("counterbore").is_none(), "{sunk}");
 }
 
+/// A countersink with head clearance: the pocket over it reads as a counterbore as wide as the
+/// countersink's rim, and the countersink is found at the pocket's floor, not lost.
+#[test]
+fn a_countersink_under_its_head_clearance_is_reported() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 10, "head_clearance": 1, "name": "Sunk"}),
+    );
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let sunk = at(&r, 45.0, 20.0);
+    assert!(close(&sunk["diameter"], 5.0) && close(&sunk["depth"], 8.0), "{sunk}");
+    assert!(close(&sunk["countersink"]["diameter"], 10.0) && close(&sunk["countersink"]["angle_deg"], 90.0), "{sunk}");
+    assert!(close(&sunk["counterbore"]["diameter"], 10.0) && close(&sunk["counterbore"]["depth"], 1.0), "{sunk}");
+    // A plain counterbore's flat floor has no countersink.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 10, "cb_depth": 1, "name": "Bored"}),
+    );
+    let bored = at(&run(&mut s, "inspect.holes", json!({})), 15.0, 20.0);
+    assert!(bored.get("countersink").is_none(), "{bored}");
+}
+
 #[test]
 fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() {
     let mut s = crate::session();
