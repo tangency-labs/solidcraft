@@ -1647,6 +1647,24 @@ impl ProceduralBlend {
         answers
     }
 
+    /// Not upstream (#29960): the domain [`ProceduralBlend::evaluate`] clamps `uv` into:
+    /// the net's ([`BSplineSurface::evaluation_domain`]) where the net answers the
+    /// [`NetScope`], else the definition's ([`ProceduralBlend::definition_evaluation_domain`]).
+    #[must_use]
+    pub fn evaluation_domain(&self, k: &Kernel) -> Option<Extent2d> {
+        if self.net_answers(k) {
+            self.net.evaluation_domain()
+        } else {
+            self.definition_evaluation_domain()
+        }
+    }
+
+    /// The domain the definition's evaluation clamps `uv` into, the net's natural domain;
+    /// `None` where the net evaluates out of bounds.
+    fn definition_evaluation_domain(&self) -> Option<Extent2d> {
+        (!self.net.is_out_of_bounds_enabled()).then(|| self.net.natural_uv_domain())
+    }
+
     /// `Evaluate`: the definition's partials at `uv` in the surface's parameters (the
     /// net's where it answers the [`NetScope`], [`ProceduralBlend::net_answers`]). `uv`
     /// is clamped to the domain as the net's evaluation clamps it; with
@@ -1677,11 +1695,9 @@ impl ProceduralBlend {
                 "only the upper half needs equal orders",
             ));
         }
-        let mut s_uv = uv;
-        let domain = self.net.natural_uv_domain();
-        if !domain.contains_point(s_uv, 0.0) && !self.net.is_out_of_bounds_enabled() {
-            s_uv = domain.clamp_point(s_uv);
-        }
+        let s_uv = self
+            .definition_evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
         let simple = EvaluateFlags {
             only_upper_half: false,
             ..flags
