@@ -17129,6 +17129,74 @@ fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
     edge_at(&body, [0.0, radius, height - b]);
 }
 
+/// #15243: the base rim of a cone takes a two-distance fillet, as a cylinder's rim does, for a
+/// narrowing cone (an acute wedge of 71.6°) and a widening one (108.4°). Before the change the
+/// exact path refused every cone ("the selected edge does not admit an exact conic blend").
+///
+/// The expected volume comes from the section alone. A cone is straight in the meridian, so the
+/// removed region lies in a wedge of angle `w` between the base and the cone's side. With equal
+/// setbacks `d` the blend is the circular fillet of radius `d tan(w/2)` (the command's volumes
+/// agree to 1e-12); with setbacks `a` and `b` it is that arc's image under the affine map that
+/// stretches the two sides by `a` and `b`. The region is integrated by Green's theorem over a
+/// finely sampled arc, and Pappus turns its first moment about the axis into the removed volume.
+#[test]
+fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
+    all_fixes();
+    let (radius, height, a, b) = (10.0, 15.0, 2.0, 1.0);
+    for top in [5.0, 15.0] {
+        let body = make_cone([0.0; 3], radius, top, height).unwrap();
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [a, b], false).unwrap();
+        let side = (top - radius, height);
+        let length = side.0.hypot(side.1);
+        let (u1, u2) = ((-1.0, 0.0), (side.0 / length, side.1 / length));
+        let wedge = (u1.0 * u2.0 + u1.1 * u2.1).acos();
+        // The unit-setback arc: tangent to both sides at distance 1, centre inside the wedge.
+        let r = (wedge / 2.0).tan();
+        let centre = (radius + u1.0, r);
+        let start = (radius + u1.0 - centre.0, -centre.1);
+        let end = (radius + u2.0 - centre.0, u2.1 - centre.1);
+        let (t0, mut t1) = (start.1.atan2(start.0), end.1.atan2(end.0));
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1.0 * u2.1 - u1.1 * u2.0;
+        // The first distance runs along the cone's side and the second along the base (the
+        // order of the edge's faces); the new edges' positions below confirm it.
+        let (on_base, on_side) = (b, a);
+        let mut boundary = vec![(radius, 0.0), (radius - on_base, 0.0)];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, z) = (centre.0 + r * t.cos() - radius, centre.1 + r * t.sin());
+            // In the basis of the sides, then stretched by the two setbacks.
+            let s1 = (x * u2.1 - z * u2.0) / det_basis;
+            let s2 = (u1.0 * z - u1.1 * x) / det_basis;
+            boundary.push((
+                radius + on_base * s1 * u1.0 + on_side * s2 * u2.0,
+                on_base * s1 * u1.1 + on_side * s2 * u2.1,
+            ));
+        }
+        let mut moment = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            // ∮ x²/2 dz over the boundary is the first moment ∫ x dA about the axis.
+            moment += (p.0 * p.0 + p.0 * q.0 + q.0 * q.0) / 6.0 * (q.1 - p.1);
+        }
+        let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
+        let volume = cone - 2.0 * PI * moment.abs();
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("cone rim, top {top}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!((got - volume).abs() < 1e-4, "top {top}: {got} vs {volume}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [0.0, radius - on_base, 0.0]);
+        edge_at(&body, [0.0, radius + on_side * u2.0, on_side * u2.1]);
+    }
+}
+
 /// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
 /// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30°`, `45°`,
 /// `60°`, `90°`, `120°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
