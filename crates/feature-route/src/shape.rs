@@ -385,13 +385,11 @@ pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
     Some(chords.iter().map(|c| c + spare * c / total).collect())
 }
 
-/// A planar wall a cable leans on: the plane through `point`, and the cable's own side of it
-/// named by its unit `normal` — the cable stays where `(p − point)·normal` is zero or above.
-#[derive(Clone, Copy, Debug)]
-pub struct Wall {
-    pub point: Vec3,
-    pub normal: Vec3,
-}
+/// A planar wall a cable leans on: the plane through `point`, the cable's own side of it the
+/// one its unit `normal` names — the cable stays where the wall's clearance is zero or above.
+/// The plane's own geometry lives in cad-geom with the kernel's shared maths.
+pub use cad_geom::lean_geom::LeanWall as Wall;
+use cad_geom::lean_geom::{slid_off, tangent_shares, turn_share};
 
 /// A shape solved leaning on a wall, and where the cable touches it.
 #[derive(Clone, Debug)]
@@ -450,7 +448,10 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     }
     let runs: Vec<Vec<usize>> = runs.into_iter().filter(|r| r.len() > 1).collect();
     if runs.is_empty() {
-        return tied(anchors, lengths, seed, options);
+        return Ok(match tied(anchors, lengths, seed, options, None)? {
+            TiedOutcome::Solved(shape, _) => shape,
+            _ => unreachable!("a solve without a wall cannot be refused"),
+        });
     }
     if lengths.iter().any(|l| !l.is_finite()) || anchors.iter().any(|a| !a.point.is_finite()) {
         return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
@@ -483,7 +484,10 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
     // least: golden-section search on the pair's split, each trial a solve with the lengths
     // held, seeded with the best shape so far. The energy is smooth in the split, so the search
     // finds the least, a span pulled straight included.
-    let mut best = tied(anchors, &share, seed, options)?;
+    let mut best = match tied(anchors, &share, seed, options, None)? {
+        TiedOutcome::Solved(shape, _) => shape,
+        _ => unreachable!("a solve without a wall cannot be refused"),
+    };
     let mut iterations = best.iterations;
     const GOLD: f64 = 0.618_033_988_749_894_8;
     for _sweep in 0..8 {
@@ -500,7 +504,10 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
                     let mut ls = share.clone();
                     ls[s] = x;
                     ls[t] = total - x;
-                    let sh = tied(anchors, &ls, Some(from), options).ok()?;
+                    let sh = match tied(anchors, &ls, Some(from), options, None).ok()? {
+                        TiedOutcome::Solved(shape, _) => shape,
+                        _ => unreachable!("a solve without a wall cannot be refused"),
+                    };
                     *count += sh.iterations;
                     Some(sh)
                 };
@@ -551,11 +558,83 @@ pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, opt
 }
 
 /// The shape with every span's length held.
-fn tied(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions) -> Result<Shape, ShapeError> {
-    let problem = Problem::new(anchors, lengths, seed, options, None)?;
-    let mut state = problem.start(seed);
-    let iterations = problem.solve(&mut state, options.max_iterations)?;
-    Ok(problem.shape(&state, iterations))
+/// How the solve itself came out: the shape (free, or leaning, with its touch), or why the
+/// wall could not be held — a refusal the caller words for its reader, or a lean that did not
+/// settle.
+enum TiedOutcome {
+    Solved(Shape, Option<WallContact>),
+    Refused(&'static str),
+    Unsettled { iterations: usize, residual_mm: f64 },
+}
+
+/// The solve itself: the free shape, or leaning on a wall. With a wall, the free solve runs
+/// first; where it dips under, the dipping node is held to the wall's surface and the solve
+/// runs again — the hold kept only while it pushes, moved where the leaned shape crosses
+/// elsewhere. One solve call site, run once free and at most eight times leaning.
+fn tied(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    options: ShapeOptions,
+    wall: Option<&Wall>,
+) -> Result<TiedOutcome, ShapeError> {
+    let wall = match wall {
+        None => None,
+        Some(w) => Some(Wall { normal: unit_direction(w.normal).ok_or(ShapeError::Invalid("a wall's normal has no length"))?, point: w.point }),
+    };
+    let mut held: Option<WallOn> = None;
+    let mut free: Option<Shape> = None;
+    for _round in 0..9 {
+        let seed = free.as_ref().or(seed);
+        let on_wall = match (wall, held) {
+            (Some(wall), Some(on)) => Some((wall, on)),
+            _ => None,
+        };
+        let problem = match Problem::new(anchors, lengths, seed, options, on_wall) {
+            Ok(problem) => problem,
+            // A wall the free solve could take is the design's own doing, not the pose's.
+            Err(ShapeError::Invalid(why)) if free.is_some() => return Ok(TiedOutcome::Refused(why)),
+            Err(e) => return Err(e),
+        };
+        let mut state = problem.start(seed);
+        let solved = match problem.solve(&mut state, options.max_iterations) {
+            Ok(iterations) => problem.shape(&state, iterations),
+            Err(ShapeError::Unsettled { iterations, residual_mm }) if free.is_some() => {
+                return Ok(TiedOutcome::Unsettled { iterations, residual_mm });
+            }
+            Err(e) => return Err(e),
+        };
+        if free.is_none() {
+            // The free solve: where it dips under the wall, hold the dipping node there.
+            let Some(wall) = &wall else { return Ok(TiedOutcome::Solved(solved, None)) };
+            held = deepest_crossing(&solved, wall)
+                .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
+                .map(|(span, node, _)| WallOn { span, node });
+            if held.is_none() {
+                return Ok(TiedOutcome::Solved(solved, None));
+            }
+            free = Some(solved);
+        } else {
+            // A lean: the wall pushes the cable to its own side — a hold that would drag the
+            // cable onto the wall is no lean — and no other crossing: one touch holds the
+            // whole cable off the wall.
+            let Some(wall) = &wall else { unreachable!("a lean without a wall") };
+            if state.reaction > 1e-9 * options_scale(anchors, lengths) {
+                return Ok(TiedOutcome::Refused("the wall's hold on the cable would pull it onto the wall"));
+            }
+            let crossed = deepest_crossing(&solved, wall);
+            let Some((span, node, _)) = crossed.filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths)) else {
+                let contact = held.map(|on| WallContact { span: on.span, node: on.node, at: solved.spans[on.span].points[on.node] });
+                return Ok(TiedOutcome::Solved(solved, contact));
+            };
+            let again = held.is_some_and(|on| (on.span, on.node) == (span, node));
+            if again {
+                return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"));
+            }
+            held = Some(WallOn { span, node });
+        }
+    }
+    Ok(TiedOutcome::Refused("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -569,14 +648,12 @@ struct Pair {
     inv_h: f64,
 }
 
-/// The wall a solve leans on, placed on the problem: the node held to the plane (a node between
-/// a span's anchors, its position made of the span's first `node` directions), and the plane's
-/// unit normal with the row's right-hand side, `(wall point − span anchor)·normal`.
+/// The wall a solve leans on, placed on the problem: the node held to the wall's surface, a
+/// node between a span's anchors whose position is made of the span's first `node` directions.
+#[derive(Clone, Copy)]
 struct WallOn {
     span: usize,
     node: usize,
-    normal: Vec3,
-    rhs: f64,
 }
 
 struct Problem {
@@ -596,8 +673,9 @@ struct Problem {
     unknowns: usize,
     /// Each span's three closure rows, unless it is frozen.
     closure_row: Vec<Option<usize>>,
-    /// The wall's row in the constraint system, when the solve leans on one.
-    wall: Option<WallOn>,
+    /// The wall's row in the constraint system, when the solve leans on one: the wall itself
+    /// and the node it holds.
+    wall: Option<(Wall, WallOn)>,
     constraints: usize,
     scale: f64,
     taut: bool,
@@ -611,7 +689,13 @@ struct State {
 }
 
 impl Problem {
-    fn new(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions, wall: Option<WallOn>) -> Result<Self, ShapeError> {
+    fn new(
+        anchors: &[ShapeAnchor],
+        lengths: &[f64],
+        seed: Option<&Shape>,
+        options: ShapeOptions,
+        wall: Option<(Wall, WallOn)>,
+    ) -> Result<Self, ShapeError> {
         let count = anchors.len();
         if count < 2 {
             return Err(ShapeError::Invalid("a route needs two anchors"));
@@ -707,8 +791,8 @@ impl Problem {
         // The wall's row comes after the closures' (its index is `constraints − 1`, the last).
         // A wall on a span pulled straight holds nothing: its directions are not unknowns, so
         // the row would have no columns to keep it.
-        if let Some(w) = &wall
-            && frozen[w.span]
+        if let Some((_, on)) = &wall
+            && frozen[on.span]
         {
             return Err(ShapeError::Invalid("a wall a taut span would lean on cannot change its straight"));
         }
@@ -841,12 +925,20 @@ impl Problem {
                 c[r + 2] = miss.z;
             }
         }
-        if let Some(w) = &self.wall {
-            let h = self.lengths[w.span] / self.n[w.span] as f64;
-            let along = st.t[w.span].iter().take(w.node).map(|t| t.dot(w.normal)).sum::<f64>() * h;
-            c[self.constraints - 1] = along - w.rhs;
+        if let Some((wall, on)) = &self.wall {
+            c[self.constraints - 1] = wall.clearance(self.held_position(st, on));
         }
         c
+    }
+
+    /// The held node's world position: the span's anchor plus its first `node` segments.
+    fn held_position(&self, st: &State, on: &WallOn) -> Vec3 {
+        let h = self.lengths[on.span] / self.n[on.span] as f64;
+        let mut p = self.anchors[on.span];
+        for t in st.t[on.span].iter().take(on.node) {
+            p += *t * h;
+        }
+        p
     }
 
     /// The model at `st`, in the unknowns (each free direction's two turns in its tangent
@@ -891,7 +983,7 @@ impl Problem {
                 // The sphere's own curvature, with the closures' multipliers and the wall's
                 // hold (the wall's constraint reads only the span's first `node` directions).
                 let hold = match &self.wall {
-                    Some(w) if w.span == s && i < w.node => w.normal * (st.reaction * step),
+                    Some((wall, on)) if on.span == s && i < on.node => wall.normal * (st.reaction * step),
                     _ => Vec3::new(0.0, 0.0, 0.0),
                 };
                 let normal = t.dot(gradient + st.mu[s] * step + hold);
@@ -907,16 +999,17 @@ impl Problem {
                         }
                     }
                 }
-                // The wall's row: the held node's height over the plane, its first `node`
-                // directions' shares.
-                if let Some(w) = &self.wall
-                    && w.span == s
-                    && i < w.node
+                // The wall's row: the held node's clearance, its first `node` directions'
+                // shares along the wall's normal.
+                if let Some((wall, on)) = &self.wall
+                    && on.span == s
+                    && i < on.node
                 {
                     let (u, v) = tangent_basis(t);
+                    let [share_u, share_v] = tangent_shares(u, v, wall.normal);
                     let row = (self.constraints - 1) * nx;
-                    a[row + ci] = step * u.dot(w.normal);
-                    a[row + ci + 1] = step * v.dot(w.normal);
+                    a[row + ci] = step * share_u;
+                    a[row + ci + 1] = step * share_v;
                 }
             }
         }
@@ -1139,30 +1232,28 @@ impl Problem {
                     *t = (*t - along * h).normalized()?;
                 }
             }
-            // The wall's node back onto its plane, the same least change of directions: each
-            // turns along the plane's normal as far as it can, `A Aᵀ` now a scalar.
-            if let Some(w) = &self.wall {
+            // The wall's node back onto its surface, the same least change of directions:
+            // each turns along the wall's normal as far as it can, `A Aᵀ` now a scalar.
+            if let Some((wall, on)) = &self.wall {
                 let c = self.residual(&st);
                 let miss = c[self.constraints - 1];
                 if miss.abs() > 0.0 {
-                    let span = w.span;
+                    let span = on.span;
                     let h = self.lengths[span] / self.n[span] as f64;
                     let mut denom = 0.0;
                     for (i, t) in st.t[span].iter().enumerate() {
-                        if i >= w.node || self.tangent_col[span][i].is_none() {
+                        if i >= on.node || self.tangent_col[span][i].is_none() {
                             continue;
                         }
-                        let along = w.normal - *t * t.dot(w.normal);
-                        denom += h * h * along.len2();
+                        denom += h * h * turn_share(*t, wall.normal);
                     }
                     if denom > 1e-18 * self.scale * self.scale {
                         let y = miss / denom;
                         for (i, t) in st.t[span].iter_mut().enumerate() {
-                            if i >= w.node || self.tangent_col[span][i].is_none() {
+                            if i >= on.node || self.tangent_col[span][i].is_none() {
                                 continue;
                             }
-                            let along = w.normal - *t * t.dot(w.normal);
-                            *t = (*t - along * (y * h)).normalized()?;
+                            *t = slid_off(*t, wall.normal, y * h)?;
                         }
                     }
                 }
@@ -1879,72 +1970,31 @@ pub fn shape_with_wall(
     wall: &Wall,
     options: ShapeOptions,
 ) -> Result<WallShape, WallError> {
-    let normal = unit_direction(wall.normal).ok_or(WallError::Unsupported("a wall's normal has no length"))?;
     // A clamp under the wall is the design's own conflict, not a solve to attempt: the anchor
     // is not the cable's to move, and the pose would otherwise come back as a confusing
     // numerical failure — or, a hair under, as a lean that never notices.
-    let under = anchors.iter().position(|a| (a.point - wall.point).dot(normal) < -1e-7 * options_scale(anchors, lengths));
-    if let Some(anchor) = under {
-        let _ = anchor;
+    if anchors.iter().any(|a| wall.clearance(a.point) < -1e-7 * options_scale(anchors, lengths)) {
         return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
     }
-    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
-    // The free solve's deepest crossing of the wall, if any: a graze within rounding is no
-    // contact.
-    let crossing = deepest_crossing(&free, wall.point, normal);
-    let Some((span, node, _)) = crossing.filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths)) else {
-        return Ok(WallShape { shape: free, contact: None });
-    };
-    // Hold the crossing node to the plane; where the leaned shape crosses elsewhere, move the
-    // hold there. A hold that pulls (the wall dragging the cable onto itself) is let go.
-    let mut held = (span, node);
-    for _ in 0..8 {
-        let rhs = (wall.point - anchors[held.0].point).dot(normal);
-        let on = WallOn { span: held.0, node: held.1, normal, rhs };
-        let problem = match Problem::new(anchors, lengths, Some(&free), options, Some(on)) {
-            Ok(problem) => problem,
-            Err(ShapeError::Invalid(_)) => return Err(WallError::Unsupported("the wall meets a span pulled straight")),
-            Err(e) => return Err(WallError::Free(e)),
-        };
-        let mut state = problem.start(Some(&free));
-        let solved = match problem.solve(&mut state, options.max_iterations) {
-            Ok(iterations) => problem.shape(&state, iterations),
-            Err(ShapeError::Unsettled { iterations, residual_mm }) => return Err(WallError::Unsettled { iterations, residual_mm }),
-            Err(e) => return Err(WallError::Free(e)),
-        };
-        // The wall pushes the cable to its own side of the plane: a hold that would drag the
-        // cable onto the wall is no lean.
-        if state.reaction > 1e-9 * options_scale(anchors, lengths) {
-            return Err(WallError::Unsupported("the wall's hold on the cable would pull it onto the wall"));
-        }
-        // No other crossing: the lean holds the whole cable off the wall.
-        let crossed = deepest_crossing(&solved, wall.point, normal);
-        let Some((s, n, depth)) = crossed.filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths)) else {
-            let contact = WallContact { span: held.0, node: held.1, at: solved.spans[held.0].points[held.1] };
-            return Ok(WallShape { shape: solved, contact: Some(contact) });
-        };
-        let _ = depth;
-        if (s, n) == held {
-            return Err(WallError::Unsupported("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"));
-        }
-        held = (s, n);
+    match tied(anchors, lengths, seed, options, Some(wall)) {
+        Ok(TiedOutcome::Solved(shape, contact)) => Ok(WallShape { shape, contact }),
+        Ok(TiedOutcome::Refused(why)) => Err(WallError::Unsupported(why)),
+        Ok(TiedOutcome::Unsettled { iterations, residual_mm }) => Err(WallError::Unsettled { iterations, residual_mm }),
+        Err(ShapeError::Invalid(why)) if why.contains("a wall a taut span") => Err(WallError::Unsupported("the wall meets a span pulled straight")),
+        Err(e) => Err(WallError::Free(e)),
     }
-    Err(WallError::Unsupported("the cable would take the wall along a stretch (a contact interval): one touch cannot hold it"))
 }
 
-/// The cable's deepest crossing of the plane, as (span, node, depth below it): the least of
-/// every interior node's signed height `(p − point)·normal`. Anchor positions are not the
-/// cable's to move: a crossing at an anchor is an input the wall asks of the design itself.
-fn deepest_crossing(shape: &Shape, point: Vec3, normal: Vec3) -> Option<(usize, usize, f64)> {
+/// The cable's deepest crossing of the wall, as (span, node, clearance below it): the least of
+/// every interior node's clearance. Anchor positions are not the cable's to move: a crossing
+/// at an anchor is an input the wall asks of the design itself.
+fn deepest_crossing(shape: &Shape, wall: &Wall) -> Option<(usize, usize, f64)> {
     shape
         .spans
         .iter()
         .enumerate()
         .flat_map(|(span, s)| {
-            s.points.iter().enumerate().skip(1).take(s.points.len().saturating_sub(2)).map(move |(node, p)| {
-                let height = (*p - point).dot(normal);
-                (span, node, height)
-            })
+            s.points.iter().enumerate().skip(1).take(s.points.len().saturating_sub(2)).map(move |(node, p)| (span, node, wall.clearance(*p)))
         })
         .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
 }
