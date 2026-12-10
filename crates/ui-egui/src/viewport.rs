@@ -5949,6 +5949,16 @@ fn row_hovers_construction(app: &SolveApp, name: &str, feature: Option<u64>) -> 
     app.viewport.hover_plane.as_deref() == Some(name) || feature.is_some_and(|id| app.viewport.hover_feature == Some(id))
 }
 
+/// Whether the hovered row's feature (`hover_feature`) is this construction axis or point: by its
+/// feature, so another component's item of the same name stays unlit (#30340). An item with no
+/// feature (a component's origin axis) is matched by name, as before.
+fn row_hovers_feature(app: &SolveApp, name: &str, feature: Option<u64>) -> bool {
+    match feature {
+        Some(id) => app.viewport.hover_feature == Some(id),
+        None => app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == name)),
+    }
+}
+
 /// Hidden construction items drawn lit for a hover only (see [`hovered_hidden_construction`]),
 /// each with its name and feature id, as the shown ones are listed.
 #[derive(Default)]
@@ -10072,7 +10082,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, feature: f } if same_pick(&name, feature, n, *f)))
                 || matches!(hover, Some(Hit::Axis { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || browser_lit == Some(name.as_str())
-                || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
+                || row_hovers_feature(app, &name, feature);
             let len = a.dist(b);
             let dash = view_size * 0.08;
             if let Some(item) = component_origin_item_with(&feature_names, &name) {
@@ -10115,7 +10125,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, feature: f } if same_pick(&name, feature, n, *f)))
                 || matches!(hover, Some(Hit::ConstructionPoint { name: n, feature: f }) if same_pick(&name, feature, n, *f))
-                || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
+                || row_hovers_feature(app, &name, feature);
             let col = sc.color(c4(if on { t.sel_edge } else { t.construction_geom }));
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
@@ -27943,6 +27953,13 @@ mod grid_plane_tests {
         h.app.viewport.hover_plane = Some("Ref plane".into());
         h.app.viewport.hover_feature = None;
         assert_eq!(lit(&h.app), rest, "a hidden plane is found by its feature, not its name");
+        // A plane's row lights an axis or point only by its own feature: one of another component
+        // with the plane's name stays unlit (names may repeat across components).
+        let id = |app: &SolveApp, name: &str| app.session.doc.find_feature(name).map(|f| f.id);
+        let (plane, axis) = (id(&h.app, "Ref plane"), id(&h.app, "Ref axis"));
+        h.app.viewport.hover_feature = plane;
+        assert!(row_hovers_feature(&h.app, "Ref plane", plane), "the plane's own feature");
+        assert!(!row_hovers_feature(&h.app, "Ref plane", axis), "another feature of the same name");
         // Another feature's row draws none of them.
         h.app.viewport.hover_plane = None;
         h.app.viewport.hover_feature = h.app.session.doc.features.first().map(|f| f.id);
