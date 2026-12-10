@@ -2983,6 +2983,38 @@ fn bodies_know_their_product_and_instance() {
     assert_eq!(imp.tree[0].children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Plate", "Post", "Post"]);
 }
 
+/// Each placement in the tree keeps the name of the usage that places it (a board tool writes a
+/// footprint's reference designator there, `R1`), else the usage's id; a placeholder is no name:
+/// a label a writer makes from its own document's tree (`=>[0:1:1:9]`), and a bare number.
+#[test]
+fn occurrences_keep_their_usage_names_and_skip_placeholders() {
+    let usual = two_instance_assembly();
+    let usage = |k: u64| format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','Block:{k}'");
+    let with = |first: &str, second: &str| {
+        usual
+            .replace(&usage(0), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({first}"))
+            .replace(&usage(1), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE({second}"))
+    };
+    for (first, second, expected) in [
+        // The names.
+        ("'1','R1'", "'2','C7'", [Some("R1"), Some("C7")]),
+        // A writer's label gives way to the id, an empty name too.
+        ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
+        // Neither says anything: no name.
+        ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+    ] {
+        let text = with(first, second);
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.occurrence, None, "a root is placed by no usage");
+        assert_eq!([root.children[0].occurrence.as_deref(), root.children[1].occurrence.as_deref()], expected, "{first} {second}");
+        assert_eq!([imp.bodies[0].instance.as_deref(), imp.bodies[1].instance.as_deref()], expected, "{first} {second}");
+    }
+    assert!(writer_label("=>[0:1:1:9]") && writer_label(" =>[12] "));
+    assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
