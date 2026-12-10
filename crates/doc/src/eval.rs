@@ -3739,6 +3739,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
+        // Saved sheet-metal recognitions predating profile areas and centres summed about a
+        // point of the loop (#29898) rebuild once.
+        "recognize-profile-area-local-29898".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.
