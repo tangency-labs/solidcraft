@@ -9145,7 +9145,8 @@ impl Document {
                 *angle = v;
             }
             if exprs.height.is_some() && !(*height > 1e-6 && *height < 1e5) {
-                return Err(DocError::Invalid("a text's height must be positive".into()));
+                let why = if *height >= 1e5 { "a text's height must be less than 100000 mm" } else { "a text's height must be positive" };
+                return Err(DocError::Invalid(why.into()));
             }
             if let Some(v) = number(&exprs.letter_spacing, Kind::Length, "text letter spacing")? {
                 style.letter_spacing = v;

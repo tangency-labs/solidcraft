@@ -3921,11 +3921,11 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
 
 /// An extrude's To, From and second side's To references, and a revolve's or a hole's To
 /// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
-/// the point stored with it and send that point back unchanged: the same point keeps the reference,
-/// so the feature still follows it. Another point replaces it. An edit that gives a reference
-/// itself, or clears it, says what it is: `given` holds that for To, From and the second side's To.
-/// A point that keeps its reference names no face, so the name made for it goes. `new`'s names must
-/// already follow `new`'s picks as they are before the references come back.
+/// the point stored with it and send that point back unchanged: the same point keeps the
+/// reference, so the feature still follows it. Another point replaces it. An edit that gives a
+/// reference itself, or clears it, says what it is: `given` holds that for To, From and the second
+/// side's To. A point that keeps its reference names no face, so the name made for it goes.
+/// `new`'s names must already follow `new`'s picks as they are before the references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 3]) {
     let same =
         |x: Option<solidcraft_doc::FacePick>, y: Option<solidcraft_doc::FacePick>| matches!((x, y), (Some(x), Some(y)) if x.0.dist(y.0) < 1e-6);
