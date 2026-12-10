@@ -46,6 +46,11 @@ pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
 }
 
+/// The searches of every id counted on this thread since the last call.
+pub(crate) fn take_id_scans() -> usize {
+    ID_SCANS.with(|c| c.replace(0))
+}
+
 thread_local! {
     static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

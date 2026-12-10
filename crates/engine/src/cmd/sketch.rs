@@ -5579,7 +5579,11 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             && w < 0.0
             && sk.flip_for_negative_dimension(&k, -w)
         {
-            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() { doc.design_length(-w).1 } else { format!("-({e})") };
+            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() {
+                doc.design_length(-w).1
+            } else {
+                format!("-({})", solidcraft_doc::expr::without_formula_marker(&e))
+            };
             doc.change_param(&pname, &flipped_expr, None, None)?;
             want = Some(-w);
         }
