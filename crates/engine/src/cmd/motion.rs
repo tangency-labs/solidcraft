@@ -241,11 +241,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
+        .icon("checkpoint")
+        .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteAccepted>)
+        .params(routes::ACCEPT_DOC),
     CommandSpec::new("route.delete", "Delete Cable Route", crate::checked!("route.delete", routes::delete))
         .icon("edit")
         .contract(&TypedContract::<crate::schema::routes::RouteDeleteParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteDeleted>)
         .params(routes::DELETE_DOC),
+    CommandSpec::new("route.body", "Cable Body", crate::checked!("route.body", routes::body))
+        .icon("trace")
+        .begins_edit()
+        .contract(&TypedContract::<crate::schema::routes::RouteBodyParams>::new())
+        .output(output_schema_for::<crate::schema::features::FeatureResult>)
+        .params(routes::BODY_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -370,7 +381,8 @@ pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
 }
 
 /// The colliding pairs of one contact set, in pair order. Each body is tessellated at most once,
-/// the first time a pair needs it, instead of once per pair.
+/// the first time a pair needs it, and not at all when its exact box keeps it apart from every
+/// body it is paired with (#29794).
 fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
     let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let mesh = |i: usize| {
@@ -382,14 +394,20 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
             })
             .as_ref()
     };
+    let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
+    let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
             if oa == ob {
                 continue;
             }
+            let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
+            if apart_by_exact_boxes(exact(i), exact(j), tol) {
+                continue;
+            }
             if let (Some(ma), Some(mb)) = (mesh(i), mesh(j))
-                && let Some(v) = mesh_overlap(ma, mb, 1e-4 * ba.size().max(bb.size()).max(1.0))
+                && let Some(v) = mesh_overlap(ma, mb, tol)
             {
                 out.push((*oa, *ob, v));
             }
@@ -398,20 +416,36 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
     out
 }
 
+/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
+/// vertices lie on its body's faces, so inside its exact box up to rounding: each box is grown by
+/// a quarter of `tol` (far above rounding, and both together still under `tol`, so faces resting
+/// on each other stay apart), and boxes apart here leave the meshes' boxes apart there. A box the
+/// kernel did not give, or not finite, keeps the pair (it is meshed, as before).
+fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool {
+    let finite = |b: &Aabb3| b.min.is_finite() && b.max.is_finite() && !b.is_empty();
+    match (ea.filter(finite), eb.filter(finite)) {
+        (Some(ea), Some(eb)) if tol.is_finite() => boxes_apart(&ea.inflated(tol * 0.25), &eb.inflated(tol * 0.25), tol),
+        _ => false,
+    }
+}
+
+/// [`mesh_overlap`]'s box test: apart or touching, `tol` counting as touching.
+fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
+    ba.max.x < bb.min.x + tol
+        || bb.max.x < ba.min.x + tol
+        || ba.max.y < bb.min.y + tol
+        || bb.max.y < ba.min.y + tol
+        || ba.max.z < bb.min.z + tol
+        || bb.max.z < ba.min.z + tol
+}
+
 /// How deep one body reaches into the other, when more than a touch (`None`: apart or
 /// touching). Points of each tessellation (vertices, edge midpoints, triangle centres) are
 /// tested against the other closed mesh: inside by ray parity, and deeper than the tolerance.
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
-    let (ba, bb) = (ma.bounds(), mb.bounds());
-    if ba.max.x < bb.min.x + tol
-        || bb.max.x < ba.min.x + tol
-        || ba.max.y < bb.min.y + tol
-        || bb.max.y < ba.min.y + tol
-        || ba.max.z < bb.min.z + tol
-        || bb.max.z < ba.min.z + tol
-    {
+    if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {
         return None;
     }
     let depth = deepest(ma, mb, tol).max(deepest(mb, ma, tol));
@@ -755,7 +789,10 @@ fn drive_with_contact_within(
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
-        place_grounded(s, &held)
+        let sol = place_grounded(s, &held);
+        // A part kept at the mirror image of a moved one follows it, as a refresh places it.
+        super::component::mirror::follow_in_drive(s);
+        sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
@@ -850,6 +887,13 @@ fn drive_with_contact_within(
         sol = set(s, 1.0);
     }
     let mut stopped_by_loop = None;
+    // The loops were not followed to the end: they ran out of work, not room. Unless the drive may
+    // stop at a budget, that fails it, at once rather than after a search that runs out the same
+    // way; where it may, the search below finds how far they do follow.
+    let loop_work_ran_out = sol.loop_work_ran_out;
+    if loop_work_ran_out && !stop_at_budget {
+        return Err(bad("joint.drive", contact_sweep::OUT_OF_LOOP_WORK));
+    }
     if !sol.conflicts.is_empty() {
         let open_at_start = open_at_start.get_or_insert_with(|| {
             let mut start_s = s.scratch();
@@ -869,8 +913,12 @@ fn drive_with_contact_within(
             }
             sol = set(s, lo);
             stopped = None;
-            budget_lo = None;
-            stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
+            if loop_work_ran_out {
+                (budget_lo, ran) = (Some(lo), Some("work"));
+            } else {
+                budget_lo = None;
+                stopped_by_loop = Some(json!({"joint": name, "fraction": lo}));
+            }
         }
     }
     let values: Vec<Value> = want.iter().map(|(id, _)| json!({"joint": id, "values": effective_values(s, *id)})).collect();
@@ -1280,7 +1328,8 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
 
 /// Where each occurrence is: (name, world transform).
 pub(super) fn positions(s: &Session) -> Vec<(String, Mat)> {
-    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), joints::occurrence_world(&s.doc, o.id))).collect();
+    let worlds = joints::occurrence_worlds(&s.doc);
+    let mut all: Vec<(String, Mat)> = s.doc.occurrences.iter().zip(worlds).map(|(o, world)| (o.name.clone(), world)).collect();
     // And the copies that flexible occurrences of linked subassemblies have of the occurrences
     // inside them, each named with its occurrence in front (`hinge:2/arm:1`), and the flexible
     // occurrences inside that one which it is under between them (`unit:2/hinge:1/arm:1`).
@@ -1586,10 +1635,15 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         let shown = s.drag_preview.take();
         let world = s.world_state();
         s.drag_preview = shown;
-        s.play_preview = Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false });
+        s.play_preview =
+            Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false, warm: None });
     }
-    // A copy solves from the design's own poses, not the ones the last step showed.
-    let mut sc = s.scratch();
+    // A copy solves from the design's own poses, or from the pose the last step left when that is
+    // the same and nearer (`motion_warm`): a step after another follows the crank a few degrees,
+    // not the whole way from the design again.
+    let study = json!(raw.id);
+    let warm = s.play_preview.as_ref().and_then(|p| p.warm.as_ref());
+    let mut sc = super::motion_warm::study_step_copy(s, &study, step, warm);
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
@@ -1639,7 +1693,12 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
         }
     }
     let drive = drive_report(cmd, out)?;
-    typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })
+    let reply = typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })?;
+    let warm = super::motion_warm::warm_start_after(s, &study, step, &sc, &reply);
+    if let Some(preview) = s.play_preview.as_mut() {
+        preview.warm = warm;
+    }
+    Ok(reply)
 }
 
 /// End the steps `motion.play` previews: its frame, and the poses it showed, go away.
@@ -1781,6 +1840,9 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
     for k in 0..n {
+        if s.stop.is_stopped() {
+            return Err(EngineError::Other("the motion trace was stopped".into()));
+        }
         let want = plan(&mut t, k, n)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));

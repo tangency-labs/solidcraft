@@ -449,6 +449,7 @@ fn geometry_point(out: &mut Vec<f64>, value: Result<Vec3>) -> Result<()> {
 // Failed operations still compare their partial owning-list counts without attempting
 // to evaluate geometry the operation did not finish constructing.
 fn construction_geometry(k: &Kernel, b: &Brep, success: bool, out: &mut Vec<f64>) -> Result<()> {
+    crate::soundness::measure_copy(b);
     out.extend([
         b.face_list().len() as f64,
         b.edge_list().len() as f64,

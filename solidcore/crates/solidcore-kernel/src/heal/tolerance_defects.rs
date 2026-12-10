@@ -2468,6 +2468,8 @@ fn next_certified_cut(
             };
             let ends = EdgeEnds {
                 interval: b.edge(e)?.interval,
+                // A cut keeps the edge's faces, so whether it bounds a plane does not change.
+                bounds_plane: orig_ends.bounds_plane,
                 faces_tangent: [
                     if kept_s {
                         copy_tangent(&orig_ends.faces_tangent[0])
@@ -4050,8 +4052,9 @@ pub fn heal_short_edges_and_slivers(
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
+    let edges = b.edge_list().to_vec();
     (healed.tightened_edges, healed.tightened_vertices) =
-        super::bad_gaps::tighten_wide_tolerances(k, b)?;
+        super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
     Ok(healed)
 }
 

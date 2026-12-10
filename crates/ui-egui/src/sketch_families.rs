@@ -107,7 +107,7 @@ mod tests {
             assert!(!f.commands.is_empty());
             for id in f.commands {
                 assert!(seen.insert(id), "duplicate variant {id}");
-                let c = solidcraft_engine::find_command(id).unwrap();
+                let c = solidcraft_engine_app::find_command(id).unwrap();
                 assert_eq!((c.tab, c.panel), ("SKETCH", "CREATE"));
             }
         }
@@ -115,6 +115,7 @@ mod tests {
 
     #[test]
     fn choices_ignore_unknown_commands_and_keep_families_independent() {
+        solidcraft_engine_app::install();
         let mut choices = Choices::default();
         choices.remember("sketch.rectangle.center");
         choices.remember("sketch.circle.three_point");

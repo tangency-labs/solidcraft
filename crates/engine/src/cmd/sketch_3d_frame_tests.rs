@@ -1,4 +1,5 @@
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1892,7 +1893,7 @@ fn an_upright_set_to_80_degrees_to_xy_and_on_plane_take_plane_names_either_case(
     let d = run(&mut s, "sketch.dimension", json!({"entities": [l, "xy"], "value": "80 deg"}));
     assert!((d["measured"].as_f64().unwrap() - 80.0).abs() < 1e-6, "{d}");
     let top = fit(&s, &l, 1);
-    assert!((top.z / top.len() - 80f64.to_radians().sin()).abs() < 1e-9, "{top:?}");
+    assert!((top.z / top.len() - 80f64.to_radians().det_sin()).abs() < 1e-9, "{top:?}");
     let q = run(&mut s, "sketch.point3d", json!({"point":[3,4,5]}))["point"].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": "XY"}));
     assert!(fit(&s, &q, 0).z.abs() < 1e-9);
@@ -2211,6 +2212,29 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
 }
 
+/// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end
+/// made coincident with it meets the corner itself, off the sketch plane, not its projection.
+#[test]
+fn a_3d_lines_end_meets_an_included_corner_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[1, 1, 12], [30, 2, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let link = run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let corner = {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let result = run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": format!("{line}.start")}));
+    assert!(result["constraint"].is_string(), "{result}");
+    near(fit(&s, &line, 0), Vec3::new(40.0, 20.0, 10.0));
+}
+
 /// Parallel, Perpendicular and Collinear take a model edge picked with a drawn 3D line (#27810):
 /// the edge is included first, at its true height, and a refused pick leaves no included edge.
 #[test]
@@ -2318,6 +2342,40 @@ fn a_3d_point_is_held_on_a_planar_face_and_dimensioned_from_it() {
     assert!((solved_fit(&reopened, sketch, &w, 1).z - 35.0).abs() < 1e-7);
 }
 
+/// A 3D point held on the top face of a further placement of a part (`Block (Part:2)`, the box
+/// 30 up) keeps following that face once the part, then the body, is renamed (`Block (Panel:2)`,
+/// then `Lid (Panel:2)`): a taller box lifts it, in the session and in the reopened design.
+#[test]
+fn a_3d_point_on_a_further_placements_face_follows_renames() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "h", "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 30]}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let q = run(&mut s, "sketch.point3d", json!({"point": [5, 5, 50]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [5, 5, 40], "body": "Block (Part:2)"}}));
+    near(fit(&s, &q, 0), Vec3::new(5.0, 5.0, 40.0));
+    run(&mut s, "sketch.finish", json!({}));
+    for (k, (cmd, p)) in
+        [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Block", "name": "Lid"}))]
+            .into_iter()
+            .enumerate()
+    {
+        run(&mut s, cmd, p.clone());
+        let h = 15.0 + 5.0 * k as f64;
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for (what, s) in [("session", &s), ("reopened", &reopened)] {
+            let error = s.model.result(sketch).and_then(|r| r.error.clone());
+            assert!(error.is_none(), "{cmd} {p}, {what}: {error:?}");
+            let z = solved_fit(s, sketch, &q, 0).z;
+            assert!((z - (30.0 + h)).abs() < 1e-7, "{cmd} {p}, {what}: the point is at z = {z}, not on the face at {}", 30.0 + h);
+        }
+    }
+}
+
 #[test]
 fn a_paste_into_another_design_drops_what_is_held_to_this_designs_model() {
     let mut s = Session::default();
@@ -2391,7 +2449,7 @@ fn a_3d_attachment_follows_a_named_planes_owner_placement_and_rename() {
     let mut s = Session::default();
     let owner = run(&mut s, "component.create", json!({"name":"Plane owner","grounded":false}));
     let occurrence = owner["occurrence"].as_u64().unwrap();
-    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Shelf"}));
+    let shelf = run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Shelf"}))["feature"].as_u64().unwrap();
     run(&mut s, "component.activate", json!({"component":0}));
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,10],"capture":true}));
     let sketch = sketch_3d_on_xy(&mut s);
@@ -2403,7 +2461,7 @@ fn a_3d_attachment_follows_a_named_planes_owner_placement_and_rename() {
     near(solved_fit(&s, sketch, &q, 0), Vec3::new(3.0, 4.0, 20.0));
     run(&mut s, "timeline.rename", json!({"feature":"Shelf","name":"Deck"}));
     let source = &s.doc.sketch(sketch).unwrap().wire_constraints[0].kind.model_plane().unwrap().source;
-    assert!(matches!(source, solidcraft_sketch::LinkSource::Plane { name } if name == "Deck"));
+    assert_eq!(*source, solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf });
     let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     near(solved_fit(&reopened, sketch, &q, 0), Vec3::new(3.0, 4.0, 20.0));
     run(&mut reopened, "timeline.edit", json!({"feature":"Deck","set":{"plane.distance":"8"}}));
@@ -2542,7 +2600,7 @@ fn cubic_length(p: [Vec3; 4]) -> f64 {
 const PARABOLA: [[f64; 3]; 3] = [[-20.0, 0.0, 20.0], [0.0, 0.0, -20.0], [20.0, 0.0, 20.0]];
 
 fn parabola_length() -> f64 {
-    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.asinh())
+    10.0 * (2.0 * 5.0_f64.sqrt() + 2.0_f64.det_asinh())
 }
 
 #[test]

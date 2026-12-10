@@ -277,13 +277,16 @@ pub fn plan_text(call: &Value) -> Option<String> {
 }
 
 /// The MCP server the agent starts to reach the design: `solidcraft-cli mcp --connect` bridged to
-/// this app's control port. The server finds the port's token in the token file the app wrote
+/// this app's control port. `cli` is usually SolidCraft's own executable, with `--cli` first in
+/// `cli_args` ([`super::bridge_cli`]). The server finds the port's token in the token file the app wrote
 /// (docs/control-protocol.md), so the token never travels through the agent, and it keeps its
 /// folder limits (docs/mcp.md): only folders the user explicitly allowed in `allow_paths`, never
 /// `--allow-any-path`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpBridge {
     pub cli: std::path::PathBuf,
+    /// Arguments before `mcp`: `--cli` when `cli` is the app's own executable.
+    pub cli_args: Vec<String>,
     pub port: u16,
     pub allow_paths: Vec<std::path::PathBuf>,
 }
@@ -298,7 +301,7 @@ impl McpBridge {
             .token_path(self.port)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .and_then(absolute_path);
-        let mut args = vec!["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)];
+        let mut args = self.mcp_args();
         for dir in &self.allow_paths {
             let text = dir.to_string_lossy();
             let trimmed = text.trim();
@@ -314,11 +317,17 @@ impl McpBridge {
             "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
         })
     }
+    /// The arguments that start the MCP server: [`Self::cli_args`], then `mcp --connect`.
+    pub fn mcp_args(&self) -> Vec<String> {
+        let mut args = self.cli_args.clone();
+        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
+        args
+    }
     /// The same bridge for an agent inside WSL: the CLI as WSL sees it. It still runs on the
     /// Windows side (WSL starts Windows programs itself), so the port and `--allow-path` folders
     /// stay as Windows paths.
     pub fn in_wsl(&self) -> McpBridge {
-        McpBridge { cli: wsl_path(&self.cli), port: self.port, allow_paths: self.allow_paths.clone() }
+        McpBridge { cli: wsl_path(&self.cli), cli_args: self.cli_args.clone(), port: self.port, allow_paths: self.allow_paths.clone() }
     }
 }
 
@@ -366,8 +375,13 @@ pub const SYSTEM_NOTE: &str = "You are running inside SolidCraft, a parametric 3
 The open design is reachable through the `solidcraft-app` MCP server: use its tools (list_commands, batch, execute, inspect_design, \
 measure, screenshot, set_parameter, undo, skill_reference) to read and change the design the user is looking at, and verify with \
 measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
-SKILL.md has the workflow, its reference.md the command shapes and this version's traps), work the numbers out first, and after \
-each stage compare `measure` with them. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
+SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
+building, write down the checks the result must pass with the numbers you expect (critical dimensions and fits, hole positions, \
+walls, clearance, joint travel, manufacturability), then build, run them, fix and repeat until all pass (`skill_reference` for \
+`solidcraft-checking`, file `reference/check-loop.md`, maps each check to a command). Before each command say what it should \
+change and compare with what it did; after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), \
+name the cause in one line and fix that. Report the results, say plainly what still fails, and never say done without a \
+passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
 tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
 For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use execute with command `assistant.review_hole` \
@@ -1105,7 +1119,7 @@ mod tests {
 
     #[test]
     fn the_session_gets_the_bridged_mcp_server_without_a_token_or_any_path() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         let p = session_new_params(std::path::Path::new("/home/u/designs"), Some(&b), &json!({}), SYSTEM_NOTE, true);
         let s = &p["mcpServers"][0];
         assert_eq!(s["name"], BRIDGE_NAME);
@@ -1128,6 +1142,7 @@ mod tests {
     fn the_bridged_mcp_server_forwards_configured_allow_paths() {
         let b = McpBridge {
             cli: "/opt/solidcraft/solidcraft-cli".into(),
+            cli_args: Vec::new(),
             port: 41234,
             allow_paths: vec![" /work/cad ".into(), "".into(), "/work/shared".into()],
         };
@@ -1145,7 +1160,7 @@ mod tests {
     /// recognised (#16458).
     #[test]
     fn claude_code_gets_only_the_chats_server_and_named_tools() {
-        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), port: 41234, allow_paths: Vec::new() };
+        let b = McpBridge { cli: "/opt/solidcraft/solidcraft-cli".into(), cli_args: Vec::new(), port: 41234, allow_paths: Vec::new() };
         for (bridge, claude) in [(Some(&b), true), (None, true), (None, false)] {
             let p = session_new_params(std::path::Path::new("/tmp"), bridge, &json!({}), SYSTEM_NOTE, claude);
             let options = &p["_meta"]["claudeCode"]["options"];
@@ -1226,12 +1241,16 @@ mod tests {
         assert_eq!(wsl("/home/u/designs"), "/home/u/designs");
         assert_eq!(wsl(r"\\server\share\x"), r"\\server\share\x");
 
-        let b =
-            McpBridge { cli: r"C:\Program Files\SolidCraft\solidcraft-cli.exe".into(), port: 41234, allow_paths: vec![r"D:\Projects\CAD".into()] };
+        let b = McpBridge {
+            cli: r"C:\Program Files\SolidCraft\solidcraft.exe".into(),
+            cli_args: vec!["--cli".into()],
+            port: 41234,
+            allow_paths: vec![r"D:\Projects\CAD".into()],
+        };
         let p = session_new_params(&wsl_path(std::path::Path::new(r"C:\Users\u\work")), Some(&b.in_wsl()), &json!({}), SYSTEM_NOTE, true);
         assert_eq!(p["cwd"], "/mnt/c/Users/u/work");
-        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft-cli.exe");
-        assert_eq!(p["mcpServers"][0]["args"], json!(["mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
+        assert_eq!(p["mcpServers"][0]["command"], "/mnt/c/Program Files/SolidCraft/solidcraft.exe");
+        assert_eq!(p["mcpServers"][0]["args"], json!(["--cli", "mcp", "--connect", "127.0.0.1:41234", "--allow-path", r"D:\Projects\CAD"]));
     }
 
     #[test]

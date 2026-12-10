@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
 fn replay(script: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Value = serde_json::from_str(script).unwrap();
     s.run_script(&script).unwrap();
     s

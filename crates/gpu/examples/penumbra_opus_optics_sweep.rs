@@ -1,6 +1,6 @@
 //! Isolated render of a reconstructed native Opus motion study.
 use serde_json::{Value, json};
-use solidcraft_geom::{Aabb3, Mesh, MeshGeom, Vec3Geom};
+use solidcraft_geom::{Aabb3, MeshGeom};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -9,22 +9,7 @@ use solidcraft_render::{
     transmission::Transmission,
 };
 use solidcraft_viewport::surface::OpaqueSurface;
-use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
-fn add(mesh: &mut Mesh, tri: [Vec3; 3]) {
-    let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalized().unwrap();
-    let i = mesh.positions.len() as u32;
-    mesh.positions.extend(tri);
-    mesh.normals.extend([n; 3]);
-    mesh.triangles.push([i, i + 1, i + 2]);
-    mesh.tri_face.push(0);
-}
-fn floor(col: [u8; 3], x: f64, y: f64, z: f64, e: f64) -> ProductMesh {
-    let mut m = Mesh::default();
-    let [a, b, c, d] = [[x - e, y - e, z], [x + e, y - e, z], [x + e, y + e, z], [x - e, y + e, z]].map(|p| Vec3::new(p[0], p[1], p[2]));
-    add(&mut m, [a, b, c]);
-    add(&mut m, [a, c, d]);
-    ProductMesh { name: "receiver".into(), mesh: Arc::new(m), color: col, opacity: 1.0, transmission: None, surface: None, faces: Vec::new() }
-}
+use std::{error::Error, fs, path::Path, time::Duration};
 fn scene(meshes: Vec<ProductMesh>) -> ProductScene {
     let bounds = meshes.iter().fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
     ProductScene { bounds, meshes }
@@ -44,13 +29,6 @@ fn capture(host: &ImageHost, ser: u64, s: ProductScene, r: &ImageRequest, p: Job
 const NAME: &str = "Rotor - twelve facet convex glass";
 const OCC: &str = "18 K2 Faceted Rotor:1";
 const STUDY: &str = "OPUS IV Audit - glass rotor";
-fn board(color: [u8; 3], x0: f64, x1: f64, z0: f64, z1: f64, y: f64) -> ProductMesh {
-    let (a, b, c, d) = (Vec3::new(x0, y, z0), Vec3::new(x1, y, z0), Vec3::new(x1, y, z1), Vec3::new(x0, y, z1));
-    let mut m = Mesh::default();
-    add(&mut m, [a, b, c]);
-    add(&mut m, [a, c, d]);
-    ProductMesh { name: "optical studio witness".into(), mesh: Arc::new(m), color, opacity: 1., transmission: None, surface: None, faces: Vec::new() }
-}
 fn pose(x: &Value) -> Result<&Value, Box<dyn Error>> {
     Ok(x["positions"].as_array().ok_or("missing motion poses")?.iter().find(|r| r["occurrence"] == OCC).ok_or("rotor occurrence missing")?)
 }
@@ -67,6 +45,7 @@ fn pose_error(a: &Value, b: &Value) -> Result<f64, Box<dyn Error>> {
     Ok(mx)
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_engine::{Session, doc::render_resources::HdrId, product_scene};
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 5 {

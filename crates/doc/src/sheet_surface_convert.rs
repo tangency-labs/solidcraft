@@ -50,6 +50,7 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -259,7 +260,7 @@ impl Shape {
 
     /// The parameters of a point of the face, its angle not yet unwrapped.
     fn params(&self, p: Vec3) -> Vec2 {
-        let turn = |w: Vec3, e1: Vec3, e2: Vec3, inward: bool| w.dot(e2).atan2(w.dot(e1)) * if inward { 1.0 } else { -1.0 };
+        let turn = |w: Vec3, e1: Vec3, e2: Vec3, inward: bool| w.dot(e2).det_atan2(w.dot(e1)) * if inward { 1.0 } else { -1.0 };
         match *self {
             Shape::Plane { plane, .. } => plane.to_local(p),
             Shape::Cylinder { origin, axis, e1, e2, inward, .. } => Vec2::new((p - origin).dot(axis), turn(p - origin, e1, e2, inward)),
@@ -292,7 +293,7 @@ impl Shape {
             }
             Shape::Cone { apex, axis, half, inward, .. } => {
                 let c = ((p - apex) - axis * (p - apex).dot(axis)).normalized().unwrap_or(axis);
-                (c * half.cos() - axis * half.sin()) * side(inward)
+                (c * half.det_cos() - axis * half.det_sin()) * side(inward)
             }
         }
     }
@@ -543,10 +544,12 @@ pub(crate) fn bend_cut(v: Vec3, d: Vec3, m: Vec3, normals: (Vec3, Vec3), toward:
     }
     let (axis, ua, across, theta) = bend_section(v, normals, toward, r, t)?;
     let (cu, cv) = (ua.dot(m), across.dot(m));
-    let lowest = (-cv).atan2(-cu).rem_euclid(std::f64::consts::TAU);
+    let lowest = (-cv).det_atan2(-cu).rem_euclid(std::f64::consts::TAU);
     let turns = [0.0, theta, if lowest <= theta { lowest } else { 0.0 }];
-    let nearest =
-        turns.iter().flat_map(|a| [r, r + t].map(|radius| (axis - v).dot(m) + radius * (a.cos() * cu + a.sin() * cv))).fold(f64::INFINITY, f64::min);
+    let nearest = turns
+        .iter()
+        .flat_map(|a| [r, r + t].map(|radius| (axis - v).dot(m) + radius * (a.det_cos() * cu + a.det_sin() * cv)))
+        .fold(f64::INFINITY, f64::min);
     Some(((gap / 2.0 - nearest) / away).max(0.0))
 }
 
@@ -763,7 +766,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
                 Seg2::Arc { center, radius, start, sweep } => {
                     // Pieces between the arc's ends and its circle's points furthest along `n` and
                     // against it.
-                    let toward = n.y.atan2(n.x);
+                    let toward = n.y.det_atan2(n.x);
                     let (lo, hi) = (start.min(start + sweep), start.max(start + sweep));
                     let mut stops = vec![0.0];
                     let mut turn = toward + PI * ((lo - toward) / PI).ceil();
@@ -778,7 +781,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
                     let at = |t: f64| match t {
                         t if t <= 0.0 => s.start(),
                         t if t >= 1.0 => end,
-                        t => center + Vec2::new((start + sweep * t).cos(), (start + sweep * t).sin()) * radius,
+                        t => center + Vec2::new((start + sweep * t).det_cos(), (start + sweep * t).det_sin()) * radius,
                     };
                     // The circle meets the line `half` either way along it from the center's foot.
                     let h = side(center);
@@ -789,7 +792,7 @@ pub(crate) fn crossings_across(r: &Region2, (p, u): (Vec2, Vec2)) -> Vec<f64> {
                             // Along a piece the way from the center keeps its side along the
                             // line: the crossing is the one on that side.
                             let m = start + sweep * 0.5 * (t0 + t1);
-                            let way = Vec2::new(m.cos(), m.sin()).dot(u).signum();
+                            let way = Vec2::new(m.det_cos(), m.det_sin()).dot(u).signum();
                             take((center - p).dot(u) + way * half);
                         }
                     }
@@ -948,8 +951,8 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                     let next = if let Seg2::Line { a: p, b: q } = *g { Some((flat(p), flat(q))) } else { None };
                     if let (Some(Some((a, b))), Some((c, d))) = (out.last().copied(), next) {
                         let (u, v) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
-                        let len = (u.0.hypot(u.1)).max(v.0.hypot(v.1));
-                        let on = (b.0 - c.0).hypot(b.1 - c.1) <= tol;
+                        let len = (u.0.det_hypot(u.1)).max(v.0.det_hypot(v.1));
+                        let on = (b.0 - c.0).det_hypot(b.1 - c.1) <= tol;
                         if on && u.0 * v.0 + u.1 * v.1 > 0.0 && (u.0 * v.1 - u.1 * v.0).abs() <= tol * len {
                             if let Some(last) = out.last_mut() {
                                 *last = Some((a, d));
@@ -964,8 +967,8 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                     && let (Some(Some((a, b))), Some(Some((c, d)))) = (out.last().copied(), out.first().copied())
                 {
                     let (u, v) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
-                    let len = (u.0.hypot(u.1)).max(v.0.hypot(v.1));
-                    if (b.0 - c.0).hypot(b.1 - c.1) <= tol && u.0 * v.0 + u.1 * v.1 > 0.0 && (u.0 * v.1 - u.1 * v.0).abs() <= tol * len {
+                    let len = (u.0.det_hypot(u.1)).max(v.0.det_hypot(v.1));
+                    if (b.0 - c.0).det_hypot(b.1 - c.1) <= tol && u.0 * v.0 + u.1 * v.1 > 0.0 && (u.0 * v.1 - u.1 * v.0).abs() <= tol * len {
                         out.pop();
                         if let Some(first) = out.first_mut() {
                             *first = Some((a, d));
@@ -1070,7 +1073,7 @@ fn bend_section(v: Vec3, (na, nb): (Vec3, Vec3), toward: bool, r: f64, t: f64) -
     let axis = v + (na + nb) * (depth / (1.0 + cos));
     let (ua, ub) = if toward { (na, nb) } else { (-na, -nb) };
     let across = (ub - ua * ub.dot(ua)).normalized()?;
-    Some((axis, ua, across, cos.acos()))
+    Some((axis, ua, across, cos.det_acos()))
 }
 
 /// Where face shape `g` lies against face shape `f` when it is level with it: a parallel plane,
@@ -1089,7 +1092,7 @@ fn level_of(f: &Shape, g: &Shape, tol: f64) -> Option<(f64, bool)> {
         }
         (Shape::Cone { apex: a, axis: u, half: h, inward: i, .. }, Shape::Cone { apex: c, axis: w, half: k, inward: j, .. }) => {
             let off = (c - a) - u * (c - a).dot(u);
-            (u.dot(w) >= 1.0 - 1e-9 && (h - k).abs() <= 1e-9 && off.len() <= tol * 10.0).then(|| ((c - a).dot(u) * h.sin() * side(i), i == j))
+            (u.dot(w) >= 1.0 - 1e-9 && (h - k).abs() <= 1e-9 && off.len() <= tol * 10.0).then(|| ((c - a).dot(u) * h.det_sin() * side(i), i == j))
         }
         _ => None,
     }
@@ -1148,7 +1151,7 @@ fn charted_on(f: &Shape, g: &Shape) -> Option<(Shape, Vec2)> {
             Some((Shape::Cylinder { origin, axis, e1, e2, radius, inward }, Vec2::ZERO))
         }
         (Shape::Cone { apex: a, axis, e1, e2, half, inward }, Shape::Cone { apex: c, .. }) => {
-            Some((Shape::Cone { apex: c, axis, e1, e2, half, inward }, Vec2::new((c - a).dot(axis) * half.cos(), 0.0)))
+            Some((Shape::Cone { apex: c, axis, e1, e2, half, inward }, Vec2::new((c - a).dot(axis) * half.det_cos(), 0.0)))
         }
         _ => None,
     }
@@ -1321,6 +1324,7 @@ fn read_surfaces(
         return err("a mesh body has no faces to convert: make it a solid first");
     }
     let q = Query::of(b);
+    let face_names = crate::naming::face_names(mb);
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
         return err("the body has no size");
@@ -1579,7 +1583,7 @@ fn read_surfaces(
                 !(open_box.max.x < lo - pad || hi + pad < open_box.min.x)
             }
             (Shape::Cone { apex: af, axis, half, .. }, Shape::Cone { apex: ag, .. }) => {
-                let dx = (ag - af).dot(axis) * half.cos();
+                let dx = (ag - af).dot(axis) * half.det_cos();
                 !(open_box.max.x < gb.min.x + dx - pad || gb.max.x + dx + pad < open_box.min.x)
             }
             _ => true,
@@ -1727,7 +1731,7 @@ fn read_surfaces(
     // before anything read from it is given, as no seam is told from a rip there.
     let no_middle = std::cell::Cell::new(false);
     let smooth = |e: usize, x: &Shape, y: &Shape| -> bool {
-        let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).acos() <= SMOOTH;
+        let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
         match (middle_of(e), x, y) {
             (Some(m), ..) => meet(x.out(m), y.out(m)),
             (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => meet(*a, *b),
@@ -2084,7 +2088,13 @@ fn read_surfaces(
         match shape(f) {
             Ok(s) => shaped.insert(f, s),
             Err(why) => {
-                return err(format!("the face at {} can't be a panel: {why}. Skip it to leave it out", at(face_point(&q, f).unwrap_or_default())));
+                // Named too (#29448): the point is on the face's edge, which the face beside it
+                // shares, so the name is what `skip` finds this face by.
+                let point = at(face_point(&q, f).unwrap_or_default());
+                return err(match face_names.get(f) {
+                    Some(name) => format!("the face `{name}` at {point} can't be a panel: {why}. Skip it (`{name}`) to leave it out"),
+                    None => format!("the face at {point} can't be a panel: {why}. Skip it to leave it out"),
+                });
             }
         };
     }
@@ -2569,7 +2579,7 @@ fn read_surfaces(
             let (Shape::Plane { out: na, .. }, Shape::Plane { out: nb, .. }) = (sa, sb) else {
                 return err(format!("not supported yet: a bend on the edge of a roll, at {}", at(mid)));
             };
-            let theta = na.dot(*nb).clamp(-1.0, 1.0).acos();
+            let theta = na.dot(*nb).clamp(-1.0, 1.0).det_acos();
             // The bend turns toward the material where `b` rises behind `a`'s face.
             let lift = panels.get(ib).map_or(0.0, |p| {
                 let Shape::Plane { plane, .. } = sb else { return 0.0 };
@@ -2635,7 +2645,7 @@ fn read_surfaces(
                 // In the `a` face's frame: x along the edge, y toward its material, z on toward
                 // the `b` face; the `b` face runs on from the edge into its own material.
                 let (y, into_b) = (-sa.out(*p), sb.out(*p).cross(*x));
-                into_b.dot(y).atan2(into_b.dot(x.cross(y)))
+                into_b.dot(y).det_atan2(into_b.dot(x.cross(y)))
             });
             JointKind::Rip(Rip {
                 curves: (exact_edge(b, sa, e, &pa, tol), exact_edge(b, sb, e, &pb, tol)),
@@ -2689,7 +2699,7 @@ fn read_surfaces(
         let toward_material = (m.center - s0).dot(*na) < 0.0;
         let len = s0.dist(s1);
         let bend = Bend {
-            angle: na.dot(*nb).clamp(-1.0, 1.0).acos(),
+            angle: na.dot(*nb).clamp(-1.0, 1.0).det_acos(),
             radius: rule.bend_radius,
             toward_material,
             datum: Datum::Sharp,
@@ -3662,11 +3672,11 @@ fn chart_point(surface: &Surface, place: &Rigid3, c: Vec2) -> Vec3 {
         Surface::Plane => c.extend(0.0),
         Surface::Cylinder { radius, material_inward } => {
             let a = turned(c.y, material_inward);
-            Vec3::new(radius * a.cos(), radius * a.sin(), c.x)
+            Vec3::new(radius * a.det_cos(), radius * a.det_sin(), c.x)
         }
         Surface::Cone { half_angle, material_inward } => {
             let a = turned(c.y, material_inward);
-            Vec3::new(half_angle.sin() * a.cos(), half_angle.sin() * a.sin(), half_angle.cos()) * c.x
+            Vec3::new(half_angle.det_sin() * a.det_cos(), half_angle.det_sin() * a.det_sin(), half_angle.det_cos()) * c.x
         }
     };
     place.point(local)
@@ -3679,11 +3689,11 @@ fn chart_out(surface: &Surface, place: &Rigid3, c: Vec2) -> Vec3 {
         Surface::Plane => Vec3::new(0.0, 0.0, -1.0),
         Surface::Cylinder { material_inward, .. } => {
             let a = turned(c.y, material_inward);
-            Vec3::new(a.cos(), a.sin(), 0.0) * side(material_inward)
+            Vec3::new(a.det_cos(), a.det_sin(), 0.0) * side(material_inward)
         }
         Surface::Cone { half_angle, material_inward } => {
             let a = turned(c.y, material_inward);
-            (Vec3::new(a.cos(), a.sin(), 0.0) * half_angle.cos() - Vec3::Z * half_angle.sin()) * side(material_inward)
+            (Vec3::new(a.det_cos(), a.det_sin(), 0.0) * half_angle.det_cos() - Vec3::Z * half_angle.det_sin()) * side(material_inward)
         }
     };
     place.vector(local)
@@ -3696,12 +3706,13 @@ fn chart_way(surface: &Surface, place: &Rigid3, c: Vec2, d: Vec2) -> Vec3 {
         Surface::Plane => d.extend(0.0),
         Surface::Cylinder { radius, material_inward } => {
             let a = turned(c.y, material_inward);
-            Vec3::Z * d.x + Vec3::new(-a.sin(), a.cos(), 0.0) * (radius * turned(d.y, material_inward))
+            Vec3::Z * d.x + Vec3::new(-a.det_sin(), a.det_cos(), 0.0) * (radius * turned(d.y, material_inward))
         }
         Surface::Cone { half_angle, material_inward } => {
             let a = turned(c.y, material_inward);
-            let (sin, cos) = half_angle.sin_cos();
-            Vec3::new(sin * a.cos(), sin * a.sin(), cos) * d.x + Vec3::new(-a.sin(), a.cos(), 0.0) * (c.x * sin * turned(d.y, material_inward))
+            let (sin, cos) = half_angle.det_sin_cos();
+            Vec3::new(sin * a.det_cos(), sin * a.det_sin(), cos) * d.x
+                + Vec3::new(-a.det_sin(), a.det_cos(), 0.0) * (c.x * sin * turned(d.y, material_inward))
         }
     };
     place.vector(local)
@@ -3742,12 +3753,16 @@ pub(crate) fn face_region(b: &Body, q: &Query, plane: &Plane, out: Vec3, f: usiz
 /// round it (unwrapped on one turn). `None` for a face that is not a cylinder or whose loops
 /// cannot be read. For the Midsurface pairing of round walls.
 pub(crate) fn cylinder_chart(b: &Body, q: &Query, f: usize, tol: f64) -> Option<Region2> {
+    cylinder_chart_with_side(b, q, f, tol).map(|(r, _)| r)
+}
+
+/// Face `f` of `b`, a cylinder, as a region in its own chart together with whether its material
+/// lies inward (a shaft: `true`) or outward (a bore: `false`).
+pub(crate) fn cylinder_chart_with_side(b: &Body, q: &Query, f: usize, tol: f64) -> Option<(Region2, bool)> {
     let shape = Shape::of(b, q, f, false, tol).ok()?;
-    if !matches!(shape, Shape::Cylinder { .. }) {
-        return None;
-    }
+    let Shape::Cylinder { inward, .. } = shape else { return None };
     let sag = (b.size() * 1e-4).max(1e-4);
-    face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
+    face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| (r, inward))
 }
 
 /// Face `f` of `b`, a cylinder, as a region in the chart of cylinder face `host` (the same axis,
@@ -3860,7 +3875,7 @@ impl SurfaceConversion {
                 };
                 // A rounding of the measure (the one `inspect.interference` allows), so that parts
                 // touching face to face share none: not a tolerance on where the parts lie.
-                if m.volume > 1e-9 * sa.size().max(sb.size()).max(1.0).powi(3) {
+                if m.volume > 1e-9 * sa.size().max(sb.size()).max(1.0).det_powi(3) {
                     return Ok((Some((*a, *b, m.centroid)), unchecked));
                 }
             }
@@ -4397,7 +4412,7 @@ pub(crate) fn rigid_seg(map: impl Fn(Vec2) -> Vec2) -> impl Fn(&Seg2) -> Seg2 {
     let (o, ex, ey) = (map(Vec2::new(0.0, 0.0)), map(Vec2::new(1.0, 0.0)), map(Vec2::new(0.0, 1.0)));
     let (ax, ay) = (ex - o, ey - o);
     let mirrored = ax.cross(ay) < 0.0;
-    let rot = ax.y.atan2(ax.x);
+    let rot = ax.y.det_atan2(ax.x);
     move |sg: &Seg2| match *sg {
         Seg2::Line { a, b } => Seg2::Line { a: map(a), b: map(b) },
         Seg2::Arc { center, radius, start, sweep } if mirrored => Seg2::Arc { center: map(center), radius, start: rot - start, sweep: -sweep },
@@ -4837,7 +4852,7 @@ impl SurfaceSheet {
             let [a, b] = pair else { continue };
             // How far the profile turns where the two meet, from their own ways there.
             let (da, db) = (a.ways[1], b.ways[0]);
-            let angle = da.cross(db).len().atan2(da.dot(db));
+            let angle = da.cross(db).len().det_atan2(da.dot(db));
             // A roll's edge cannot take a bend (the develop lays out no bend on one), so an arc
             // that does not run on into the curve beside it is refused here, naming the arc: the
             // sheet would bend on the edge of the roll.
@@ -5559,7 +5574,7 @@ impl SurfaceSheet {
         let t = self.sheet.thickness;
         for cs in &self.countersinks {
             let frame = frames.get(cs.panel).copied().flatten().ok_or_else(|| DocError::Invalid("a countersunk panel has no place".into()))?;
-            let tan_h = cs.half_angle.tan();
+            let tan_h = cs.half_angle.det_tan();
             if !(tan_h > 0.0 && tan_h.is_finite() && cs.outer_radius > 0.0 && cs.depth > 0.0) {
                 continue;
             }
@@ -5610,7 +5625,7 @@ impl SurfaceSheet {
             let z_rim = 0.0 - hc;
             // Revolve seam turned 0.613 rad off `frame.x` so it never coincides with the vertical
             // edges where `sheet_surface::halved` splits circular hole walls (at 0 and π).
-            let (s, c) = 0.613_f64.sin_cos();
+            let (s, c) = 0.613_f64.det_sin_cos();
             let radial = frame.x * c + frame.y * s;
             let up = if cs.far { frame.z } else { -frame.z };
             let origin = frame.point(Vec3::new(cs.center.x, cs.center.y, if cs.far { t } else { 0.0 }));
@@ -5856,6 +5871,7 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::cell::Cell;
     use std::f64::consts::PI;
 
@@ -5987,7 +6003,7 @@ mod tests {
                 .remove(0);
             let mb = ModelBody::new("Cone".into(), body, 1);
             let mid = (0.5 * rad).min(1.0);
-            let pick = Vec3::new(45.0 * mid.cos(), 45.0 * mid.sin(), 20.0);
+            let pick = Vec3::new(45.0 * mid.det_cos(), 45.0 * mid.det_sin(), 20.0);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: Some(pick), skip: &[] }, &[], false, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
             let (sheet, solid) = SurfaceSheet::converted("Cone", "T1", &conv, 1).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));

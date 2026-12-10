@@ -447,7 +447,7 @@ fn v13_to_v14(v: &mut Value) -> Result<()> {
                 links.iter_mut().filter_map(|l| l.get_mut("face_name")).for_each(mark);
             }
             o.insert("shell_piece_order".into(), Value::Bool(true));
-            references(f);
+            visit_picked_names(f, &mut mark);
         }
     }
     if let Some(Value::Array(joints)) = v.get_mut("assembly").and_then(|a| a.get_mut("joints")) {
@@ -471,20 +471,20 @@ fn v13_to_v14(v: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Mark the `name` of every face or edge reference in `v` (see [`v13_to_v14`]).
-fn references(v: &mut Value) {
+/// Visit the `name` of every picked face or edge, wherever a feature stores the reference.
+pub(crate) fn visit_picked_names(v: &mut Value, visit: &mut dyn FnMut(&mut Value)) {
     match v {
         Value::Object(o) => {
             let reference = matches!(o.get("type").and_then(Value::as_str), Some("face" | "edge")) && o.contains_key("at");
             for (key, x) in o.iter_mut() {
                 if reference && key == "name" {
-                    mark(x);
+                    visit(x);
                 } else {
-                    references(x);
+                    visit_picked_names(x, visit);
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(references),
+        Value::Array(a) => a.iter_mut().for_each(|x| visit_picked_names(x, visit)),
         _ => {}
     }
 }
@@ -685,6 +685,10 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    // Another program's `.json` has none of a design's marks; say that, not which field is missing.
+    if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
+        return Err(DocError::Invalid("not a SolidCraft design".into()));
+    }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     decode(v, version, applied.as_deref(), raw_drawings)
 }
@@ -709,6 +713,17 @@ pub fn says_newer(text: &str) -> bool {
 pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
     let text = serde_json::to_string(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     stream::validate_raw_streaming(&text)
+}
+
+/// Clear a `cut_from` (#8979) that names no curve, or a curve that is not linked: the piece
+/// stays where it is as an ordinary curve.
+pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
+    let linked: std::collections::BTreeSet<String> = sketch.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+    for curve in &mut sketch.curves {
+        if curve.cut_from.as_ref().is_some_and(|id| !linked.contains(id)) {
+            curve.cut_from = None;
+        }
+    }
 }
 
 /// Restore display guides without changing tangent points. A failed candidate loses only
@@ -1071,6 +1086,7 @@ fn finish_decode(
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            repair_cut_pieces(sketch);
             for note in repair_spline_handles(sketch)? {
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
@@ -1423,6 +1439,30 @@ mod tests {
         assert!(sketch.constraints.iter().any(|c| c.id == constraint));
         let ids: std::collections::BTreeSet<_> = sketch.curves.iter().map(|c| &c.id).collect();
         assert_eq!(ids.len(), sketch.curves.len());
+    }
+
+    #[test]
+    fn cut_from_round_trips_and_an_orphan_is_cleared() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let mut piece = sketch.curves[1].clone();
+        piece.id = "piece".into();
+        piece.cut_from = Some("missing".into());
+        sketch.curves.push(piece);
+        let mut source = sketch.curves[1].clone();
+        source.id = "src".into();
+        source.link = Some("k1".into());
+        sketch.curves.push(source);
+        let mut live = sketch.curves[1].clone();
+        live.id = "live".into();
+        live.cut_from = Some("src".into());
+        sketch.curves.push(live);
+        let text = serde_json::to_string(&sketch).unwrap();
+        let back: solidcraft_sketch::Sketch = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.curves.iter().find(|c| c.id == "live").unwrap().cut_from.as_deref(), Some("src"));
+        repair_cut_pieces(&mut sketch);
+        let by = |id: &str| sketch.curves.iter().find(|c| c.id == id).unwrap().cut_from.clone();
+        assert_eq!(by("piece"), None);
+        assert_eq!(by("live").as_deref(), Some("src"));
     }
 
     #[test]
@@ -2115,6 +2155,7 @@ mod tests {
             format: "png".into(),
             data: png.into(),
             pixels: [4, 2],
+            orientation: 1,
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,
@@ -2543,8 +2584,10 @@ mod tests {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_next: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2935,6 +2978,7 @@ mod tests {
             captured: None,
             base_values: None,
             base_exprs: Vec::new(),
+            starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
         });
@@ -4006,6 +4050,9 @@ mod tests {
 
         // Header errors match Family::take_version exactly.
         assert_eq!(read("[]").unwrap_err().to_string(), "not a SolidCraft design (expected a JSON object)");
+        for other in ["{}", r#"{"hello":1}"#, r#"{"mcpServers":{"demo":{"command":"x"}}}"#] {
+            assert_eq!(read(other).unwrap_err().to_string(), "not a SolidCraft design", "{other}");
+        }
         assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a SolidCraft design (format is not a string)");
         assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a SolidCraft design (format 0)");
         assert_eq!(
