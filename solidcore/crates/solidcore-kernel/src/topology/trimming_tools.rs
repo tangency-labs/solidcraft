@@ -40,8 +40,9 @@
 //!   `sm_NextRoundTheVertex`) instead of the first by index, turning about one normal
 //!   for the whole list (`loops_turn_normal`, tangency-labs/smlib b0ee3f9).
 //! - **Not upstream (solidcore#3659).** [`order_curves_into_loops`] takes the plane
-//!   normal of several loops as the sum of their Newell vectors instead of averaging
-//!   their unit normals, so a sliver hole does not tip the plane.
+//!   normal of several loops as the sum of their area vectors, each taken about the
+//!   loop's first point, instead of averaging their unit normals, so a sliver hole
+//!   whose ends miss by under the tolerance does not tip the plane.
 //! - **Object model.** Faces, loops and edge uses are ids into a [`Brep`]; the static
 //!   methods are free functions taking the B-rep (and the [`Kernel`] where tolerances or
 //!   solves are read). Out-params are return values. A UV trim curve is the
@@ -1886,7 +1887,7 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     let turn_normal = loops_turn_normal(k, curves, out.curves_box.sphere_bound().center)?;
 
     let mut plane_base_count: usize = 0;
-    // Not upstream (solidcore#3659): the loops' Newell vectors summed (below)
+    // Not upstream (solidcore#3659): the loops' area vectors summed (below)
     let mut area_sum = Vec3::new(0.0, 0.0, 0.0);
 
     // start-next-loop while block: find a curve not yet used in a loop
@@ -2020,7 +2021,17 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         out.loop_counts.push(loop_edges);
 
         // for every current-loop point pair - gather loop point sum and the normal sum
+        // Not upstream (solidcore#3659): beside upstream's Newell sum about the origin,
+        // `loop_area` sums `(p1 - b) x (p2 - b)` about the loop's first point `b`. Over
+        // a closed loop both are twice its area vector. Where the loop's ends miss each
+        // other (by up to the larger of the tolerance and a thousandth of the curves'
+        // size), the sum about the origin lacks the closing pair's term, as large as
+        // the miss times its distance from the origin (on the plane `z = c`, x is off
+        // by `2 c` times the miss in y); about `b` every term is square to a plane
+        // through `b`, whatever the miss and wherever the loop lies.
+        let base = at(&loop_points, 0)?;
         let mut loop_normal = Vec3::new(0.0, 0.0, 0.0);
+        let mut loop_area = Vec3::new(0.0, 0.0, 0.0);
         let mut jj = 0;
         while jj < loop_points.len() {
             let p1 = at(&loop_points, jj)?;
@@ -2030,23 +2041,23 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 loop_normal.y + (p1.z - p2.z) * (p1.x + p2.x),
                 loop_normal.z + (p1.x - p2.x) * (p1.y + p2.y),
             );
+            loop_area += (p1 - base).cross(p2 - base);
             out.plane_point += p1;
             plane_base_count += 1;
             jj += 2;
         }
-        let loop_area = loop_normal;
         let loop_normal = loop_normal.unitize().map_err(|_| {
             failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
         })?;
 
         // Update the plane data for all loops
         // Not upstream (solidcore#3659): from the second loop on, the plane normal is
-        // the sum of the loops' Newell vectors (twice their area vectors), each taken
-        // the way of the sum so far, where upstream averages the unit normals pairwise.
-        // Newell's normal of a polygon with holes is that sum; the average gives a
-        // sliver hole of almost no area, whose Newell vector its ends' sub-tolerance
-        // miss can tip (on the plane `z = c` its x is off by `2 c` times the miss in
-        // y), as much weight as the outline. A single loop's normal is upstream's.
+        // the sum of the loops' `loop_area` vectors, each taken the way of the sum so
+        // far, where upstream averages the unit normals pairwise. For loops in one
+        // plane the sum points along the plane's normal and each loop counts by its
+        // area; the average gives a sliver hole of almost no area, whose normal a
+        // sub-tolerance miss can tip, as much weight as the outline. A single loop's
+        // normal, and the refusal of a loop with none, are upstream's.
         if out.loop_counts.len() == 1 {
             out.plane_normal = loop_normal;
             area_sum = loop_area;
@@ -2070,10 +2081,15 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     );
 
     // Now we can create the plane from normal, basepoint, extents
-    out.plane_normal = out
-        .plane_normal
-        .unitize()
-        .map_err(|_| failure(TopologyFailure::NoCurveGiven))?;
+    // Not upstream (solidcore#3659): several loops none of which spans an area about
+    // its first point (collinear curves) give no normal
+    out.plane_normal = out.plane_normal.unitize().map_err(|_| {
+        if out.loop_counts.len() > 1 {
+            failure_with_status(TopologyFailure::LoopWithoutNormal, SM_ERR_INVALID_INPUT)
+        } else {
+            failure(TopologyFailure::NoCurveGiven)
+        }
+    })?;
 
     // test every curve to see if it's on the plane
     for c in curves {
@@ -4162,9 +4178,9 @@ mod tests {
 
     /// solidcore#3659: a sketch region with an outline and a sliver hole, a triangle 20
     /// long and 3e-6 wide, extruded from a sketch 10 mm above the origin. A loop whose
-    /// last curve ends 5e-6 (under the 1e-5 tolerance) from where its first starts
-    /// closes; that miss must not tip the plane, and a sliver whose apex sits 5e-6 off
-    /// the plane must not tip it either.
+    /// last curve ends 5e-6 from where its first starts closes (under the tolerance);
+    /// that miss must not tip the plane, wherever the plane lies, and a sliver whose
+    /// apex sits 5e-6 off the plane must not tip it either.
     #[test]
     fn issue_3659_sliver_holes_do_not_tip_the_plane() {
         let k = Kernel::default();
@@ -4177,18 +4193,11 @@ mod tests {
                 line3([-100.0, 100.0, z], [-100.0, -100.0, z]),
             ]
         };
-        // The outline's Newell vector is (0, 0, 2 * 200 * 200). Each of the 14 point
-        // pairs adds terms of at most 200 * max(2 |z|, 400); every sum of them rounds
-        // by at most 14 * 14 times that * EPSILON.
-        let outline_area = 8.0e4;
-        let rounding = |z: f64| 14.0 * 14.0 * 200.0 * (2.0 * z.abs()).max(400.0) * f64::EPSILON;
-        let tips = |n: Vec3| (n.x * n.x + n.y * n.y).sqrt();
 
         // The sliver's last curve ends at (60, 20 + 5e-6, z), 5e-6 in y from its first
-        // curve's start (60, 20, z). Its Newell vector about the origin lacks the
-        // closing pair's x term, (y_end - y_start) * 2 z = 1e-5 z, beside its z part,
-        // twice its area (1.1e-4 by the shoelace formula), so the plane tips by at most
-        // (1e-5 |z| + rounding) / (8e4 - 1.1e-4 - rounding).
+        // curve's start (60, 20, z). Every point lies on the plane `z`, so about each
+        // loop's first point every difference has a z of exactly 0, every cross
+        // product an x and y of exactly 0, and so has the normal, at any height.
         for z in [0.0, 10.0, 1.0e4] {
             let mut cs = outline(z);
             cs.extend([
@@ -4199,14 +4208,15 @@ mod tests {
             let r = order_curves_into_loops(&k, &cs, tol).unwrap();
             assert!(r.status().is_ok(), "z={z}: {:?}", r.status());
             assert_eq!(r.loop_counts, vec![4, 3], "z={z}");
-            let bound = (1e-5 * z.abs() + rounding(z)) / (outline_area - 1.1e-4 - rounding(z));
             let n = r.plane_normal;
-            assert!(tips(n) <= bound, "z={z}: {n:?} tips more than {bound}");
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
         }
 
-        // The sliver's apex is 5e-6 above the plane and its loop closes exactly, so its
-        // Newell vector is twice its area vector, (b - a) x (c - a) =
-        // (20, 0, 0) x (10, 3e-6, 5e-6) = (0, -1e-4, 6e-5): the plane tips by at most
+        // The sliver's apex is 5e-6 above the plane. Its area vector, doubled, is
+        // (b - a) x (c - a) = (20, 0, 0) x (10, 3e-6, 5e-6) = (0, -1e-4, 6e-5), of
+        // length under 1.2e-4, against the outline's (0, 0, 2 * 200 * 200). Each of the
+        // 14 point pairs adds terms of at most 2 * 200 * 200, so each sum rounds by at
+        // most 14 * 14 * 8e4 * EPSILON, and the plane tips by at most
         // (1e-4 + rounding) / (8e4 - 1.2e-4 - rounding).
         let mut cs = outline(10.0);
         cs.extend([
@@ -4217,9 +4227,13 @@ mod tests {
         let r = order_curves_into_loops(&k, &cs, tol).unwrap();
         assert!(r.status().is_ok(), "{:?}", r.status());
         assert_eq!(r.loop_counts, vec![4, 3]);
-        let bound = (1e-4 + rounding(10.0)) / (outline_area - 1.2e-4 - rounding(10.0));
+        let rounding = 14.0 * 14.0 * 8.0e4 * f64::EPSILON;
+        let bound = (1e-4 + rounding) / (8.0e4 - 1.2e-4 - rounding);
         let n = r.plane_normal;
-        assert!(tips(n) <= bound, "{n:?} tips more than {bound}");
+        assert!(
+            (n.x * n.x + n.y * n.y).sqrt() <= bound,
+            "{n:?} tips more than {bound}"
+        );
     }
 
     #[test]
