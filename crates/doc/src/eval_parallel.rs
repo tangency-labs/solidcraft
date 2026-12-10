@@ -75,6 +75,8 @@ thread_local! {
     /// parallel cold evaluation against an otherwise identical sequential run (with caching still
     /// enabled), or more so tests of the work done ahead of the timeline run it on any machine.
     static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Feature changes [`prefetch_components`] worked out ahead of the timeline for this thread.
+    static PREFETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `f` with [`available_cores`] giving `cores` on this thread.
@@ -321,9 +323,10 @@ struct ComponentChain<'a> {
 /// rebuild, emitting verified [`Relative`] changes keyed by `(feature_id, relative_key)`.
 ///
 /// Only runs when at least two distinct components have eligible cold non-import features, all
-/// features stay below the naming depth limit, and no sheet-metal or body-transfer features are
-/// present. Each chain runs on an isolated `ModelState` and stops at the first feature that fails,
-/// fails SMLib validation, or cannot form a [`Relative`] change.
+/// features stay below the naming depth limit, and no body-transfer features are present; with
+/// sheet metal, only for the features before the first sheet metal feature. Each chain runs on
+/// an isolated `ModelState` and stops at the first feature that fails, fails SMLib validation,
+/// or cannot form a [`Relative`] change.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prefetch_components(
     doc: &Document,
@@ -356,14 +359,16 @@ pub(super) fn prefetch_components(
     if cores <= 1 {
         return PrefetchedComponents::default();
     }
-    // Sheet metal features, body transfers, and capture-position timelines can alter global sheet
-    // state, cross-component ownership, or mid-timeline occurrence transforms; leave those
-    // timelines to sequential evaluation.
+    // Body transfers and capture-position timelines can alter cross-component ownership or
+    // mid-timeline occurrence transforms; leave those timelines to sequential evaluation.
     if doc.has_capture_position_timeline()
-        || doc.features.iter().take(limit).any(|f| !f.suppressed && (f.kind.is_sheet() || matches!(f.kind, FeatureKind::BodyTransfer { .. })))
+        || doc.features.iter().take(limit).any(|f| !f.suppressed && matches!(f.kind, FeatureKind::BodyTransfer { .. }))
     {
         return PrefetchedComponents::default();
     }
+    // A sheet metal feature makes the model's sheets, and with sheets in the model no feature
+    // takes a relative change (`Feature::reads`): only the features before the first one can.
+    let limit = doc.features.iter().take(limit).position(|f| !f.suppressed && f.kind.is_sheet()).unwrap_or(limit);
     // Find the earliest potentially cold feature index.
     let same_ctx = previous_context == ctx;
     let first_cold = if !same_ctx || prev_results.is_empty() {
@@ -477,6 +482,8 @@ pub(super) fn prefetch_components(
             by_key.insert(k, v);
         }
     }
+    #[cfg(test)]
+    PREFETCHED.with(|n| n.set(n.get() + by_key.len()));
     PrefetchedComponents { by_key }
 }
 
@@ -978,5 +985,78 @@ mod tests {
         model.evaluate(&doc);
         assert_eq!(model.state().bodies.len(), 4);
         assert!(model.results.iter().all(|r| !r.skipped && r.error.is_none()));
+    }
+
+    /// A part in component `comp`: a block at `x0` with a hole cut through it.
+    fn drilled_block(doc: &mut Document, comp: u64, x0: f64, k: usize) {
+        let body = format!("Block{k}");
+        let block = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::new(x0, 0.0, 0.0)),
+            length: "20".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(block, Some(&format!("Box{k}"))).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![body.clone()];
+        let hole = FeatureKind::Cylinder {
+            base: crate::point_expr(Vec3::new(x0 + 10.0, 10.0, -1.0)),
+            axis: crate::point_expr(Vec3::Z),
+            radius: "3".into(),
+            height: "30".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        let id = doc.add_feature(hole, Some(&format!("Hole{k}"))).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.participants = vec![body];
+    }
+
+    /// A sheet metal part in the timeline (#28846) no longer keeps every component from being
+    /// worked out ahead: the features before its first sheet metal feature still are, none after
+    /// it, and the model is the same bit for bit as the sequential evaluation's.
+    #[test]
+    fn components_before_the_first_sheet_metal_feature_are_prefetched() {
+        let mut doc = Document::new("parts and a bracket");
+        for k in 0..3 {
+            let comp = doc.add_component(Some(&format!("Part{k}")), 0).unwrap();
+            drilled_block(&mut doc, comp, k as f64 * 40.0, k);
+        }
+        let bracket = doc.add_component(Some("Bracket"), 0).unwrap();
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p = [(0.0, -60.0), (40.0, -60.0), (40.0, -30.0), (0.0, -30.0)].map(|(x, y)| sk.add_point(cad_values::Vec2::new(x, y), None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.feature_mut(sketch).unwrap().component = bracket;
+        let before_sheet = doc.clone();
+        let base = FeatureKind::SheetBase { sketch: crate::SketchId(sketch), profiles: crate::ProfileSel::All, rule: None, flip: false };
+        let base = doc.add_feature(base, None).unwrap();
+        doc.feature_mut(base).unwrap().component = bracket;
+        let after = doc.add_component(Some("Part3"), 0).unwrap();
+        drilled_block(&mut doc, after, 160.0, 3);
+
+        let prefetched = |doc: &Document| {
+            let mut model = Model::new();
+            let from = PREFETCHED.with(std::cell::Cell::get);
+            with_cores(4, || model.evaluate(doc));
+            (PREFETCHED.with(std::cell::Cell::get) - from, model)
+        };
+        let (ahead, _) = prefetched(&before_sheet);
+        let (with_sheet, parallel) = prefetched(&doc);
+        assert!(ahead >= 6, "each part's block and hole are worked out ahead: {ahead}");
+        assert_eq!(with_sheet, ahead, "the same features as without the sheet metal and what follows it");
+
+        let mut sequential = Model::new();
+        without_parallel(|| sequential.evaluate(&doc));
+        assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
+        assert_eq!(parallel.state().surface_sheets.len(), 1, "the bracket is sheet metal");
+        assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
     }
 }

@@ -985,6 +985,42 @@ mod tests {
     }
 
     #[test]
+    fn plugin_data_autosave_recovers_edits_and_still_protects_the_original() {
+        let d = dir("plugin-data");
+        fs::create_dir_all(&d).unwrap();
+        let source = d.join("original.json");
+        let copy = d.join("copy.sc");
+        let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Partial").to_json()).unwrap();
+        raw["plugin_data"] = json!({"tool/good.bin": "a2VwdA==", "tool/missing.bin": "!"});
+        let original = raw.to_string().into_bytes();
+        fs::write(&source, &original).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": source.to_string_lossy()})).unwrap();
+        s.execute("parameters.add", &json!({"name":"width", "expression":"10 mm"})).unwrap();
+        let recovery_dir = d.join("recovery");
+        let mut autosave = Autosaver::new(&recovery_dir, Duration::ZERO).unwrap();
+        assert!(autosave.save(&s).unwrap(), "missing plugin data must never disable autosave");
+        let id = autosave.id.clone();
+        drop(autosave);
+        let (bytes, entry) = load_package(&recovery_dir, &id).unwrap();
+        let mut recovered = restore_bytes(&bytes, entry.path.as_deref()).unwrap();
+        assert_eq!(recovered.doc.params.len(), 1);
+        assert_eq!(recovered.doc.plugin_data["tool/good.bin"].as_bytes(), b"kept");
+        assert_eq!(recovered.doc.plugin_data.warnings(), s.doc.plugin_data.warnings());
+        assert!(recovered.execute("file.save_as", &json!({"path": source.to_string_lossy(), "overwrite": true})).is_err());
+        recovered.execute("file.save_as", &json!({"path": copy.to_string_lossy()})).unwrap();
+        recovered.execute("parameters.add", &json!({"name":"height", "expression":"20 mm"})).unwrap();
+        assert!(capture_bytes(&recovered).is_ok(), "autosave remains available after Save As");
+        let mut second = restore_bytes(&capture_bytes(&recovered).unwrap(), Some(&copy.to_string_lossy())).unwrap();
+        assert_eq!(second.doc.params.len(), 2);
+        second.execute("file.save", &json!({})).unwrap();
+        assert!(second.execute("file.save_as", &json!({"path": source.to_string_lossy(), "overwrite": true})).is_err());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        remove(&recovery_dir, &id).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn autosave_only_unsaved_changes_and_recover_after_a_crash() {
         let d = dir("crash");
         let mut s = Session::default();

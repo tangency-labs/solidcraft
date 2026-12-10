@@ -10,6 +10,7 @@
 //! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
+use cad_geom::det::DetMath;
 use std::ops::Range;
 
 use cad_values::{Seg2, Vec2};
@@ -601,10 +602,10 @@ fn lay_text(
 ) -> Result<Vec<LinkGeom>> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
-    let shear = if slant { SLANT_DEG.to_radians().tan() } else { 0.0 };
+    let shear = if slant { SLANT_DEG.to_radians().det_tan() } else { 0.0 };
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
     let mut out = Vec::new();
     for (row, line) in text.split('\n').enumerate() {
