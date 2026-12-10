@@ -3181,6 +3181,33 @@ fn a_pattern_of_a_two_sided_to_object_cut_whose_stops_are_removed_keeps_both_end
     );
 }
 
+/// #30177: a copy of an Extrude To Next ends where its seed ends, on the near face of the slab
+/// over both of them. Before, the copy was built against the model with the seed's own post in
+/// it, started inside that post and ran on through the slab to its far face.
+#[test]
+fn a_pattern_of_a_to_next_extrude_ends_its_copies_where_the_seed_ends() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"corner":[0,0,50],"length":60,"width":40,"height":5,"operation":"new","body_name":"Slab"})),
+        ("sketch.create", json!({"plane":"XY","name":"Base"})),
+        ("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[20,20]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"})),
+        ("solid.pattern.rectangular", json!({"features":["Up"],"dir1":[1,0,0],"count1":2,"spacing1":20})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 3, "the slab, the post and its copy: {measured}");
+    for b in bodies.iter().filter(|b| b["name"] != "Slab") {
+        let top = b["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN);
+        let v = b["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        // A 10 x 10 post from z = 0 up to the slab's near face at z = 50.
+        assert!((top - 50.0).abs() < 1e-6 && rel(v, 5000.0) < 1e-9, "{} ends on the slab's near face: top {top}, volume {v}", b["name"]);
+    }
+}
+
 /// Capturing a later position of the end face does not move an earlier To Object end.
 #[test]
 fn a_copied_extrude_uses_the_to_face_at_the_seed_position() {

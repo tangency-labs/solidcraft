@@ -25292,8 +25292,8 @@ fn pattern_hole_direction(
 /// The tools source `src` of a pattern or mirror builds, where it built them, in `st` (an
 /// extrude, a revolve, a primitive: not a hole or a rib, whose tools are built at each spot).
 /// Its face points follow their named faces, to where the feature found them before it ran; a
-/// finite To Object source is built from its seed's inputs, before a later feature consumed its
-/// reference face.
+/// finite To Object or a To Next source is built from its seed's inputs, before a later feature
+/// consumed its reference face or the seed's own body stood in its way.
 fn source_tools(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -25305,7 +25305,10 @@ fn source_tools(
 ) -> Result<Vec<Traced>> {
     // A point alone does not define a curved end. Use the seed's input bodies before
     // the seed (or a later feature) cut, joined, or removed its reference face.
-    let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
+    // A To Next end is the seed's too: run again in the model the seed made, the copy would start
+    // inside the seed's own body and run on through the body the seed ends on (#30177).
+    let to_next = matches!(&src.kind, FeatureKind::Extrude { extent, .. } if extent.to_next);
+    let historical = (replays_finite_to_object(src) || to_next).then(|| inputs.history.seed_inputs(vals, src)).flatten();
     let (seed_doc, seed_state, resolved) = match &historical {
         Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
         None => (doc, st, st),
