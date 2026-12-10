@@ -359,6 +359,58 @@ fn linked_designs_bring_their_canvases_and_decals() {
     }
 }
 
+/// #29582: Update Links follows the linked design's canvases and decals, as Insert Design brings
+/// them: one the design no longer has leaves the assembly with it, one the design gained arrives,
+/// and a canvas added to the linked component by hand stays, since the link never brought it. A
+/// change that is only in the design's images is reported as an update, not as nothing.
+#[test]
+fn update_links_follows_the_canvases_a_linked_design_brings() {
+    let png = |w: u32, h: u32| {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        crate::tests::image_file(&b)
+    };
+    let dir = folder("images-update");
+    let file = dir.join("part.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Plate"}));
+    let top = run(&mut source, "canvas.insert", json!({"path": png(20, 10), "plane": "XY", "width": 10, "name": "Top print"}))["canvas"]
+        .as_u64()
+        .unwrap();
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file}));
+    let component = inserted["component"].as_u64().unwrap();
+    // A canvas of this design's own, in the linked component.
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 5, "name": "Hand print"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let names = |s: &Session| -> Vec<String> {
+        s.doc.canvases.iter().filter(|c| c.component == component).map(|c| c.name.clone()).collect()
+    };
+    let before = names(&s);
+    assert!(before.iter().any(|n| n == "Top print") && before.iter().any(|n| n == "Hand print"), "{before:?}");
+
+    // The design is saved again without "Top print" and with a new canvas; its bodies are the same.
+    run(&mut source, "canvas.delete", json!({"canvas": top}));
+    run(&mut source, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 8, "name": "New print"}));
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let updated = run(&mut s, "component.update_links", json!({"component": component}));
+    let now = names(&s);
+    assert!(!now.iter().any(|n| n == "Top print"), "the canvas the design dropped goes with it: {now:?}");
+    assert!(now.iter().any(|n| n == "New print"), "the design's new canvas arrives: {now:?}");
+    assert!(now.iter().any(|n| n == "Hand print"), "a canvas added by hand stays: {now:?}");
+    assert!(
+        updated["updated"].as_array().is_some_and(|u| u.len() == 1) && updated["unchanged"].as_array().is_some_and(|u| u.is_empty()),
+        "a change in the design's images is an update: {updated}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
 }
