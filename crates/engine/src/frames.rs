@@ -85,14 +85,15 @@ const PICKED_AXES: [&str; 5] = [
     "construct.axis.edge",
 ];
 
-/// The construction points made of picks alone (`cmd::picked_point`): an Edit Feature of such a
-/// point maps its references as a whole, as the picked planes and axes do.
-const PICKED_POINTS: [&str; 6] = [
+/// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
+/// as a whole, as the picked planes and axes do.
+const PICKED_POINTS: [&str; 7] = [
     "construct.point.vertex",
     "construct.point.two_edges",
     "construct.point.three_planes",
     "construct.point.center",
     "construct.point.edge_plane",
+    "construct.point.along_path",
     "construct.point.average",
 ];
 
@@ -1615,18 +1616,22 @@ fn map_local_with_input(
         return Some(out);
     }
     if PICKED_POINTS.contains(&id) && placed(s) {
-        // An Edit Feature (`timeline.redefine`) of a point, as of an axis.
-        let def = crate::cmd::picked_point(s, id, params).ok()??;
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
+        // named once they are in the component's frame, by the command (`picked_point_in`).
+        let def = crate::cmd::picked_point_in(s, id, params, &solidcraft_doc::ModelState::default()).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
         let mut out = params.clone();
-        if let solidcraft_doc::construct::PointDef::Average { points } = def {
+        match def {
             // The one parameter that is a list.
-            out["points"] = serde_json::to_value(points).ok()?;
-        } else {
-            for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
-                out[key] = serde_json::to_value(reference).ok()?;
+            solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
+            // Its position and chain are not in the world: they stay as given.
+            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            _ => {
+                for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
+                    out[key] = serde_json::to_value(reference).ok()?;
+                }
             }
         }
         return Some(out);
