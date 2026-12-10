@@ -728,5 +728,8 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
     }
     h.step(&json!({"click": {"handle": "dialog:ok"}})).ok();
     h.frames(2);
-    assert!(h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY, "both faces on the part that moves: refused");
+    assert!(
+        h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY,
+        "both faces on the part that moves: refused"
+    );
 }

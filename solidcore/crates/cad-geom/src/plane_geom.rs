@@ -128,7 +128,10 @@ impl FlatOutline {
 
     /// A point of the outline: its first point, else its first circle's centre.
     pub fn anchor(&self) -> Option<Vec3> {
-        self.points.first().copied().or_else(|| self.circles.first().map(|c| c.0))
+        self.points
+            .first()
+            .copied()
+            .or_else(|| self.circles.first().map(|c| c.0))
     }
 
     /// The outline moved by `by`.
@@ -136,7 +139,11 @@ impl FlatOutline {
         FlatOutline {
             normal: self.normal,
             points: self.points.iter().map(|p| *p + by).collect(),
-            circles: self.circles.iter().map(|(c, rim)| (*c + by, *rim + by)).collect(),
+            circles: self
+                .circles
+                .iter()
+                .map(|(c, rim)| (*c + by, *rim + by))
+                .collect(),
         }
     }
 
@@ -153,7 +160,9 @@ impl FlatOutline {
     pub fn centre(&self) -> Option<Vec3> {
         let plane = self.plane()?;
         let area = self.shadow(&plane);
-        (!area.is_empty()).then(|| plane.to_world(area.center())).filter(|c| c.is_finite())
+        (!area.is_empty())
+            .then(|| plane.to_world(area.center()))
+            .filter(|c| c.is_finite())
     }
 }
 
@@ -173,7 +182,12 @@ pub struct FlushTarget {
 /// between them still taken as facing), when the two outlines (round edges included) do not
 /// overlap seen along the target's normal, or when `moving` is degenerate (no outline, a zero or
 /// non-finite normal).
-pub fn flush_gap(moving: &FlatOutline, by: Vec3, target: &FlushTarget, facing: f64) -> Option<(f64, Vec3)> {
+pub fn flush_gap(
+    moving: &FlatOutline,
+    by: Vec3,
+    target: &FlushTarget,
+    facing: f64,
+) -> Option<(f64, Vec3)> {
     let n = target.plane.normal();
     if moving.normal.normalized()?.dot(n) > -1.0 + facing {
         return None;
@@ -194,14 +208,24 @@ mod flush_tests {
 
     /// The square 0..10 × 0..10 at height `z`, by its corners, facing `normal`.
     fn square(z: f64, normal: Vec3) -> FlatOutline {
-        let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec3::new(x, y, z)).to_vec();
-        FlatOutline { normal, points, circles: Vec::new() }
+        let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .map(|(x, y)| Vec3::new(x, y, z))
+            .to_vec();
+        FlatOutline {
+            normal,
+            points,
+            circles: Vec::new(),
+        }
     }
 
     /// A disc of radius `r` about `(x, 0, z)`, facing `normal`: no points, one circle.
     fn disc(x: f64, z: f64, r: f64, normal: Vec3) -> FlatOutline {
         let centre = Vec3::new(x, 0.0, z);
-        FlatOutline { normal, points: Vec::new(), circles: vec![(centre, centre + Vec3::new(0.0, r, 0.0))] }
+        FlatOutline {
+            normal,
+            points: Vec::new(),
+            circles: vec![(centre, centre + Vec3::new(0.0, r, 0.0))],
+        }
     }
 
     /// A bottom face 1.5 above a top face it overlaps (moved on by 3 sideways): the gap is 1.5
@@ -211,7 +235,10 @@ mod flush_tests {
         let top = square(10.0, Vec3::Z).flush_target().expect("target");
         let gap = flush_gap(&square(11.5, DOWN), Vec3::new(3.0, 0.0, 0.0), &top, 2e-4);
         assert_eq!(gap, Some((1.5, Vec3::Z)));
-        assert_eq!(flush_gap(&square(9.0, DOWN), Vec3::ZERO, &top, 2e-4).map(|f| f.0), Some(-1.0));
+        assert_eq!(
+            flush_gap(&square(9.0, DOWN), Vec3::ZERO, &top, 2e-4).map(|f| f.0),
+            Some(-1.0)
+        );
     }
 
     /// Facing the same way, tilted past the tolerance, side by side with no overlap, or with a
@@ -220,7 +247,13 @@ mod flush_tests {
     fn faces_that_do_not_face_or_overlap_do_not_snap() {
         let top = square(10.0, Vec3::Z).flush_target().expect("target");
         assert!(flush_gap(&square(12.0, Vec3::Z), Vec3::ZERO, &top, 2e-4).is_none());
-        assert!(flush_gap(&square(12.0, Vec3::new(0.1, 0.0, -1.0)), Vec3::ZERO, &top, 2e-4).is_none());
+        assert!(flush_gap(
+            &square(12.0, Vec3::new(0.1, 0.0, -1.0)),
+            Vec3::ZERO,
+            &top,
+            2e-4
+        )
+        .is_none());
         assert!(flush_gap(&square(12.0, DOWN), Vec3::new(20.0, 0.0, 0.0), &top, 2e-4).is_none());
         assert!(flush_gap(&square(12.0, Vec3::ZERO), Vec3::ZERO, &top, 2e-4).is_none());
         assert_eq!(FlatOutline::default().flush_target(), None);
@@ -231,8 +264,13 @@ mod flush_tests {
     /// are apart (12 apart).
     #[test]
     fn off_centre_discs_meet_by_their_rims() {
-        let base = disc(0.0, 10.0, 5.0, Vec3::Z).flush_target().expect("target");
-        assert_eq!(flush_gap(&disc(6.0, 10.5, 4.0, DOWN), Vec3::ZERO, &base, 2e-4), Some((0.5, Vec3::Z)));
+        let base = disc(0.0, 10.0, 5.0, Vec3::Z)
+            .flush_target()
+            .expect("target");
+        assert_eq!(
+            flush_gap(&disc(6.0, 10.5, 4.0, DOWN), Vec3::ZERO, &base, 2e-4),
+            Some((0.5, Vec3::Z))
+        );
         assert!(flush_gap(&disc(12.0, 10.5, 4.0, DOWN), Vec3::ZERO, &base, 2e-4).is_none());
     }
 }
@@ -247,18 +285,30 @@ mod outline_tests {
     fn an_outlines_centre_is_the_middle_of_what_it_covers() {
         let rect = FlatOutline {
             normal: Vec3::Z,
-            points: vec![Vec3::new(2.0, 1.0, 5.0), Vec3::new(12.0, 1.0, 5.0), Vec3::new(12.0, 7.0, 5.0), Vec3::new(2.0, 7.0, 5.0)],
+            points: vec![
+                Vec3::new(2.0, 1.0, 5.0),
+                Vec3::new(12.0, 1.0, 5.0),
+                Vec3::new(12.0, 7.0, 5.0),
+                Vec3::new(2.0, 7.0, 5.0),
+            ],
             circles: Vec::new(),
         };
         assert_eq!(rect.centre(), Some(Vec3::new(7.0, 4.0, 5.0)));
         let ring = FlatOutline {
             normal: Vec3::new(0.0, 0.0, -1.0),
             points: Vec::new(),
-            circles: vec![(Vec3::new(3.0, 4.0, 2.0), Vec3::new(3.0, 1.0, 2.0)), (Vec3::new(3.0, 4.0, 2.0), Vec3::new(8.0, 4.0, 2.0))],
+            circles: vec![
+                (Vec3::new(3.0, 4.0, 2.0), Vec3::new(3.0, 1.0, 2.0)),
+                (Vec3::new(3.0, 4.0, 2.0), Vec3::new(8.0, 4.0, 2.0)),
+            ],
         };
         assert_eq!(ring.centre(), Some(Vec3::new(3.0, 4.0, 2.0)));
         let shadow = ring.shadow(&ring.plane().expect("plane"));
-        assert_eq!(shadow.size(), Vec2::new(10.0, 10.0), "the outer circle's reach");
+        assert_eq!(
+            shadow.size(),
+            Vec2::new(10.0, 10.0),
+            "the outer circle's reach"
+        );
         assert_eq!(FlatOutline::default().centre(), None);
     }
 }

@@ -17,11 +17,11 @@
 //! kind on or off for the session. This is the one place that decides a snap, so it can move onto
 //! Align's picks later without the drag changing.
 
+use cad_geom::plane_geom::{FlatOutline, FlushTarget};
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Mat, apply_point, mat_inverse};
 use solidcraft_engine::snap::{SnapKind, snap_points_from};
-use cad_geom::plane_geom::{FlatOutline, FlushTarget};
 use solidcraft_viewport::point_snap::{SnapPoint, snap_faces, snap_points};
 
 use crate::SolveApp;
