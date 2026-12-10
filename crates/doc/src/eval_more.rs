@@ -3793,9 +3793,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     None => 0.0,
                 };
                 let hr = h - off;
-                // Inside the post all the way up: half its radius where it is narrowest, at the
-                // top of a drafted post.
-                let inner = 0.5 * r0.min(r_top);
+                // Half the post's radius at the face, inside the post all the way up unless a
+                // draft narrows it past that: then half its radius at the top, where it is
+                // narrowest. (Further in, a rib wider than the post would add to its end.)
+                let inner = if r_top < 0.5 * r0 { 0.5 * r_top } else { 0.5 * r0 };
                 if n > 0.0 {
                     plastic_size("boss", "rib_thickness", t)?;
                     plastic_size("boss", "rib_length", l)?;

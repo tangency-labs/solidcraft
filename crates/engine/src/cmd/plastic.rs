@@ -427,6 +427,22 @@ mod tests {
         assert!(ribs.iter().all(|d| mesh.contains(Vec3::new(30.0, 30.0, z) + *d * 2.0)), "the ribs stand along the axes");
         let filled: Vec<Vec3> = ribs.into_iter().map(|d| Vec3::new(30.0, 30.0, z) + d * between).filter(|p| !mesh.contains(*p)).collect();
         assert!(filled.is_empty(), "no material between the post and its ribs at {filled:?}");
+        // A post that doesn't narrow past half its radius keeps its ribs' start: a rib wider than
+        // the post gains no material at its end. Height 10: the top's radius 2.5 − 10·tan 3°
+        // = 1.98 > 1.25; at 9.5, (1.1, 1.9) from the axis is outside the post (2.0) and the rib.
+        let mut w = Session::default();
+        run(&mut w, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut w,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 10, "draft": "3 deg", "ribs": 1, "rib_thickness": 4, "rib_length": 3}),
+        );
+        let st = w.model.state();
+        let mesh = st.bodies[0].mesh();
+        let at = |along: Vec3, out: f64| Vec3::new(30.0, 30.0, 12.5) + along * out + Vec3::Z.cross(along) * 1.9;
+        let rib = ribs.into_iter().find(|d| mesh.contains(at(*d, 2.0)));
+        let rib = rib.unwrap_or_else(|| panic!("the rib stands along an axis"));
+        assert!(!mesh.contains(at(rib, 1.1)), "the rib's end stays where it was");
     }
 
     #[test]
