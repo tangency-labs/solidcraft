@@ -1755,6 +1755,9 @@ pub struct ModelState {
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
+    /// What each cut that split a body says about the pieces (by feature id): absent when it split
+    /// none. Information, not a warning: cutting a part in two is often meant (#29302).
+    cut_splits: BTreeMap<u64, String>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -1920,6 +1923,7 @@ impl ModelState {
             cut_extents,
             fold_runs,
             hole_start_moved,
+            cut_splits,
             dogbones,
             tab_slots,
             grown,
@@ -1951,6 +1955,7 @@ impl ModelState {
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
+            cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
             grown: grown.clone(),
@@ -3518,6 +3523,19 @@ impl FeatureResult {
     /// Informational message for a hole whose start moved to the first face.
     pub fn hole_start_note(&self) -> Option<String> {
         self.hole_start_distance().map(|d| format!("Start moved {} mm to the first face along the axis.", show_mm(d)))
+    }
+
+    /// Informational message for a cut that split a body: each piece with its volume.
+    pub fn cut_split_note(&self) -> Option<String> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.cut_splits.get(&self.id).cloned()
+    }
+
+    /// Everything the feature's timeline row says that is not a warning.
+    pub fn info_note(&self) -> Option<String> {
+        [self.hole_start_note(), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
     }
 
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
@@ -28604,6 +28622,8 @@ fn eval_feature(
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    // The bodies there were before a cut, to tell which of them it split (#29302).
+    let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
     let result = eval_feature_kind(
         doc,
         vals,
@@ -28622,6 +28642,14 @@ fn eval_feature(
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
+    match names_before.as_deref().filter(|_| result.is_ok()).and_then(|before| cut_split_note(before, st)) {
+        Some(note) => {
+            st.cut_splits.insert(f.id, note);
+        }
+        None => {
+            st.cut_splits.remove(&f.id);
+        }
+    }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
     };
@@ -28637,6 +28665,29 @@ fn eval_feature(
         return Err(DocError::Invalid(format!("{error}. Did you mean \"{sketch}\", the sketch's own axis?")));
     }
     result
+}
+
+/// What a cut that split a body into pieces says (#29302): the piece that kept the body's name and
+/// the ones named `<name> (n)`, with their volumes. A script that targets the body by name then
+/// notices which piece it works on. None when no body of `before` was split.
+fn cut_split_note(before: &[String], st: &ModelState) -> Option<String> {
+    if st.bodies.len() <= before.len() {
+        return None;
+    }
+    let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
+    let volume = |b: &ModelBody| b.body.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()));
+    let notes: Vec<String> = before
+        .iter()
+        .filter_map(|base| {
+            let prefix = format!("{base} (");
+            let pieces: Vec<&ModelBody> = st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).collect();
+            (pieces.len() > 1).then(|| {
+                let each = pieces.iter().map(|b| format!("`{}` ({})", b.name, volume(b))).collect::<Vec<_>>().join(", ");
+                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
+            })
+        })
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// The world axis was refused before any body changed. Test the suggested axis against the
