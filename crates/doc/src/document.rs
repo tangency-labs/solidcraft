@@ -6182,6 +6182,11 @@ pub struct Feature {
     /// default), or every piece stays one body.
     #[serde(default, skip_serializing_if = "Touching::is_separate")]
     pub touching: Touching,
+    /// A cut that keeps the material it removes (#29393): each body the cut takes material from
+    /// also gives a new body of that material, the part of the body inside the cut's tool. Off
+    /// by default; only a cut sets it, and the cut is as without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_removed: bool,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -8321,6 +8326,7 @@ impl Document {
             link_faces: Vec::new(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
+            keep_removed: false,
             profile_frame: None,
             kind,
         };
