@@ -1,5 +1,6 @@
 //! Real keyboard input must stay inside the dimensions of the shape being drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -1505,7 +1506,7 @@ fn a_lines_length_and_angle_boxes_do_not_overlap_in_an_isometric_view() {
     for length in [4.0, 8.0, 15.0] {
         for deg in (0..360).step_by(15) {
             let t = f64::from(deg).to_radians();
-            h.step(&json!({"move":{"sketch":[length * t.cos(), length * t.sin()]}})).unwrap();
+            h.step(&json!({"move":{"sketch":[length * t.det_cos(), length * t.det_sin()]}})).unwrap();
             h.frames(3);
             let boxes: Vec<_> =
                 (0..2usize).map(|i| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).expect("value box shown")).collect();
