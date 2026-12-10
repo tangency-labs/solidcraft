@@ -1541,6 +1541,8 @@ fn extrude_to_a_construction_point_follows_it() {
 #[test]
 fn extrude_between_points_of_another_sketch_follows_them() {
     let mut s = base_rectangle();
+    // With the parameter schema checked, as agents call it: it takes the sketch points too.
+    s.param_check = crate::schema::ParamCheck::Strict;
     run(&mut s, "parameters.add", json!({"name": "F", "expression": "5 mm"}));
     // On XZ, beside the profile: the sketch's y runs down the world's Z, so the points sit at
     // negative y to stand above the profile.

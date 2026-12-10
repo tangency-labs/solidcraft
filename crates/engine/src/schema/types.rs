@@ -262,8 +262,8 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point the extent follows
-/// (#8527), as `extent_param` reads them. Kept as given, for the handler.
+/// Extrude's `to` and `from`: a [`Point3`], or a construction plane or point (#8527) or a sketch
+/// point (#29553) the extent follows, as `extent_param` reads them. Kept as given, for the handler.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
         $(#[$doc])*
@@ -272,15 +272,17 @@ macro_rules! object_target {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                use crate::cmd::GeoForm;
+                use crate::cmd::{GeoForm, SketchPart};
                 use solidcraft_doc::construct::GeoRef;
                 let v = Value::deserialize(d)?;
                 let fits = params::vec3(&v).is_some()
                     || (v.is_object() || v.is_string())
                         && match crate::cmd::geo_form(&v) {
                             Ok(GeoForm::Plane(plane)) => plane_problem(plane).is_none(),
-                            Ok(GeoForm::ConstructPoint(_)) => true,
-                            Ok(GeoForm::Saved(g)) => matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin),
+                            Ok(GeoForm::ConstructPoint(_) | GeoForm::Sketch { part: Some(SketchPart::Point(_)), .. }) => true,
+                            Ok(GeoForm::Saved(g)) => {
+                                matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin)
+                            }
                             _ => false,
                         };
                 if fits { Ok($name(v)) } else { Err(D::Error::custom($message)) }
@@ -302,6 +304,7 @@ macro_rules! object_target {
                         point,
                         {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": "A plane the extent follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the extrude on it; a plane at a slant cuts the end along it; a plane the extrusion runs along is refused."},
                         {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": "A construction point by name: the extrude ends on the plane through it, parallel to the sketch, and follows it when it moves."},
+                        {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": "A point of another sketch, by the sketch's id or name and the point's id: the extrude ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."},
                         {"type": "string", "description": "A plane's name, as {plane: name}."}
                     ]
                 })
@@ -311,14 +314,14 @@ macro_rules! object_target {
 }
 
 object_target!(
-    /// Extrude's `to`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
     ToObject,
-    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 object_target!(
-    /// Extrude's `from`: a point, a plane or a construction point, with the handler's message.
+    /// Extrude's `from`: a point, a plane, a construction point or a sketch point, with the handler's message.
     FromObject,
-    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}) or a construction point ({construct_point: name})"
+    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
 );
 
 target_point!(
