@@ -342,8 +342,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             Vec::new()
         };
-        // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`.
-        let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n));
+        // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`, past a name that
+        // would clash (a sketch's in any letter case).
+        let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n) || doc.name_clash(&kind, n, comp));
         let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
@@ -447,6 +448,26 @@ mod tests {
             assert_eq!(target.doc, doc);
             assert_eq!(target.undo.len(), undo);
         }
+    }
+
+    /// A pasted sketch's name skips a sketch name in another letter case, in its own design and
+    /// in another one: two sketches clash in any case, and the paste was refused.
+    #[test]
+    fn a_pasted_sketch_skips_a_sketch_name_in_another_letter_case() {
+        let mut s = Session::default();
+        for name in ["Outline", "outline (2)"] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "timeline.copy", json!({"features": ["Outline"]}));
+        let r = run(&mut s, "timeline.paste", json!({}));
+        assert_eq!(r["pasted"][0]["name"], "Outline (3)");
+        let mut target = Session::default();
+        run(&mut target, "sketch.create", json!({"plane": "XY", "name": "outline"}));
+        run(&mut target, "sketch.finish", json!({}));
+        target.foreign_copy = s.foreign_copy.clone();
+        let r = run(&mut target, "timeline.paste", json!({"from_design": true}));
+        assert_eq!(r["pasted"][0]["name"], "Outline (2)");
     }
 
     #[test]
