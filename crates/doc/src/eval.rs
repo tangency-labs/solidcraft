@@ -23495,7 +23495,6 @@ fn source_pattern_transforms(
             // (#22097). One saved before still measures bodies from the path's start. A pattern
             // of features measures from where those features sit either way: `from_seed` only
             // recorded the body rule, and a feature has no body to sit on the path (#18476).
-            let anchored = from.is_some();
             let mut measured = false;
             // No centre (a fillet or a chamfer, or a seed that does not build) keeps the old
             // measurement from the path's start.
@@ -23521,16 +23520,13 @@ fn source_pattern_transforms(
             if !last.is_finite() {
                 return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
             }
+            // Measured from the path's start or a start point, the copies stay between its ends:
+            // a negative spacing runs them back toward the start, never past it.
             if !closed && !measured {
-                let past_end = if anchored {
-                    last > total * (1.0 + 1e-5) + 1e-6
-                } else {
-                    (step * n.saturating_sub(1) as f64).abs() > total * (1.0 + 1e-5) + 1e-6
-                };
-                if past_end {
+                if last > total * (1.0 + 1e-5) + 1e-6 {
                     return Err(DocError::Invalid(format!("the instances run past the end of the path ({total:.3} mm long)")));
                 }
-                if anchored && last < -1e-6 {
+                if last < -1e-6 {
                     return Err(DocError::Invalid(format!("the instances run past the start of the path ({total:.3} mm long)")));
                 }
             }
