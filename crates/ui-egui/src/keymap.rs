@@ -246,10 +246,17 @@ pub(crate) fn saved_keys(id: &str, v: &Value) -> Option<Vec<String>> {
 /// Every other application-reserved key remains protected for every command.
 pub(crate) fn reserved_for(id: &str, key: &str) -> bool {
     // Undo and Redo own the undo keys: they are ordinary bindings that can be moved or removed.
-    RESERVED.contains(&key)
+    (RESERVED.contains(&key) || interface_zoom_key(key))
         && !(matches!(id, "edit.undo" | "edit.redo") && matches!(key, "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z"))
         && !(solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
             && key.rsplit('+').next().is_some_and(|name| matches!(name, "Left" | "Right" | "Up" | "Down")))
+}
+
+/// The interface zoom's keys (`prefs_appearance::zoom_shortcuts`): Ctrl with 0, Minus, Plus or
+/// Equals. It takes them before any shortcut, whatever Shift or Alt is held with them, as egui
+/// matches its shortcuts.
+fn interface_zoom_key(key: &str) -> bool {
+    key.starts_with("Ctrl+") && key.rsplit('+').next().is_some_and(|name| matches!(name, "0" | "Minus" | "Plus" | "Equals"))
 }
 
 /// Effective registered chords for the host's deferred, focus-checked input path.
@@ -2067,6 +2074,22 @@ mod tests {
         h.step(&json!({"key": "N", "cmd": true})).unwrap();
         h.frames(2);
         assert_eq!(h.app.docs.count(), 2, "Ctrl+N still makes a new design");
+    }
+
+    /// Ctrl with 0, Minus, Plus or Equals zooms the interface (`prefs_appearance::zoom_shortcuts`),
+    /// which takes the press before any shortcut, with Shift or Alt held too. Those chords are the
+    /// app's own, as Ctrl+Z is: binding one is refused, and a saved one is dropped.
+    #[test]
+    fn interface_zoom_keys_cannot_be_bound() {
+        let mut h = box_harness();
+        for key in ["Ctrl+0", "Ctrl+Minus", "Ctrl+Plus", "Ctrl+Equals", "Ctrl+Shift+Minus", "Ctrl+Alt+0"] {
+            let e = bind(&mut h.app, "edit.undo", key, true).unwrap_err();
+            assert!(e.contains("SolidCraft itself"), "{key}: {e}");
+            assert_eq!(saved_keys("edit.undo", &json!(key)), Some(Vec::new()), "{key}");
+        }
+        // The same digit or sign without Ctrl is still free.
+        bind(&mut h.app, "edit.undo", "Alt+0", true).unwrap();
+        assert_eq!(keys(&h.app, "edit.undo"), vec!["Alt+0".to_string()]);
     }
 
     /// New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma. A Shift chord on those keys
