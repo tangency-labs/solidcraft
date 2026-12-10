@@ -184,12 +184,13 @@ A configuration whose features or sketches fail to rebuild can still be activate
 be opened and fixed: the failing features are marked in the Browser, and lines under the
 configuration's **Activate** button name them (hover a line for each message): × for features
 that fail, joints it breaks and face colours it can't place, × for features built with a
-warning, ! for sketches that couldn't be solved and kept their last shape. The lines stay, after switching to another configuration too, until
-that configuration rebuilds without problems: when it is activated or previewed again, or with
-**Rebuild All** in the configurations' column heading, which rebuilds every configuration
-without changing the design (`config.rebuild_all`). `config.table` lists each row's
-`failures`, `warnings` and `sketches` (`<name>: <message>` each; a list that is empty is left
-out). They belong to the session and are not saved.
+warning, ! for sketches that couldn't be solved and kept their last shape. The lines stay,
+after switching to another configuration too, until that configuration rebuilds without
+problems: when it is activated or previewed again, or with **Rebuild All** in the
+configurations' column heading, which rebuilds every configuration without changing the design
+(`config.rebuild_all`). `config.table` lists each row's `failures`, `warnings` and `sketches`
+(`<name>: <message>` each; a list that is empty is left out). They belong to the session and
+are not saved.
 
 Rules execute in list order. Each condition sees earlier drives; restrictions from matched
 rules all apply to the final values. A range includes its endpoints. Allowed values compare

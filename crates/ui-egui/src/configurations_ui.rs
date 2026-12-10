@@ -802,7 +802,11 @@ fn value_control(ui: &mut egui::Ui, id: egui::Id, text: &mut String, kind: &str,
 /// configuration and marks what each one's rebuild left wrong. The design doesn't change, so the
 /// table is read again for what it found.
 fn rebuild_all_button(app: &mut SolveApp, ui: &mut egui::Ui, error: &mut Option<String>, rule_editor: &mut configuration_rules_ui::Editor) {
-    let rebuild = ui_kit::button(ui, tr!("config.rebuild_all"), ui_kit::Button::Small).backing_on_hover_text(tr!("config.rebuild_all_tip"));
+    // A regular action button with an icon, so it doesn't read as one of the rows' Activate
+    // buttons, with a gap that keeps it apart from the column's heading (#28994 review).
+    ui.add_space(solidcraft_theme::Tokens::get().space_16);
+    let rebuild =
+        ui_kit::icon_label_button(ui, tr!("config.rebuild_all"), "refresh", true, false).backing_on_hover_text(tr!("config.rebuild_all_tip"));
     crate::scenario::publish_handle("config:rebuild_all", rebuild.rect.center());
     if rebuild.clicked() {
         *error = app.run_heavy("config.rebuild_all", json!({})).err();
