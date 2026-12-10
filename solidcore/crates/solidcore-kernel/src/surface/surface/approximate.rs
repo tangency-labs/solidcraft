@@ -283,11 +283,6 @@ impl Surface {
         } else {
             ControlPointForm::NonRational
         };
-        let later_write_form = match form {
-            ControlPointForm::EuclideanRational => ControlPointForm::HomogeneousRational,
-            form => form,
-        };
-
         let mut more_knots: Vec<f64> = Vec::new();
 
         let mut testing_u_dir = false; // We'll toggle this each big iteration.
@@ -354,7 +349,12 @@ impl Surface {
 
             // For each surface patch, compute the cubic Bezier approximation from the
             // actual surface and copy those control Points into new approx surface.
-            let mut write_form = form;
+            let num_ctrl_u = approx_surf.number_control_points(SurfParamType::U);
+            let num_ctrl_v = approx_surf.number_control_points(SurfParamType::V);
+            if form == ControlPointForm::EuclideanRational {
+                k.work_counters.add_rational_surface_approximation_round();
+            }
+            let mut edit = approx_surf.edit_control_points(Some(&k.work_counters));
             for (iu, u_span) in u_knots.windows(2).enumerate() {
                 for (iv, v_span) in v_knots.windows(2).enumerate() {
                     let (&[u0, u1], &[v0, v1]) = (u_span, v_span) else {
@@ -366,8 +366,6 @@ impl Surface {
                     let cb = self.compute_cubic_bezier_approx(k, &dom)?;
                     let u_min = iu * 3;
                     let v_min = iv * 3;
-                    let num_ctrl_u = approx_surf.number_control_points(SurfParamType::U);
-                    let num_ctrl_v = approx_surf.number_control_points(SurfParamType::V);
 
                     // copy span approximation control points into new approx surface
                     for iub in 0..=3 {
@@ -383,7 +381,7 @@ impl Surface {
                                 ));
                             }
                             // (the point read is overwritten; statuses passed on)
-                            let _ = approx_surf.control_point(form, u_min + iub, v_min + ivb)?;
+                            let _ = edit.control_point(form, u_min + iub, v_min + ivb)?;
                             let weight = 1.0;
                             let p = cb
                                 .points
@@ -398,19 +396,7 @@ impl Surface {
                                         },
                                     )
                                 })?;
-                            if write_form == ControlPointForm::EuclideanRational {
-                                k.work_counters.add_surface_approximation_weight_pass();
-                            }
-                            approx_surf.set_control_point(
-                                write_form,
-                                u_min + iub,
-                                v_min + ivb,
-                                p,
-                                weight,
-                            )?;
-                            // The first rational write gave the whole net weights. At
-                            // weight one the remaining coordinates are already homogeneous.
-                            write_form = later_write_form;
+                            edit.set_control_point(form, u_min + iub, v_min + ivb, p, weight)?;
                         }
                     }
                 } // end iter every V patch
@@ -850,6 +836,7 @@ impl BSplineSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::EFF_ZERO;
     use crate::surface::cone::Cone;
     use crate::surface::offset_surface::OffsetSurface;
 
@@ -936,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rational_offset_fit_converts_weights_at_most_once_per_round() {
+    fn a_rational_offset_fit_converts_weights_once_per_round() {
         let k = kernel();
         let cylinder = Surface::from(Cone::new_cylinder_bounded(
             Vec3::ZERO,
@@ -956,18 +943,42 @@ mod tests {
         let fit = offset
             .approximate_surface(&k, tolerance, subdivision_level, false)
             .unwrap();
-        let point = fit
-            .surface
-            .unwrap()
-            .evaluate_point(&k, offset.natural_uv_domain_with_nurb(&k).unwrap().mid())
-            .unwrap();
-        let radius = Point3::new(point.x, point.y, 0.0).length();
-        assert!((radius - 4.2).abs() <= tolerance, "{radius}");
+        assert!(fit.failure.is_none());
+        assert!(
+            (0.0..=tolerance).contains(&fit.achieved_tol),
+            "{}",
+            fit.achieved_tol
+        );
+        let surface = fit.surface.unwrap();
+        let SurfaceKind::BSpline(spline) = surface.kind() else {
+            panic!("expected a B-spline fit");
+        };
+        assert!(spline.is_rational());
+        let net = spline.control_point_net().unwrap();
+        assert!(net.u_count >= 4 && net.v_count >= 4);
+        assert_eq!(net.points.len(), net.u_count * net.v_count);
+        assert_eq!(net.weights.len(), net.points.len());
+        assert!(net
+            .weights
+            .iter()
+            .all(|&weight| (weight - 1.0).abs() <= EFF_ZERO));
 
-        // The fit can run at most two rounds per subdivision level, plus the initial u and v rounds.
+        let domain = offset.natural_uv_domain_with_nurb(&k).unwrap();
+        for (u, v) in [(0.15, 0.8), (0.50, 0.5), (0.85, 0.2)] {
+            let uv = domain.evaluate(u, v);
+            let fitted = surface.evaluate_point(&k, uv).unwrap();
+            let exact = offset.evaluate_point(&k, uv).unwrap();
+            let distance = fitted.distance(exact);
+            let radius = Point3::new(fitted.x, fitted.y, 0.0).length();
+            assert!(distance <= 2.0 * tolerance, "{uv:?}: {distance}");
+            assert!((radius - 4.2).abs() <= tolerance, "{uv:?}: {radius}");
+        }
+
+        // Two rounds per subdivision level, plus the initial u and v rounds.
         let max_rounds = 2 * subdivision_level as u64 + 2;
-        let passes = k.work_counters.surface_approximation_weight_passes();
-        assert!(passes > 0 && passes <= max_rounds, "{passes} weight passes");
+        let rounds = k.work_counters.rational_surface_approximation_rounds();
+        assert!(rounds > 0 && rounds <= max_rounds, "{rounds} rounds");
+        assert_eq!(k.work_counters.surface_control_net_weight_passes(), rounds);
     }
 
     /// Issue #1501 (WR-573): the offset 0.5 of a sheet on a cubic wave of 6 control

@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 75;
+const COUNTERS: usize = 76;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -269,6 +269,7 @@ pub(crate) struct Counted(Vec<(u8, u64)>);
 /// and are [`Cell`]s, so operations that take `&Kernel` can add to them and the kernel
 /// stays `Send`. Only [`WorkCounters::reset`] zeroes them.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct WorkCounters {
     face_pairs: Cell<u64>,
     ssi_leaf_pairs_apart: Cell<u64>,
@@ -344,7 +345,8 @@ pub struct WorkCounters {
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
-    surface_approximation_weight_passes: Cell<u64>,
+    surface_control_net_weight_passes: Cell<u64>,
+    rational_surface_approximation_rounds: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -961,10 +963,16 @@ impl WorkCounters {
         self.geometry_owner_visits.get()
     }
 
-    /// Full control-net passes to give missing weights a value during surface approximation.
+    /// Full passes to give missing weights a value in measured surface control-point edits.
     #[must_use]
-    pub fn surface_approximation_weight_passes(&self) -> u64 {
-        self.surface_approximation_weight_passes.get()
+    pub fn surface_control_net_weight_passes(&self) -> u64 {
+        self.surface_control_net_weight_passes.get()
+    }
+
+    /// Rounds that fit Bézier patches to a rational starter surface.
+    #[must_use]
+    pub fn rational_surface_approximation_rounds(&self) -> u64 {
+        self.rational_surface_approximation_rounds.get()
     }
 
     /// Zeroes every count (`SmWorkCounters::Reset`).
@@ -1043,7 +1051,8 @@ impl WorkCounters {
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
-        self.surface_approximation_weight_passes.set(0);
+        self.surface_control_net_weight_passes.set(0);
+        self.rational_surface_approximation_rounds.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1287,9 +1296,17 @@ impl WorkCounters {
             .set(self.geometry_owner_visits.get().saturating_add(visits));
     }
 
-    pub(crate) fn add_surface_approximation_weight_pass(&self) {
-        self.surface_approximation_weight_passes.set(
-            self.surface_approximation_weight_passes
+    pub(crate) fn add_surface_control_net_weight_pass(&self) {
+        self.surface_control_net_weight_passes.set(
+            self.surface_control_net_weight_passes
+                .get()
+                .saturating_add(1),
+        );
+    }
+
+    pub(crate) fn add_rational_surface_approximation_round(&self) {
+        self.rational_surface_approximation_rounds.set(
+            self.rational_surface_approximation_rounds
                 .get()
                 .saturating_add(1),
         );
@@ -1403,7 +1420,8 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
-            surface_approximation_weight_passes,
+            surface_control_net_weight_passes,
+            rational_surface_approximation_rounds,
         } = self;
         [
             face_pairs,
@@ -1480,7 +1498,8 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
-            surface_approximation_weight_passes,
+            surface_control_net_weight_passes,
+            rational_surface_approximation_rounds,
         ]
     }
 

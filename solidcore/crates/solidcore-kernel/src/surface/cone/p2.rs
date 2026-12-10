@@ -654,9 +654,10 @@ impl Cone {
             cone.rev.base.number_control_points(SurfParamType::U),
             cone.rev.base.number_control_points(SurfParamType::V),
         );
+        let mut edit = cone.rev.base.edit_control_points(Some(&k.work_counters));
         for i in 0..nu {
             for j in 0..nv {
-                let (p, w) = cone.rev.base.control_point(
+                let (p, w) = edit.control_point(
                     crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational,
                     i,
                     j,
@@ -676,7 +677,7 @@ impl Cone {
                 }
                 let moved =
                     origin + axis * height + (d - axis * height) * (radius / canonical.radius);
-                cone.rev.base.set_control_point(
+                edit.set_control_point(
                     crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational,
                     i,
                     j,
@@ -1889,6 +1890,7 @@ impl Cone {
     /// control point access and of the certificate.
     fn certified_cylinder_net(
         &self,
+        k: &Kernel,
         moved: Vec<(usize, usize, Point3, f64)>,
         centre: Point3,
         z: Vec3,
@@ -1896,8 +1898,9 @@ impl Cone {
     ) -> Result<BSplineSurface> {
         use crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
         let mut base = self.rev.base.clone();
+        let mut edit = base.edit_control_points(Some(&k.work_counters));
         for (i, j, p, w) in moved {
-            base.set_control_point(EuclideanRational, i, j, p, w)?;
+            edit.set_control_point(EuclideanRational, i, j, p, w)?;
         }
         let cylinder = implicit::Implicit::Cone {
             origin: centre,
@@ -1927,6 +1930,7 @@ impl Cone {
     /// certificate.
     fn net_on_axis(
         &self,
+        k: &Kernel,
         frame: &Axis2Placement,
         height: f64,
         radii: (f64, f64),
@@ -1940,7 +1944,9 @@ impl Cone {
             return Ok(None);
         }
         let moved = self.cylinder_net(origin, z, height, radii, radius)?;
-        Ok(Some(self.certified_cylinder_net(moved, origin, z, radius)?))
+        Ok(Some(
+            self.certified_cylinder_net(k, moved, origin, z, radius)?,
+        ))
     }
 
     /// Not upstream (#17228): whether [`implicit::lies_on`] certifies the NURB as it is
@@ -2203,11 +2209,11 @@ impl Cone {
                     && self.net_off_frustum(refit.origin(), refit.z_axis(), height, radii)?
                         < self.net_off_frustum(frame.origin(), frame.z_axis(), height, radii)?;
                 if centre_nearer {
-                    let net = self.net_on_axis(&refit, height, radii, bot.radius, keep_if_on)?;
+                    let net = self.net_on_axis(k, &refit, height, radii, bot.radius, keep_if_on)?;
                     refit_position = Some(refit);
                     net
                 } else {
-                    self.net_on_axis(frame, height, radii, bot.radius, keep_if_on)?
+                    self.net_on_axis(k, frame, height, radii, bot.radius, keep_if_on)?
                 }
             }
             None => None,
