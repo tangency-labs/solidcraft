@@ -1282,6 +1282,16 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
 }
 
+/// Where the text of the dimension `params` would add snaps, as `drawing.dimension.snaps` answers
+/// for it once placed: for a Dimension tool placing it. Added on a scratch copy as [`preview_scene`]
+/// does, so nothing here changes.
+pub fn preview_snaps(s: &Session, params: &Value) -> Result<Value> {
+    let request: AddParams = crate::schema::read(ADD, params)?;
+    let mut copy = s.scratch_for_preview();
+    let reply = added(&mut copy, request)?;
+    snaps(&mut copy, &json!({"dimension": reply["dimension"]}))
+}
+
 /// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the
 /// cylinder the face lies on as the view shows it, and which of its two silhouettes the line is.
 #[derive(Clone, Copy, Debug, PartialEq)]

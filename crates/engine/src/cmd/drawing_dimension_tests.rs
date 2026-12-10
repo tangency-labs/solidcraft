@@ -5256,6 +5256,26 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     assert_eq!(snaps["lines_mm"].as_array().map(Vec::len), Some(1), "{snaps}");
 }
 
+/// A dimension being placed snaps where it will once placed, beside the same neighbours; asking
+/// adds nothing and takes no undo step.
+#[test]
+fn a_dimension_being_placed_snaps_as_the_placed_one_will() {
+    let (mut s, view) = front_view();
+    top_edge(&mut s, view, 30.0);
+    let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
+    let params = json!({"view": ids::encode(view), "kind": kind, "offset_mm": 23});
+    let (count, steps) = (s.drawing(ADD).unwrap().dimensions.len(), s.undo.len());
+    let mut placing = preview_snaps(&s, &params).unwrap();
+    assert_eq!((s.drawing(ADD).unwrap().dimensions.len(), s.undo.len()), (count, steps), "nothing added");
+    let id = run(&mut s, ADD, params)["dimension"].clone();
+    let mut placed = snaps_of(&mut s, &id);
+    assert!(placed["across"].as_array().is_some_and(|a| a.len() > 1), "{placed}");
+    for reply in [&mut placing, &mut placed] {
+        reply.as_object_mut().unwrap().remove("dimension");
+    }
+    assert_eq!(placing, placed);
+}
+
 /// Beside two parallel dimensions, a dimension snaps a spacing short of the nearer one and to the
 /// middle of the gap between them; a vertical one on the sheet and a chain's members give nothing.
 #[test]

@@ -1,7 +1,6 @@
 //! Selection and move interaction on a drawing sheet. What is selected is the session's
 //! selection (`Sel::Drawing`), picked with the same click, Shift/Ctrl and box rules as the model,
 //! so Delete, Escape and Select All work on it through the shared paths.
-use cad_geom::dimension_snap::{self, Snap, SnapKind, Snapped};
 use cad_values::Vec2;
 use egui::{Align2, PointerButton, Rect, Stroke, pos2};
 use serde_json::json;
@@ -13,7 +12,7 @@ use solidcraft_engine::{
 };
 use solidcraft_theme::Tokens;
 
-use super::{HOVER_BAND, OnScreen};
+use super::{HOVER_BAND, OnScreen, text_snap::TextSnap};
 use crate::{SolveApp, drawing_workspace};
 
 #[derive(Default)]
@@ -26,67 +25,6 @@ pub(super) struct State {
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
     /// Where the text of the one dimension being dragged snaps.
     snap: Option<TextSnap>,
-}
-
-/// The snapped dimension line's dashes on screen, in points: dash, then gap. Shown while the
-/// dragged text sits on a snap, so the line reads as placed there.
-const SNAP_DASH: [f32; 2] = [6.0, 3.0];
-
-/// A dimension's text being dragged and where it snaps (`drawing.dimension.snaps`, asked once
-/// when the drag starts): from its text's centre and the pointer's press then, in paper mm.
-struct TextSnap {
-    press: Vec2,
-    text: Vec2,
-    unit: Vec2,
-    across: Vec<Snap>,
-    along: Vec<Snap>,
-    /// Its dimension line when the drag started, each piece its two ends.
-    lines: Vec<[Vec2; 2]>,
-    /// What the last step snapped to, if anything.
-    now: Option<Snapped>,
-}
-
-impl TextSnap {
-    /// Dimension `id`'s snaps for a drag pressed at `press`; none for a dimension without any.
-    fn ask(app: &mut SolveApp, id: u64, press: Vec2) -> Option<TextSnap> {
-        let read = app.run("drawing.dimension.snaps", json!({"dimension": encode(id)})).ok()?;
-        let point = |v: &serde_json::Value| serde_json::from_value::<[f64; 2]>(v.clone()).ok().map(Vec2::from);
-        let list = |key: &str| read[key].as_array().into_iter().flatten().filter_map(snap_of).collect();
-        let lines = read["lines_mm"].as_array().into_iter().flatten().filter_map(|l| Some([point(&l[0])?, point(&l[1])?])).collect();
-        Some(TextSnap {
-            press,
-            text: point(&read["text_mm"])?,
-            unit: point(&read["unit"])?,
-            across: list("across"),
-            along: list("along"),
-            lines,
-            now: None,
-        })
-    }
-
-    /// Where the pointer at `paper` goes for the text to land on the nearest snap within `zone`
-    /// (paper mm), each way on its own; `free` (Alt held) leaves it where it is.
-    fn pointer(&mut self, paper: Vec2, zone: f64, free: bool) -> Vec2 {
-        let text = self.text + (paper - self.press);
-        let snapped = dimension_snap::snapped(text, self.unit, &self.across, &self.along, zone);
-        self.now = Some(snapped).filter(|s| !free && (s.across.is_some() || s.along.is_some()));
-        self.now.map_or(paper, |s| paper + (s.at - text))
-    }
-}
-
-/// A snap as `drawing.dimension.snaps` answers it.
-fn snap_of(v: &serde_json::Value) -> Option<Snap> {
-    let kind = match v["kind"].as_str()? {
-        "part_offset" => SnapKind::PartOffset,
-        "spacing" => SnapKind::Spacing { steps: u8::try_from(v["steps"].as_u64()?).ok()? },
-        "fraction" => {
-            let [num, den]: [u8; 2] = serde_json::from_value(v["fraction"].clone()).ok()?;
-            SnapKind::Fraction { num, den }
-        }
-        "centre" => SnapKind::Centre,
-        _ => return None,
-    };
-    Some(Snap { at: v["at_mm"].as_f64()?, kind })
 }
 
 #[derive(Clone, Copy)]
@@ -425,17 +363,17 @@ impl Canvas<'_> {
                 && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())
             {
                 let paper = self.at.paper(pointer);
-                let zone = f64::from(Tokens::get().space_8) / self.at.scale;
                 let free = ui.input(|input| input.modifiers.alt);
-                let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, zone, free));
+                let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, self.at, free));
                 crate::dim_view::drag_to(app, to);
             }
             if let Some(snap) = &state.snap {
-                self.paint_snapped(app, snap);
+                let (_, paper, ink) = super::sheet_colours(app);
+                snap.paint(self.painter, self.at, paper, ink);
             }
             if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
                 // Let go on the middle, the text stays centred as the model changes.
-                let centred = state.snap.take().and_then(|snap| snap.now?.along).is_some();
+                let centred = state.snap.take().is_some_and(|snap| snap.centred());
                 if centred && let Some(crate::dim_view::Dragged::Drawing(id)) = crate::dim_view::dragged() {
                     let set = json!({"dimension": encode(id), "set": {"text": "centred"}});
                     if let Err(error) = crate::dim_view::finish_drag_with(app, "drawing.dimension.edit", &set) {
@@ -471,20 +409,6 @@ impl Canvas<'_> {
     /// own place by `drawing.object.move`, which takes what sits on a selected view along with it once.
     fn group(&self, app: &SolveApp) -> Vec<(crate::dim_view::Dragged, Vec2)> {
         selected(app, self.drawing.id).into_iter().map(|id| (crate::dim_view::Dragged::Drawing(id), Vec2::ZERO)).collect()
-    }
-
-    /// The dragged dimension's line drawn dashed while its text sits on a snap across: over the
-    /// line in the paper's colour, then dashed in its ink, where the line stands now.
-    fn paint_snapped(&self, app: &SolveApp, snap: &TextSnap) {
-        let Some(across) = snap.now.filter(|now| now.across.is_some()) else { return };
-        let shift = dimension_snap::line_moved_by(snap.unit, across.at - snap.text);
-        let (_, paper, ink) = super::sheet_colours(app);
-        let width = (0.25 * self.at.scale as f32).max(1.0);
-        for [a, b] in &snap.lines {
-            let ends = [self.at.screen(*a + shift), self.at.screen(*b + shift)];
-            self.painter.line_segment(ends, Stroke::new(width + 2.0, paper));
-            self.painter.extend(egui::Shape::dashed_line(&ends, Stroke::new(width, ink), SNAP_DASH[0], SNAP_DASH[1]));
-        }
     }
 
     fn snap(&self, selected: u64, point: Vec2) -> Vec2 {
