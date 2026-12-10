@@ -1,1 +1,0 @@
-offset: a notch cut below an open face is not refused as a feature standing on it (#29336)
