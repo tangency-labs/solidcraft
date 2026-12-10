@@ -39,8 +39,12 @@ pub const PERSISTENT_COMMANDS: &[&str] = &[
 
 pub const COMPONENT_COLORS: &str = "inspect.colored_components";
 
+/// Surface Types: every face in the colour of the surface the kernel stores it on; a view toggle like
+/// [`COMPONENT_COLORS`].
+pub const SURFACE_TYPES: &str = "inspect.surface_types";
+
 pub fn persistent_command(id: &str) -> bool {
-    id == COMPONENT_COLORS || PERSISTENT_COMMANDS.contains(&id)
+    id == COMPONENT_COLORS || id == SURFACE_TYPES || PERSISTENT_COMMANDS.contains(&id)
 }
 
 pub fn persistent_available(id: &str, section_status: bool) -> bool {
@@ -55,6 +59,7 @@ fn tool_window_or_analysis(session: &Session, overlay: &StateOverlay, id: &str) 
 pub fn command_state(session: &Session, overlay: &StateOverlay, id: &str) -> CommandState {
     let checked = match id {
         COMPONENT_COLORS => Some(session.colored_components.is_some()),
+        SURFACE_TYPES => Some(session.surface_types),
         "view.shots_strip" => Some(overlay.open.contains(id)),
         _ if PERSISTENT_COMMANDS.contains(&id) => Some(session.status_items().iter().any(|item| item.command == id)),
         _ => None,

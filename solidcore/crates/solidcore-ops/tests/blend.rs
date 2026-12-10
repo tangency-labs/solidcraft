@@ -46,6 +46,137 @@ use solidcore_ops::{
     Order, SetBack, Turn, Unblendable,
 };
 
+#[test]
+fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let sphere_radius = 25.0;
+    let half_width = 7.5;
+    let floor = 16.0;
+    let radius = 1.0;
+    let stock = make_sphere([0.0; 3], sphere_radius).unwrap();
+    let tool = make_box([-half_width, -30.0, floor], [2.0 * half_width, 60.0, 30.0]).unwrap();
+    let body = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+
+    // Round both whole wall-to-sphere arcs, including pieces split by the sphere's seam.
+    let rim_seeds = [-half_width, half_width].map(|x| {
+        let y = 5.0;
+        edge_at(
+            &body,
+            [x, y, (sphere_radius * sphere_radius - x * x - y * y).sqrt()],
+        )
+    });
+    let rim = tangent_chain(&body, None, &rim_seeds, &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&body, Blend::Round, &rim, &[2.0], &[], Corners::Filled).unwrap();
+
+    // The reproduction picks the two straight edges and the four turns on the rim
+    // rounds directly. Its coordinates on the curved edges are approximate picks.
+    let floor_picks = [
+        [-half_width, 0.0, floor],
+        [-8.195882457590468, 15.766073534529255, floor],
+        [-8.195878090402207, -15.766078196027316, floor],
+        [half_width, 0.0, floor],
+        [8.195878069047849, 15.766078219386133, floor],
+        [8.19588234118163, -15.766073659632859, floor],
+    ];
+    let (k, brep) = kernel_copy(&body);
+    let ring = floor_picks.map(|pick| {
+        let point = Vec3::from_array(pick);
+        let (index, hit, tolerance) = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .map(|(index, &edge)| {
+                let hit = edge_closest_point(&k, &brep, edge, point).unwrap();
+                (index, hit.closest, edge::tolerance(&brep, edge).unwrap())
+            })
+            .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
+            .unwrap();
+        assert!(hit.distance < radius, "pick {pick:?}: {hit:?}");
+        assert!((hit.point.z - floor).abs() <= brep.tolerance().max(tolerance));
+        index
+    });
+    let distinct = ring.into_iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), 6, "picks: {ring:?}");
+    let rounded = blend(&body, Blend::Round, &ring, &[radius], &[], Corners::Filled).unwrap();
+    assert_eq!(rounded.dropped, vec![false; 6]);
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    // The eight input faces stay and the six picks each add one band. The
+    // wall-to-rim joins and the ends on the sphere each split four vertices in
+    // two. The closed sphere boundary gives E = V + F - 2.
+    assert_eq!(body.counts().unwrap(), [14, 34, 22]);
+
+    // The two straight floor edges between planes give exact cylinders. The
+    // other four floor edges turn on the R2 faces and give procedural rounds.
+    {
+        let brep = body.kernel();
+        let mut cylinders = 0;
+        let mut turns = 0;
+        for &face_id in brep.face_list() {
+            let surface = face::surface(&brep, face_id).unwrap().unwrap();
+            match surface.procedural_blend() {
+                Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line => {
+                    assert_eq!(round.radius().to_bits(), radius.to_bits());
+                    cylinders += 1;
+                }
+                Some(BlendRef::Procedural(round)) => {
+                    for side in [0, 1] {
+                        assert_eq!(
+                            round.offset(side).unwrap().abs().to_bits(),
+                            radius.to_bits()
+                        );
+                    }
+                    turns += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!([cylinders, turns], [2, 4]);
+    }
+
+    // At y = 0 each concave round is a quarter circle with centre one radius in
+    // from the wall and above the floor. The two diagonal probes lie at squared
+    // distances 0.72 and 1.28 times r² from that centre.
+    for sign in [-1.0, 1.0] {
+        for (diagonal, class) in [(0.6, Outside), (0.8, Inside)] {
+            let x = half_width - radius + diagonal * radius;
+            let z = floor + radius - diagonal * radius;
+            assert_eq!(body.classify_point([sign * x, 0.0, z]).unwrap(), class);
+        }
+    }
+
+    // The rim cuts stop at the floor. The floor's blend balls touch that plane,
+    // so the volume removed or added there lies within one diameter of the plane.
+    // Below that band the sphere is intact. Above it the whole slot is empty.
+    let sphere_volume = 4.0 * PI / 3.0 * sphere_radius.powi(3);
+    let cap_height = sphere_radius - (floor - 2.0 * radius);
+    let lower = sphere_volume - PI * cap_height.powi(2) * (sphere_radius - cap_height / 3.0);
+    // In every section at |x| <= half_width the slot contains a circular segment
+    // of at least the radius at |x| = half_width. Integrate that common segment
+    // over the slot width to bound the missing volume from below.
+    let slice_radius_sq = sphere_radius.powi(2) - half_width.powi(2);
+    let z = floor + 2.0 * radius;
+    let segment = slice_radius_sq * det::acos(z / slice_radius_sq.sqrt())
+        - z * (slice_radius_sq - z * z).sqrt();
+    let upper = sphere_volume - 2.0 * half_width * segment;
+    let actual = volume(&body);
+    assert!(
+        (lower..upper).contains(&actual),
+        "{actual} vs {lower}..{upper}"
+    );
+}
+
 /// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
 /// Its area times the circumference at its centroid is the volume removed.
 #[test]
@@ -3438,6 +3569,134 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
     }
 }
 
+/// A variable round of a closed edge whose law has a corner where the edge closes, which does
+/// not build, is refused with that corner named and its own failure kept as the cause, and the
+/// body is left as it was (#24765). The law 56 -> 112 -> 56 through its middle, on a half
+/// torus's rims (major 1500, minor 400, cut at its equator: the
+/// inner rim r 1100 and the outer r 1900), rises from the edge's start and falls back to it, so
+/// its slope there is +112 at the start and -112 at the end (radius per unit of the law's
+/// parameter): the round's two ends at the edge's one vertex are two touch circles of one
+/// ball, apart along the edge by the ball's radius times the slopes' difference over the rim's
+/// length (56 * 224 / (2 pi 1100), 1.8 mm on the inner rim), which a closed round, joined in one
+/// section there, does not build: it fails after the trace, at its law's corners ("a law corner
+/// piece has no face", status 1006), and that failure was all it said. (Where the two circles lie
+/// close the join builds: the frustum rim's 0.14 -> 0.28 -> 0.14 in `boolean.rs`, 0.0125 mm
+/// apart, builds as before.) The same on a cylinder's rim, with the corner in the
+/// middle (2 -> 4 -> 2) and with none but where the edge closes (a quadratic law 2, 3, 2, whose
+/// end slopes are +2 and -2: before, a body that is not a solid). A law whose slopes at the two
+/// ends are one is not refused: 2 -> 3 -> 1 -> 2 in thirds turns twice inside the edge and
+/// rises at both ends (+3), and builds one valid body, between the constant rounds of 1 and 3;
+/// a law of 2 all round builds the constant round of 2. 56 -> 112 -> 56 on an open edge is built
+/// as before (`a_variable_round_with_a_corner_in_its_law_is_its_balls_union`). Only a failure
+/// with no reason of its own is given as the corner, and it is kept as the cause: a refusal of
+/// its own passes as it is (2 -> 30 -> 2 on the cylinder's rim, wider than the rim, has no room).
+#[test]
+fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused() {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+    // the body, a point of the edge, its start, the law's knots and radii
+    type Case<'a> = (Body, [f64; 3], [f64; 3], &'a [f64], &'a [f64]);
+    all_fixes();
+    let half_torus = || {
+        let torus = make_torus([0.0; 3], 1500.0, 400.0).unwrap();
+        let below = make_box([-1901.0, -1901.0, -401.0], [3802.0, 3802.0, 401.0]).unwrap();
+        boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let quadratic = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let cases: [Case<'_>; 4] = [
+        (
+            half_torus(),
+            [0.0, -1100.0, 0.0],
+            [1100.0, 0.0, 0.0],
+            &middle,
+            &[56.0, 112.0, 56.0],
+        ),
+        (
+            half_torus(),
+            [0.0, -1900.0, 0.0],
+            [1900.0, 0.0, 0.0],
+            &middle,
+            &[56.0, 112.0, 56.0],
+        ),
+        (
+            cylinder(),
+            [0.0, -20.0, 60.0],
+            [20.0, 0.0, 60.0],
+            &middle,
+            &[2.0, 4.0, 2.0],
+        ),
+        (
+            cylinder(),
+            [0.0, -20.0, 60.0],
+            [20.0, 0.0, 60.0],
+            &quadratic,
+            &[2.0, 3.0, 2.0],
+        ),
+    ];
+    for (b, at, start, knots, radii) in cases {
+        let e = edge_at(&b, at);
+        let before = b.to_record().unwrap().0;
+        let degree = knots.len() - radii.len() - 1;
+        // the round's own failure is kept as the cause, a failure with no reason of its own
+        match fillet_variable_from(&b, e, start, degree, knots, radii) {
+            Err(Error::LawCornerWhereItCloses { edge, cause }) => {
+                assert_eq!(edge, e, "{at:?} {radii:?}");
+                assert!(
+                    cause.is_generic_kernel_failure()
+                        || matches!(
+                            *cause,
+                            Error::BlendFailed { .. }
+                                | Error::NotSolid
+                                | Error::NotSolidBecause { .. }
+                        ),
+                    "{at:?} {radii:?}: {cause:?}"
+                );
+            }
+            other => panic!("{at:?} {radii:?}: {other:?}"),
+        }
+        assert_eq!(b.to_record().unwrap().0, before, "{at:?} {radii:?}");
+    }
+    // a refusal of its own is passed on as it is, the corner where the edge closes or not:
+    // 2 -> 30 -> 2 on the cylinder's rim, a ball wider than the rim's radius 20, has no room
+    let b = cylinder();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let before = b.to_record().unwrap().0;
+    assert_eq!(
+        fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]),
+        Err(Error::NoRoom)
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+    // one slope at both ends: built, as before
+    let constant = |r: f64| {
+        let b = cylinder();
+        blend(
+            &b,
+            Blend::Round,
+            &[edge_at(&b, [0.0, -20.0, 60.0])],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        volume(&b)
+    };
+    let b = cylinder();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let thirds = [0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0];
+    fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &thirds, &[2.0, 3.0, 1.0, 2.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (v, v1, v3) = (volume(&b), constant(1.0), constant(3.0));
+    assert!(v3 < v && v < v1, "{v} not between {v3} and {v1}");
+    let b = cylinder();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let flat = [0.0, 0.0, 1.0, 1.0];
+    fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &flat, &[2.0, 2.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (v, v2) = (volume(&b), constant(2.0));
+    assert!(rel(v, v2) < 1e-6, "{v} against {v2}");
+}
+
 /// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back
 /// along it, as the app sends it (#26784), is refused where a face beside the rim narrows to a
 /// point, as before, and the body is left as it was. Before, the round's trace along the rim
@@ -4104,7 +4363,7 @@ fn a_variable_round_with_a_corner_in_its_law_is_its_balls_union() {
     all_fixes();
     let peak = [0.0, 0.0, 0.5, 1.0, 1.0];
     let dip_then_peak = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
-    let cases: [Case<'_>; 5] = [
+    let cases: [Case<'_>; 6] = [
         // 2 -> 4 -> 2 on the 10 x 20 x 30 box's top edge x = 10, z = 30, from y = 0
         (
             [10.0, 20.0, 30.0],
@@ -4114,6 +4373,18 @@ fn a_variable_round_with_a_corner_in_its_law_is_its_balls_union() {
             &peak,
             &[2.0, 4.0, 2.0],
             39.541034,
+            8,
+        ),
+        // the same 28 times as large, #24765's law 56 -> 112 -> 56 on an open edge: built as
+        // on a closed edge it is refused, its removed volume 28^3 times the case above's
+        (
+            [280.0, 560.0, 840.0],
+            [280.0, 280.0, 840.0],
+            [280.0, 0.0, 840.0],
+            [[224.0, 0.0, 840.0], [280.0, 0.0, 784.0]],
+            &peak,
+            &[56.0, 112.0, 56.0],
+            39.541034 * 21952.0,
             8,
         ),
         // 4 -> 2 -> 4 on the 20 cube's edge y = z = 20, from x = 0
@@ -18907,5 +19178,163 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
                 "r=9.5 vol {v} differs from native {native_vol_95}"
             );
         }
+    }
+}
+
+#[test]
+fn tab_overhanging_rounded_edge_takes_bottom_front_round() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let make_rounded_part = || {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let top_edge = edge_at(&block, [40.0, 5.0, 10.0]);
+        blend(
+            &block,
+            Blend::Round,
+            &[top_edge],
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        joined
+    };
+
+    for r in [0.2, 1.0, 3.0] {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r={r}: {e:?}"));
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r={r}: invalid {report:?}");
+        let want_removed = 15.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "r={r}: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Chamfer d = 1.0 on the same overhanging edge.
+    {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Chamfer,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "chamfer: invalid {report:?}");
+        let got_removed = before - volume(&joined);
+        let want_removed = 15.0 * 0.5;
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "chamfer: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Both overhanging bottom edges of the tab rounded together.
+    {
+        let joined = make_rounded_part();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        let back_bot = edge_at(&joined, [42.5, 20.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot, back_bot],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "both bottom edges: invalid {report:?}");
+        let want_removed = 30.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "both bottom edges: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Square baseline remains unchanged (stops cleanly at x = 40).
+    {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [45.0, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let want_removed = 10.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "square: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+
+    // Bevel 5 mm baseline remains unchanged (slanted cap on the extended bevel plane).
+    {
+        let block = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+        let top_edge = edge_at(&block, [40.0, 5.0, 10.0]);
+        blend(
+            &block,
+            Blend::Chamfer,
+            &[top_edge],
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let tab = make_box([30.0, 10.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let joined = boolean(block, tab, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&joined);
+        let front_bot = edge_at(&joined, [42.5, 10.0, 10.0]);
+        blend(
+            &joined,
+            Blend::Round,
+            &[front_bot],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let want_removed = 15.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+            + (0.5 - (std::f64::consts::FRAC_PI_4 - 1.0 / 3.0));
+        let got_removed = before - volume(&joined);
+        assert!(
+            (got_removed - want_removed).abs() <= 1e-6,
+            "bevel: removed {got_removed} vs exact {want_removed}"
+        );
     }
 }
