@@ -1730,18 +1730,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
             ),
-            Error::Profile(r) => write!(
-                f,
-                "planar profile refused: {}",
-                match r {
-                    solidcore::prism::profile::ProfileRefusal::Budget =>
-                        "a loop not closed, empty, or past the segment budget",
-                    solidcore::prism::profile::ProfileRefusal::LineOrArc =>
-                        "lines and circular arcs must be finite and of some length",
-                    solidcore::prism::profile::ProfileRefusal::FreeForm =>
-                        "free-form segments must be finite and of some length",
-                }
-            ),
+            Error::Profile(r) => write!(f, "planar profile refused: {r}"),
             Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {
