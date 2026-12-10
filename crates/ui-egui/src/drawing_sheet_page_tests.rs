@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
@@ -1272,18 +1273,30 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.
 fn rod_dimensioning() -> Harness {
+    side_on_dimensioning(
+        &[("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"}))],
+        &[(140.0, 177.0), (140.0, 183.0)],
+    )
+}
+
+/// The part `make` builds, seen in a 1:2 front view centred at (140, 180) on A3, with the
+/// Dimension tool on; `outlines` are points in paper mm where an outline line (a silhouette, not an
+/// edge) must be drawn.
+fn side_on_dimensioning(make: &[(&str, Value)], outlines: &[(f64, f64)]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
-    h.app.run("solid.cylinder", json!({"radius": 6, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Rod"})).unwrap();
+    for (command, params) in make {
+        h.app.run(command, params.clone()).unwrap();
+    }
     h.app.run("drawing.create", json!({})).unwrap();
     h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
-    for y in [177.0, 183.0] {
-        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [140.0, y], "band_mm": 0.5})).unwrap();
-        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at y = {y}: {line}");
+    for &(x, y) in outlines {
+        let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [x, y], "band_mm": 0.5})).unwrap();
+        assert_eq!(line["line"]["source"]["kind"], "silhouette", "an outline line at ({x}, {y}): {line}");
     }
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
@@ -1308,6 +1321,168 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
     assert_eq!(read["text"], "Ø12.00", "{read}");
+}
+
+/// A cone seen side on is dimensioned by its outline too: one of its outline lines, or both, gives
+/// its included angle, never "isn't a cylinder" (#24658). A tapered cone r6 to r3 over 100 is
+/// 2·atan(3/100) = 3.44°, a pointed one r10 over 60 is 2·atan(10/60) = 18.92°.
+#[test]
+fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
+    use crate::drawing_workspace::dimension::refusal;
+    let tapered = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    let pointed = json!({"radius": 10, "top_radius": 0, "height": 60, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    for (cone, outlines, text) in [(tapered, [(140.0, 182.25), (140.0, 177.75)], "3.44°"), (pointed, [(140.0, 182.5), (140.0, 177.5)], "18.92°")] {
+        for picks in [&outlines[..1], &outlines[..]] {
+            let mut h = side_on_dimensioning(&[("solid.cone", cone.clone())], &outlines);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            for &(x, y) in picks {
+                click_paper(&mut h, x as f32, y as f32);
+            }
+            assert_eq!(refusal(&h.app), None, "{} outline(s) of {cone}", picks.len());
+            click_paper(&mut h, 100.0, 180.0);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["cone"].is_object(), "{read}");
+            assert_eq!(read["text"], text, "{read}");
+        }
+    }
+}
+
+/// The first point along `from` + k·`step` (k = 0..`steps`) where the sheet draws a line `is`
+/// accepts, in paper mm.
+fn first_line(h: &mut Harness, from: (f64, f64), step: (f64, f64), steps: usize, is: impl Fn(&Value) -> bool) -> (f32, f32) {
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    (0..=steps)
+        .map(|k| (from.0 + k as f64 * step.0, from.1 + k as f64 * step.1))
+        .find(|&(x, y)| {
+            let line = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [x, y], "band_mm": 0.1}));
+            line.is_ok_and(|l| is(&l["line"]["source"]))
+        })
+        .map(|(x, y)| (x as f32, y as f32))
+        .unwrap_or_else(|| panic!("no line from {from:?} along {step:?}"))
+}
+
+/// A block with rounded vertical corners left of a torus, seen side on: the block's top edge, the
+/// outline of its left corner (a quarter round) and the torus's top outline, on paper.
+fn block_and_torus() -> (Harness, (f32, f32), (f32, f32), (f32, f32)) {
+    let block = json!({"length": 20, "width": 10, "height": 10, "corner": [-100, -5, -5], "body_name": "Block"});
+    let corners = json!({"edges": [[-100, -5, 0], [-80, -5, 0], [-100, 5, 0], [-80, 5, 0]], "radius": 3});
+    let ring = json!({"major": 30, "minor": 8, "operation": "new", "body_name": "Ring"});
+    let mut h = side_on_dimensioning(&[("solid.box", block), ("solid.fillet", corners), ("solid.torus", ring)], &[]);
+    let silhouette = |s: &Value| s["kind"] == "silhouette";
+    let edge = |s: &Value| s["kind"] == "edge";
+    // The block's middle is x = -90, which the view puts at 140 + (-90 - (-31)) / 2 = 110.5.
+    let top = first_line(&mut h, (110.5, 190.0), (0.0, -0.05), 300, edge);
+    let corner = first_line(&mut h, (95.0, 180.0), (0.05, 0.0), 600, silhouette);
+    let ring_top = first_line(&mut h, (155.5, 195.0), (0.0, -0.05), 400, silhouette);
+    (h, top, corner, ring_top)
+}
+
+/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
+/// with it: a click on it ends there, with the reason in the status bar, rather than refuse it as no
+/// cylinder (#24658), wait for a second line that can never make a dimension, or place what was
+/// picked before. With an edge picked first, the edge stays picked and the next click places its
+/// length; with a rounded corner's outline first, the reason shows, not the wait for a second line.
+#[test]
+fn dimension_tool_refuses_a_torus_outline_saying_why() {
+    use crate::drawing_workspace::dimension::picked_shapes;
+    let no_size = || Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
+    let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    // Alone.
+    let (mut h, _, _, ring_top) = block_and_torus();
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert!(picked_shapes(&h.app).is_empty(), "the outline isn't picked");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    // After an edge.
+    let (mut h, top, _, ring_top) = block_and_torus();
+    let before = dims(&h);
+    click_paper(&mut h, top.0, top.1);
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked");
+    assert_eq!(dims(&h), before, "the torus click places nothing");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, top.0, top.1 + 12.0);
+    let read = added_dimension(&mut h, &ids);
+    assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
+    // After a rounded corner's outline.
+    let (mut h, _, corner, ring_top) = block_and_torus();
+    let before = dims(&h);
+    click_paper(&mut h, corner.0, corner.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the corner's outline is picked");
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1);
+    assert_eq!(dims(&h), before);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+}
+
+/// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
+/// is refused with the reason, and the edge stays picked. Part of a cone (cut along its axis, one
+/// outline left) is refused by the engine as not a whole cone.
+#[test]
+fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_cone() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let cone =
+        ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
+    // The cone's large end is the edge at x = 115, its upper outline at y = 182.25.
+    let mut h = side_on_dimensioning(std::slice::from_ref(&cone), &[(140.0, 182.25)]);
+    click_paper(&mut h, 115.0, 180.0);
+    click_paper(&mut h, 140.0, 182.25);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the cone's outline is refused");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    assert_eq!(refusal(&h.app), None);
+    // A sphere right of a block: the first edge from the left (the block's left end), then the
+    // first outline from the right (the sphere's right side).
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-40, -5, -5], "body_name": "Block"}));
+    let ball = ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    let mut h = side_on_dimensioning(&[block, ball], &[]);
+    let edge = first_line(&mut h, (100.0, 180.0), (0.05, 0.0), 600, |s| s["kind"] == "edge");
+    let outline = first_line(&mut h, (150.0, 180.0), (-0.05, 0.0), 600, |s| s["kind"] == "silhouette");
+    click_paper(&mut h, edge.0, edge.1);
+    click_paper(&mut h, outline.0, outline.1);
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the sphere's outline is refused");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    // Half a cone: cut along its axis, its upper outline left.
+    let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
+    let mut h = side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)]);
+    click_paper(&mut h, 140.0, 180.75);
+    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
+    assert!(why.contains("isn't a whole cone in this view"), "{why}");
+}
+
+/// A sphere seen in a view is dimensioned by its outline: a whole ball's gives SØ20, the dome on the
+/// end of a Ø16 rod (part of a sphere of radius 10) SR10 (#24658). Its text goes where the click
+/// that places it is, wherever that is round the outline.
+#[test]
+fn dimension_tool_dimensions_a_sphere_from_its_outline() {
+    use crate::drawing_workspace::dimension::refusal;
+    let ball = [("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}))];
+    // The rod runs x 0 to 30 and the ball x -10 to 10, so the view centres x = 10 at 140: the dome's
+    // far left is at x = 140 + (-10 - 10) / 2 = 130 on paper.
+    let dome = [
+        ("solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Rod"})),
+        ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
+    ];
+    for (whole_or_part, make, outline, text) in
+        [("a whole ball", &ball[..], (135.0, 180.0), "SØ20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
+    {
+        for place in [(100.0f32, 200.0f32), (110.0, 160.0), (140.0, 215.0)] {
+            let mut h = side_on_dimensioning(make, &[outline]);
+            let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+            click_paper(&mut h, outline.0 as f32, outline.1 as f32);
+            assert_eq!(refusal(&h.app), None, "{whole_or_part}");
+            click_paper(&mut h, place.0, place.1);
+            let read = added_dimension(&mut h, &before);
+            assert!(read["record"]["kind"]["sphere"].is_object(), "{whole_or_part}: {read}");
+            assert_eq!(read["text"], text, "{whole_or_part}: {read}");
+            // The text's box, on paper, holds the click or lies within a text height of it.
+            let corners: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["text_boxes"][0].clone()).unwrap();
+            let (xs, ys): (Vec<f64>, Vec<f64>) = corners.iter().map(|c| (c[0], c[1])).unzip();
+            let near = |v: f64, lo: f64, hi: f64| v >= lo - 4.0 && v <= hi + 4.0;
+            let (x0, x1) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
+            let (y0, y1) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
+            assert!(near(place.0 as f64, x0, x1) && near(place.1 as f64, y0, y1), "{whole_or_part}, placed at {place:?}: text box {corners:?}");
+        }
+    }
 }
 
 /// Both outline lines of one cylinder, picked one after the other, are its diameter: one Ø12, not a
@@ -1622,7 +1797,7 @@ fn dimension_tool_measures_a_view_turned_on_its_sheet() {
         assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
         h.frames(4);
         // A click at paper millimetres (x, y) from the view's centre on its own axes: the plate is 50 × 10 there.
-        let (sin, cos) = turn.to_radians().sin_cos();
+        let (sin, cos) = turn.to_radians().det_sin_cos();
         let click = |h: &mut Harness, x: f64, y: f64| click_paper(h, (140.0 + cos * x - sin * y) as f32, (180.0 + sin * x + cos * y) as f32);
         let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
 
@@ -2690,7 +2865,7 @@ fn marks_draw_each_item_of_the_scene() {
 #[test]
 fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     let sliver: Vec<Vec2> =
-        (0..16).map(|i| f64::from(i) * std::f64::consts::TAU / 16.0).map(|t| Vec2::new(40.0 * t.cos(), 0.002 * t.sin())).collect();
+        (0..16).map(|i| f64::from(i) * std::f64::consts::TAU / 16.0).map(|t| Vec2::new(40.0 * t.det_cos(), 0.002 * t.det_sin())).collect();
     let ring = Loop2::polygon(&sliver);
     let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
     let fill = Item::Fill { region: Region2 { outer: ring, holes: vec![] } };
@@ -2710,7 +2885,7 @@ fn a_closed_line_that_turns_back_stays_within_its_miter_limit() {
     // 10 points a millimetre: the loop spans x ±400 and y ±0.02; the line is 5 wide, drawn in runs
     // cut at every turn past 30° with round ends, so it reaches at most a half width past a point
     // (1 / cos 15° of it at a join), a feather's pixel more.
-    let reach = 2.5 / 15f32.to_radians().cos() + 1.0;
+    let reach = 2.5 / 15f32.to_radians().det_cos() + 1.0;
     for v in &mesh.vertices {
         assert!(v.pos.x.abs() <= 400.0 + reach && v.pos.y.abs() <= 0.02 + reach, "{:?} lies off the loop", v.pos);
     }

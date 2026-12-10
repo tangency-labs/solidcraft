@@ -13,6 +13,7 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -556,7 +557,7 @@ impl State<'_> {
                 let delta = q - center;
                 let x = delta.dot(u) / (a * a);
                 let y = delta.cross(u) / (a * r);
-                return (x.hypot(y) - 1.0) * a.min(r);
+                return (x.det_hypot(y) - 1.0) * a.min(r);
             }
             Some(CurveKind::Spline { pts, control, periodic, degree, nurbs, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
@@ -779,11 +780,45 @@ impl State<'_> {
             }
         }
     }
-    /// Unit tangent of any curve at its point `p` (an end point for open free-form curves).
+    /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
+    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
+    /// as [`State::freeform_dist`] reads it.
+    fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
+        if let Some(CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(n), .. }) = self.sk.curves.get(c).map(|c| &c.kind) {
+            let p = self.spline_points(pts, *periodic && !*control);
+            if let Some(record) = self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)) {
+                let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
+                let Some(CurveAt::Velocity { first, .. }) =
+                    solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                else {
+                    return None;
+                };
+                return Some(Vec2::new(first.x, first.y));
+            }
+        }
+        let mut best: Option<(f64, Vec2)> = None;
+        for seg in self.segs(c) {
+            let t = seg.closest_param(q);
+            let d = q.dist(seg.point_at(t));
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, seg.derivative(t)));
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+    /// Unit tangent of any curve at point `p`: at its own end for an open free-form curve, else
+    /// where its exact pieces pass nearest `p` (a point held on it, or the end of another curve
+    /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            // Not at its own end: a point held on the curve, or another curve's end joined to it.
+            // An ellipse has no end.
+            kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
+                self.direction_nearest(c, self.p(p))?.normalized()
+            }
+            CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
             CurveKind::Spline { pts, control, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() {
@@ -796,17 +831,9 @@ impl State<'_> {
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
                     (self.p(*apex) - self.p(*a)).normalized()
-                } else if p == *b {
-                    (self.p(*b) - self.p(*apex)).normalized()
                 } else {
-                    None
+                    (self.p(*b) - self.p(*apex)).normalized()
                 }
-            }
-            CurveKind::Ellipse { .. } => {
-                let poly = self.poly(c);
-                let q = self.p(p);
-                let k = (0..poly.len().saturating_sub(1)).min_by(|i, j| poly[*i].dist(q).total_cmp(&poly[*j].dist(q)))?;
-                (*poly.get(k + 1)? - *poly.get(k)?).normalized()
             }
         }
     }
@@ -903,7 +930,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             }
             let c = center.map(|c| s.p(c)).unwrap_or(Vec2::ZERO);
             let d = s.p(p) - c;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = angle.det_sin_cos();
             let delta = s.p(q) - c - Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) - offset;
             out.extend([delta.x, delta.y]);
         }
@@ -1119,7 +1146,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db));
+            let ang = da.cross(db).det_atan2(da.dot(db));
             let scale = 0.5 * (da.len() + db.len());
             let target = if flip { value + std::f64::consts::PI } else { value };
             out.push(wrap_angle(ang - target) * scale.max(1e-6));
@@ -1185,7 +1212,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
+            let ang = da.cross(db).det_atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
             ang.rem_euclid(std::f64::consts::TAU)
         }
         ArcLength { c, .. } => s.arc_length(c),
@@ -2793,7 +2820,7 @@ fn full_rank(gram: [f64; 3], width: usize) -> bool {
     let (min, max) = if width == 1 {
         (a, a)
     } else {
-        let max = 0.5 * (a + c + ((a - c).powi(2) + 4.0 * b * b).sqrt());
+        let max = 0.5 * (a + c + ((a - c).det_powi(2) + 4.0 * b * b).sqrt());
         (if max > 0.0 { (a * c - b * b) / max } else { 0.0 }, max)
     };
     min.is_finite() && max.is_finite() && min >= PIN_RANK && min >= PIN_CONDITION * max
@@ -5772,6 +5799,7 @@ mod continuation_unit_tests {
 #[cfg(test)]
 mod typed_dimension_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn failed_signed_sweep_restores_arc_orientation_and_coordinates() {
@@ -5826,7 +5854,7 @@ mod typed_dimension_tests {
             sk.add_constraint(ConstraintKind::Midpoint { p, l: arc }, None).unwrap();
             let rep = solve(&mut sk);
             assert!(rep.ok(), "{rep:?}");
-            let want = Vec2::new(r * middle_angle.to_radians().cos(), r * middle_angle.to_radians().sin());
+            let want = Vec2::new(r * middle_angle.to_radians().det_cos(), r * middle_angle.to_radians().det_sin());
             assert!(sk.points[p].pos.dist(want) < 1e-6, "{:?} should be {want:?}", sk.points[p].pos);
             assert!(rep.point_determined[p], "{rep:?}");
             assert_eq!(rep.dof, 0, "{rep:?}");
@@ -5852,7 +5880,7 @@ mod typed_dimension_tests {
             sweep += std::f64::consts::TAU;
         }
         let half = (start - centre).angle() + sweep / 2.0;
-        let want = centre + Vec2::new(20.0 * half.cos(), 20.0 * half.sin());
+        let want = centre + Vec2::new(20.0 * half.det_cos(), 20.0 * half.det_sin());
         assert!(sk.points[p].pos.dist(want) < 1e-5, "{:?} should be {want:?}", sk.points[p].pos);
     }
 
@@ -5924,6 +5952,7 @@ mod typed_dimension_tests {
 #[cfg(test)]
 mod touch_gap_tests {
     use super::touch_gap;
+    use cad_geom::det::DetMath;
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.
@@ -5936,7 +5965,7 @@ mod touch_gap_tests {
     /// A crossing's zero, with a bigger extremum beside it, is not a touch.
     #[test]
     fn a_crossing_is_not_a_touch() {
-        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).sin()).collect();
+        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).det_sin()).collect();
         assert!(touch_gap(&gaps, false).abs() > 0.5);
     }
 }
@@ -6460,7 +6489,8 @@ mod spline_memo_tests {
             ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.02
         };
         let mut sk = Sketch::new();
-        let fit = (0..8).map(|i| sk.add_point(Vec2::new(10.0 * f64::from(i), 6.0 * (0.6 * f64::from(i)).sin() + jitter()), None).unwrap()).collect();
+        let fit =
+            (0..8).map(|i| sk.add_point(Vec2::new(10.0 * f64::from(i), 6.0 * (0.6 * f64::from(i)).det_sin() + jitter()), None).unwrap()).collect();
         let s =
             sk.add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
         for k in 0..12 {
@@ -6594,7 +6624,7 @@ mod spline_memo_tests {
     #[test]
     fn rational_records_count_their_payload_against_the_room() {
         let n = 100;
-        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).sin())).collect();
+        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).det_sin())).collect();
         let knots = (0..n + 4).map(|i| f64::from(i.clamp(3, n) - 3)).collect();
         let weights = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 1.5 }).collect();
         let nurbs = crate::Nurbs { knots, weights };

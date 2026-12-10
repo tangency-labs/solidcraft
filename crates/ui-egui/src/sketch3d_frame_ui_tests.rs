@@ -1,5 +1,6 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -478,7 +479,7 @@ fn move_copy_shows_the_triad_for_a_picked_3d_line() {
         }
         let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
         let middle = h.at(&json!({"world":[10,5,7.5]})).unwrap();
-        assert!((ball[0] - middle[0]).hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
+        assert!((ball[0] - middle[0]).det_hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
         h.step(&json!({"key":"Escape"})).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 //! Regression tests: freshly drawn rectangles take every ordinary edit without being reported
 //! over-constrained (dragging, dimensioning, pinning the centre, making them square).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -433,7 +434,7 @@ fn edge_center_rectangle_horizontal_edge_and_positions() {
 #[test]
 fn edge_center_rectangle_rotated_edges() {
     for deg in [30.0_f64, 135.0, -70.0, 210.0] {
-        let (sin, cos) = deg.to_radians().sin_cos();
+        let (sin, cos) = deg.to_radians().det_sin_cos();
         let d = [cos, sin];
         let n = [-sin, cos];
         let (anchor, along, across) = ([4.0, -3.0], 2.5, 6.0);

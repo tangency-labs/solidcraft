@@ -6,6 +6,7 @@
 //! picks behave as before. Either way the dialog shows the hole's sizes beside a
 //! section of it.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -583,7 +584,7 @@ fn editing_a_hole_replaces_its_face_instead_of_adding_one() {
 #[test]
 fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_there() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
         let mut h = Harness::new();
         h.app.set_origin_shown(false);
         h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
@@ -979,4 +980,67 @@ fn edit_holes_on_a_folder_leaves_the_last_hole_s_settings() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert_eq!(hole_fields(&h).iter().filter(|(diameter, ..)| diameter == "4 mm").count(), 2, "both holes in the folder were edited");
     assert_eq!(h.app.preferences.hole_last, last);
+}
+
+/// The block's Hole dialog with a place picked at the middle of the top and the extent To
+/// Object, and the reference under `hit` clicked as the view clicks it: the dialog's candidate,
+/// then its pick. The To Object pick it holds, and the `to` OK sends.
+fn hole_to(h: &mut Harness, hit: Hit) -> (Option<Sel>, serde_json::Value) {
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(h, MIDDLE);
+    h.step(&json!({"click": at})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+    if let Some(sel) = d.candidate(&h.app.session, &hit) {
+        d.pick(&h.app.session, sel);
+    }
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    let to = crate::dialogs::apply_commands(&h.app, &d).map(|c| c[0].1["to"].clone()).unwrap_or_default();
+    h.app.dialog = Some(d);
+    h.frames(2);
+    (picked, to)
+}
+
+/// To Object takes a construction plane (#8527): the hole ends on it and follows it when a
+/// parameter moves it, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_construction_plane_follows_it() {
+    let mut h = block_as_installed();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "8 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Floor"})).unwrap();
+    let floor = h.app.session.doc.find_feature("Floor").unwrap().id;
+    let plane = Sel::Plane { name: "Floor".into(), feature: Some(floor) };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: "Floor".into(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: Some(floor) });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": floor.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    h.app.run("parameters.change", json!({"name": "H", "expression": "4 mm"})).unwrap();
+    h.settle();
+    assert!(
+        !solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 1.0)),
+        "the hole follows the plane to z 4"
+    );
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
+/// To Object takes a construction point (#8527): the hole ends at its depth.
+#[test]
+fn a_hole_to_a_construction_point_ends_at_its_depth() {
+    let mut h = block_as_installed();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [5, 5, 6]}, "name": "Tip"})).unwrap();
+    let tip = h.app.session.doc.find_feature("Tip").unwrap().id;
+    let (picked, to) = hole_to(&mut h, Hit::ConstructionPoint { name: "Tip".into(), feature: Some(tip) });
+    assert_eq!(picked, Some(Sel::ConstructionPoint { name: "Tip".into(), feature: Some(tip) }));
+    assert_eq!(to, json!({"construct_point": tip.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 7.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 3.0)), "the hole ends at z 6");
 }
