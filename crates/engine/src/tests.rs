@@ -489,6 +489,34 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
 }
 
 #[test]
+fn legacy_certified_auto_projection_rebuilds_after_name_migration() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    let id = run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 20]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solvecraft/13");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let loaded = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, sketch } =
+        &loaded.feature(id).unwrap().kind
+    else {
+        panic!("certified face sketch")
+    };
+    assert!(!sketch.links.is_empty());
+    assert!(sketch.links.iter().all(|l| l.auto_face && l.face_name.as_deref() == Some(anchor.target.name.as_str())));
+    let mut reopened = Session::new(loaded);
+    // The cap's automatic circle survives a cold rebuild and remains usable as a profile.
+    run(&mut reopened, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "join"}));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    assert!(rel(volume(&mut reopened), PI * 100.0 * 25.0) < 5e-4);
+    let again = solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap();
+    assert!(rel(volume(&mut Session::new(again)), PI * 100.0 * 25.0) < 5e-4);
+}
+
+#[test]
 fn join_extrude_from_a_chamfered_top_face() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name":"height","expression":"20 mm"}));
