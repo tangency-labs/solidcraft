@@ -1087,7 +1087,7 @@ mod smlib {
         // The arc's centre is (l, c), c = w - r; it meets y = 0 at x = l - h.
         let c = w - r;
         let h = (r * r - c * c).sqrt();
-        let (from, to) = ((-c).atan2(-h), std::f64::consts::FRAC_PI_2);
+        let (from, to) = (cad_geom::det::atan2(-c, -h), std::f64::consts::FRAC_PI_2);
         let outer = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::ZERO, b: Vec2::new(l - h, 0.0) },
@@ -1100,8 +1100,8 @@ mod smlib {
         // The outline is 0 <= x <= l - sqrt(r² - (y - c)²) over 0 <= y <= w: its area, and the
         // moment of that area about the long side y = w, from the antiderivatives of
         // sqrt(r² - t²) and t sqrt(r² - t²), t = y - c.
-        let s = |t: f64| 0.5 * (t * (r * r - t * t).sqrt() + r * r * (t / r).asin());
-        let ts = |t: f64| -(r * r - t * t).powf(1.5) / 3.0;
+        let s = |t: f64| 0.5 * (t * (r * r - t * t).sqrt() + r * r * cad_geom::det::asin(t / r));
+        let ts = |t: f64| -cad_geom::det::powf(r * r - t * t, 1.5) / 3.0;
         let area = l * w - (s(w - c) - s(-c));
         let moment = l * w * w / 2.0 - ((w - c) * (s(w - c) - s(-c)) - (ts(w - c) - ts(-c)));
         assert!((volume(&plate) - area).abs() < 1e-6, "{} vs {area}", volume(&plate));
@@ -1113,7 +1113,7 @@ mod smlib {
         let deg = std::f64::consts::PI / 180.0;
         let neutral = Plane { origin: Vec3::new(0.0, w, 0.0), x: Vec3::X, y: Vec3::Z };
         let drafted = offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg).unwrap_or_else(|e| panic!("{e}"));
-        let exact = area + (10.0 * deg).tan() * moment;
+        let exact = area + cad_geom::det::tan(10.0 * deg) * moment;
         assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
 
         // Moved up 0.2: the plate is 1.2 thick.
