@@ -1755,6 +1755,9 @@ pub struct ModelState {
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
+    /// What each cut that split a body says about the pieces (by feature id): absent when it split
+    /// none. Information, not a warning: cutting a part in two is often meant (#29302).
+    cut_splits: BTreeMap<u64, String>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -1920,6 +1923,7 @@ impl ModelState {
             cut_extents,
             fold_runs,
             hole_start_moved,
+            cut_splits,
             dogbones,
             tab_slots,
             grown,
@@ -1951,6 +1955,7 @@ impl ModelState {
             cut_extents: cut_extents.clone(),
             fold_runs: fold_runs.clone(),
             hole_start_moved: hole_start_moved.clone(),
+            cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
             grown: grown.clone(),
@@ -3518,6 +3523,19 @@ impl FeatureResult {
     /// Informational message for a hole whose start moved to the first face.
     pub fn hole_start_note(&self) -> Option<String> {
         self.hole_start_distance().map(|d| format!("Start moved {} mm to the first face along the axis.", show_mm(d)))
+    }
+
+    /// Informational message for a cut that split a body: each piece with its volume.
+    pub fn cut_split_note(&self) -> Option<String> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.cut_splits.get(&self.id).cloned()
+    }
+
+    /// Everything the feature's timeline row says that is not a warning.
+    pub fn info_note(&self) -> Option<String> {
+        [self.hole_start_note(), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
     }
 
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
@@ -28577,10 +28595,13 @@ fn eval_feature(
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
-    if result.is_ok()
-        && let Some(note) = names_before.as_deref().and_then(|before| cut_split_note(before, st))
-    {
-        append_warning(warning, note);
+    match names_before.as_deref().filter(|_| result.is_ok()).and_then(|before| cut_split_note(before, st)) {
+        Some(note) => {
+            st.cut_splits.insert(f.id, note);
+        }
+        None => {
+            st.cut_splits.remove(&f.id);
+        }
     }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;

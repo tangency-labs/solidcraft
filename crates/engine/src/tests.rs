@@ -7373,8 +7373,9 @@ fn extrude_to_and_from_objects() {
     assert!(s.execute("solid.extrude", &json!({"sketch": "P", "to": "nope"})).is_err());
 }
 
-/// A cut that splits a body in two says so, with the pieces' volumes, so a script that targets the
-/// body by name notices which piece kept it (#29302); a cut that leaves one body says nothing.
+/// A cut that splits a body in two keeps a note on the feature, with the pieces' volumes, so
+/// someone who targets the body by name sees which piece kept it (#29302). It is information, not a
+/// warning; a cut that leaves one body says nothing.
 #[test]
 fn a_cut_that_splits_a_body_says_so() {
     let mut s = Session::default();
@@ -7384,7 +7385,8 @@ fn a_cut_that_splits_a_body_says_so() {
         "solid.box",
         json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
     );
-    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert_eq!(s.model.results.last().and_then(|r| r.warning.clone()), None, "a split is no warning");
+    let said = run(&mut s, "timeline.inspect", json!({"feature": "Slot"}))["note"].as_str().unwrap_or_default().to_string();
     assert!(said.contains("the cut split `Bar` into 2 bodies"), "{said:?}");
     assert!(said.contains("600 mm³") && said.contains("19000 mm³"), "{said:?}");
     let mut t = Session::default();
@@ -7394,8 +7396,8 @@ fn a_cut_that_splits_a_body_says_so() {
         "solid.box",
         json!({"corner": [45, -5, -5], "length": 2, "width": 10, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Hole"}),
     );
-    let said = t.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
-    assert!(!said.contains("split"), "a cut that leaves one body says nothing: {said:?}");
+    let said = t.model.results.last().and_then(|r| r.cut_split_note());
+    assert_eq!(said, None, "a cut that leaves one body says nothing");
 }
 
 /// Undo with a sketch open for editing and nothing changed in it closes the editing and leaves the
