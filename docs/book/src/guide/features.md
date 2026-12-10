@@ -6,7 +6,8 @@ For prerequisites, a readable options table and a first example, open the
 Features live on the **timeline** and rebuild incrementally from the first one that changed.
 Each one can be edited (double-click), suppressed, renamed, reordered (if nothing it depends on
 moves after it), rolled back to, and deleted. Deleting asks first when other features depend on
-it.
+it. In the view, double-click a body's face to edit the feature that made it, or a construction
+plane, axis or point to edit it.
 
 ## Step by step
 
@@ -59,7 +60,19 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass |
+| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+
+**Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
+the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
+torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
+it to see where a face became a spline instead of staying a plane, cylinder or other analytic
+surface. Your appearances, materials and component colours are not shown while it is on, and
+nothing in the design changes. A legend names the kinds the model has. Resting the pointer on a
+face shows what the kernel holds for it: its kind and surface data, its loops, edges and vertices,
+the curves its edges lie on, its area, tolerance and parameter domain, and the feature that made
+it with how long that feature took to build (the kernel keeps no time per face). Each view keeps
+its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
+it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
@@ -155,9 +168,9 @@ scripts.
 
 **Extrude to a picked target** (Preferences › Tools, on by default) lets a pick choose the
 extent. With it on and a profile selected in the solid Extrude dialog, picking a face away from
-its plane, a curved face, an off-plane vertex or a parallel plane automatically switches
-**Distance** to **To Object**. Coplanar faces still join the profile selection; non-parallel
-planes are not targets. Clicking into the **Profiles** box first makes the next picks profiles
+its plane, a curved face, an off-plane vertex or a plane parallel or at a slant to it
+automatically switches **Distance** to **To Object**. Coplanar faces still join the profile
+selection; a plane the extrusion runs along is not a target. Clicking into the **Profiles** box first makes the next picks profiles
 again, even off the plane. The extent can still be chosen manually. For a new extrusion without
 start or end offsets or a From Object input, the target also sets the stored distance and
 one-sided direction, so returning to **Distance** keeps that reach. Thin Extrude keeps its
@@ -177,14 +190,24 @@ each can be taken out on its own. A Join To Object saved by an earlier release j
 runs to whatever its targets say, and keeps doing so until you edit it in the Extrude window,
 which shows those bodies in **Target Bodies** too.
 
-Scripts and MCP can end an extrusion at a construction plane or point, or start it there:
-`to: {plane: "Target"}` (or just the plane's name) and `to: {construct_point: "P1"}`, and the
-same for `from`. The extrusion follows the plane or the point when a parameter moves it. A
-plane parallel to the sketch ends the extrusion on it. A plane at a slant cuts the end along
-it, as a slanted face does. A plane the extrusion runs along gives no end, so it is refused. A
-point ends the extrusion on the plane through it, parallel to the sketch. The Extrude dialog
-doesn't offer these picks yet; editing such an extrusion in the dialog keeps its plane or
-point unless you pick another target.
+**To Object** and **From Object** also take an origin or construction plane, or a construction
+point. The extrusion follows the plane or the point when a parameter moves it. A plane parallel
+to the sketch ends the extrusion on it. A plane at a slant cuts the end along it, as a slanted
+face does. A plane the extrusion runs along gives no end, so it can't be picked. A point ends
+the extrusion on the plane through it, parallel to the sketch. Editing the extrusion shows the
+plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target"}` (or just the
+plane's name) and `to: {construct_point: "P1"}`, and the same for `from`. With **Two Sides**,
+scripts and MCP give the second side's To Object the same way, as `to2`. The second side ends on
+a level, so it takes a plane parallel to the sketch or a point; a plane at a slant is refused.
+
+**To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
+way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped
+floor or several faces at different heights, and follows them when they move. A profile that
+starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
+is refused, with the reason, where part of the profile meets no body, where part runs on past
+the side of a body that covers only part of it (split the profile, or use To Object), where the
+profile starts partly inside a body and partly outside, and for a Cut that starts outside every
+body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -258,6 +281,13 @@ an axis each use their own sweep direction. Designs saved before format 11 keep 
 angular placement when opened, edited or copied; creating another revolve uses the new behavior.
 To Object follows that same direction for each selected profile, including curved target faces.
 Pick a target away from the axis so its angular position is defined.
+
+**To Object** also takes an origin or construction plane, or a construction point. The revolve
+follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
+Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and
+`to: {construct_point: "P1"}`. The plane must hold the axis: the revolve stops at the first
+half of the plane it meets, turning its own way; the half that holds the profile does not stop
+it. A plane that does not hold the axis gives no end, so it is refused.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a
@@ -357,6 +387,13 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
+**To Object** also takes an origin or construction plane, or a construction point. A plane
+drills to where the hole's axis meets it, and a point drills level with it, along the axis. The
+hole follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
+Scripts and MCP use `to: {plane: "Floor"}` (or just the plane's name) and
+`to: {construct_point: "P1"}`. A pattern's copies drill to the plane or the point moved with each
+copy, as they do to a picked point. A plane the hole runs along gives no end, so it is refused.
+
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
 section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
@@ -444,6 +481,39 @@ and 0.5 places the plane halfway along its length. The plane is perpendicular to
 local segment. Preview does not change the design; OK creates one editable timeline feature.
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
+
+## Plane at an angle
+
+**Construct › Plane at Angle** makes a construction plane that is turned from another plane about
+an axis. Use it to sketch on a slope, for example the angled flange of a bracket.
+
+1. Choose **Construct › Plane at Angle**.
+2. For **Plane**, click the plane or flat face to turn from.
+3. For **Axis**, click the line to turn about: a straight edge, a sketch line or a construction
+   axis. A round edge or a cylinder face gives its own axis.
+4. Type the **Angle** (it starts at 45 deg). A negative angle turns the plane the other way. When
+   **Plane** is an origin or construction plane and the option below is **Default**, you can also
+   drag the handle in the view.
+5. Click **OK**. Then start a sketch on the new plane.
+
+The **Axis** option under the angle says how the axis is used:
+
+| Option | What turns |
+|---|---|
+| Default | The picked plane turns about the axis where the axis is. If the axis is off the plane, the new plane need not touch the picked one there. |
+| Through the axis | The picked plane is first brought onto the axis, so the new plane contains the whole axis. |
+| Use axis direction only | Only the direction of the axis counts. The plane turns about a line in that direction through **Pivot** (a vertex, sketch point or construction point) projected onto the picked plane, or through the plane's origin if you pick none. |
+
+You can leave **Plane** empty and pick only a straight edge or a sketch line as the **Axis**. The
+new plane goes through it. At 0° it lies on a flat face along the edge, or stands square to the
+line's sketch. So the edge needs a flat face along it, and the line must belong to a 2D sketch,
+not a 3D one. **Use axis direction only** needs a **Plane**.
+
+From a script, the command is `construct.plane.at_angle`:
+
+```json
+[{"command": "construct.plane.at_angle", "params": {"base": "XY", "axis": "Y", "angle": "30 deg"}}]
+```
 
 ## Cell Grid
 

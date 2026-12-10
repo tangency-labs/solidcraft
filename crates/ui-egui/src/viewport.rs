@@ -2,6 +2,7 @@
 //! view and the navigation bar.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
@@ -216,6 +217,8 @@ pub struct ViewportState {
     /// way (#2448): the release places the first point instead and the shape goes on by clicks,
     /// rather than a sliver of a shape.
     pub(crate) draw_drag: Option<Pos2>,
+    /// A pen stroke can open a sketch on the plane picked at its press.
+    pub(crate) pen_sketch_stroke: Option<crate::pencil::SketchStroke>,
     /// The draw-drag release above already placed or kept the tool's point this frame: ignore
     /// egui's ordinary `clicked` for the same release so a second on-click cannot finish the
     /// shape (or wipe its Diameter box) when the centre is an existing sketch point (#8899).
@@ -223,6 +226,14 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
+    /// The press now down closed the right-click menu of a circle or arc being drawn: its click is no point.
+    pub(crate) menu_press: bool,
+    /// The platform identified this frame's tip press.
+    pub(crate) pen_line_press: Option<Pos2>,
+    /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
+    pub(crate) pen_line_lost: bool,
+    /// The owner, tool before a tap, and tool to restore if the unfinished stroke is cancelled.
+    pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool, crate::tools::Tool)>,
     /// A Trim drag is drawing its path (`sketch_tools::trim_drag_*`).
     pub(crate) trim_drag: bool,
     /// Per-body boxes of one world state, held (not just its address, which a later state can
@@ -335,6 +346,9 @@ pub struct ViewportState {
     /// None before the host's early confirmation paint; Some(NOTHING) means
     /// no visible pair this pass. Late controls retain the already drawn rect.
     pub(crate) host_confirm: Option<Rect>,
+    /// Where the axis navigator is drawn while it glides to `layout.axis_view`.
+    /// What lays out around it keeps using the settled place.
+    pub(crate) axis_glide: Option<Rect>,
     /// Snapshot of this host pass's shared persistent Window paint. None is a
     /// bounded-ledger failure; the usable seam then refuses placement/framing.
     pub(crate) host_windows: Option<Vec<Rect>>,
@@ -492,6 +506,8 @@ pub struct ViewportState {
     pub edit_dimensions: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// Single sketch curve selected by a pen or finger: its quick size label.
+    pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -558,12 +574,13 @@ pub struct ViewportState {
     /// The 3D mouse's motion this frame, for the page showing the camera to apply with what its
     /// camera may do (`navigation::device`).
     pub device_motion: Option<crate::space_mouse::DeviceMotion>,
-    /// A device app's motion since the page last took it (`space_mouse::bridge_frame`), applied
-    /// the same way.
-    pub bridge_motion: Option<crate::space_mouse::BridgeMotion>,
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
+    /// the orbit center option: the view turns about it after the selection is cleared, until
+    /// something else is selected (`navigation::remember_selection_pivot`).
+    pub kept_selection_pivot: Option<(Vec<Sel>, Vec3)>,
     /// After immediate zoom, ignore egui's outstanding smoothing until the gesture ends.
     pub(crate) wheel_zoom_raw_until_idle: bool,
     /// While trackpad scrolling runs, ignore egui's smoothing tail for zoom so
@@ -614,6 +631,13 @@ pub struct ViewportState {
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// A free part being dragged to a new place (#2804).
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
+    /// A free part pressed with the right button, turning once the pointer moves.
+    pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// In Assemble mode the left button was pressed on a part that can't move: the status line
+    /// says why, and the press draws no selection box until the button goes up.
+    pub(crate) refused_press: bool,
+    /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
+    pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
@@ -696,18 +720,22 @@ pub enum Hit {
         index: usize,
         point: Vec3,
     },
-    /// An origin plane (XY, XZ, YZ) or a construction plane (by name).
+    /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
         name: String,
         point: Vec3,
+        feature: Option<u64>,
     },
-    /// A construction point (by feature name).
+    /// A construction point (by feature name, and its `feature` id), or a component origin's
+    /// point (no id).
     ConstructionPoint {
         name: String,
+        feature: Option<u64>,
     },
-    /// An origin or construction axis.
+    /// An origin or construction axis (a construction axis carries its `feature` id).
     Axis {
         name: String,
+        feature: Option<u64>,
     },
     /// A visible sampled point of a point cloud (#8933).
     PointCloudPoint {
@@ -876,7 +904,7 @@ pub(crate) fn orbit_directions() -> impl Iterator<Item = Vec3> {
     (0..90).flat_map(|i| {
         (0..45).map(move |j| {
             let (yaw, pitch) = (f64::from(i) * 4.0f64.to_radians() + 0.003, f64::from(j) * 4.0f64.to_radians() - 1.5);
-            Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin())
+            Vec3::new(pitch.det_cos() * yaw.det_cos(), pitch.det_cos() * yaw.det_sin(), pitch.det_sin())
         })
     })
 }
@@ -896,7 +924,23 @@ fn rgba(c: Rgb) -> [u8; 4] {
     [c.0, c.1, c.2, 255]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread walked the scene for its box in [`scene_bounds`] (tests).
+    static SCENE_BOUNDS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread walked the scene for its box in [`scene_bounds`] (tests).
+#[cfg(test)]
+pub(crate) fn scene_bounds_walks() -> usize {
+    SCENE_BOUNDS_WALKS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    #[cfg(test)]
+    {
+        SCENE_BOUNDS_WALKS.with(|walks| walks.set(walks.get() + 1));
+    }
     let mut b = body_scene_bounds(app);
     // The routes the frame draws share the scene's depth range, so the projection's clip
     // planes do not cut a route that reaches past the bodies. Product views draw none.
@@ -985,6 +1029,10 @@ pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
 }
 
 pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
+    let view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if let Some(stroke) = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some() && s.view == view) {
+        return stroke.projection;
+    }
     // Product paint, control-channel world coordinates, navigation and picking share
     // one camera frame. The helper leaves explicit subframes and Design unchanged.
     let rect = crate::render_workspace::camera_rect(app, rect);
@@ -1302,8 +1350,11 @@ fn scene_key_base(app: &SolveApp) -> u64 {
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The renderer keeps the picture of a closed design, whose addresses another may have.
+    app.session.uid.hash(&mut h);
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
+    app.session.surface_types.hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -1531,6 +1582,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     preview_plane.map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
     app.preferences.sketch_conflict_colour.hash(&mut h);
+    // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
+    // not edit it sees which one is.
+    app.session.active_sketch.hash(&mut h);
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
@@ -1563,7 +1617,7 @@ fn coarse_view_key(proj: &Proj, ppp: f32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     [proj.rect.width(), proj.rect.height(), ppp].map(f32::to_bits).hash(&mut h);
     proj.cam.fov.to_bits().hash(&mut h);
-    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).log2()).round();
+    let zoom = (SKETCH_ZOOM_STEPS * proj.cam.half_height().max(1e-9).det_log2()).round();
     (zoom as i64).hash(&mut h);
     h.finish()
 }
@@ -1613,6 +1667,35 @@ fn sketch_color(t: &Tokens, c: Rgb) -> [u8; 4] {
     } else {
         rgba(c)
     }
+}
+
+/// Whether a sketch curve in `ink` is too close to the colour `body` behind it to read (#28149).
+fn blends_into(ink: [u8; 4], body: Color32) -> bool {
+    let luminance = |[r, g, b]: [u8; 3]| {
+        let linear = solidcraft_color::srgb::decode8;
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let (a, b) = (luminance([ink[0], ink[1], ink[2]]), luminance([body.r(), body.g(), body.b()]));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05) < 3.0
+}
+
+/// The appearance colour of the shown body that sketch `sid` is drawn on, if it has one: the
+/// theme's own body colour is left out, as the theme's sketch colours are made for it. None for
+/// a sketch on a plane, and for a host that is hidden.
+fn sketch_host_colour<'a>(
+    app: &'a SolveApp,
+    st: &'a solidcraft_engine::doc::ModelState,
+    names: &std::cell::OnceCell<solidcraft_engine::doc::WorldNames<'a>>,
+    sid: u64,
+) -> Option<Color32> {
+    let doc = &app.session.doc;
+    let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &doc.feature(sid)?.kind else { return None };
+    let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
+    let name = names.get_or_init(|| solidcraft_engine::doc::WorldNames::new(doc, st)).name(&anchor.target.body, anchor.component, &anchor.path);
+    if !body_shown(app, &name) {
+        return None;
+    }
+    body_color(doc, st.body(&name)?)
 }
 
 /// Something in the design that can lie outside what you are working in ([`outside_work`]).
@@ -2370,8 +2453,9 @@ struct ResolvedAppearance {
 /// appearance state they were resolved from.
 #[derive(Default)]
 struct AppearanceCache {
-    /// The document the face index below was built from, and whether components coloured bodies.
-    doc: Option<(usize, bool)>,
+    /// The document the face index below was built from, and how bodies were coloured over their
+    /// looks.
+    doc: Option<(usize, Colouring)>,
     /// A hash of each body's face appearances, so a body's look is keyed without scanning them.
     faces: std::collections::HashMap<String, u64>,
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
@@ -2420,11 +2504,25 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 
 /// What a body's resolved look depends on: its geometry (imported paint), the body/component
 /// looks, its material and that material's look, its face appearances, and component colouring.
+/// What colours the view gives bodies over their own looks: the temporary component colours
+/// (`inspect.colored_components`) or the Surface Types view's (`inspect.surface_types`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Colouring {
+    components: bool,
+    kernel: bool,
+}
+
+impl Colouring {
+    fn of(s: &solidcraft_engine::Session) -> Colouring {
+        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types }
+    }
+}
+
 fn body_appearance_key(
     doc: &solidcraft_engine::doc::Document,
     b: &solidcraft_engine::doc::ModelBody,
     faces: &std::collections::HashMap<String, u64>,
-    colored: bool,
+    colored: Colouring,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2440,7 +2538,7 @@ fn look_key(
     doc: &solidcraft_engine::doc::Document,
     b: &solidcraft_engine::doc::ModelBody,
     faces: &std::collections::HashMap<String, u64>,
-    colored: bool,
+    colored: Colouring,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2452,7 +2550,7 @@ fn look_key(
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
     faces.get(name).copied().unwrap_or(0).hash(&mut h);
     colored.hash(&mut h);
-    if colored {
+    if colored.components {
         doc.component_identification_color(b.component).hash(&mut h);
     }
     h.finish()
@@ -2474,6 +2572,18 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
 
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     let s = &app.session;
+    if s.surface_types {
+        // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
+        // body grey, whatever look, material or component colour the design gives it.
+        return ResolvedAppearance {
+            component: None,
+            body: None,
+            opacity: 1.0,
+            display: app.display_opacity(&b.name),
+            face_looks: surface_types_looks(&b.body),
+            pbr: None,
+        };
+    }
     ResolvedAppearance {
         component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
         body: body_color(doc, b),
@@ -2482,6 +2592,22 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
         face_looks: if s.colored_components.is_none() { doc.face_colors(b).into_iter().collect() } else { Default::default() },
         pbr: doc.model_body_look(b).and_then(|l| l.pbr),
     }
+}
+
+/// The Surface Types view's look of each face of `body` drawn in a colour of its own: its kind's
+/// ([`solidcraft_kernel::face_kinds`]). A face of a kind drawn in the body's colour (a plane) has
+/// none.
+fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look> {
+    let colors = Tokens::get().kernel_kinds;
+    solidcraft_kernel::face_kinds(body)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, kind)| {
+            let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
+            let color = colors.of(at)?;
+            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None }))
+        })
+        .collect()
 }
 
 /// How a body whose faces all share one class may be drawn from its plan: opaque on any GPU
@@ -4061,7 +4187,7 @@ fn body_scene(
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
-    let colored = s.colored_components.is_some();
+    let colored = Colouring::of(s);
     if appearance.doc != Some((doc, colored)) {
         appearance.doc = Some((doc, colored));
         appearance.faces = face_appearance_hashes(scene_doc);
@@ -4711,6 +4837,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let selected_ink: std::collections::BTreeSet<_> = selected_ink(app, &st).collect();
     let hovered_ink = hovered_ink(app);
     let ink_highlight = ink_highlight(&tk);
+    // Built when the first sketch drawn on a face needs it, then shared by the rest.
+    let host_names = std::cell::OnceCell::new();
     let ink_edit = crate::brush_3d::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
         let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
@@ -4767,8 +4895,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // Its curves are sampled before its profiles, which share their budget: past it a fill
         // goes missing rather than a curve.
         let mut typed_curves: std::collections::HashMap<usize, Vec<Vec<Vec3>>> = if here {
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             (0..ss.sketch.curves.len())
-                .filter(|i| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, *i))
+                .filter(|i| shown.get(*i).copied().unwrap_or(false))
                 .map(|i| (i, uncached.curve(&ss.sketch, i, &ss.plane, proj, ppp)))
                 .collect()
         } else {
@@ -4802,6 +4931,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
+        // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
+        // sketch's state; the copies on other occurrences keep their plain look.
+        let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, &host_names, sid) } else { None };
         // The open sketch's curves a failing constraint holds take the conflict colour (#7244).
         // The lines come curve by curve, each curve's parts in the order its sampler returned
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
@@ -4826,7 +4958,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
-                || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
+                || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED)
+                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(sketch_color(&tk, col), body)));
             let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
@@ -5180,7 +5313,7 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
         if !(rx > 0.0 && ry > 0.0) {
             continue;
         }
-        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.cos(), c.y + ry * r * a.sin(), z)).to_f32();
+        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)).to_f32();
         shadow_ellipse(sc, dark, at);
     }
     if app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected
@@ -5522,7 +5655,7 @@ pub fn previewed_sketch_plane(app: &SolveApp) -> Option<Plane> {
 /// The plane selected in the view, when there is one: Create Sketch takes it, so the grid shows it.
 fn selected_plane(app: &SolveApp) -> Option<Plane> {
     let name = app.session.selection.iter().find_map(|sel| match sel {
-        Sel::Plane { name } => Some(name.as_str()),
+        Sel::Plane { name, .. } => Some(name.as_str()),
         _ => None,
     })?;
     named_plane(app, name)
@@ -5602,6 +5735,16 @@ pub(crate) fn axis_point_nearest_ray(a: Vec3, o: Vec3, d: Vec3) -> Vec3 {
     a * s
 }
 
+/// Whether a drawn plane, axis or point (`name`, `feature`) is the one a selection or hover
+/// (`n`, `f`) names: by feature id when both carry one, since two features can share a name
+/// (#28984), else by name.
+fn same_pick(name: &str, feature: Option<u64>, n: &str, f: Option<u64>) -> bool {
+    match (feature, f) {
+        (Some(a), Some(b)) => a == b,
+        _ => n == name,
+    }
+}
+
 /// A placement's origin axis as the view draws it: from its origin, the origin axes' length.
 fn component_axis_segment(name: String, origin: Vec3, dir: Vec3, size: f64) -> (String, Vec3, Vec3) {
     (name, origin, origin + dir * (size * AXIS_LEN))
@@ -5612,29 +5755,34 @@ fn component_axis_segment(name: String, origin: Vec3, dir: Vec3, size: f64) -> (
 /// component's origin axis one arm long from its origin instead, like the design Origin's
 /// axes: (name, from, to).
 pub fn construction_axis_segments(app: &SolveApp) -> Vec<(String, Vec3, Vec3)> {
+    construction_axis_segments_in(&ShownSession::new(app)).into_iter().map(|(name, _, a, b)| (name, a, b)).collect()
+}
+
+/// [`construction_axis_segments`], reading the preview's session from `shown`, each with the
+/// construction axis's feature id (none for a component's origin axis), which a pick carries.
+fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, Vec3)> {
+    let app = shown.app;
     let mut out: Vec<_> = app
         .session
         .shown_component_origins()
         .into_iter()
         .filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => {
-                Some(component_axis_segment(name, origin, dir, origin_axis_size_at(app, origin)))
+                let (name, a, b) = component_axis_segment(name, origin, dir, origin_axis_size_at(app, origin));
+                Some((name, None, a, b))
             }
             _ => None,
         })
         .collect();
-    let scratch = interaction_session(app);
-    let axes: Vec<_> = solidcraft_engine::view::construction_axes(scratch.as_ref().unwrap_or(&app.session))
-        .into_iter()
-        .filter(|(_, n, _, _)| app.session.construction_visible(n))
-        .collect();
+    let axes: Vec<_> =
+        solidcraft_engine::view::construction_axes(shown.get()).into_iter().filter(|(_, n, _, _)| app.session.construction_visible(n)).collect();
     if axes.is_empty() {
         return out;
     }
     let bb = view_bounds(app);
-    out.extend(axes.into_iter().map(|(_, name, o, d)| {
+    out.extend(axes.into_iter().map(|(id, name, o, d)| {
         let (a, b) = axis_span(app, &bb, o, d);
-        (name, a, b)
+        (name, Some(id), a, b)
     }));
     out
 }
@@ -5706,13 +5854,19 @@ fn preview_points(app: &SolveApp) -> &[Vec3] {
 
 /// Construction points shown: (name, position).
 pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
-    let scratch = interaction_session(app);
-    solidcraft_engine::view::construction_points(scratch.as_ref().unwrap_or(&app.session))
+    construction_points_in(&ShownSession::new(app)).into_iter().map(|(name, _, p)| (name, p)).collect()
+}
+
+/// [`construction_points`], reading the preview's session from `shown`, each with the
+/// construction point's feature id (none for a component's origin point), which a pick carries.
+fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3)> {
+    let app = shown.app;
+    solidcraft_engine::view::construction_points(shown.get())
         .into_iter()
         .filter(|(_, n, _)| app.session.construction_visible(n))
-        .map(|(_, n, p)| (n, p))
+        .map(|(id, n, p)| (n, Some(id), p))
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
-            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, p)),
+            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, None, p)),
             _ => None,
         }))
         .collect()
@@ -5728,25 +5882,31 @@ pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
 /// along its own axes ([`origin_quads`]), so a placement's origin reads like the design's.
 /// A plane given a size of its own (`view.plane_size`) is drawn at that size instead.
 pub fn construction_quads(app: &SolveApp) -> Vec<(String, Vec3, [Vec3; 4])> {
+    construction_quads_in(&ShownSession::new(app)).into_iter().map(|(name, _, n, q)| (name, n, q)).collect()
+}
+
+/// [`construction_quads`], reading the preview's session from `shown`, each with the
+/// construction plane's feature id (none for a component's origin plane), which a pick carries.
+fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, [Vec3; 4])> {
+    let app = shown.app;
     let size = origin_size(app.cam.half_height());
     let h = size * 1.2;
     let st = crate::open_meshing::shown_world(app);
     let bodies = body_bounds(app, &st);
     let faces = plane_face_covers(app, &st);
-    let scratch = interaction_session(app);
-    solidcraft_engine::view::construction_planes(scratch.as_ref().unwrap_or(&app.session))
+    solidcraft_engine::view::construction_planes(shown.get())
         .into_iter()
         .filter(|(_, n, _)| app.session.construction_visible(n))
         .map(|(id, name, pl)| {
             let auto = auto_plane_extent(&pl, h, &bodies, faces.get(&name));
             let [x0, y0, x1, y1] = crate::plane_resize::extent(app, id, auto);
             let q = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
-            (name, pl.normal(), q.map(|p| pl.to_world(p)))
+            (name, Some(id), pl.normal(), q.map(|p| pl.to_world(p)))
         })
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Plane(p) => {
                 let (n, q) = component_origin_quad(&name, &p, origin_plane_size_at(app, p.origin));
-                Some((name, n, q))
+                Some((name, None, n, q))
             }
             _ => None,
         }))
@@ -6119,6 +6279,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
+    app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -6207,7 +6368,10 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
+    if let Some(hit) = &app.viewport.select_other.forced {
+        return vec![hit.clone()];
+    }
+    scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
@@ -6218,7 +6382,7 @@ pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick`], but also returns points of every visible sketch: only for the 3D drawing snap,
@@ -6231,35 +6395,22 @@ pub fn pick_3d(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
 /// vertex, edge, axis and profile near the cursor, and the nearest face of every body along the
 /// ray, instead of the nearest of each kind. Each kind is nearest first.
 pub fn pick_all(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
 }
 
-/// See-through candidates in a small screen-space disk. The nine rays are fixed and bounded;
-/// ordinary picking and repeat-click cycling follow the visual style and edge preference.
+/// See-through candidates under the pointer: [`pick_all`] with hidden things and the inside of
+/// solids, along the one ray under the pointer. Points and curves keep the ordinary click
+/// tolerance; nothing is gathered from rays beside it, so the list holds what is under the mouse
+/// and not its neighbours. Ordinary picking and repeat-click cycling follow the visual style and
+/// edge preference.
 pub(crate) fn pick_through(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     if !pos.x.is_finite() || !pos.y.is_finite() || !proj.rect.contains(pos) {
         return Vec::new();
     }
     // Single-hole placement offers snap points and the face under them.
-    let probe_inner_faces = !crate::hole_place::placing(app);
-    let mut out = Vec::new();
-    for (x, y) in [(0.0, 0.0), (6.0, 0.0), (-6.0, 0.0), (0.0, 6.0), (0.0, -6.0), (4.0, 4.0), (-4.0, 4.0), (4.0, -4.0), (-4.0, -4.0)] {
-        // Only the ray under the pointer probes the inside of solids. The eight neighbours
-        // keep the normal pick tolerance for edges, points and small nearby profiles.
-        let options = PickOptions {
-            all: true,
-            include_midpoints: true,
-            through: true,
-            inner_faces: probe_inner_faces && x == 0.0 && y == 0.0,
-            ..PickOptions::default()
-        };
-        for hit in pick_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
-            if !out.iter().any(|previous| same_target(previous, &hit)) {
-                out.push(hit);
-            }
-        }
-    }
-    out
+    let options =
+        PickOptions { all: true, include_midpoints: true, through: true, inner_faces: !crate::hole_place::placing(app), ..PickOptions::default() };
+    scoped_hits(app, proj, pos, options).unwrap_or_default()
 }
 
 fn pick_with_sketch_points(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool) -> Vec<Hit> {
@@ -6272,7 +6423,7 @@ fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_poin
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
     }
-    let mut hits = pick_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
+    let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
     // A Single hole's face place snaps to the face's centre and its round edges' centres.
     crate::hole_place::snap_hits(app, proj, pos, &mut hits);
     Some(hits)
@@ -6292,9 +6443,9 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         (Hit::Edge { body: a, index: i, .. }, Hit::Edge { body: b, index: j, .. })
         | (Hit::Face { body: a, index: i, .. }, Hit::Face { body: b, index: j, .. }) => a == b && i == j,
         (Hit::Profile { sketch: s, index: i }, Hit::Profile { sketch: t, index: j }) => s == t && i == j,
-        (Hit::Plane { name: a, .. }, Hit::Plane { name: b, .. })
-        | (Hit::Axis { name: a }, Hit::Axis { name: b })
-        | (Hit::ConstructionPoint { name: a }, Hit::ConstructionPoint { name: b }) => a == b,
+        (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
+        | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
+        | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
         (Hit::PointCloudPoint { cloud: a, index: i, .. }, Hit::PointCloudPoint { cloud: b, index: j, .. }) => a == b && i == j,
         (Hit::MemberEnd { feature: f, line: l, end: e, .. }, Hit::MemberEnd { feature: g, line: m, end: k, .. }) => f == g && l == m && e == k,
         _ => false,
@@ -6302,20 +6453,30 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
 }
 
 /// The candidates of one kind: the nearest only, or with `all` every target (nearest first).
-struct Near<T> {
+struct Near<'a, T> {
     all: bool,
     v: Vec<(T, Hit)>,
+    /// Pick only in this sketch (#29459): what lies outside the edited sketch isn't offered, so
+    /// it can't take the place of a farther hit inside it.
+    keep: Option<&'a dyn Fn(&Hit) -> bool>,
 }
 
-impl<T: PartialOrd + Copy> Near<T> {
+impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     fn new(all: bool) -> Self {
-        Near { all, v: Vec::new() }
+        Near { all, v: Vec::new(), keep: None }
+    }
+    /// Offered only hits that `keep` takes, when there is one.
+    fn keeping(self, keep: Option<&'a dyn Fn(&Hit) -> bool>) -> Self {
+        Near { keep, ..self }
     }
     /// Whether a candidate at `d` would be kept.
     fn wants(&self, d: T) -> bool {
         self.all || self.v.first().is_none_or(|(b, _)| d < *b)
     }
     fn offer(&mut self, d: T, h: Hit) {
+        if self.keep.is_some_and(|keep| !keep(&h)) {
+            return;
+        }
         if !self.all {
             if self.wants(d) {
                 self.v = vec![(d, h)];
@@ -6352,9 +6513,46 @@ pub(crate) fn interaction_session(app: &SolveApp) -> Option<solidcraft_engine::S
         return None;
     }
     let interaction = app.preview.interaction.as_ref()?;
+    #[cfg(test)]
+    INTERACTION_SCRATCHES.with(|n| n.set(n.get() + 1));
     let mut scratch = app.session.scratch();
     scratch.doc = interaction.document.clone();
     Some(scratch)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Session copies [`interaction_session`] made on this thread.
+    static INTERACTION_SCRATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "viewport_interaction_session_tests.rs"]
+mod interaction_session_tests;
+
+/// The session the construction readers show: [`interaction_session`]'s copy while a joint
+/// preview is shown, else the app's own. The copy is made at the first [`ShownSession::get`] and
+/// shared by the readers after it, where each made its own (#28121).
+///
+/// The readers get the same session as from copies of their own: the copy reads only
+/// `app.preview` and `app.session`, which the `&SolveApp` held here keeps unchanged. Of the
+/// session's state behind a lock, the copy takes only the world cache by value, a memo of what
+/// its document and model evaluate to; its other caches start empty and fill with the same
+/// answers, and the shared ones are the same objects either way. A reader never reached still
+/// makes no copy.
+struct ShownSession<'a> {
+    app: &'a SolveApp,
+    scratch: std::cell::OnceCell<Option<solidcraft_engine::Session>>,
+}
+
+impl<'a> ShownSession<'a> {
+    fn new(app: &'a SolveApp) -> Self {
+        ShownSession { app, scratch: std::cell::OnceCell::new() }
+    }
+
+    fn get(&self) -> &solidcraft_engine::Session {
+        self.scratch.get_or_init(|| interaction_session(self.app)).as_ref().unwrap_or(&self.app.session)
+    }
 }
 
 #[derive(Default)]
@@ -6399,6 +6597,13 @@ impl Iterator for BodyIndices {
     }
 }
 
+/// [`pick_hits`], kept to the edited sketch when Pick only in this sketch is on (#29459): every
+/// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
+fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
+    let tool = options.tool.or(app.tool.as_ref());
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
+}
+
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
     let other_sketch_points = options.other_sketch_points;
@@ -6407,6 +6612,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let through = options.through;
     let feedback = options.feedback;
     let active_tool = options.tool.or(app.tool.as_ref());
+    // With Pick only in this sketch (#29459) the sketch's points, curves and axes compete only with
+    // each other; `scoped_hits` drops the rest.
+    let in_sketch = |hit: &Hit| crate::sketch_pick_scope::inside(app, hit);
+    let scope: Option<&dyn Fn(&Hit) -> bool> = crate::sketch_pick_scope::applies(app, active_tool).then_some(&in_sketch);
     // Select Other and tool picks share the same visible-image boundary as ordinary picks.
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
@@ -6416,6 +6625,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if crate::snap_wake::pivot_face(app).is_some() {
         return Some(crate::snap_wake::hits(app, proj, pos).into_iter().map(|(_, hit, _)| hit).collect());
     }
+    // One preview session for the construction points, axes and planes picked below.
+    let shown_session = ShownSession::new(app);
     let s = &app.session;
     // A joint drag drawn by moving its bodies shows them where the world it began on has them,
     // moved on the GPU: a pick meanwhile asks for the exact places.
@@ -6453,9 +6664,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && app.dialog.is_none()
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
-        let mut mids = Near::new(all);
+        let mut mids = Near::new(all).keeping(scope);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, curve) in ss.sketch.curves.iter().enumerate() {
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) {
+            if !shown.get(i).copied().unwrap_or(false) {
                 continue;
             }
             if let Some(at) = crate::selection::line_midpoint(&ss.sketch, i)
@@ -6494,7 +6706,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // point that isn't shown (a letter's outline) neither takes the pick nor hides a shown one.
     let snapping = app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| crate::dialogs::snaps_to_points(i.accept));
     let prefer_free = app.preferences.prefer_free_sketch_points && include_midpoints && active_tool.is_none() && app.dialog.is_none();
-    let mut best = Near::new(all);
+    let mut best = Near::new(all).keeping(scope);
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
     let mut woken_far: Option<(f32, Hit)> = None;
@@ -6611,12 +6823,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
-    for (name, point) in construction_points(app) {
+    for (name, feature, point) in construction_points_in(&shown_session) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
             if dd < 8.0 && best.wants(rank) {
-                best.offer(rank, Hit::ConstructionPoint { name });
+                best.offer(rank, Hit::ConstructionPoint { name, feature });
             }
         }
     }
@@ -6628,12 +6840,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let after_points = hits.len();
     // Sketch curves: the active sketch's own before projected and other sketches' ones, then
     // nearest (the active sketch wins ties).
-    let mut bestc = Near::new(all);
+    let mut bestc = Near::new(all).keeping(scope);
     // When the active dialog input wants straight sketch lines rather than arbitrary curves
     // (Direction, Direction 2, Mirror line, Bend Line, ...), keep the nearest straight curve too
     // so an adjacent arc or spline cannot hide a straight line under the pointer (#25647).
     let wants_straight_line = !all && accept & crate::selection::AXES != 0 && accept & crate::selection::CURVES == 0;
-    let mut best_straight = Near::new(false);
+    let mut best_straight = Near::new(false).keeping(scope);
     // The nearest curve whatever its tier: a woken point wins only over a curve further off.
     let mut curve_near = f32::INFINITY;
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
@@ -6659,9 +6871,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         });
         let (selected_splines, _) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -7069,13 +7282,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     hits.extend(beste.hits());
     // Origin axes, at the size they are drawn (`origin_axis_size_at`).
     let size = origin_axis_size_at(app, Vec3::ZERO);
-    let mut besta = Near::new(all);
+    let mut besta = Near::new(all).keeping(scope);
     // The short axis from the origin is picked as it always was, ahead of the surfaces.
     for (name, dir) in origin_axes(app) {
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
             let dd = seg_dist(pos, a, b);
             if dd < 5.0 && besta.wants(dd) {
-                besta.offer(dd, Hit::Axis { name: name.into() });
+                besta.offer(dd, Hit::Axis { name: name.into(), feature: None });
             }
         }
     }
@@ -7084,7 +7297,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // axes) or by a dialog input that takes axes. Elsewhere a click in empty space stays empty,
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
-    let mut far_axes = Near::new(all);
+    let mut far_axes = Near::new(all).keeping(scope);
     let axis_wanted = crate::sketch_view::active_sketch(app).is_some()
         || app.dialog.as_ref().and_then(|dl| dl.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
     if app.preferences.origin_axes_across_view && axis_wanted {
@@ -7097,17 +7310,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if let (Some(a), Some(b)) = (proj.to_screen(dir * t0), proj.to_screen(dir * t1)) {
                 let dd = seg_dist(pos, a, b);
                 if dd < 5.0 && far_axes.wants(dd) {
-                    far_axes.offer(dd, Hit::Axis { name: name.into() });
+                    far_axes.offer(dd, Hit::Axis { name: name.into(), feature: None });
                 }
             }
         }
     }
     // Construction axes, picked like the origin axes.
-    for (name, a, b) in construction_axis_segments(app) {
+    for (name, feature, a, b) in construction_axis_segments_in(&shown_session) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             let dd = seg_dist(pos, a, b);
             if dd < 5.0 && besta.wants(dd) {
-                besta.offer(dd, Hit::Axis { name });
+                besta.offer(dd, Hit::Axis { name, feature });
             }
         }
     }
@@ -7117,6 +7330,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut bestp: Option<(f64, f64, Hit)> = None;
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
+        // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
+        if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
+            continue;
+        }
         let Some(ss) = st.sketch(sid) else { continue };
         let n = ss.plane.normal();
         let den = n.dot(d);
@@ -7186,12 +7403,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {
         if let Some(t) = ray_quad(o, d, &q) {
-            planes.push((t, Hit::Plane { name: name.into(), point: o + d * t }));
+            planes.push((t, Hit::Plane { name: name.into(), point: o + d * t, feature: None }));
         }
     }
-    for (name, _, q) in construction_quads(app) {
+    for (name, feature, _, q) in construction_quads_in(&shown_session) {
         if let Some(t) = ray_quad(o, d, &q) {
-            planes.push((t, Hit::Plane { name, point: o + d * t }));
+            planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
         }
     }
     planes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -7425,7 +7642,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     if bounds.is_empty() {
         return None;
     }
-    let half_sin = (ang.abs() * 0.5).sin();
+    let half_sin = (ang.abs() * 0.5).det_sin();
     if half_sin <= 1e-12 {
         return Some(t_len > tol);
     }
@@ -7434,7 +7651,7 @@ fn rigid_moves_all_points(rigid: &MoveRigid<'_>, bounds: &solidcraft_engine::geo
     // `p_axis = origin + 0.5 * t_perp + 0.5 * cot(ang / 2) * (u x t_perp)`.
     let t_perp = Vec3::new(t.x - u.x * t_along, t.y - u.y * t_along, t.z - u.z * t_along);
     let u_cross_t = Vec3::new(u.y * t_perp.z - u.z * t_perp.y, u.z * t_perp.x - u.x * t_perp.z, u.x * t_perp.y - u.y * t_perp.x);
-    let half_cot = (ang * 0.5).cos() / (ang * 0.5).sin();
+    let half_cot = (ang * 0.5).det_cos() / (ang * 0.5).det_sin();
     let p_axis = Vec3::new(
         origin.x + 0.5 * t_perp.x + 0.5 * half_cot * u_cross_t.x,
         origin.y + 0.5 * t_perp.y + 0.5 * half_cot * u_cross_t.y,
@@ -7719,7 +7936,7 @@ pub fn selection_bounds(app: &SolveApp) -> Option<solidcraft_engine::geom::Aabb3
         }
         // A plane, or the Browser row of a construction plane: the square it is drawn as.
         for piece in displayed_selection(app, item) {
-            if let Sel::Plane { name } = piece {
+            if let Sel::Plane { name, .. } = piece {
                 let quad = origin
                     .iter()
                     .find(|(n, ..)| *n == name)
@@ -7932,9 +8149,9 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Edge { body, index, mid, .. } => Sel::Edge { body: body.clone(), index: *index, point: *mid },
         Hit::Profile { sketch, index } => Sel::Profile { sketch: *sketch, index: *index },
         Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
-        Hit::Plane { name, .. } => Sel::Plane { name: name.clone() },
-        Hit::Axis { name } => Sel::Axis { name: name.clone() },
-        Hit::ConstructionPoint { name } => Sel::ConstructionPoint { name: name.clone() },
+        Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
+        Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
+        Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
         Hit::PointCloudPoint { cloud, index, point, .. } => Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point },
         // Only the Frame Member dialog's path takes one (`dialogs_frame::end_pick`).
         Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => return None,
@@ -7963,9 +8180,9 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         Sel::Face { body, index, point } => Hit::Face { body: body.clone(), index: *index, point: *point },
         Sel::Vertex { body, point } => Hit::Vertex { body: body.clone(), point: *point },
         Sel::Profile { sketch, index } => Hit::Profile { sketch: *sketch, index: *index },
-        Sel::Plane { name } => Hit::Plane { name: name.clone(), point: Vec3::ZERO },
-        Sel::Axis { name } => Hit::Axis { name: name.clone() },
-        Sel::ConstructionPoint { name } => Hit::ConstructionPoint { name: name.clone() },
+        Sel::Plane { name, feature } => Hit::Plane { name: name.clone(), point: Vec3::ZERO, feature: *feature },
+        Sel::Axis { name, feature } => Hit::Axis { name: name.clone(), feature: *feature },
+        Sel::ConstructionPoint { name, feature } => Hit::ConstructionPoint { name: name.clone(), feature: *feature },
         Sel::PointCloudPoint { cloud, index, point } => {
             let cloud_name = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.clone()).unwrap_or_default();
             Hit::PointCloudPoint { cloud: *cloud, cloud_name, index: *index, point: *point }
@@ -8821,15 +9038,15 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             sketch.hash(h);
             index.hash(h);
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             14u8.hash(h);
             name.hash(h);
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             15u8.hash(h);
             name.hash(h);
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             16u8.hash(h);
             name.hash(h);
         }
@@ -8884,6 +9101,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
+    // The hovered joint lights the geometry it uses (#27919).
+    crate::joint_references::hovered_joint(app).hash(&mut h);
     app.preferences.browser_hover_shows_origin.hash(&mut h);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         true.hash(&mut h);
@@ -9182,7 +9401,7 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name) || !app.session.doc.face_colors(b).is_empty() {
+        if app.preview.effective_replaced().contains(&b.name) || app.session.surface_types || !app.session.doc.face_colors(b).is_empty() {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -9370,6 +9589,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && app.session.analysis.is_none()
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
+        && !app.session.surface_types
         && app.session.doc.face_colors(b).is_empty()
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
@@ -9570,29 +9790,35 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
     let component_hover = crate::render_workspace::assign::hover(app).map(|sel| displayed_selection(app, sel));
     let hover = app.viewport.hover.as_ref().filter(|_| component_hover.is_none());
+    // The faces, edges and planes of the joint whose row or symbol is under the pointer (#27919).
+    let joint_refs = crate::joint_references::hovered_joint(app).map(|id| crate::joint_references::references(app, id)).unwrap_or_default();
     // What the model scene sizes its reference geometry by (construction axes and points), at the target.
     let view_size = origin_size(app.cam.half_height());
     // The feature names the origin loops below ask for, cached per document Arc (#7313 review).
     let feature_names = FeatureNames::cached(app);
     if !product {
+        // One preview session for the construction planes, axes and points drawn below.
+        let shown_session = ShownSession::new(app);
         // The design Origin's axes are the size at the origin's own depth (#24137), as `pick` sizes them.
         let size = origin_axis_size_at(app, Vec3::ZERO);
         // Origin planes and construction planes.
-        let plane_state = |name: &str| {
-            let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
-            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name) || app.viewport.hover_plane.as_deref() == Some(name);
+        let plane_state = |name: &str, feature: Option<u64>| {
+            let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
+            let hovered = matches!(hover, Some(Hit::Plane { name: n, feature: f, .. }) if same_pick(name, feature, n, *f))
+                || app.viewport.hover_plane.as_deref() == Some(name)
+                || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
             (selected, hovered)
         };
-        let mut planes: Vec<(String, [Vec3; 4], Color32)> =
-            origin_planes(app).into_iter().map(|(n, _, q)| (n.to_string(), q, t.origin_plane)).collect();
+        let mut planes: Vec<(String, Option<u64>, [Vec3; 4], Color32)> =
+            origin_planes(app).into_iter().map(|(n, _, q)| (n.to_string(), None, q, t.origin_plane)).collect();
         // A component's origin plane takes the design Origin's fill, not construction planes'.
-        planes.extend(construction_quads(app).into_iter().map(|(n, _, q)| {
+        planes.extend(construction_quads_in(&shown_session).into_iter().map(|(n, feature, _, q)| {
             let origin = component_origin_item_with(&feature_names, &n).is_some();
-            (n, q, if origin { t.origin_plane } else { t.construction_plane })
+            (n, feature, q, if origin { t.origin_plane } else { t.construction_plane })
         }));
         let through = app.picking_plane() || app.preferences.reference_geometry_through_bodies;
-        for (name, q, base) in &planes {
-            let (selected, hovered) = plane_state(name);
+        for (name, feature, q, base) in &planes {
+            let (selected, hovered) = plane_state(name, *feature);
             let fill = if hovered {
                 t.origin_plane_hover
             } else if selected {
@@ -9630,8 +9856,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 "Y" => t.axis_y,
                 _ => t.axis_z,
             };
-            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n } if n == name))
-                || matches!(hover, Some(Hit::Axis { name: n }) if n == name)
+            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, .. } if n == name))
+                || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
             reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, through);
@@ -9655,9 +9881,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // Construction axes (dashed, the length of the origin axes either side) and points (a
         // small star), in the construction colour. A component's origin axis instead reads like
         // the design Origin's: solid beside its origin, dashed beyond, in the axis's own colour.
-        for (name, a, b) in construction_axis_segments(app).into_iter().chain(hidden_part_axis) {
-            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n } if *n == name))
-                || matches!(hover, Some(Hit::Axis { name: n }) if *n == name)
+        let hidden_part_axis = hidden_part_axis.map(|(name, a, b)| (name, None, a, b));
+        for (name, feature, a, b) in construction_axis_segments_in(&shown_session).into_iter().chain(hidden_part_axis) {
+            let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, feature: f } if same_pick(&name, feature, n, *f)))
+                || matches!(hover, Some(Hit::Axis { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || browser_lit == Some(name.as_str())
                 || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
             let len = a.dist(b);
@@ -9694,14 +9921,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 s += dash * 1.6;
             }
         }
-        for (name, p) in construction_points(app) {
+        for (name, feature, p) in construction_points_in(&shown_session) {
             // A component's origin point is drawn as the design Origin's dot (`points_2d`) not
             // a construction star; it stays pickable as a construction point.
             if component_origin_item_with(&feature_names, &name).is_some() {
                 continue;
             }
-            let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n } if *n == name))
-                || matches!(hover, Some(Hit::ConstructionPoint { name: n }) if *n == name)
+            let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, feature: f } if same_pick(&name, feature, n, *f)))
+                || matches!(hover, Some(Hit::ConstructionPoint { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
             let col = sc.color(c4(if on { t.sel_edge } else { t.construction_geom }));
             let r = view_size * 0.04;
@@ -10218,6 +10445,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Timeline modifiers light only their resulting faces; browser rows light whole bodies; in a
     // whole-object selection mode the face under the pointer lights what a click would pick.
     let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
+    hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
@@ -10334,6 +10562,24 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
             } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+            }
+        }
+    }
+    // An edge a hovered joint uses lights as if the pointer were on it; a picked one keeps its
+    // selection colour.
+    let edge_width = crate::prefs::hover_edge_width(&app.preferences);
+    for x in &hovered {
+        if let Sel::Edge { body, index, .. } = x
+            && crate::viewport::body_shown(app, body)
+            && !moving(body)
+            && let Some(b) = st.body(body)
+        {
+            let m = drawn(b);
+            for i in edge_pieces(b, &m, *index) {
+                let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
+                if !picked && let Some(e) = m.edges.get(i) {
+                    edge_lines(&mut feedback, e, hover_edge, edge_width, &edge_normals(&m, e));
+                }
             }
         }
     }
@@ -10638,6 +10884,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
 /// id of the sketch point it snapped to.
 pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, Option<String>)> {
     crate::sketch_tools::clear_reference_snap();
+    crate::sketch_tools::clear_cloud_snap();
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
@@ -10803,6 +11050,44 @@ impl ViewportState {
         self.drag = None;
         self.scene_world = None;
     }
+
+    /// Let go of the closed design drawn last: its model states, meshes and scenes, gigabytes of a
+    /// large one. The design drawn next replaces those its first frames ask for, but not the others,
+    /// and behind the start page no design is drawn: it stayed in memory.
+    pub(crate) fn forget_design(&mut self) {
+        ViewScenes::default().swap(self);
+        self.lod_patch = None;
+        self.pick_bounds = Default::default();
+        self.body_tree = Default::default();
+        self.lod_bodies = Default::default();
+        self.failed_sketches = Default::default();
+        self.sketch_bounds = Default::default();
+        self.plane_faces = Default::default();
+        self.feature_names = Default::default();
+        self.active_bodies = Default::default();
+        self.sketch_hosts = Default::default();
+        self.blocks = Default::default();
+        self.instanced_tris = Default::default();
+        self.look_parts = Default::default();
+        self.instanced_edges = Default::default();
+        self.simplified_edges = Default::default();
+        self.repeated = Default::default();
+        self.member_ends = Default::default();
+        self.mesh_bounds = Default::default();
+        self.section_index = Default::default();
+        self.pick_index = Default::default();
+        self.cloud_pick_index = Default::default();
+        self.shadow = Default::default();
+        self.display = Default::default();
+        self.hover_block = Default::default();
+        self.joint_handles = None;
+        // Keyed by the document's address, which another's may have once this one is freed.
+        self.appearance = Default::default();
+        // Emptied first: a worker under way has the same map, and would go on with the meshes
+        // waiting in it.
+        self.mesh_lods.retain(&Default::default());
+        self.mesh_lods = Default::default();
+    }
 }
 
 impl ViewportState {
@@ -10875,6 +11160,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if !flat {
         crate::browser_canvas::tolerance_wheel(app, ui, rect, &resp);
+        // In Assemble mode a right-button press on a free part spins it, before the camera can
+        // take the drag.
+        crate::occurrence_rotate::track(app, ui, rect);
+    } else {
+        // The flat view turns nothing: a turn begun before it came up stops where it is.
+        crate::occurrence_rotate::end(app);
     }
     let input =
         if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
@@ -11079,6 +11370,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::select_other::hover_override(app);
     list_hover(app);
+    // Surface Types: what the kernel holds for the face under a resting pointer.
+    if inside && !navigating && !held {
+        crate::surface_types_view::face_tooltip(app, &resp);
+    }
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
     let ink_drag = crate::brush_3d::move_input(
@@ -11281,12 +11576,100 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
+    }
+    let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
     let finger_double_tap =
         app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+    // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
+    // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
+    let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
+    if pen_press.is_some() {
+        app.viewport.pen_line_press = None;
+    }
+    if let Some(p) = pen_press.filter(|p| inside && rect.contains(*p))
+        && ui.input(|i| i.pointer.primary_pressed())
+        && !held
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !app.viewport.touch.owned()
+        && !crate::dim_view::consumed_outside_press()
+        && !crate::sketch3d::active(app)
+        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line").cloned()
+    {
+        let start = sketch_point_at(app, &proj, p);
+        let continues = previous.pts.last().zip(start.as_ref()).is_some_and(|(last, start)| last.0 == start.0);
+        let mut cancelled = previous.clone();
+        if !continues {
+            if !previous.pts.is_empty() {
+                crate::tools::finish(app);
+            }
+            cancelled = app.tool.as_ref().unwrap_or(&previous).clone();
+            crate::tools::on_hover(app, &proj, p, mods.shift);
+            crate::tools::on_click(app, &proj, p, mods.shift);
+        }
+        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous, cancelled));
+    }
+    let mut pen_line_handled =
+        app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _, _)| *view == app.viewport.tile);
+    if pen_line_handled
+        && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line")
+    {
+        let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
+            // Esc cleared the draft while the tip was down: consume the rest of this contact.
+            if primary_down {
+                app.viewport.pen_line_stroke = Some((view, previous, cancelled));
+            }
+        } else if held || primary_nav.is_some() || mode.is_some() {
+            app.tool = Some(cancelled);
+        } else if !primary_down {
+            if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
+                if ui.input(|i| i.pointer.could_any_button_be_click()) {
+                    app.tool = Some(previous);
+                    pen_line_handled = false;
+                } else {
+                    crate::tools::on_hover(app, &proj, p, mods.shift);
+                    crate::tools::on_click(app, &proj, p, mods.shift);
+                }
+            } else {
+                // Lost contact or a lift outside the view cancels the preview.
+                app.tool = Some(cancelled);
+            }
+        } else {
+            if let Some(p) = at {
+                crate::tools::on_hover(app, &proj, p, mods.shift);
+            }
+            app.viewport.pen_line_stroke = Some((view, previous, cancelled));
+        }
+    }
+    // Neither path's start can claim the other's stroke: the one-segment line needs the Line tool
+    // at pen-down, drawing on a face needs no tool and no open sketch.
+    let pen_drawing = app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some());
+    if let Some(from) = crate::pencil::sketch_stroke(
+        app,
+        ui.ctx(),
+        &proj,
+        ui.is_enabled()
+            && !crate::ui_kit::input_blocked()
+            && !held
+            && primary_nav.is_none()
+            && mode.is_none()
+            && !navigating
+            && !manipulator_dragging
+            && !joint_handle_pointer
+            && (mods.is_none() || pen_drawing),
+    ) {
+        crate::tools::on_hover(app, &proj, from, mods.shift);
+        crate::tools::on_click(app, &proj, from, mods.shift);
+        app.viewport.draw_drag = Some(from);
+    }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
@@ -11304,9 +11687,24 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // A two-point shape being dragged out (#1630) follows the pointer and ends where it is let go,
     // even over the shape's own dimension box, which rides along beside the pointer.
-    app.viewport.draw_drag_handled = false;
-    if let Some(from) = app.viewport.draw_drag {
+    app.viewport.draw_drag_handled = pen_line_handled;
+    // A tangent arc dragged out of the Line chain's last point follows the pointer, and the
+    // release places it.
+    let mut arc_dragged = false;
+    if crate::sketch_line_arc::dragging(app) {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        if resp.drag_stopped() || !primary_down {
+            crate::sketch_line_arc::end_drag(app, &proj, at, mods.shift);
+            arc_dragged = true;
+        } else if let Some(p) = at {
+            crate::sketch_line_arc::drag_to(app, &proj, p, mods.shift);
+        }
+    }
+    let stroke_view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    let draws_here = app.viewport.pen_sketch_stroke.as_ref().is_none_or(|stroke| stroke.view == stroke_view);
+    if let Some(from) = app.viewport.draw_drag.filter(|_| draws_here) {
+        let released = app.viewport.pen_sketch_stroke.as_ref().filter(|s| s.facing.is_some()).and(app.pen_release);
+        let at = released.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             app.viewport.draw_drag = None;
             if let Some(p) = at
@@ -11318,7 +11716,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Same sketch point as the press (a second circle on an existing centre, #8899),
                 // or let go close to the press (#2448): keep a single first point and its value
                 // boxes. Clearing and re-clicking used to wipe the Diameter box on release.
-                let keep_first = p.distance(from) < DRAW_DRAG_MIN || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
+                let pen_click = released.map(|_| ui.input(|i| i.pointer.could_any_button_be_click()));
+                let keep_first = pen_click.unwrap_or_else(|| p.distance(from) < DRAW_DRAG_MIN)
+                    || matches!((first, release.as_ref()), (Some(a), Some((b, _))) if a == *b);
                 if keep_first {
                     if let Some(pt) = release
                         && let Some(t) = app.tool.as_mut()
@@ -11330,7 +11730,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::tools::on_click(app, &proj, p, mods.shift);
                 }
                 // A line dragged out is that one line: no chain goes on from its end (#7247).
-                if p.distance(from) >= DRAW_DRAG_MIN
+                if pen_click.map_or_else(|| p.distance(from) >= DRAW_DRAG_MIN, |click| !click)
                     && let Some(t) = app.tool.as_mut().filter(|t| t.cmd == "sketch.line")
                 {
                     t.pts.clear();
@@ -11342,12 +11742,32 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::tools::on_hover(app, &proj, p, mods.shift);
         }
     }
+    if !primary_down {
+        crate::pencil::finish_sketch_stroke(app);
+    }
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
-    // crossed nothing was a click that moved on the way (#2448): the release clicks.
+    // crossed nothing was a click that moved on the way (#2448): the release clicks. A move that
+    // arrives with the release (a quick flick) joins the path before it ends, however short its
+    // last step; a move after the release in the same frame does not. A release outside the view
+    // ends the path where it last was in the view; only a frame without a release event (the
+    // button went up unseen) takes the pointer's latest position.
     if app.viewport.trim_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let at = match released {
+                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                None => at,
+            };
+            if let Some(p) = at {
+                crate::sketch_tools::trim_drag_release_at(app, &proj, p);
+            }
             if !crate::sketch_tools::trim_drag_end(app)
                 && let Some(p) = at
                 && app.tool.is_some()
@@ -11394,6 +11814,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         && let Some(p) = hover.filter(|p| rect.contains(*p))
         && crate::sketch_dims::over_tool_boxes(app, ui.ctx(), p)
+        && !pen_line_handled
+        && !arc_dragged
         && sketch_point_at(app, &proj, p).is_some_and(|(_, id)| id.is_some())
     {
         crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -11437,6 +11859,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if finish_tap {
         ui.ctx().request_repaint();
     }
+    // A press on the Line chain's last point that turns into a drag draws a tangent arc. Not only
+    // `inside`: by the time it is a drag the pointer can be over the new segment's own value boxes,
+    // which ride beside that point.
+    if app.tool.is_some()
+        && !pen_line_handled
+        && !freehand
+        && !held
+        && !app.viewport.touch.owned()
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !crate::dim_view::consumed_outside_press()
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin()).filter(|a| rect.contains(*a))
+    {
+        crate::sketch_line_arc::start_drag(app, &proj, a);
+    }
     if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select = resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
         if app.tool.is_some() && !freehand {
@@ -11468,6 +11906,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // view: its press is not the tool's, even before the drag has picked Orbit or Pan.
         let finger_navigates = app.viewport.touch.owned();
         if two_point_start
+            && !pen_line_handled
             && !held
             && !finger_navigates
             && primary_nav.is_none()
@@ -11478,8 +11917,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::tools::on_click(app, &proj, a, mods.shift);
             app.viewport.draw_drag = app.tool.as_ref().is_some_and(|t| t.pts.len() == 1).then_some(a);
         } else if app.tool.is_some()
+            && !pen_line_handled
+            && app.viewport.draw_drag.is_none()
             && !freehand
             && !app.viewport.trim_drag
+            && !app.viewport.menu_press
+            && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press()
             && !held
             && !finger_navigates
@@ -11501,6 +11944,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // release picks nothing, accepts no dimension and opens no menu.
         let (left_chord, right_chord) = side_chord_presses(app, ui);
         let reference_pick = (resp.clicked() || resp.double_clicked())
+            && !menu_click
             && !left_chord
             && !midpoint_geometry
             && !held
@@ -11524,6 +11968,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         if resp.clicked()
+            && !menu_click
             && !left_chord
             && !finish_tap
             && !ink_color_pick
@@ -11643,6 +12088,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                crate::dim_view::tap_size::note_selection(app, ui.ctx());
             }
         }
         // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
@@ -11754,6 +12200,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.edit_feature_of_face(&body, index, point);
         }
+        // Double-click a construction plane, axis or point: open its editor, as its row in the
+        // History does. The origin planes, axes and points have none. A sketch open in any view keeps it from
+        // opening: the editor would finish that sketch.
+        if resp.double_clicked()
+            && !pen_select
+            && !held
+            && !dim_edit
+            && mods.is_none()
+            && app.tool.is_none()
+            && app.dialog.is_none()
+            && app.session.active_sketch.is_none()
+            && let Some(Hit::Plane { feature: Some(id), .. } | Hit::Axis { feature: Some(id), .. } | Hit::ConstructionPoint { feature: Some(id), .. }) =
+                app.viewport.hover.clone()
+        {
+            app.edit_construction(id);
+        }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
         if resp.double_clicked()
@@ -11783,10 +12245,27 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let chord = right_chord || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
+        // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.
+        let pen_wheel = crate::pen_wheel::wants(app);
+        if pen_wheel
+            && !finger_hold
+            && !crate::sketch_tools::detach_simulated_hit(app, p)
+            && resp.hovered()
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+            && !crate::mouse_gesture::took_press(app)
+            && !chord
+            && app.tool.is_none()
+            && app.dialog.is_none()
+            && !(picks_joint_glyphs(app)
+                && crate::dialogs_assembly::joint_glyph_at(&crate::dialogs_assembly::joint_glyph_plan(app, &proj), p).is_some())
+        {
+            crate::pen_wheel::open(app, p, held_mods, true);
+        }
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
-            if crate::dim_view::placing_radial(app).is_some() {
-                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
-                // Radius / Diameter at its top (`context_menu::viewport_items`).
+            if crate::tools::placing_radial_switch(app).is_some() {
+                // Placing a dimension on a circle or arc, or drawing a circle or arc: the view's own
+                // menu, with Switch to Radius / Diameter at its top (`context_menu::viewport_items`);
+                // the tool and the shape stay.
                 crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
@@ -11805,7 +12284,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         pick_joint_glyph(app, id, false, false);
                     }
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
-                } else {
+                } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
@@ -11826,11 +12305,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_some()
         && !held
     {
-        let on_plane = |app: &SolveApp, p: Pos2| {
-            let ss = crate::sketch_view::active_sketch(app).and_then(|sid| crate::open_meshing::shown_world(app).sketch(sid).cloned())?;
-            let (o, d) = proj.ray(p);
-            ss.plane.intersect_ray(o, d).map(|w| ss.plane.to_local(w))
-        };
+        let on_plane = |app: &SolveApp, p: Pos2| active_sketch_point(app, &proj, p);
         // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
         // (before the dimension's lines, which end on the geometry they measure), as for clicks.
         let grabbed = resp
@@ -12085,7 +12560,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Dragging a part moves its free chain (outside sketches), or reaches within its joints
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
     // draws a selection box instead, as a drag from empty space does.
-    if app.tool.is_none()
+    if app.viewport.pen_sketch_stroke.is_none()
+        && app.tool.is_none()
         && !ink_drag
         && app.dialog.is_none()
         && primary_nav.is_none()
@@ -12107,6 +12583,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
+            // Assemble mode drags parts; a face is not pulled.
+            && !app.session.assembling()
         {
             crate::drag_extrude::press(app, &proj, a);
         }
@@ -12148,6 +12627,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
+    let refused_press = app.viewport.refused_press;
+    if refused_press && (resp.drag_stopped() || !primary_down) {
+        app.viewport.refused_press = false;
+    }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
     // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
     // is already running: the release never starts one.
@@ -12173,9 +12656,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
-    // Box selection: a primary drag on the model when no navigation mode is on, or a pen's or a
-    // finger's moved on after a hold (in a tool too).
-    if (hold_box || app.tool.is_none() && !ink_drag && !held)
+    // Box selection also follows a pen or finger moved on after a hold, including in a tool.
+    if app.viewport.pen_sketch_stroke.is_none()
+        && (hold_box || app.tool.is_none() && !ink_drag && !held)
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -12183,6 +12666,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
@@ -12251,6 +12735,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
     }
+    crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
@@ -12367,6 +12852,23 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::sketch_tools::paint_constraint_cursor(app, &painter, &proj, badge_at, mods.shift);
     // With no tool running, where the pointer is in the open sketch (#11070).
     crate::sketch_cursor_readout::show(app, &painter, &proj, badge_at);
+}
+
+#[cfg(test)]
+#[path = "viewport_on_plane_tests.rs"]
+mod on_plane_tests;
+
+/// Where the pointer at `p` meets the plane of the sketch being edited, in the sketch's own
+/// coordinates; `None` with no sketch open or a ray along the plane. A sketch point drag asks this
+/// at every frame: only the plane is copied out of the shown world, not the whole solved sketch
+/// (its constraints, profiles and solve report) that a clone used to copy each time (#28123).
+fn active_sketch_point(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<Vec2> {
+    let sid = crate::sketch_view::active_sketch(app)?;
+    let plane = crate::open_meshing::shown_world(app).sketch(sid).map(|ss| ss.plane)?;
+    #[cfg(test)]
+    on_plane_tests::note_copied(std::mem::size_of_val(&plane));
+    let (o, d) = proj.ray(p);
+    plane.intersect_ray(o, d).map(|w| plane.to_local(w))
 }
 
 pub(crate) fn paint_box_selection(painter: &egui::Painter, bx: &BoxSel, sketch: bool) {
@@ -13081,6 +13583,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // What the selection filter lets through (window: wholly inside; crossing: touching).
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
         let (selected_splines, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
+        let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
             if accepts
                 .is_some_and(|a| a & crate::selection::CURVES == 0 && (a & crate::selection::AXES == 0 || !matches!(c.kind, CurveKind::Line { .. })))
@@ -13088,7 +13591,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 continue;
             }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && !selected_handle {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
             }
             if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
@@ -13318,8 +13821,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let active = crate::sketch_view::active_sketch(app);
         for sid in visible_sketches(app) {
             let Some(ss) = st.sketch(sid) else { continue };
+            let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             for (i, c) in ss.sketch.curves.iter().enumerate() {
-                if solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                if shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                     out.push(crate::selection::curve_pick(&c.id, sid, active));
                 }
             }
@@ -13344,10 +13848,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             let Some(ss) = st.sketch(sid) else { continue };
             if pick_curves {
+                let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
                 for (i, c) in ss.sketch.curves.iter().enumerate() {
                     // Frame Member's Lines take only the lines a member is laid on.
                     let takes = !frame || solidcraft_engine::doc::frame::is_member_line(&ss.sketch, i);
-                    if takes && solidcraft_engine::view::sketch_curve_visible(&ss.sketch, i) && box_takes_curve(app, ss, i, proj, &bx, false) {
+                    if takes && shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                         out.push(Sel::ExternalSketchCurve { sketch: sid, id: c.id.clone() });
                     }
                 }
@@ -13649,6 +14154,12 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 /// Screen-space dots: the origin point, and hovered or selected body vertices.
 fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: bool) {
     crate::snap_wake::draw(app, painter, proj);
+    // The point a part dragged in Assemble mode snapped to.
+    if let Some(snapped) = app.viewport.occurrence_drag.as_ref().and_then(|d| d.snapped)
+        && let Some(c) = proj.to_screen(snapped.at)
+    {
+        crate::snap_wake::glyph(painter, c, snapped.kind);
+    }
     let t = Tokens::get();
     // An Origin point whose Browser row is under the pointer: lit like a hovered dot, and drawn
     // for the hover only when it is hidden (#15658).
@@ -13688,9 +14199,10 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
                 && let Some(sp) = proj.to_screen(*p)
             {
                 let hovered =
-                    matches!(&app.viewport.hover, Some(Hit::ConstructionPoint { name: n }) if n == name) || browser_lit == Some(name.as_str());
-                let selected =
-                    highlighted.as_deref().is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n } if n == name)));
+                    matches!(&app.viewport.hover, Some(Hit::ConstructionPoint { name: n, .. }) if n == name) || browser_lit == Some(name.as_str());
+                let selected = highlighted
+                    .as_deref()
+                    .is_some_and(|items| items.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, .. } if n == name)));
                 let (fill, stroke) = if hovered {
                     lit_dot
                 } else if selected {
@@ -13905,7 +14417,10 @@ impl QuietMotion {
             || crate::joint_drag::active(app)
             || crate::joint_handles::active(app)
             || crate::occurrence_drag::active(app)
+            || crate::occurrence_rotate::active(app)
             || crate::frame::dock_dragging(ui.ctx())
+            // Surface Types's tooltip follows the pointer across a face: every move draws a frame.
+            || app.session.surface_types
             || !ui.is_enabled()
             || ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.pointer.any_pressed());
         if busy {
@@ -14482,10 +14997,12 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
         hatch: t.section_hatch.map(rgb),
         isocurve: rgb(t.accent),
         analysis: t.analysis,
+        kernel_kinds: t.kernel_kinds,
     }
 }
 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
+    app.viewport.axis_glide = None;
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
             let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
@@ -14524,6 +15041,9 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 )
             };
             app.viewport.layout = Some(layout.beneath(&full));
+            if !crate::view_tiles::shown(app) {
+                ease_axis_view(app, ctx);
+            }
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -14536,6 +15056,93 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             crate::view_confirm::size(app),
             navigation,
         ));
+    }
+}
+
+/// Every place the axis navigator takes with no panel in the way, with its
+/// clearance: where it sits alone and where it sits below the OK and Cancel pair
+/// a dialog or sketch shows, both clear of the navigation bar. Side columns start
+/// below all of it, so neither docking a panel nor opening a dialog pushes the
+/// navigator aside or moves the column. `None` when the view shows no navigator.
+pub(crate) fn axis_home(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    domain: Rect,
+    chrome: &[solidcraft_engine::panels::LogicalRect],
+) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
+    // The render workspace keeps its approved fixed layout: the stage's inspector
+    // stays level with its browser.
+    if !compass_enabled(app)
+        || !crate::navigation_bar_view::canvas_caps(app).orbit
+        || crate::view_tiles::shown(app)
+        || crate::render_workspace::active(app)
+    {
+        return None;
+    }
+    let usable = crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(domain), chrome).ok()?;
+    let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, domain).rect } else { Rect::NOTHING };
+    let style = crate::view_gizmo::style(app);
+    let corners = [Some(egui::Vec2::ZERO), app.preferences.view_confirm_corner.then(crate::view_confirm::shown_size)];
+    let places: Vec<_> = corners
+        .into_iter()
+        .flatten()
+        .map(|corner| crate::viewport_layout::Layout::host_with_axis(domain, &usable, style, corner, navigation, true).axis_view)
+        .filter(|place| place.is_positive() && place.is_finite())
+        .collect();
+    let alone = *places.first()?;
+    let union = places.iter().fold(alone, |all, place| all.union(*place));
+    Some((crate::panel_runtime::logical_rect(union.expand(solidcraft_theme::Tokens::get().space_4)), crate::panel_runtime::logical_rect(alone)))
+}
+
+/// The axis navigator glides to a new place when a panel moves it, instead of
+/// jumping on the release. A resized view or reduced motion places it at once.
+fn ease_axis_view(app: &mut SolveApp, ctx: &egui::Context) {
+    #[derive(Clone, Copy)]
+    struct Glide {
+        viewport: Rect,
+        from: Rect,
+        to: Rect,
+        started: f64,
+        revision: Option<u64>,
+        revised: f64,
+    }
+    let id = egui::Id::unique("viewport.axis_view.glide");
+    let revision = app.panel_runtime().map(|runtime| solidcraft_engine::panels::ActionSink::inspect(runtime.layout()).revision);
+    app.viewport.axis_glide = None;
+    let reduced = app.panel_runtime().is_some_and(|runtime| runtime.environment().motion == crate::panel_runtime::Motion::Reduced);
+    let Some(layout) = app.viewport.layout.as_ref() else { return };
+    let (viewport, target) = (layout.viewport, layout.axis_view);
+    if !viewport.is_finite() || !target.is_finite() || !target.is_positive() {
+        ctx.data_mut(|data| data.remove::<Glide>(id));
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let duration = solidcraft_theme::panel_motion_duration(ctx, reduced);
+    let at = |glide: &Glide| {
+        let time = if duration > 0.0 { ((now - glide.started) as f32 / duration).clamp(0.0, 1.0) } else { 1.0 };
+        let progress = solidcraft_theme::panel_motion_ease(time);
+        (Rect::from_min_max(glide.from.min.lerp(glide.to.min, progress), glide.from.max.lerp(glide.to.max, progress)), time < 1.0)
+    };
+    let glide = match ctx.data(|data| data.get_temp::<Glide>(id)) {
+        // Only a panel move glides it (the place follows the layout a frame or two
+        // later); a dialog or a resize places it at once.
+        Some(glide) if glide.viewport == viewport && duration > 0.0 && !crate::render_workspace::active(app) => {
+            let revised = if glide.revision != revision { now } else { glide.revised };
+            if glide.to == target {
+                Glide { revision, revised, ..glide }
+            } else if now - revised <= 0.3 {
+                Glide { viewport, from: at(&glide).0, to: target, started: now, revision, revised }
+            } else {
+                Glide { viewport, from: target, to: target, started: now, revision, revised }
+            }
+        }
+        _ => Glide { viewport, from: target, to: target, started: now, revision, revised: f64::NEG_INFINITY },
+    };
+    ctx.data_mut(|data| data.insert_temp(id, glide));
+    let (shown, moving) = at(&glide);
+    if moving {
+        app.viewport.axis_glide = Some(shown);
+        ctx.request_repaint();
     }
 }
 
@@ -14602,7 +15209,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .layout
         .as_ref()
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
-        .map(|layout| layout.axis_view)
+        .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
             let size = axis_view_size(crate::view_gizmo::style(app));
             Rect::from_min_size(pos2(rect.right() - size, rect.top()), vec2(size, size))
@@ -14809,6 +15416,7 @@ pub fn look_at_selection(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn native_picture_slots_keep_ground_and_hidden_views_but_forget_foreign_ownership() {
         let mut viewport = super::ViewportState::default();
@@ -15121,6 +15729,466 @@ mod tests {
     fn screen(h: &mut crate::scenario::Harness, world: [f64; 3]) -> Pos2 {
         let [x, y] = h.at(&json!({ "world": world })).unwrap();
         pos2(x as f32, y as f32)
+    }
+
+    fn idle_pen_frame(h: &mut crate::scenario::Harness, phase: crate::input_sources::Phase, at: Pos2) {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let down = !matches!(phase, Phase::Up | Phase::Cancel);
+        let mut event = PointerEvent::new(Source::Pen, 42, phase, at, 0.0);
+        event.buttons = u16::from(down);
+        event.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        if matches!(phase, Phase::Down | Phase::Up) {
+            events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() });
+        }
+        h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+    }
+
+    #[test]
+    fn a_pen_stroke_on_a_face_starts_a_sketch_and_keeps_its_first_line() {
+        use crate::input_sources::Phase;
+        for pencil_mode in [false, true] {
+            let mut h = pencil_box();
+            h.app.preferences.pencil_mode = pencil_mode;
+            let from = screen(&mut h, [3.0, 4.0, 10.0]);
+            let to = screen(&mut h, [7.0, 4.0, 10.0]);
+            idle_pen_frame(&mut h, Phase::Down, from);
+            assert!(h.app.session.active_sketch.is_none(), "pen down alone selects");
+            idle_pen_frame(&mut h, Phase::Move, to);
+            let sid = h.app.session.active_sketch.expect("movement opens a sketch on the face");
+            assert_eq!(h.app.tool.as_ref().unwrap().cmd, "sketch.line");
+            assert_eq!(projection(&h.app, h.app.viewport.rect.unwrap()).cam, h.app.viewport.pen_sketch_stroke.as_ref().unwrap().projection.cam);
+            idle_pen_frame(&mut h, Phase::Up, to);
+            let state = h.app.session.world_state().unwrap();
+            let ss = state.sketch(sid).unwrap();
+            assert_eq!(ss.sketch.curves.iter().filter(|curve| curve.link.is_none()).count(), 1, "lift keeps exactly one segment");
+            for expected in [Vec3::new(3.0, 4.0, 10.0), Vec3::new(7.0, 4.0, 10.0)] {
+                assert!(ss.sketch.points.iter().any(|point| ss.plane.to_world(point.pos).dist(expected) < 0.5), "the stroke keeps its endpoints");
+            }
+            assert!(h.app.viewport.boxsel.is_none());
+            assert!(h.app.viewport.pen_sketch_stroke.is_none());
+        }
+    }
+
+    #[test]
+    fn a_pen_sketch_stroke_belongs_to_the_tile_where_it_started() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for (card, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut h = pencil_box();
+            crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+            h.settle();
+            let ground = h.app.docs.views.active().id;
+            let view = if card { h.app.docs.views.views().iter().find(|v| v.id != ground).unwrap().id } else { ground };
+            crate::documents::with_view_look(&mut h.app, view, |app| {
+                app.cam.set_view(solidcraft_viewport::StandardView::Top);
+                app.cam.target = Vec3::new(5.0, 5.0, 5.0);
+                app.cam.distance = 40.0;
+            });
+            h.frames(3);
+            let rect = if card { h.app.viewport.cards.iter().find(|(id, _)| *id == view).unwrap().1 } else { h.app.viewport.rect.unwrap() };
+            let [from, to] = crate::documents::with_view_look(&mut h.app, view, |app| {
+                let proj = projection(app, rect);
+                [Vec3::new(3.0, 4.0, 10.0), Vec3::new(7.0, 4.0, 10.0)].map(|at| proj.to_screen(at).unwrap())
+            });
+            if queued {
+                let events = [(Phase::Down, from), (Phase::Move, to), (Phase::Up, to)]
+                    .into_iter()
+                    .map(|(phase, pos)| {
+                        let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                        event.buttons = u16::from(phase != Phase::Up);
+                        event.button = (phase != Phase::Move).then_some(0);
+                        event
+                    })
+                    .collect();
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                h.frame_with_input(
+                    vec![
+                        egui::Event::PointerMoved(from),
+                        button(from, true),
+                        egui::Event::PointerMoved(to),
+                        button(to, false),
+                        egui::Event::PointerGone,
+                    ],
+                    PointerFrame { events, ..Default::default() },
+                );
+            } else {
+                idle_pen_frame(&mut h, Phase::Down, from);
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+            }
+            let sid = h.app.session.active_sketch.expect("a pen stroke starts a sketch in its pressed view");
+            assert_eq!(h.app.session.sketching_view, Some(view), "the pressed tile owns the new sketch");
+            let state = h.app.session.world_state().unwrap();
+            let sketch = state.sketch(sid).unwrap();
+            assert_eq!(
+                sketch.sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                1,
+                "a pen stroke keeps its first segment with another view visible"
+            );
+            for expected in [Vec3::new(3.0, 4.0, 10.0), Vec3::new(7.0, 4.0, 10.0)] {
+                assert!(
+                    sketch.sketch.points.iter().any(|point| sketch.plane.to_world(point.pos).dist(expected) < 0.5),
+                    "the owning tile keeps the stroke endpoints"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_pen_sketch_stroke_is_cancelled_before_painting() {
+        use crate::input_sources::{Phase, PointerFrame};
+        for native in [false, true] {
+            let mut h = pencil_box();
+            crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+            h.settle();
+            let from = screen(&mut h, [3.0, 4.0, 10.0]);
+            let to = screen(&mut h, [7.0, 4.0, 10.0]);
+            idle_pen_frame(&mut h, Phase::Down, from);
+            idle_pen_frame(&mut h, Phase::Move, to);
+            let owner = h.app.session.sketching_view.expect("the stroke opened a sketch");
+            let other = h.app.docs.views.views().iter().find(|v| v.id != owner).unwrap().id;
+            crate::documents::focus_view(&mut h.app, other);
+            assert!(h.app.docs.views.unshow(owner));
+            let events = vec![egui::Event::WindowFocused(false), egui::Event::PointerGone];
+            if native {
+                h.app.raw_input_hook_with_pointers(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
+                h.frame_with(events);
+            } else {
+                h.frame_with_input(events, PointerFrame { lost: true, ..Default::default() });
+            }
+            h.frames(2);
+            assert!(h.app.viewport.pen_sketch_stroke.is_none());
+            assert!(h.app.viewport.draw_drag.is_none());
+            assert!(h.app.tool.as_ref().is_some_and(|tool| tool.pts.is_empty()), "losing a hidden pen sketch stroke discards its first point");
+        }
+    }
+
+    #[test]
+    fn a_pen_sketch_stroke_stops_when_its_view_is_hidden_or_closed() {
+        use crate::input_sources::Phase;
+        for begun in [false, true] {
+            for close in [false, true] {
+                let mut h = pencil_box();
+                h.call("ui.set", json!({"showOrigin":false}));
+                crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+                h.settle();
+                let owner = h.app.docs.views.active().id;
+                let other = h.app.docs.views.views().iter().find(|view| view.id != owner).unwrap().id;
+                let from = screen(&mut h, [3.0, 4.0, 10.0]);
+                let to = screen(&mut h, [7.0, 4.0, 10.0]);
+                idle_pen_frame(&mut h, Phase::Down, from);
+                if begun {
+                    idle_pen_frame(&mut h, Phase::Move, to);
+                    assert!(h.app.session.active_sketch.is_some());
+                }
+                crate::documents::focus_view(&mut h.app, other);
+                assert!(if close { crate::documents::view_close(&mut h.app, owner) } else { crate::documents::view_unshow(&mut h.app, owner) });
+                idle_pen_frame(&mut h, Phase::Up, to);
+                if h.app.session.active_sketch.is_some() {
+                    h.app.run("sketch.cancel", json!({})).unwrap();
+                }
+                assert!(crate::documents::focus_view(&mut h.app, other));
+                crate::documents::with_view_look(&mut h.app, other, |app| {
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.cam.target = Vec3::new(5.0, 5.0, 5.0);
+                    app.cam.distance = 40.0;
+                });
+                h.frames(3);
+                // Closing the first sketch keeps its face profile; draw on another bare face.
+                let from = screen(&mut h, [3.0, 0.0, 3.0]);
+                let to = screen(&mut h, [7.0, 0.0, 3.0]);
+                let projection_before = projection(&h.app, h.app.viewport.rect.unwrap());
+                let hit = pick(&h.app, &projection_before, from);
+                assert!(matches!(hit.first(), Some(Hit::Face { .. })), "the next stroke starts on a bare face: {hit:?}");
+                assert!(h.app.tool.is_none(), "the next stroke starts with no tool open");
+                idle_pen_frame(&mut h, Phase::Down, from);
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+                let sid =
+                    h.app.session.active_sketch.unwrap_or_else(|| panic!("the next view accepts its own pen stroke: begun {begun}, close {close}"));
+                assert_eq!(h.app.session.sketching_view, Some(other), "the next stroke belongs to the other view");
+                let state = h.app.session.world_state().unwrap();
+                assert_eq!(
+                    state.sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                    1,
+                    "the next view keeps its own first segment"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_queued_pen_sketch_stroke_waits_for_its_held_pointer_events() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for queued_release in [true, false] {
+            let mut h = pencil_box();
+            let from = screen(&mut h, [3.0, 4.0, 10.0]);
+            let to = screen(&mut h, [7.0, 4.0, 10.0]);
+            let phases = if queued_release { vec![(Phase::Down, from), (Phase::Move, to), (Phase::Up, to)] } else { vec![(Phase::Down, from)] };
+            let events = phases
+                .into_iter()
+                .map(|(phase, pos)| {
+                    let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                    event.buttons = u16::from(phase != Phase::Up);
+                    event.button = (phase != Phase::Move).then_some(0);
+                    event
+                })
+                .collect();
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut raw = vec![egui::Event::Text("2".into()), egui::Event::PointerMoved(from), button(from, true)];
+            if queued_release {
+                raw.extend([egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone]);
+            }
+            h.frame_with_input(raw, PointerFrame { events, ..Default::default() });
+            assert!(h.app.session.active_sketch.is_none(), "a pen sketch stroke waits while its pointer events are held");
+            h.frame_with_input(Vec::new(), PointerFrame::default());
+            if !queued_release {
+                assert!(h.app.session.active_sketch.is_none(), "replaying the press alone does not draw");
+                idle_pen_frame(&mut h, Phase::Move, to);
+                idle_pen_frame(&mut h, Phase::Up, to);
+            }
+            let sid = h.app.session.active_sketch.expect("the replayed stroke opens its sketch");
+            assert_eq!(
+                h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                1,
+                "the replayed pen stroke keeps its first segment"
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_pen_stroke_keeps_its_release_without_hover() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        let raw = [(Phase::Down, from), (Phase::Move, to), (Phase::Up, to)]
+            .into_iter()
+            .map(|(phase, pos)| {
+                let mut e = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                e.buttons = u16::from(phase != Phase::Up);
+                e.button = (phase != Phase::Move).then_some(0);
+                e
+            })
+            .collect();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with_input(
+            vec![egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone],
+            PointerFrame { events: raw, ..Default::default() },
+        );
+        let sid = h.app.session.active_sketch.expect("a queued stroke starts a sketch");
+        assert_eq!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(), 1);
+    }
+
+    #[test]
+    fn a_pen_sketch_stroke_keeps_its_lift_before_hover() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for queued in [false, true] {
+            for (typing, replay_hover) in [(false, false), (true, false), (true, true)] {
+                let mut h = pencil_box();
+                let from = screen(&mut h, [3.0, 4.0, 10.0]);
+                let to = screen(&mut h, [7.0, 4.0, 10.0]);
+                if !queued {
+                    idle_pen_frame(&mut h, Phase::Down, from);
+                    idle_pen_frame(&mut h, Phase::Move, to);
+                }
+                let phases = if queued {
+                    vec![(Phase::Down, from, 1), (Phase::Move, to, 1), (Phase::Up, to, 0), (Phase::Move, to, 0)]
+                } else {
+                    vec![(Phase::Up, to, 0), (Phase::Move, to, 0)]
+                };
+                let events = phases
+                    .into_iter()
+                    .map(|(phase, pos, buttons)| {
+                        let mut event = PointerEvent::new(Source::Pen, 42, phase, pos, 0.0);
+                        event.buttons = buttons;
+                        event.button = (phase != Phase::Move).then_some(0);
+                        event
+                    })
+                    .collect();
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut raw = Vec::new();
+                if typing {
+                    raw.push(egui::Event::Text("2".into()));
+                }
+                if queued {
+                    raw.extend([egui::Event::PointerMoved(from), button(from, true)]);
+                }
+                raw.extend([egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerMoved(to)]);
+                h.frame_with_input(raw, PointerFrame { events, ..Default::default() });
+                if typing {
+                    if replay_hover {
+                        let mut hover = PointerEvent::new(Source::Pen, 42, Phase::Move, to, 0.0);
+                        hover.buttons = 0;
+                        h.frame_with_input(vec![egui::Event::PointerMoved(to)], PointerFrame { events: vec![hover], ..Default::default() });
+                    } else {
+                        h.frame_with_input(Vec::new(), PointerFrame::default());
+                    }
+                }
+                let sid = h.app.session.active_sketch.expect("the released pen stroke opens its sketch");
+                assert_eq!(
+                    h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+                    1,
+                    "a valid pen lift survives later hover events: queued {queued}, typing {typing}, replay hover {replay_hover}"
+                );
+                assert!(h.app.viewport.pen_sketch_stroke.is_none(), "the viewport consumes the completed stroke");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pen_drag_uses_eguis_click_decision_to_start_a_sketch() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        let from = screen(&mut h, [5.0, 5.0, 10.0]);
+        let to = from + vec2(16.0, 0.0);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert!(!h.ctx.input(|input| input.pointer.could_any_button_be_click()), "egui classifies the pen drag");
+        assert!(h.app.session.active_sketch.is_some(), "egui's drag decision starts the pen sketch");
+        idle_pen_frame(&mut h, Phase::Up, to);
+        let sid = h.app.session.active_sketch.unwrap();
+        assert_eq!(
+            h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(),
+            1,
+            "egui's drag decision also places the segment on lift"
+        );
+    }
+
+    #[test]
+    fn a_short_pen_tap_on_a_face_still_selects() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        let from = screen(&mut h, [5.0, 5.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, from + vec2(3.0, 0.0));
+        idle_pen_frame(&mut h, Phase::Up, from + vec2(3.0, 0.0));
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]));
+    }
+
+    #[test]
+    fn an_empty_space_pen_drag_keeps_box_selection_even_when_it_crosses_a_face() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let rect = h.app.viewport.rect.unwrap();
+        let from = pos2(rect.right() - 100.0, rect.center().y);
+        let to = screen(&mut h, [5.0, 5.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert!(h.app.viewport.boxsel.is_some());
+        assert!(h.app.session.active_sketch.is_none());
+        idle_pen_frame(&mut h, Phase::Up, to);
+        assert!(h.app.session.active_sketch.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_pen_sketch_stroke_does_not_draw() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let from = screen(&mut h, [4.0, 4.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, from + vec2(3.0, 0.0));
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(h.app.viewport.boxsel.is_none());
+        idle_pen_frame(&mut h, Phase::Move, from + vec2(24.0, 0.0));
+        let sid = h.app.session.active_sketch.expect("a deliberate drag starts drawing");
+        idle_pen_frame(&mut h, Phase::Cancel, from + vec2(30.0, 0.0));
+        assert!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().all(|curve| curve.link.is_some()));
+        assert!(h.app.viewport.pen_sketch_stroke.is_none());
+        assert!(h.app.viewport.draw_drag.is_none());
+    }
+
+    #[test]
+    fn a_pen_stroke_without_the_line_tool_belongs_to_drawing_on_a_face() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        assert!(h.app.viewport.pen_sketch_stroke.is_some(), "drawing on a face owns the stroke from pen-down");
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert_eq!(h.app.tool.as_ref().unwrap().cmd, "sketch.line");
+        assert!(h.app.viewport.pen_line_stroke.is_none(), "the Line tool the stroke opened does not hand it to the one-segment path");
+        idle_pen_frame(&mut h, Phase::Up, to);
+        assert!(h.app.viewport.pen_line_stroke.is_none());
+    }
+
+    #[test]
+    fn a_lost_draw_on_a_face_stroke_is_cancelled() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        let sid = h.app.session.active_sketch.expect("the stroke is drawing");
+        h.frame_with_taps(
+            vec![egui::Event::WindowFocused(false), egui::Event::PointerGone],
+            crate::pencil::PlatformTaps { lost: true, ..Default::default() },
+        );
+        h.frames(2);
+        assert!(h.app.viewport.pen_sketch_stroke.is_none());
+        assert!(h.app.viewport.draw_drag.is_none());
+        assert!(h.app.tool.as_ref().is_none_or(|t| t.pts.is_empty()));
+        assert!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().all(|curve| curve.link.is_some()));
+    }
+
+    #[test]
+    fn a_pen_stroke_on_a_visible_world_plane_starts_a_sketch() {
+        use crate::input_sources::Phase;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.set", json!({"showOrigin":true}));
+        h.settle();
+        let [x, y] = h.at(&json!({"plane":"XY"})).unwrap();
+        let from = pos2(x as f32, y as f32);
+        let to = from + vec2(36.0, 12.0);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        idle_pen_frame(&mut h, Phase::Up, to);
+        let sid = h.app.session.active_sketch.expect("a visible plane accepts a pen stroke");
+        let state = h.app.session.world_state().unwrap();
+        let ss = state.sketch(sid).unwrap();
+        assert_eq!(ss.sketch.curves.len(), 1);
+        assert!(ss.plane.normal().z.abs() > 0.999);
+    }
+
+    #[test]
+    fn a_pen_drag_on_a_curved_face_does_not_start_a_sketch() {
+        use crate::input_sources::Phase;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.sphere", json!({"radius":10})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.animate_fit_all();
+        h.settle();
+        let from = screen(&mut h, [2.0, 2.0, 9.5916630466]);
+        let to = from + vec2(40.0, 0.0);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(matches!(pick(&h.app, &proj, from).first(), Some(Hit::Face { .. })));
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert!(h.app.viewport.boxsel.is_some());
+        idle_pen_frame(&mut h, Phase::Up, to);
+        assert!(h.app.session.active_sketch.is_none());
+    }
+
+    #[test]
+    fn a_mouse_drag_on_a_face_does_not_start_a_sketch() {
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        h.frame_with(vec![button(to, false)]);
+        assert!(h.app.session.active_sketch.is_none());
     }
 
     /// An Apple Pencil tap at `pos` as Safari and eframe report it: `pointerdown` (a pen) makes a
@@ -15495,15 +16563,16 @@ mod tests {
         assert!(h.app.viewport.fingers.double_tap.is_none());
     }
 
-    /// Safari names its mirrored pen touch; Android can leave the same touch untyped.
+    /// A platform can name a mirrored pen touch or leave it untyped.
     fn pen_touch_drag(pencil: bool, named: bool) {
         use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
         let mut h = pencil_box();
-        // Only the gesture may move the camera, not the setup's fit animation.
+        // Exclude fit and sketch-facing animations so this measures navigation only.
         h.app.cancel_view_animation();
         h.app.preferences.pencil_mode = pencil;
+        h.app.preferences.sketch_open_look_at = false;
         h.app.preferences.touchscreen_navigation = true;
-        let start = h.app.viewport.rect.unwrap().center();
+        let start = screen(&mut h, [5.0, 5.0, 10.0]);
         let before = h.app.cam;
         let id = egui::TouchId(7);
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id, phase, pos, force: Some(0.5) };
@@ -15540,6 +16609,8 @@ mod tests {
         assert_eq!(kept, 0, "named {named}, Pencil mode {pencil}: no pen touch reaches navigation");
         assert!(!h.app.pointers.pen_down(), "the pen's pointer release still arrives");
         assert!(!h.ctx.input(|i| i.pointer.primary_down()), "the pen's primary button is released too");
+        let sid = h.app.session.active_sketch.expect("a mirrored pen stroke still starts a sketch on the face");
+        assert_eq!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().filter(|curve| curve.link.is_none()).count(), 1);
     }
 
     #[test]
@@ -15849,7 +16920,7 @@ mod tests {
     #[test]
     fn a_dragged_component_is_drawn_as_a_layer_built_once() {
         for wire in [false, true] {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Stays"})).unwrap();
             let first = s.execute("component.create", &json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
             s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "body_name": "Block", "operation": "new"})).unwrap();
@@ -15944,7 +17015,7 @@ mod tests {
     /// again) and take them once more at the next step.
     #[test]
     fn a_drag_back_where_it_began_keeps_its_layer() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Stays"})).unwrap();
         let first = s.execute("component.create", &json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "body_name": "Block", "operation": "new"})).unwrap();
@@ -16002,7 +17073,7 @@ mod tests {
     fn raised_bodies_cast_ground_shadows_at_the_origin() -> Result<(), Box<dyn std::error::Error>> {
         use solidcraft_viewport::UpAxis;
         for (up, translate, coordinate) in [(UpAxis::Z, [0, 0, 13], 2), (UpAxis::Y, [0, 13, 0], 1)] {
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.execute("solid.box", &json!({"length": 12, "width": 12, "height": 30, "body_name": "Raised"}))?;
             session.execute("solid.move", &json!({"bodies": ["Raised"], "translate": translate}))?;
             let mut app = SolveApp::new(session, crate::Services::default());
@@ -16023,7 +17094,7 @@ mod tests {
         use solidcraft_viewport::UpAxis;
         for (up, coordinate) in [(UpAxis::Z, 2), (UpAxis::Y, 1)] {
             for (height, follows_model, expected) in [(13, true, 13.0), (-7, false, -7.0), (-7, true, -7.0), (0, false, 0.0)] {
-                let mut session = solidcraft_engine::Session::default();
+                let mut session = solidcraft_engine_app::session();
                 session.execute("solid.box", &json!({"length": 12, "width": 12, "height": 30, "body_name": "Box"}))?;
                 let mut translate = [0; 3];
                 translate[coordinate] = height;
@@ -16125,7 +17196,7 @@ mod tests {
 
     #[test]
     fn ground_shadow_does_not_enter_see_through_geometry() -> Result<(), Box<dyn std::error::Error>> {
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &json!({"length": 30, "width": 30, "height": 10}))?;
         let app = SolveApp::new(session, crate::Services::default());
         let mut scene = GpuScene::default();
@@ -16152,7 +17223,7 @@ mod tests {
         let gap = Vec3::new(0.0, 0.0, 0.0);
         for g in &groups {
             let ((rx, ry), c) = (shadow_radii(g), g.center());
-            let r = (((gap.x - c.x) / rx).powi(2) + ((gap.y - c.y) / ry).powi(2)).sqrt();
+            let r = (((gap.x - c.x) / rx).det_powi(2) + ((gap.y - c.y) / ry).det_powi(2)).sqrt();
             assert!(r > 0.85, "the gap's middle is in a shadow's faint rim at most, not its dark middle: {r}");
         }
         // Touching, and a third body reaching both through a merged box: one shadow.
@@ -16163,7 +17234,7 @@ mod tests {
         let crowd: Vec<_> = (0..100).map(|i| block(f64::from(i) * 100.0)).collect();
         assert_eq!(shadow_groups(crowd).len(), 1);
 
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         for x in [-60, 20] {
             session.execute("solid.box", &json!({"length": 40, "width": 60, "height": 20, "corner": [x, -30, 0], "operation": "new"}))?;
         }
@@ -16179,7 +17250,7 @@ mod tests {
     /// cast through a hierarchy of the bodies' boxes, kept with them, not against each box.
     #[test]
     fn among_many_bodies_the_one_around_the_origin_hides_its_point() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for k in 0..40 {
             let at = [40 + 15 * (k % 8), -60 + 15 * (k / 8), 0];
             s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": at, "operation": "new"})).unwrap();
@@ -16292,7 +17363,7 @@ mod tests {
     /// bodies, bodies behind the camera eye, and both perspective and orthographic views.
     #[test]
     fn pick_hits_with_body_tree_matches_linear_scan() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         // A 3x3x3 grid of boxes plus overlapping duplicates (tie-breaking) and boxes near/behind
         // the camera eye.
         let mut centers = Vec::new();
@@ -16384,7 +17455,7 @@ mod tests {
     /// dialog waits for a plane.
     #[test]
     fn origin_point_hides_behind_bodies_like_the_axes_and_planes() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 20, "height": 40})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -16408,7 +17479,7 @@ mod tests {
         assert!(!origin_hidden_by_body(&app, &proj, None), "wireframe hides nothing");
         app.ui.visual_style = 0;
         // A body away from the origin leaves the point drawn.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "center": [200.0, 200.0, 200.0]})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -16423,7 +17494,7 @@ mod tests {
             ("sketch.spline3d", json!([[10, 20, 30], [20, 25, 40], [30, 20, 30]]), false),
             ("sketch.spline3d", json!([[10, 20, 30], [20, 20, 30], [30, 20, 30]]), false),
         ] {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("sketch.create", &json!({"plane":"XZ", "offset":7})).unwrap();
             s.execute("sketch.options", &json!({"sketch_3d":true})).unwrap();
             let id = s.execute(command, &json!({"points":points})).unwrap()["curves"][0].as_str().unwrap().to_string();
@@ -16445,7 +17516,7 @@ mod tests {
 
     #[test]
     fn plane_at_angle_uses_3d_wire_endpoints_in_model_space() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane":"XZ", "offset":7})).unwrap();
         s.execute("sketch.options", &json!({"sketch_3d":true})).unwrap();
         let id = s.execute("sketch.line3d", &json!({"points":[[10,20,30],[30,20,30]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
@@ -16457,7 +17528,7 @@ mod tests {
         assert!(origin.dist(Vec3::new(10., 20., 30.)) < 1e-9);
         assert!(dir.dist(Vec3::X) < 1e-9);
         let mut dialog = crate::dialogs::Dialog::for_command(&app, "construct.plane.at_angle").unwrap();
-        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into() }];
+        dialog.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
         dialog.inputs[1].items = vec![selected];
         if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut dialog.kind {
             *angle = "90 deg".into();
@@ -16473,7 +17544,7 @@ mod tests {
 
     #[test]
     fn point_pick_tie_at_origin_prefers_the_drawn_point_after_deleting_coincident() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let drawn = s.execute("sketch.point", &json!({"point": [0, 0], "id": "drawn"})).unwrap();
         let constraint = drawn["constraints"][0].as_str().unwrap();
@@ -16519,7 +17590,7 @@ mod tests {
     #[test]
     fn continuity_colours_stay_on_the_edges_of_the_face_under_the_pointer() {
         use solidcraft_engine::kernel::SeamVerdict;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 20, "body_name": "B"})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[30, 0, 20], [30, 40, 20], [0, 20, 20], [60, 20, 20]], "radius": 6})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
@@ -16615,7 +17686,7 @@ mod tests {
     /// nothing in the smooth or gap colours.
     #[test]
     fn continuity_seams_take_their_colours_from_the_theme() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[20, 20, 10]], "radius": 4})).unwrap();
         s.execute("inspect.continuity", &json!({})).unwrap();
@@ -16757,7 +17828,7 @@ mod tests {
     }
 
     fn pole_revolve_app() -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"name": "Profile", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
         s.execute("sketch.arc.center_point", &json!({"center": [1, 1], "start": [0, 1], "end": [1, 0]})).unwrap();
         s.execute("sketch.line", &json!({"points": [[1, 0], [2, 0], [2, 4], [0, 4], [0, 1]]})).unwrap();
@@ -16873,7 +17944,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn bodies_evaluated_on_the_gpu_look_like_bodies_built_on_the_cpu() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -16936,7 +18007,7 @@ mod tests {
             return;
         };
         assert!(!tess, "the rejected shader built a pipeline");
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -17086,7 +18157,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn supersampling_draws_the_same_model_with_smooth_edges() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -17144,7 +18215,7 @@ mod tests {
     #[test]
     fn ambient_occlusion_draws_no_copies_of_a_part() {
         use solidcraft_viewport_gpu::view::{AO_SAMPLES, AO_SAMPLES_MOVING};
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 300, "width": 300, "height": 4, "corner": [-150, -150, -4], "body_name": "plate"})).unwrap();
         s.execute("solid.box", &json!({"length": 30, "width": 160, "height": 16, "corner": [0, -80, 0], "operation": "new", "body_name": "block"}))
             .unwrap();
@@ -17247,7 +18318,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn faded_and_see_through_bodies_are_drawn_from_their_plans_with_oit() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let part = s.execute("component.create", &json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 30, "corner": [0, 0, 0], "operation": "new", "body_name": "Glass"}))
             .unwrap();
@@ -17315,7 +18386,7 @@ mod tests {
     /// lit in the model's slot for that face, its own colour and finish, not in the body's paint.
     #[test]
     fn a_hovered_face_keeps_its_own_appearance() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.run(
@@ -17339,11 +18410,26 @@ mod tests {
         assert!(finish.pbr && finish.metallic == 1.0, "the face's metal finish: {finish:?}");
     }
 
+    /// Turning Surface Types on or off builds the scene again, as the component colours do, so the
+    /// faces take their kinds' colours at once and not at the next model or theme change.
+    #[test]
+    fn surface_types_rebuild_the_scene() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let off = scene_key_base(&app);
+        app.run("inspect.surface_types", json!({"enabled": true})).unwrap();
+        let on = scene_key_base(&app);
+        assert_ne!(off, on);
+        app.run("inspect.surface_types", json!({"enabled": false})).unwrap();
+        assert_eq!(scene_key_base(&app), off);
+    }
+
     /// A hovered face of a see-through body is lit in the colour the model draws it in: when
     /// colouring by component, the component's colour, not the face's own look.
     #[test]
     fn a_hovered_see_through_face_follows_component_colouring() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.run("appearance.assign", json!({"bodies": ["Block"], "color": "#0e9aa0", "opacity": 0.4})).unwrap();
@@ -17374,7 +18460,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_hovered_face_lights_whole_over_a_body_drawn_from_its_plan() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "operation": "new"})).unwrap();
         s.execute("solid.box", &json!({"length": 16, "width": 16, "height": 20, "corner": [12, 12, 20], "operation": "cut"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [33, 33, 40], "diameter": 10, "height": 10, "operation": "join"})).unwrap();
@@ -17471,7 +18557,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_highlight_scenes_own_block_is_drawn() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -17521,7 +18607,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_origin_plane_on_a_face_is_tinted_evenly() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.cam = Camera {
@@ -17859,7 +18945,7 @@ mod tests {
         let whole = pixels(&mut h, cam);
         let before = h.app.session.doc.clone();
         let undo = h.app.session.undo.len();
-        h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         h.app.start("inspect.section");
         let Some(crate::dialogs::Kind::Section { offset, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("section dialog") };
         *offset = "15 mm".into();
@@ -19436,7 +20522,7 @@ mod tests {
         mesh.edges[edges[0]] = (0..=16)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k % 16) / 16.0;
-                centre + Vec3::new(a.cos(), a.sin(), 0.0) * (tiny / 2.0)
+                centre + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * (tiny / 2.0)
             })
             .collect();
         let shown = |i: usize| mesh.edge_visible(i) && mesh.shaded_edge_visible(i);
@@ -19456,9 +20542,12 @@ mod tests {
         let n = 160u32;
         let at = |i: u32, j: u32| {
             let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
-            let (st, sp, cp) =
-                (if i == 0 || i == n { 0.0 } else { t.sin() }, if j == 2 * n { 0.0 } else { p.sin() }, if j == 2 * n { 1.0 } else { p.cos() });
-            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.cos()]
+            let (st, sp, cp) = (
+                if i == 0 || i == n { 0.0 } else { t.det_sin() },
+                if j == 2 * n { 0.0 } else { p.det_sin() },
+                if j == 2 * n { 1.0 } else { p.det_cos() },
+            );
+            [50.0 * st * cp, 50.0 * st * sp, 50.0 * t.det_cos()]
         };
         let corners: Vec<[f64; 3]> = (0..n)
             .flat_map(|i| (0..2 * n).flat_map(move |j| [at(i, j), at(i + 1, j + 1), at(i, j + 1), at(i, j), at(i + 1, j), at(i + 1, j + 1)]))
@@ -20047,7 +21136,7 @@ mod tests {
     }
 
     fn hover_app(gpu: bool) -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.point", &json!({"point": [0, 0]})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
@@ -20432,7 +21521,7 @@ mod tests {
     #[test]
     fn touchpad_motion_does_not_move_the_camera_under_a_canvas_triad() {
         let ctx = crate::fonts::test_context();
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20})).unwrap();
         s.selection = vec![Sel::Body { name: "Body1".into() }];
         let mut app = SolveApp::new(s, crate::Services::default());
@@ -20569,7 +21658,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.distance - before.distance * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.distance - before.distance * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, before.target);
         assert!(h.app.preferences.trackpad_pan);
         let after = h.app.cam;
@@ -20629,7 +21718,7 @@ mod tests {
 
     fn device_face_app(gpu: bool) -> SolveApp {
         let mut app = hover_app(gpu);
-        app.session = solidcraft_engine::Session::default();
+        app.session = solidcraft_engine_app::session();
         app.session.execute("solid.box", &json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20]})).unwrap();
         app.set_origin_shown(false);
         app.cam.target = Vec3::ZERO;
@@ -20756,7 +21845,7 @@ mod tests {
         use crate::space_mouse::{DeviceMotion, Motion};
         for gpu in [false, true] {
             let ctx = crate::fonts::test_context();
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
             let mut app = SolveApp::new(s, crate::Services::default());
             app.set_origin_shown(false);
@@ -21330,7 +22419,7 @@ mod tests {
 
     /// `n` separate cylinders in a row: each its own mesh, and blocks cut every 64 bodies.
     fn row_of_cylinders(n: usize) -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for i in 0..n {
             s.execute("solid.cylinder", &json!({"radius": 5, "height": 10, "base": [30.0 * i as f64, 0.0, 0.0], "operation": "new"})).unwrap();
         }
@@ -21342,7 +22431,7 @@ mod tests {
     }
 
     fn cylinder_app() -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 10, "height": 20})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
@@ -21353,7 +22442,7 @@ mod tests {
     /// circle sweep one full-turn wall with its seam edge, and each rim is one closed edge, as
     /// SMLib's own cylinder has (a rim or wall in pieces now comes only from an import).
     fn arcs_cylinder_app() -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.arc.three_point", &json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]})).unwrap();
         s.execute("sketch.arc.three_point", &json!({"start": [-10, 0], "end": [10, 0], "through": [0, -10]})).unwrap();
@@ -21390,9 +22479,9 @@ mod tests {
         let on_curve = highlight_key(&app);
         app.viewport.hover = Some(curve(3.0));
         assert_eq!(highlight_key(&app), on_curve, "the same sketch curve, the pointer elsewhere on it");
-        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None });
         let plane = highlight_key(&app);
-        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::X });
+        app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Vec3::X, feature: None });
         assert_eq!(highlight_key(&app), plane, "the same plane, another point");
     }
 
@@ -21669,7 +22758,7 @@ mod tests {
     /// the CPU or drawn from the body's plan; a solid does.
     #[test]
     fn a_surface_bodys_triangles_are_left_out_of_the_section_count() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (c, p) in [
             ("sketch.create", json!({"plane": "XY", "name": "L"})),
             ("sketch.line", json!({"points": [[-30, -5], [-12, -5]], "ids": ["w"]})),
@@ -21731,7 +22820,7 @@ mod tests {
         assert!(built.blocks.iter().all(|b| b.bytes.vertices.is_empty()), "no copy of the body's triangles");
         // Two occurrences of one component are drawn as placements of its shared triangles: the
         // highlight draws those placements again, in its colour.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 10, "height": 20, "body_name": "Sleeve"})).unwrap();
         let made = s.execute("component.from_bodies", &json!({"bodies": ["Sleeve"]})).unwrap();
         let part = made["components"][0]["component"].as_u64().unwrap();
@@ -21873,7 +22962,7 @@ mod tests {
     #[test]
     fn faded_and_see_through_bodies_light_as_their_copies_did() {
         const SIZE: u32 = 128;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [45, 10, 0], "diameter": 12, "height": 25, "body_name": "Post"})).unwrap();
         s.execute("component.from_bodies", &json!({"bodies": ["Post"]})).unwrap();
@@ -21941,7 +23030,7 @@ mod tests {
     /// without edges has no lines to draw again: the highlight copies the edges then.
     #[test]
     fn whole_body_hover_edges_reuse_the_models_own_lines() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cube"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
@@ -21999,17 +23088,17 @@ mod tests {
     /// others, and only those are copied.
     #[test]
     fn whole_body_hover_still_lights_smooth_edges_the_view_hides() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         // A circle r10 as eight G2 cubic splines: the wall's eight seams are smooth edges.
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -22037,7 +23126,7 @@ mod tests {
     #[test]
     fn whole_body_hover_edges_look_as_their_copies_did() {
         const SIZE: u32 = 192;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
@@ -22092,7 +23181,7 @@ mod tests {
     /// single hovered edge still shows dimmed where the model hides it.
     #[test]
     fn hovered_body_shows_none_of_its_hidden_edges() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
@@ -22122,7 +23211,7 @@ mod tests {
     /// the view draws no edges.
     #[test]
     fn selected_body_hidden_edges_follow_their_preference() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
@@ -22179,18 +23268,18 @@ mod tests {
 
     #[test]
     fn smooth_wall_display_preserves_wireframe_and_edge_selection() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         // A circle r10 drawn as eight cubic sketch splines, each the same eighth-arc turned by 45
         // degrees, so every two neighbours meet with one tangent and one curvature (G2).
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let (a, b) = (i as f64 * step, (i + 1) as f64 * step);
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
         s.execute("solid.extrude", &json!({"sketch":sketch,"distance":3})).unwrap();
@@ -22262,21 +23351,21 @@ mod tests {
 
     #[test]
     fn certified_small_crease_overrides_old_seam_fit_for_picking_and_patches() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         let step = std::f64::consts::TAU / 8.;
-        let k = 4. / 3. * (step / 4.).tan() * 10.;
+        let k = 4. / 3. * (step / 4.).det_tan() * 10.;
         for i in 0..8 {
             let a = i as f64 * step;
             let b = (i + 1) as f64 * step;
-            let p0 = [10. * a.cos(), 10. * a.sin()];
-            let p3 = if i == 7 { [10., 0.] } else { [10. * b.cos(), 10. * b.sin()] };
-            let mut p1 = [p0[0] - k * a.sin(), p0[1] + k * a.cos()];
-            let mut p2 = [p3[0] + k * b.sin(), p3[1] - k * b.cos()];
+            let p0 = [10. * a.det_cos(), 10. * a.det_sin()];
+            let p3 = if i == 7 { [10., 0.] } else { [10. * b.det_cos(), 10. * b.det_sin()] };
+            let mut p1 = [p0[0] - k * a.det_sin(), p0[1] + k * a.det_cos()];
+            let mut p2 = [p3[0] + k * b.det_sin(), p3[1] - k * b.det_cos()];
             if i == 0 {
                 p1[0] += k * 1e-6;
-                p2[0] += k * 1e-6 * b.cos();
-                p2[1] += k * 1e-6 * b.sin();
+                p2[0] += k * 1e-6 * b.det_cos();
+                p2[1] += k * 1e-6 * b.det_sin();
             }
             s.execute("sketch.spline.control_point", &json!({"points":[p0,p1,p2,p3]})).unwrap();
         }
@@ -22312,6 +23401,67 @@ mod tests {
             let hits = pick(&app, &proj, proj.to_screen(mid).unwrap());
             assert!(hits.iter().any(|hit| matches!(hit,Hit::Edge{index,..} if *index==crease)), "{hits:?}");
         }
+    }
+
+    /// A threaded fitting (a tube with a modelled thread) with a curvature-continuous (G2) round
+    /// on its outer top rim: the round's boundaries on the top face and on the outer wall are G2
+    /// joins, and the shaded view draws them as it draws a plain round's; a click on the wall
+    /// boundary, with the thread's edges just below it, takes that boundary.
+    #[test]
+    fn a_g2_rounds_boundaries_above_a_thread_are_drawn_and_picked() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.cylinder", &json!({"diameter": 20, "height": 12, "base": [0, 0, 0], "body_name": "Fitting"})).unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 14, "height": 14, "base": [0, 0, -1], "operation": "cut", "targets": ["Fitting"]})).unwrap();
+        s.execute("solid.thread", &json!({"face": [10, 0, 6], "designation": "M20", "length": 8, "from": [10, 0, 0], "modeled": true})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 0, 12]], "radius": 1.5, "type": "g2"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let st = app.session.world_state().unwrap();
+        let body = st.bodies.first().unwrap();
+        let mesh = body.mesh();
+        let r = |p: &Vec3| p.x.det_hypot(p.y);
+        // Whole circles (or arcs of one) at one height and one radius, above the thread, outside
+        // the bore: the round's boundary on the top face and on the outer wall.
+        let boundaries: Vec<usize> = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                let (Some(a), true) = (line.first(), line.len() > 3) else { return false };
+                a.z > 9. && r(a) > 7.5 && line.iter().all(|p| (p.z - a.z).abs() < 1e-4 && (r(p) - r(a)).abs() < 1e-3)
+            })
+            .collect();
+        let on_top = boundaries.iter().filter(|&&i| (mesh.edges[i][0].z - 12.).abs() < 1e-4 && r(&mesh.edges[i][0]) < 9.99).count();
+        let on_wall = boundaries.iter().filter(|&&i| (r(&mesh.edges[i][0]) - 10.).abs() < 1e-3 && mesh.edges[i][0].z < 11.99).count();
+        assert!(on_top > 0 && on_wall > 0, "{boundaries:?}");
+        for &i in &boundaries {
+            assert!(mesh.shaded_edge_visible(i), "boundary {i} at z {} r {} is drawn", mesh.edges[i][0].z, r(&mesh.edges[i][0]));
+        }
+        // The thread's own joins stay as they were: root piece to root piece and crest piece to
+        // crest piece are cylinder with cylinder, still hidden.
+        let thread_joins = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                !line.is_empty()
+                    && line.iter().all(|p| p.z < 9. && ((r(p) - 10.).abs() < 1e-2 || (r(p) - 8.647).abs() < 1e-2))
+                    && mesh.smooth_edges[i]
+            })
+            .count();
+        assert!(thread_joins > 0, "the thread's cylinder-with-cylinder joins are smooth");
+        for i in (0..mesh.edges.len()).filter(|&i| mesh.smooth_edges[i] && mesh.edges[i].iter().all(|p| p.z < 9.)) {
+            assert!(!mesh.shaded_edge_visible(i), "smooth thread join {i} stays hidden");
+        }
+        let (wall, front) = boundaries
+            .iter()
+            .filter(|&&i| (r(&mesh.edges[i][0]) - 10.).abs() < 1e-3)
+            .flat_map(|&i| mesh.edges[i].iter().map(move |p| (i, *p)))
+            .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
+            .unwrap();
+        app.cam = app.cam.looking_from(Vec3::new(30., 0., 12.));
+        app.cam.target = Vec3::new(0., 0., 8.);
+        app.cam.distance = 60.;
+        app.ui.perspective = false;
+        let proj = projection(&app, Rect::from_min_size(pos2(0., 0.), vec2(800., 600.)));
+        let hits = pick(&app, &proj, proj.to_screen(front).unwrap());
+        let first_edge = hits.iter().find_map(|hit| if let Hit::Edge { index, .. } = hit { Some(*index) } else { None });
+        assert_eq!(first_edge, Some(wall), "{hits:?}");
     }
 
     #[test]
@@ -22549,7 +23699,7 @@ mod tests {
     /// default, and with a command running only the face lights up, as before.
     #[test]
     fn hovering_a_face_outlines_the_feature_that_made_it() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 10, "height": 20})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[10, 0, 20]], "radius": 2})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
@@ -22622,7 +23772,7 @@ mod tests {
         assert_eq!(m.circular_rim(top), vec![top]);
         let rim = &m.edges[top];
         assert!(rim.first().zip(rim.last()).is_some_and(|(a, b)| a.dist(*b) < 1e-9));
-        assert!(rim.iter().all(|p| (p.x.hypot(p.y) - 10.0).abs() < 1e-6));
+        assert!(rim.iter().all(|p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6));
         let line_count = rim.len() - 1;
         let mid = polyline_mid(rim);
         app.viewport.hover = Some(Hit::Edge { body: b.name.clone(), index: top, mid, point: mid });
@@ -22664,7 +23814,7 @@ mod tests {
     /// x = ±5). The ball's seam ends on the top of the x = +5 wall's arc, so that arc is two edges
     /// and its mirror one.
     fn slotted_ball_app() -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"name": "Sketch1", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 0], [0, 25]]})).unwrap();
         s.execute("sketch.arc.three_point", &json!({"start": [0, 0], "through": [12.5, 12.5], "end": [0, 25]})).unwrap();
@@ -22851,7 +24001,7 @@ mod tests {
     /// either drag direction, as a click on one does (#17075).
     #[test]
     fn a_box_in_a_curves_input_takes_the_sketch_lines_under_it() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"name": "Sketch1", "plane": "XY"})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 5], [10, 5]]})).unwrap();
@@ -22879,7 +24029,7 @@ mod tests {
     /// through it at (6, 0.5). The ball's seam (on y = 0) crosses the hole off its middle, so each
     /// of the hole's rims is cut into pieces of different lengths, which are one edge to the user.
     fn drilled_ball_app() -> SolveApp {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"name": "Sketch1", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 0], [0, 25]]})).unwrap();
         s.execute("sketch.arc.three_point", &json!({"start": [0, 0], "through": [12.5, 12.5], "end": [0, 25]})).unwrap();
@@ -22902,7 +24052,7 @@ mod tests {
         let st = app.session.world_state().unwrap();
         let b = st.body("Ball").unwrap();
         let m = b.mesh();
-        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
+        let top_rim = mesh_edges_where(&m, |p| p.len() > 1 && p.iter().all(|q| ((q.x - 6.0).det_hypot(q.y - 0.5) - 1.0).abs() < 1e-4 && q.z > 12.5));
         let edge = |index: usize| Sel::Edge { body: b.name.clone(), index, point: polyline_mid(&m.edges[index]) };
         let length = |i: usize| m.edges[i].windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
         let whole = edge_indices(&grouped_selection(&app.session, &edge(top_rim[0])));
@@ -22927,7 +24077,7 @@ mod tests {
     /// hover and click: nothing joins edges across a corner or an authored split.
     #[test]
     fn corners_and_authored_splits_stay_single_to_hover_and_click() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "B"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
@@ -22963,7 +24113,7 @@ mod tests {
         // A post with a slot cut across its top, its side split through its axis 30 degrees round
         // from x (clear of its own seam): each arc left of its top is cut in two at the split
         // line. Its pieces stay apart there, though the side's pieces are one surface.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"name": "Sketch1", "plane": "XY"})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 10})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -23022,7 +24172,7 @@ mod tests {
         // The wall's triangles nearest the seam on either side of it, by their centres' turn
         // from the seam round the axis.
         let at = m.edges[seam][0];
-        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).atan2(at.x * p.x + at.y * p.y);
+        let turn = |p: Vec3| (at.x * p.y - at.y * p.x).det_atan2(at.x * p.x + at.y * p.y);
         let centres: Vec<Vec3> = m
             .triangles
             .iter()
@@ -23084,7 +24234,7 @@ mod tests {
                 phase: egui::TouchPhase::Move,
             });
             h.frame();
-            let expected = height * (-f64::from(points) * 0.0015).exp();
+            let expected = height * (-f64::from(points) * 0.0015).det_exp();
             assert!((h.app.cam.half_height() - expected).abs() < 1e-6);
             let after = h.app.cam;
             h.frames(30);
@@ -23094,7 +24244,7 @@ mod tests {
         h.app.preferences.zoom_reverse = true;
         let height = h.app.cam.half_height();
         h.call("ui.scroll", json!({"x":800,"y":500,"delta":120}));
-        assert!((h.app.cam.half_height() - height * 0.18_f64.exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - height * 0.18_f64.det_exp()).abs() < 1e-6);
     }
 
     #[test]
@@ -23131,7 +24281,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - stopped.half_height() * (-0.54_f64).det_exp()).abs() < 1e-6);
         let after = h.app.cam;
         h.frames(90);
         assert_eq!(h.app.cam, after);
@@ -23182,7 +24332,7 @@ mod tests {
                         };
                         let (mut h, before) = run(chosen);
                         if zooms {
-                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).exp();
+                            let expected = before.half_height() * (-0.18 * crate::prefs::zoom_sign(&h.app)).det_exp();
                             assert!((h.app.cam.half_height() - expected).abs() < 1e-6, "{preset}, {chosen:?}, {held:?}");
                             assert_eq!(h.app.cam.target, before.target);
                             assert_eq!(h.app.cam.back(), before.back());
@@ -23315,7 +24465,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - after.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // …and horizontal pans without zooming (thumb wheel).
         let zoomed = h.app.cam;
         h.app.synthetic.push(egui::Event::MouseWheel {
@@ -23338,7 +24488,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
         });
         h.frame();
-        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - zoomed.half_height() * (-0.18_f64).det_exp()).abs() < 1e-6);
         // Legacy mode also zooms bracketed input instead of panning it.
         let legacy = h.app.cam.half_height();
         let legacy_target = h.app.cam.target;
@@ -23352,7 +24502,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).exp()).abs() < 1e-6);
+        assert!((h.app.cam.half_height() - legacy * (-0.18_f64).det_exp()).abs() < 1e-6);
         assert_eq!(h.app.cam.target, legacy_target);
         // The thumb wheel pans sideways even with panning off: it is a mouse.
         let h0 = h.app.cam.half_height();
@@ -23699,7 +24849,7 @@ mod tests {
             });
             h.frame();
         }
-        assert!((h.app.cam.half_height() - height * (-0.18_f64).exp()).abs() < 1e-6, "the legacy scroll must zoom");
+        assert!((h.app.cam.half_height() - height * (-0.18_f64).det_exp()).abs() < 1e-6, "the legacy scroll must zoom");
     }
 
     #[test]
@@ -24510,7 +25660,7 @@ mod tests {
 
     #[test]
     fn cosmetic_threads_use_depth_tested_lines_and_keep_selection_and_wireframe() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius":3,"height":10})).unwrap();
         // A pick in the middle of a face free at both ends names the end the thread starts from.
         s.execute("solid.thread", &json!({"face":[3,0,5],"designation":"M6","length":5,"from":[3,0,0]})).unwrap();
@@ -24555,7 +25705,7 @@ mod tests {
     #[test]
     fn cosmetic_threads_preference_controls_internal_and_external_markings_without_editing_the_design() {
         for internal in [false, true] {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             let face = if internal {
                 s.execute("solid.box", &json!({"length":20,"width":20,"height":10})).unwrap();
                 s.execute("solid.hole", &json!({"position":[10,10,10],"direction":[0,0,-1],"diameter":5})).unwrap();
@@ -24594,7 +25744,7 @@ mod tests {
 
     #[test]
     fn cosmetic_thread_scene_is_bounded_for_many_occurrences_and_cached_across_camera_moves() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let c = s.execute("component.create", &json!({"name":"Threaded pegs"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius":3,"height":20})).unwrap();
         s.execute("solid.thread", &json!({"face":[3,0,10],"designation":"M6"})).unwrap();
@@ -24633,7 +25783,7 @@ mod tests {
 
     #[test]
     fn section_outlines_follow_the_cut() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let st = s.model.state();
         let m = st.bodies[0].mesh();
@@ -24655,7 +25805,7 @@ mod tests {
     /// drag does not rebuild it every frame (#10373).
     #[test]
     fn tilting_the_section_keeps_its_index() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let o = Vec3::new(0.0, 15.0, 0.0);
         s.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -1.0, 0.0) }];
@@ -24667,7 +25817,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         for k in 1..4 {
             let a = (10.0 * k as f64).to_radians();
-            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.cos(), a.sin()) }];
+            app.session.section = vec![SectionPlane { id: 1, origin: o, normal: Vec3::new(0.0, -a.det_cos(), a.det_sin()) }];
             build_scene(&app);
             assert_eq!(indexes(&app), first, "tilted {k}");
         }
@@ -24675,7 +25825,7 @@ mod tests {
 
     #[test]
     fn selection_shows_where_the_model_hides_it() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         assert!(build_highlight(&app).merged().hidden.is_empty());
@@ -25087,25 +26237,28 @@ mod tests {
 
     #[test]
     fn construction_point_is_pickable_only_while_visible() {
-        let mut s = solidcraft_engine::Session::default();
-        s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
-        s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap();
+        let mut s = solidcraft_engine_app::session();
+        let point = s.execute("construct.point.vertex", &json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap()["feature"].clone();
+        let axis_id =
+            s.execute("construct.axis.two_points", &json!({"a":{"point":[-20,0,10]},"b":{"point":[-20,0,30]},"name":"Axis1"})).unwrap()["feature"]
+                .as_u64();
         let mut app = SolveApp::new(s, crate::Services::default());
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
         let pos = proj.to_screen(Vec3::new(20.0, 15.0, 10.0)).unwrap();
-        let is_point =
-            |hit: &Hit| hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1"}));
+        let is_point = |hit: &Hit| {
+            hit_sel(hit).is_some_and(|sel| serde_json::to_value(sel).unwrap() == json!({"type":"construction_point","name":"Point1","feature":point}))
+        };
         for prefer_free in [false, true] {
             app.preferences.prefer_free_sketch_points = prefer_free;
             assert!(pick(&app, &proj, pos).iter().any(is_point));
             assert!(pick_all(&app, &proj, pos).iter().any(is_point));
         }
         let axis_pos = proj.to_screen(Vec3::new(-20.0, 0.0, 20.0)).unwrap();
-        let axis = Hit::Axis { name: "Axis1".into() };
+        let axis = Hit::Axis { name: "Axis1".into(), feature: axis_id };
         assert!(pick(&app, &proj, axis_pos).contains(&axis));
         assert_eq!(
             crate::selection::SelInput::new("Axis", crate::selection::AXES, false).accepts(&axis, None, |_, _| false),
-            Some(Sel::Axis { name: "Axis1".into() })
+            Some(Sel::Axis { name: "Axis1".into(), feature: axis_id })
         );
         app.session.visibility.hidden_origin.extend(["Point1".into(), "Axis1".into()]);
         assert!(!pick(&app, &proj, axis_pos).contains(&axis));
@@ -25115,7 +26268,7 @@ mod tests {
 
     #[test]
     fn construction_axes_span_the_model_and_points_show() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         s.execute("construct.axis.two_points", &json!({"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 30, 20]}})).unwrap();
         s.execute("construct.point.vertex", &json!({"point": {"vertex": [40, 0, 20]}})).unwrap();
@@ -25131,7 +26284,7 @@ mod tests {
         }
         assert_eq!(construction_points(&app).len(), 1);
         // It is an axis for dialogs (pattern directions, revolve axes), and hiding it hides it.
-        let (o, dir) = crate::dialogs::axis_of(&app, &Sel::Axis { name: name.clone() }).unwrap();
+        let (o, dir) = crate::dialogs::axis_of(&app, &Sel::Axis { name: name.clone(), feature: None }).unwrap();
         assert!(o.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6 && dir.dist(d) < 1e-6);
         app.session.visibility.hidden_origin.push(name);
         assert!(construction_axis_segments(&app).is_empty());
@@ -25144,7 +26297,7 @@ mod tests {
     #[test]
     fn draft_analysis_on_the_gpu_draws_the_modes_colours_and_stripes() {
         use solidcraft_theme::ColorVision;
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.fit_view();
@@ -25673,6 +26826,7 @@ mod nav_mode_tests;
 #[cfg(test)]
 mod grid_plane_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::{StandardView, UpAxis};
 
     fn plane(view: StandardView, up: UpAxis) -> (Vec3, Vec3) {
@@ -25793,7 +26947,7 @@ mod grid_plane_tests {
             !points.is_empty() && points.iter().all(|p| p[axis].abs() < 1e-3)
         };
         assert!(on(&app, 2), "the ground grid");
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 2), "a plane under the pointer outside Create Sketch moves nothing");
         app.start("sketch.create");
         assert!(on(&app, 1), "on XZ, under the pointer");
@@ -25807,7 +26961,7 @@ mod grid_plane_tests {
         // With the grid turned off, the preview still shows the plane, as an open sketch's grid does.
         app.ui.show_grid = false;
         assert!(grid(&app).is_empty());
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 1), "the preview grid is drawn even with the grid off");
     }
 
@@ -25832,10 +26986,10 @@ mod grid_plane_tests {
         };
         assert!(on(&app, 2), "the ground grid");
         // A plane under the pointer, with nothing selected, moves nothing.
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(on(&app, 2), "a hover alone moves nothing");
         // Select XZ: the grid lies on it before Create Sketch is clicked.
-        app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         assert!(on(&app, 1), "the selected plane shows on the grid");
         // Deselecting it returns the grid to the ground.
         app.session.selection.clear();
@@ -25872,7 +27026,7 @@ mod grid_plane_tests {
                 for extent in [120.0, 600.0] {
                     let centre = |step: i32| {
                         let pitch = f64::from(step) * 0.0001;
-                        grid_centre(target, Vec3::X * pitch.cos() + normal * pitch.sin(), normal, extent)
+                        grid_centre(target, Vec3::X * pitch.det_cos() + normal * pitch.det_sin(), normal, extent)
                     };
                     for step in -20..20 {
                         let (a, b) = (centre(step), centre(step + 1));
@@ -25896,7 +27050,7 @@ mod grid_plane_tests {
                 let target = Vec3::X * 2.1333385556362745 + normal * height;
                 let under = target - normal * height;
                 for pitch in [-0.125_f64, -0.08, -0.02, 0.0, 0.02, 0.08, 0.125] {
-                    let back = Vec3::X * pitch.cos() + normal * pitch.sin();
+                    let back = Vec3::X * pitch.det_cos() + normal * pitch.det_sin();
                     let slant = back.dot(normal);
                     let ext = grid_ext(half_height, major, slant);
                     let centre = grid_centre(target, back, normal, ext);
@@ -26212,6 +27366,40 @@ mod grid_plane_tests {
         }
     }
 
+    /// Running `view.grid` while editing a sketch toggles only that sketch's Sketch Grid option,
+    /// leaving the viewport's global Grid switch unchanged for outside the sketch (#28838).
+    #[test]
+    fn the_view_grid_command_toggles_only_the_open_sketchs_grid() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let grid = |app: &SolveApp| !build_sketch_scene(app, &projection(app, rect)).under.is_empty();
+        for switch in [false, true] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.ui.show_grid = switch;
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: the sketch's grid shows");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(!grid(&app) && !app.grid_shown() && !crate::control::window_guides(&app).grid, "switch {switch}: view.grid turned the grid off");
+            assert!(active_view(&app).hide_grid, "switch {switch}");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch unchanged");
+
+            let undo_len = app.session.undo.len();
+            app.run("view.grid", json!({"on": false})).unwrap();
+            assert_eq!(app.session.undo.len(), undo_len, "switch {switch}: explicit off is idempotent");
+            assert!(!grid(&app) && !app.grid_shown(), "switch {switch}");
+
+            app.run("view.grid", json!({})).unwrap();
+            assert!(grid(&app) && app.grid_shown() && crate::control::window_guides(&app).grid, "switch {switch}: on again");
+            assert_eq!(app.ui.show_grid, switch, "switch {switch}: global switch still unchanged");
+
+            app.run("view.grid", json!({"on": false})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            assert_eq!(app.ui.show_grid, switch, "outside the sketch the global switch is preserved");
+            assert_eq!(app.grid_shown(), switch, "outside the sketch grid_shown follows the switch");
+            assert_eq!(grid(&app), switch, "outside the sketch the switch decides");
+        }
+    }
+
     #[test]
     fn imported_scene_projection_toggle_keeps_front_components_in_clip_range() {
         use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
@@ -26425,7 +27613,7 @@ mod grid_plane_tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.start("sketch.create");
         let plain = build_highlight(&app).xray;
-        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO });
+        app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         let lit = build_highlight(&app).xray;
         assert_ne!(lit, plain, "the plane under the pointer is lit");
         app.viewport.hover = None;
@@ -26783,12 +27971,12 @@ mod grid_plane_tests {
     /// it comes after the face.
     #[test]
     fn origin_axes_across_the_view_are_picked_last_where_they_show() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [180, -20, -20], "operation": "new"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.ui.perspective = false;
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
-        let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name } if name == "X"));
+        let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));
         assert!(!app.preferences.origin_axes_across_view, "short axes remain the default");
         app.preferences.origin_axes_across_view = true;
         // Far from the origin and the box, on the X axis.
@@ -26823,7 +28011,7 @@ mod grid_plane_tests {
 
     #[test]
     fn origin_axes_across_the_view_refresh_without_rebuilding_body_feedback() {
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.cylinder", &json!({"radius": 10, "height": 20})).unwrap();
         let mut app = SolveApp::new(session, crate::Services::default());
         app.set_origin_shown(true);
@@ -26851,7 +28039,7 @@ mod grid_plane_tests {
     /// (same gate [`show`] uses via [`preview_should_roll_back`]).
     #[test]
     fn preview_rollback_stays_off_while_manipulator_dragging() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "xy"})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 0], [20, 0]]})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -26949,7 +28137,7 @@ mod feature_highlight_tests {
     /// the feature still lights the faces it changed.
     #[test]
     fn a_feature_whose_face_was_renamed_later_still_lights_it() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
         let first =
             s.execute("solid.offset_face", &json!({"faces": [[20, 15, 20]], "distance": 5, "name": "Raise"})).unwrap()["feature"].as_u64().unwrap();
@@ -26963,7 +28151,7 @@ mod feature_highlight_tests {
     /// 12 mm away: the join reports no history, and the bigger body meshes those walls differently.
     #[test]
     fn a_joined_tab_does_not_light_round_walls_it_never_touched() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let reach = 57.0_f64.sqrt(); // Where a circle of radius 11 meets y = ±8.
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [-20, -8], "p1": [20, 8]})).unwrap();
@@ -26990,7 +28178,7 @@ mod feature_highlight_tests {
     /// Face renamed lights the faces it changed on both placements, where each is shown.
     #[test]
     fn a_renamed_face_lights_on_every_placement_of_its_component() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
         let first =
@@ -27020,7 +28208,7 @@ mod feature_highlight_tests {
     /// leaving subsequent features (e.g. joined boss, fillets) unlit.
     #[test]
     fn a_base_creator_feature_lights_only_its_constituent_faces_leaving_subsequent_features_unlit() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let base = s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "name": "Base"})).unwrap()["feature"].as_u64().unwrap();
         let fillet = s.execute("solid.fillet", &json!({"edges": [[0, 0, 5]], "radius": 2, "name": "Round"})).unwrap()["feature"].as_u64().unwrap();
         let app = SolveApp::new(s, crate::Services::default());

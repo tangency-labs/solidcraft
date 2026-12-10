@@ -9,6 +9,13 @@ use solidcraft_engine::doc::FeatureKind;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String], at: Pos2) -> bool {
     match item.id.as_str() {
+        "component.update_links" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::network_prompt::update_links_for(app, Some(vec![component]));
+            } else {
+                crate::network_prompt::update_links(app);
+            }
+        }
         "parts.resize" => {
             if let Some(component) = id_of(p, "component") {
                 crate::dialogs_part_size::open(app, component);
@@ -32,6 +39,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.relinkSourceNames" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::start_with(app, component, None, true);
+            }
+        }
+        "ui.changeConfiguration" => {
+            if let (Some(component), Some(occurrence)) = (id_of(p, "component"), id_of(p, "occurrence")) {
+                crate::linked_source::start_configuration(app, component, occurrence);
             }
         }
         "ui.extractComponent" => {
@@ -171,9 +183,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let Some(path) = path else { return };
                 let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
-                    crate::toolbar::exported(app, &path, &result);
-                }
+                // Written on the file worker, as File › Export is.
+                crate::file_load::export(app, &path, params, false);
             });
         }
         "ui.groupFeatures" => {
