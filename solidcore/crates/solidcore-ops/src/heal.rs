@@ -1123,10 +1123,9 @@ pub fn heal_periodic_seams(
         }
     }
     let made = run_on("heal_periodic_seams", &[("brep", body)], |k| {
-        let (mut a, mut expect_copy, copies, tolerances, max_existing) = {
+        let (mut a, copies, tolerances, max_existing) = {
             let g = body.lock();
             let (a, map) = brep_copy_mapped(k, &g)?;
-            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
             let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
                 EntityRef::Face(f) => Some(f),
                 _ => None,
@@ -1156,9 +1155,8 @@ pub fn heal_periodic_seams(
                     tolerances.push((EntityRef::Vertex(c), t));
                 }
             }
-            (a, expect_copy, copies, tolerances, max_existing)
+            (a, copies, tolerances, max_existing)
         };
-        let expect = Expect::of(k, &mut expect_copy)?;
         let healed = match core_heal_periodic_seams(k, &mut a) {
             Ok(h) => h,
             Err(e) if e.is_cancelled() => return Err(e),
@@ -1167,6 +1165,11 @@ pub fn heal_periodic_seams(
         if healed.healed_faces.is_empty() {
             return Ok(Ok(Ok((a, healed, copies, tolerances, max_existing))));
         }
+        let mut expect_copy = {
+            let g = body.lock();
+            brep_copy_mapped(k, &g)?.0
+        };
+        let expect = Expect::of(k, &mut expect_copy)?;
         Ok(Ok(match finish(k, a, expect)? {
             Ok(a) => Ok((a, healed, copies, tolerances, max_existing)),
             Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
