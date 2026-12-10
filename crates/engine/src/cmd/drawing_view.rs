@@ -55,6 +55,7 @@ use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{FoldFor, FoldRefusal, FoldSide, auxiliary_side};
+use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -428,7 +429,7 @@ fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let parts = crate::drawing_picture::view_parts(&set, styles);
     let scene = if request.scene {
         let mut group = crate::drawing_view::paper_group(&drawn, 0, solidcraft_geom::paper::line::LineGroup::DEFAULT);
-        group.items.splice(0..0, crate::drawing_picture::picture_items(0, &parts, boundary));
+        group.items.splice(0..0, crate::drawing_picture::picture_items(0, &parts, boundary, None));
         let scene = solidcraft_geom::paper::Scene::new(paper, vec![group]);
         scene.validate().map_err(|e| bad(CMD, format!("{e}: raise chord_mm, or choose a smaller view")))?;
         Some(SceneResult(scene))
@@ -1097,9 +1098,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
 
-/// The notes and balloons on view `id` of `d`, turned `degrees` anticlockwise about its centre with it:
-/// their places are paper offsets from that centre, so they stay where they were on its picture. A
-/// note on the sheet stays.
+/// The notes, balloons, feature control frames and datum features on view `id` of `d`, turned
+/// `degrees` anticlockwise about its centre with it: their places (and a face's leader end) are paper
+/// offsets from that centre, so they stay where they were on its picture. A note on the sheet stays.
 fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     if degrees == 0.0 {
         return;
@@ -1113,6 +1114,25 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     for balloon in d.balloons.iter_mut().filter(|balloon| balloon.view == id) {
         let balloon = Arc::make_mut(balloon);
         balloon.at = turned(balloon.at);
+        if let Some(tip) = balloon.tip {
+            balloon.tip = Some(turned(tip));
+        }
+    }
+    // A face's leader ends at a place on paper from the view's centre too.
+    let turned_end = |controls: &mut Controls| {
+        if let Controls::Face { end, .. } = controls {
+            *end = turned(*end);
+        }
+    };
+    for frame in d.feature_frames.iter_mut().filter(|frame| frame.view == id) {
+        let frame = Arc::make_mut(frame);
+        frame.at = turned(frame.at);
+        turned_end(&mut frame.controls);
+    }
+    for datum in d.datum_features.iter_mut().filter(|datum| datum.view == id) {
+        let datum = Arc::make_mut(datum);
+        datum.at = turned(datum.at);
+        turned_end(&mut datum.controls);
     }
 }
 
@@ -2843,7 +2863,7 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
 /// limit.
 fn picture(rect: Aabb2, dpi: f64) -> Result<PictureResult> {
     let dpi = dpi.min(MAX_PICTURE_DPI);
-    let grid = Picture { source: 0, rect, opacity: 1.0 }.grid(dpi).map_err(|e| bad(CMD, e.to_string()))?;
+    let grid = Picture { source: 0, rect, opacity: 1.0, clip: None }.grid(dpi).map_err(|e| bad(CMD, e.to_string()))?;
     Ok(PictureResult { pixels: [grid.width, grid.height], dpi, rect_mm: BoxResult { min: rect.min.into(), max: rect.max.into() } })
 }
 

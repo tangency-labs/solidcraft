@@ -389,6 +389,7 @@ struct BodyKey {
     feature: u64,
     component: u64,
     transferred: bool,
+    kept_removed: bool,
     envelope: bool,
     frame_member_line: Option<Arc<str>>,
     name: String,
@@ -413,6 +414,7 @@ impl BodyKey {
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
+            kept_removed: b.kept_removed,
             envelope: b.envelope,
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
@@ -591,6 +593,9 @@ impl Writer {
         }
         if b.transferred {
             r["transferred"] = json!(true);
+        }
+        if b.kept_removed {
+            r["kept_removed"] = json!(true);
         }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
@@ -1003,6 +1008,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1156,6 +1164,7 @@ impl SavedModel {
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
+            b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
@@ -1426,6 +1435,8 @@ impl SavedModel {
                 // What a join added is read against the evaluation that made it.
                 grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
+                // Like the hole's note, read from the evaluation that made the cut.
+                cut_splits: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1766,6 +1777,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1857,6 +1871,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2368,6 +2386,11 @@ fn cache_adopted_result(
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
     key.reached
+}
+
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
 }
 
 #[cfg(test)]

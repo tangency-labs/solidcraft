@@ -737,7 +737,7 @@ pub(crate) fn add_into_component(
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = top;
         f.body_names = body_names;
-        f.inserted = true;
+        f.made_component = Some(top);
     }
     let moves: Vec<(usize, u64, Mat)> = plan.bodies.iter().filter_map(|(b, slot, offset)| comps.get(*slot).map(|c| (*b, *c, *offset))).collect();
     put_bodies(s, &names, &moves);
@@ -984,8 +984,12 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         };
         // A sketch or plane named like one the design has is numbered, as a paste numbers it.
         // The features after it reach it by id or through `names`, so they follow the new name.
-        let feature_name =
-            if s.doc.name_clash(&kind, &f.name) { solidcraft_doc::copy_name(&f.name, |n| s.doc.name_clash(&kind, n)) } else { f.name.clone() };
+        // The copies of a file are numbered in the whole design, each in its own component.
+        let feature_name = if s.doc.name_clash_anywhere(&kind, &f.name) {
+            solidcraft_doc::copy_name(&f.name, |n| s.doc.name_clash_anywhere(&kind, n))
+        } else {
+            f.name.clone()
+        };
         let id = s.doc_mut().add_feature(kind, Some(&feature_name))?;
         if let Some(nf) = s.doc_mut().feature_mut(id) {
             nf.component = top;

@@ -1730,6 +1730,7 @@ mod contribution_tests {
         Services, SolveApp,
         dialogs::{Dialog, Kind, apply_commands},
     };
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
     use solidcraft_engine::geom::MeshGeom;
@@ -2089,7 +2090,7 @@ mod contribution_tests {
             let face = solidcraft_engine::kernel::cylinder_face_at(body, Vec3::new(10.0 + drill / 2.0, 10.0, 5.0)).unwrap();
             assert!(face.internal && (2.0 * face.radius - drill).abs() < 1e-8);
             let actual = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
-            let expected = 4000.0 - std::f64::consts::PI * (drill / 2.0).powi(2) * 10.0;
+            let expected = 4000.0 - std::f64::consts::PI * (drill / 2.0).det_powi(2) * 10.0;
             assert!((actual - expected).abs() < 0.5, "{name}: {actual} versus {expected}");
             // A saved explicit drill remains authoritative, including a legacy metric bore.
             let mut doc = Document::from_json(&saved).unwrap();
@@ -2259,7 +2260,7 @@ mod contribution_tests {
                 assert!(c.internal && (2.0 * c.radius - drill).abs() < 1e-8);
             }
             let actual = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
-            let removed = std::f64::consts::PI * (drill / 2.0).powi(2) * 10.0;
+            let removed = std::f64::consts::PI * (drill / 2.0).det_powi(2) * 10.0;
             assert!((actual - (96000.0 - removed)).abs() / removed < 0.002, "{designation}: {actual}");
             assert_eq!(reopened.doc.to_json(), saved);
             if designation.ends_with(" 1/4") {
