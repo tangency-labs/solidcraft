@@ -145,7 +145,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         crate::command_sketch::forget(app);
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
-        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
         return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
@@ -156,7 +156,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
         tool: app.tool.take(),
-        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone())),
+        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone())),
     }
 }
 
@@ -179,7 +179,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         Some((tab, context, back)) => {
             app.ui.tab = tab;
             app.ui.ribbon_context = context;
-            app.ui.sketch_return_tab = back;
+            app.ui.mode_return_tab = back;
         }
         None => {
             app.ui.ribbon_context = None;
