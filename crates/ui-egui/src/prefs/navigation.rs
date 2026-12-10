@@ -213,7 +213,7 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::scenario::publish_target("prefs:space_mouse_orbit_differs", own.rect);
         if app.preferences.space_mouse_orbit_differs {
             let around = app.preferences.space_mouse_orbit_around;
-            if let Some(chosen) = orbit_around_choices(app, ui, t, "space_mouse_orbit_around", tr!(app, "nav.space_mouse_orbit_around"), around) {
+            if let Some(chosen) = orbit_around_choices(app, ui, t, "space_mouse_orbit_around", tr!(app, "ui.3d_mouse_section"), around) {
                 app.preferences.space_mouse_orbit_around = chosen;
             }
         }

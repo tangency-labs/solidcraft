@@ -3833,14 +3833,14 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         for up in [UpAxis::Z, UpAxis::Y] {
             for fov in [0.0, 0.6] {
-                for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor] {
+                for around in [OrbitAround::ViewCentre, OrbitAround::Origin, OrbitAround::Cursor, OrbitAround::Traced] {
                     let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
                     let mut reference = crate::SolveApp::new(Default::default(), crate::Services::default());
                     let initial = Camera { target: Vec3::new(2.0, 3.0, 4.0), yaw: 0.2, pitch: 0.3, roll: 2.8, fov, up, ..Default::default() };
                     let pivot = match around {
                         OrbitAround::ViewCentre => None,
                         OrbitAround::Origin => Some(Vec3::ZERO),
-                        OrbitAround::Cursor => Some(Vec3::new(7.0, -2.0, 3.0)),
+                        OrbitAround::Cursor | OrbitAround::Traced => Some(Vec3::new(7.0, -2.0, 3.0)),
                     };
                     for a in [&mut app, &mut reference] {
                         a.preferences.free_orbit = true;
@@ -4953,7 +4953,7 @@ mod tests {
     fn continuous_orbit_turns_about_the_orbit_around_point() {
         use crate::prefs::OrbitAround;
         for fov in [0.0, 0.6] {
-            for around in [OrbitAround::Cursor, OrbitAround::Origin, OrbitAround::ViewCentre] {
+            for around in [OrbitAround::Cursor, OrbitAround::Traced, OrbitAround::Origin, OrbitAround::ViewCentre] {
                 let mut s = solidcraft_engine_app::session();
                 s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
                 let mut app = crate::SolveApp::new(s, crate::Services::default());
@@ -4986,7 +4986,8 @@ mod tests {
                 app.cam.distance += 300.0;
                 let rect = app.viewport.rect.unwrap();
                 let held = match around {
-                    OrbitAround::Cursor => crate::prefs::pivot_under(&app, &super::projection(&app, rect), rect.center()),
+                    // A continuous orbit starts at the middle of the view, so these pick the same point.
+                    OrbitAround::Cursor | OrbitAround::Traced => crate::prefs::pivot_under(&app, &super::projection(&app, rect), rect.center()),
                     OrbitAround::Origin => super::Vec3::ZERO,
                     // The view turns about the model the view shows (#17815).
                     OrbitAround::ViewCentre => super::view_middle(&app, rect).unwrap_or(app.cam.target),
@@ -5002,7 +5003,7 @@ mod tests {
                 }
                 assert!((app.cam.yaw - yaw).abs() > 0.1, "{around:?}: the view turned");
                 match around {
-                    OrbitAround::Cursor => {
+                    OrbitAround::Cursor | OrbitAround::Traced => {
                         assert_eq!(app.viewport.spin_pivot, Some(held), "the point is chosen once");
                         let middle = crate::prefs::pivot_under(&app, &super::projection(&app, rect), rect.center());
                         assert!(middle.dist(held) < 30.0, "fov {fov}: the model is still in the middle: {middle:?} vs {held:?}");
