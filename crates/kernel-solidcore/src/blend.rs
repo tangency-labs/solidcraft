@@ -1012,14 +1012,19 @@ pub use solidcraft_kernel_api::ChamferSide;
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
+    // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
     let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
-    let valid = ok(d1)
-        && match side {
-            ChamferSide::Distance(d) => ok(d),
-            ChamferSide::Angle(a) => a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3,
-        };
-    if !valid {
-        return Err(KernelError::Invalid("chamfer sizes must be positive (the angle within 0°…180°)".into()));
+    if !ok(d1) {
+        return Err(KernelError::Invalid("chamfer size must be positive".into()));
+    }
+    match side {
+        ChamferSide::Distance(d) if !ok(d) => {
+            return Err(KernelError::Invalid("the chamfer's second distance must be positive".into()));
+        }
+        ChamferSide::Angle(a) if !(a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3) => {
+            return Err(KernelError::Invalid("the chamfer angle must be more than 0° and less than 180°".into()));
+        }
+        _ => {}
     }
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));

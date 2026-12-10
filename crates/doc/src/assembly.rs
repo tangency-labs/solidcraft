@@ -177,6 +177,26 @@ pub fn is_placement(m: &Mat) -> bool {
         && (m[3][3] - 1.0).abs() < 1e-9
 }
 
+/// Whether `m`, a product of at most `placements` placements that each passed [`is_placement`]
+/// (a world placement down a design's nesting, say), is one: as [`is_placement`], with the
+/// rotation's deviation allowed to reach `placements` times [`ROTATION_TOLERANCE`], what that
+/// many rotations rounded within the tolerance carry together (and a hundredth more for the
+/// products of their errors). Store such a product only as [`exact_placement`] gives it.
+pub fn is_composed_placement(m: &Mat, placements: usize) -> bool {
+    rotation_deviation(m) < ROTATION_TOLERANCE * placements.max(1) as f64 * 1.01 && exact_placement(m).is_some()
+}
+
+/// `m` with its rotation replaced by the nearest exact one (the rest kept), when that is a
+/// placement ([`is_placement`]); `None` when `m` is singular, mirrored or out of range.
+pub fn exact_placement(m: &Mat) -> Option<Mat> {
+    let rotation = nearest_rotation(m)?;
+    let mut out = *m;
+    for (row, exact) in out.iter_mut().zip(rotation).take(3) {
+        row[..3].copy_from_slice(&exact[..3]);
+    }
+    is_placement(&out).then_some(out)
+}
+
 /// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
 /// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
 pub fn is_turn(m: &Mat) -> bool {
@@ -281,14 +301,18 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                     return Ok(());
                 }
                 let source_frame = doc.component_transform(source.component);
-                if !is_placement(frame) || !is_placement(&source_frame) {
+                // Each frame is the product of the placements down to its component, and carries
+                // their rounding; the captured placement is stored exact.
+                let placements = |component: u64| doc.component_ancestors(component).len().saturating_sub(1);
+                let (by_author, by_source) = (placements(author), placements(source.component));
+                if !is_composed_placement(frame, by_author) || !is_composed_placement(&source_frame, by_source) {
                     return Err(DocError::Invalid("invalid construction plane capture frame".into()));
                 }
                 let inverse = mat_inverse(frame).ok_or_else(|| DocError::Invalid("sketch author placement cannot be inverted".into()))?;
                 let captured = mat_mul(&inverse, &source_frame);
-                if !is_placement(&captured) {
-                    return Err(DocError::Invalid("invalid captured construction plane placement".into()));
-                }
+                let captured = exact_placement(&captured)
+                    .filter(|_| is_composed_placement(&captured, by_author + by_source))
+                    .ok_or_else(|| DocError::Invalid("invalid captured construction plane placement".into()))?;
                 *placement = Some(captured);
                 return Ok(());
             }
@@ -809,6 +833,18 @@ impl FeatureKind {
             map_vector_expr(m, translate);
             if linear_determinant(m) < 0.0 {
                 rotate_axis.0 = -rotate_axis.0;
+            }
+        }
+        // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
+        // in, not a point.
+        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0
+                && let Some(axis) = rotate_axis
+            {
+                axis.0 = -axis.0;
             }
         }
     }
