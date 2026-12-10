@@ -1908,6 +1908,28 @@ fn a_dragged_dimension_snaps_to_its_part_offset_and_alt_drags_it_freely() {
     assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step a drag");
 }
 
+/// A dimension's text dragged across its part snaps on the other side too: its line lands on the
+/// part offset there. The drag is one undo step.
+#[test]
+fn a_dimension_dragged_across_its_part_snaps_on_its_other_side() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (from, before) = text_of(&mut h, id);
+    let part_offset = number(&before["record"]["offset_mm"]).abs();
+    let line = number(&before["layout"]["dimension_lines"][0][0][1]);
+    // The plate runs from y = 175 to 185 on paper: the line goes as far past its other edge, and 0.8 more.
+    let across = if line < 175.0 { 185.0 + (175.0 - line) + 0.8 } else { 175.0 - (line - 185.0) - 0.8 };
+    let to = Vec2::new(from.x + 12.0, from.y + (across - line));
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(to.x, to.y)], "steps": 12})).unwrap();
+    h.frames(2);
+    let (_, after) = text_of(&mut h, id);
+    let moved = number(&after["layout"]["dimension_lines"][0][0][1]);
+    assert_ne!((moved - 180.0).signum(), (line - 180.0).signum(), "on the other side: {after}");
+    assert!((number(&after["record"]["offset_mm"]).abs() - part_offset).abs() < 1e-9, "on the part offset there: {after}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
 /// A dimension's text let go near the middle of its line is centred there, so it follows the
 /// model; the drag and the centring are one undo step.
 #[test]
