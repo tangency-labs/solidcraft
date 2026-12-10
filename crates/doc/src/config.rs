@@ -365,7 +365,16 @@ impl Document {
     pub fn config_key(&self, c: &Column) -> String {
         match c {
             Column::Param(n) => format!("param:{n}"),
-            Column::Suppress(id) => format!("suppress:{}", self.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string())),
+            Column::Suppress(id) => {
+                // As for joints and folders: the name when it picks out this feature alone, else the id.
+                let key = self
+                    .feature(*id)
+                    .filter(|f| {
+                        !f.name.is_empty() && f.name.parse::<u64>().is_err() && self.features.iter().filter(|other| other.name == f.name).count() == 1
+                    })
+                    .map_or_else(|| id.to_string(), |f| f.name.clone());
+                format!("suppress:{key}")
+            }
             Column::SuppressJoint(id) => {
                 let key = self
                     .joint(*id)
