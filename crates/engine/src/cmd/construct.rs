@@ -12,7 +12,7 @@ use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
-use super::features::{add_feature, add_feature_local, check_expr, plane_param, sketch_id};
+use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
@@ -398,49 +398,30 @@ fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 fn axis(s: &mut Session, p: &Value, def: AxisDef) -> Result<Value> {
-    construction(s, p, FeatureKind::ConstructionAxis { def })
+    add_feature(s, p, FeatureKind::ConstructionAxis { def })
 }
 
 fn point(s: &mut Session, p: &Value, def: PointDef) -> Result<Value> {
-    construction(s, p, FeatureKind::ConstructionPoint { def })
+    add_feature(s, p, FeatureKind::ConstructionPoint { def })
 }
 
 fn plane(s: &mut Session, p: &Value, plane: PlaneRef) -> Result<Value> {
-    construction(s, p, FeatureKind::ConstructionPlane { plane })
+    add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
-/// A construction feature from world picks. Where it goes into a moved component's frame, its
-/// picks are named there, after the move (#30211): [`pick_ref`] left them unnamed.
-fn construction(s: &mut Session, p: &Value, mut kind: FeatureKind) -> Result<Value> {
-    if !super::component::moves_into_active_frame(s) {
-        return add_feature(s, p, kind);
-    }
-    super::component::to_active_frame(s, &mut kind);
-    let st = s.model.state();
-    let refs = match &mut kind {
-        FeatureKind::ConstructionAxis { def } => def.refs_mut(),
-        FeatureKind::ConstructionPoint { def } => def.refs_mut(),
-        FeatureKind::ConstructionPlane { plane } => plane.refs_mut(),
-        _ => Vec::new(),
-    };
-    for r in refs {
-        r.name_picks(&st);
-    }
-    add_feature_local(s, p, kind)
+/// A construction command's reference, as [`geo`] reads it, with its picks named in
+/// [`pick_names`].
+pub(super) fn pick_ref(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
+    geo_in(s, v, cmd, what, &*pick_names(s)?)
 }
 
-/// A construction command's reference, as [`geo`] reads it. Its picks are in the world: where
-/// the feature then goes into a moved component's frame (`component::to_active_frame`), they are
-/// left unnamed here, as the component's unmoved model would give them the names of whatever lies
-/// at their world position (#30211). [`construction`] names them once they are in the frame.
-fn pick_ref(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
-    geo_in(s, v, cmd, what, &pick_names(s))
-}
-
-/// The model a construction command names its picks in: none where its feature goes into a
-/// moved component's frame ([`pick_ref`]).
-fn pick_names(s: &Session) -> std::sync::Arc<solidcraft_doc::ModelState> {
-    if super::component::moves_into_active_frame(s) { std::sync::Arc::default() } else { s.model.state() }
+/// The model a construction command names its picks in. Where the feature goes into a moved
+/// component's frame (`component::to_active_frame`), its picks are still in the world, so they
+/// are named in the world, where they lie, and keep that name as they move (#30211). Named in
+/// the unmoved model, a pick would take the name of whatever lies at its world position there:
+/// another body of the component, or a root body.
+pub(super) fn pick_names(s: &Session) -> Result<std::sync::Arc<solidcraft_doc::ModelState>> {
+    if super::component::moves_into_active_frame(s) { s.world_state() } else { Ok(s.model.state()) }
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
@@ -528,12 +509,12 @@ fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
 /// `cmd` makes no point). Shared by the constructors and the world-to-authoring-frame boundary,
 /// which maps an edit's saved references once (`frames`).
 pub(crate) fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
-    picked_point_in(s, cmd, p, &pick_names(s))
+    picked_point_in(s, cmd, p, &*pick_names(s)?)
 }
 
-/// [`picked_point`], with its picked faces and edges named in `st`. The frame boundary reads
-/// world picks with nothing to name them in: named in the component's own model before they are
-/// moved into its frame, a pick would take the name of whatever lies there unmoved.
+/// [`picked_point`], with its picked faces and edges named in `st`. The frame boundary names an
+/// edit's world picks in the world, where they lie, before it moves them into the component's
+/// frame ([`pick_names`]).
 pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PointDef>> {
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
@@ -591,7 +572,7 @@ fn plane_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 /// reads them (`None`: `cmd` makes no such plane). Shared by the constructors and the
 /// world-to-authoring-frame boundary, which maps an edit's saved references once (`frames`).
 pub(crate) fn picked_plane(s: &Session, cmd: &str, p: &Value) -> Result<Option<PlaneRef>> {
-    picked_plane_in(s, cmd, p, &pick_names(s))
+    picked_plane_in(s, cmd, p, &*pick_names(s)?)
 }
 
 /// [`picked_plane`], with its picks named in `st`, as [`picked_point_in`].
