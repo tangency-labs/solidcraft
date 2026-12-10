@@ -13,12 +13,12 @@ not modelling a part through MCP.
 
 ## Review is strict: write every PR as if the strictest reviewer you know will read every line
 
-Maintainers read the whole diff. Shortcuts get PRs closed, and the ones below get the author banned
-from the project. They count the same as submitting malicious code:
+Maintainers read the whole diff. Shortcuts get PRs closed. The ones below will not be accepted, so
+do not even try them unless you have talked to the owner first and he said yes:
 
 - **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
   new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
-  maintainer asked for exactly that in an issue first. Not "off by default", not "optional", not "small".
+  the owner asked for exactly that first. Not "off by default", not "optional", not "small".
 - **Building your own UI pieces** instead of using the UI kit (`crates/ui-kit`): hand-painted buttons,
   switches, pills, panels or menus, your own icons or colours, your own spacing. Every control comes
   from the kit, every icon from the app's icon set, every colour from theme tokens. If the kit lacks
