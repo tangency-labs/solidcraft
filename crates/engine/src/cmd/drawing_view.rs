@@ -1284,13 +1284,16 @@ fn configuration_of(s: &Session, chosen: &ConfigurationParam, cmd: &str) -> Resu
 }
 
 /// `chosen` as a view saves it, for `cmd`: assembled, or an exploded view of the design found by its
-/// id or name, as `explode.show` finds one.
+/// id or name, as `explode.show` finds one: a name several views share is refused with their ids.
 fn exploded_of(s: &Session, chosen: &ExplodedParam, cmd: &str) -> Result<Exploded> {
     let views = &s.doc.assembly.exploded;
     let found = match chosen {
         ExplodedParam::Assembled => return Ok(Exploded::Assembled),
         ExplodedParam::Id(id) => views.iter().find(|v| v.id == *id).ok_or_else(|| id.to_string()),
-        ExplodedParam::Name(name) => views.iter().find(|v| v.name == *name || v.id.to_string() == *name).ok_or_else(|| name.clone()),
+        ExplodedParam::Name(name) => {
+            let named = views.iter().filter(|v| v.name == *name || v.id.to_string() == *name).map(|v| (v.id, v));
+            crate::params::unique_reference(cmd, "exploded view", name, named)?.ok_or_else(|| name.clone())
+        }
     };
     found.map(|v| Exploded::View(v.id)).map_err(|key| bad(cmd, format!("no exploded view `{key}` in the design")))
 }

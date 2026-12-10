@@ -3774,6 +3774,33 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(full_check.is_valid(), "{}", full_check.text);
 }
 
+/// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
+/// swept along a helix on its side face, the profile starting on the helix. The path is a
+/// spline fitted to 0.01, so the two bead edges that should lie on the cylinder weave about
+/// it by a few thousandths, crossing it several times; the cylinder cut a chain of slivers
+/// off the bead's faces beside them and the join failed ("the intersection loop is left
+/// open across the cut"). The edges now take those curves. The result is one valid solid;
+/// the bead's round profile straddles the cylinder's surface, so the join adds a part of
+/// the bead's volume that is neither a tenth of it nor nine tenths (loose bounds on purpose:
+/// the overlap has no closed form here), to the cylinder's pi 40^2 6.
+#[test]
+fn a_bead_whose_edges_weave_about_a_cylinder_joins_to_it() {
+    all_fixes();
+    let body = traced_operands("issue_29376_bead_on_cylinder_r40");
+    let (core, bead) = (body("core"), body("bead"));
+    let (core_volume, bead_volume) = (volume(&core), volume(&bead));
+    assert!(near(core_volume, PI * 40.0 * 40.0 * 6.0), "{core_volume}");
+    let joined = boolean(core, bead, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = volume(&joined);
+    assert!(
+        v > core_volume + 0.1 * bead_volume && v < core_volume + 0.9 * bead_volume,
+        "volume {v}, cylinder {core_volume}, bead {bead_volume}"
+    );
+}
+
 /// #16237's cut as SolidCraft passed it: the block less a stadium sketched with its bottom
 /// 3.756e-11 below z = 12, less the rectangle cut from z = 12 up, flush with the block's top and
 /// back. It failed in the merge; it is the closed form of the block, the stadium and the cut.
@@ -10630,5 +10657,127 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
             (v_thin - v_exact) < 0.2 && (v_exact - v_thick) < 0.2,
             "{name} tangent cut must sit continuously between non-grazing neighbours: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
         );
+    }
+}
+
+/// A straight-to-arc NURBS wall whose vertical seam at `(10, -5)` meets a tongue's top
+/// face edge within tolerance along `y = -5 + dy` splits two vertex images inside the seam
+/// proto vertex's absorbed ball. Keeping the closed-loop partner's live vertex definition and
+/// combining the two vertex images inside `absorbed_reach` keeps both operands valid across
+/// `Union`, `Subtract`, and `Intersect` in either order.
+#[test]
+fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
+    all_fixes();
+    let r = 4.75_f64;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let cy = -5.0 + r;
+    let nurbs_arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [10.0, -5.0, 0.0, 1.0],
+            [10.0 + r, -5.0, 0.0, w],
+            [10.0 + r, cy, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let make_wall = || {
+        let profile = vec![
+            Curve::Line {
+                start: [-5.0, -5.0, 0.0],
+                end: [10.0, -5.0, 0.0],
+            },
+            nurbs_arc.clone(),
+            Curve::Line {
+                start: [10.0 + r, cy, 0.0],
+                end: [10.0 + r, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [10.0 + r, 5.0, 0.0],
+                end: [-5.0, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [-5.0, 5.0, 0.0],
+                end: [-5.0, -5.0, 0.0],
+            },
+        ];
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    for dy in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9] {
+        let ys = -5.0 + dy;
+        let make_tongue = || {
+            let profile = vec![
+                Curve::Line {
+                    start: [6.0, ys, 0.5],
+                    end: [12.4, ys, 0.5],
+                },
+                Curve::Line {
+                    start: [12.4, ys, 0.5],
+                    end: [10.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [10.0, ys, 2.4],
+                    end: [6.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [6.0, ys, 2.4],
+                    end: [6.0, ys, 0.5],
+                },
+            ];
+            extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                3.0,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+
+        let va = volume(&make_wall());
+        let vb = volume(&make_tongue());
+
+        let check_valid = |label: &str, res: Option<Body>| -> f64 {
+            let body = res.unwrap_or_else(|| panic!("dy={dy:e} {label}: unexpected empty"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "dy={dy:e} {label}: {}", chk.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "dy={dy:e} {label}");
+            volume(&body)
+        };
+
+        let vu_ab = check_valid(
+            "Union(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Union).unwrap(),
+        );
+        let vu_ba = check_valid(
+            "Union(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Union).unwrap(),
+        );
+        let vs_ab = check_valid(
+            "Subtract(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Subtract).unwrap(),
+        );
+        let vs_ba = check_valid(
+            "Subtract(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Subtract).unwrap(),
+        );
+        let vi = check_valid(
+            "Intersect(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Intersect).unwrap(),
+        );
+
+        assert!(near(vu_ab, vu_ba), "dy={dy:e}: {vu_ab} vs {vu_ba}");
+        assert!(near(vu_ab + vi, va + vb), "dy={dy:e}: union conservation");
+        assert!(near(vs_ab, va - vi), "dy={dy:e}: sub A-B conservation");
+        assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }

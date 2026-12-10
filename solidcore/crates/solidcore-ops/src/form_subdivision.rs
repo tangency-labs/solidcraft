@@ -94,11 +94,6 @@ pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
     kernel::regular_bezier(net.map(vec3)).map(record_vec3)
 }
 
-/// Project a finite displacement onto its reflection plane.
-pub fn mirror_tangent(delta: Vec3, axis: usize) -> Option<Vec3> {
-    kernel::mirror_tangent(vec3(delta), axis).map(record_vec3)
-}
-
 /// Portable ruled-wall coordinates, separate from preview topology and ownership.
 pub struct TrimWallGeometry {
     /// Translated boundary samples in directed order.

@@ -10,6 +10,7 @@ pub use solidcore_ops::form_fill;
 pub use solidcore_ops::form_match;
 pub use solidcore_ops::form_pipe;
 pub use solidcore_ops::form_subdivision;
+pub use solidcore_ops::form_symmetry;
 pub use solidcore_ops::forms_view_queries;
 pub use solidcore_ops::ordered_solve;
 
