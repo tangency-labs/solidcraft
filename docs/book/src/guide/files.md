@@ -783,8 +783,13 @@ and choose **Unlock**.
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
 open **Opacity** and choose a percentage.
 
-To give the image its true size, right-click it, choose **Calibrate**, click two points on it and
-enter the real distance between them.
+To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
+enter the real distance between them and click **Calibrate**.
+
+If **Calibrate** is greyed out in the menu, the canvas is locked or follows a sketch frame. Unlock a
+locked canvas first. A canvas that follows a frame takes its size from the sketch: in **Edit
+Canvas**, either click **Edit Sketch** and resize the frame, or untick **Follow a frame in the
+sketch** and then calibrate.
 
 ## Canvas to Sketch: selected regions and shared tolerance
 
