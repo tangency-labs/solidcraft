@@ -23543,6 +23543,23 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
     })
 }
 
+/// Applies the tool of a solid made on its own (a Box, Cylinder, Sphere, Torus, Wedge or Cone)
+/// with `apply`. A cut that leaves every body as it was says so, as a cut extrude does (#9969):
+/// a solid placed beside the body, or too small to reach it, changed nothing without a word.
+fn primitive_applied(
+    st: &mut ModelState,
+    operation: Operation,
+    warning: &mut Option<String>,
+    apply: impl FnOnce(&mut ModelState) -> Result<()>,
+) -> Result<()> {
+    let before: Option<Vec<Body>> = (operation == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+    apply(st)?;
+    if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
+        append_warning(warning, "the cut removes no material; check where the solid lies and its size".into());
+    }
+    Ok(())
+}
+
 /// Whether hole tool `tool` is clear of every body the hole cuts, by their exact boxes (#10701).
 /// Boxes only: a probe boolean for every hole of a large hole pattern would double its work. A
 /// body whose exact box is unknown, or one of another component (in another frame), leaves the
@@ -30000,7 +30017,9 @@ fn eval_feature_kind(
             let corner = box_low_corner(pivot, s, *centred);
             let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
-            apply_traced(doc, st, f, vec![crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| {
+                apply_traced(doc, st, f, vec![crate::lineage::box_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            })
         }
         FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
             let axis = direction(vals, axis, "axis")?;
@@ -30008,27 +30027,29 @@ fn eval_feature_kind(
             let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
             let b = kernel::cylinder(base, axis, radius, height)?;
             let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
-            apply_traced(doc, st, f, vec![crate::lineage::cylinder_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| {
+                apply_traced(doc, st, f, vec![crate::lineage::cylinder_tool(b).with_recipe(tool_recipe(doc, f, vals))], *operation, &[])
+            })
         }
         FeatureKind::Sphere { center, radius, operation } => {
             let b = kernel::sphere(point(vals, center)?, val(vals, radius, Kind::Length)?)?;
-            apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| apply_traced(doc, st, f, vec![crate::lineage::sphere_tool(b)], *operation, &[]))
         }
         FeatureKind::Torus { center, major, minor, operation } => {
             let b = kernel::torus(point(vals, center)?, val(vals, major, Kind::Length)?, val(vals, minor, Kind::Length)?)?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, turn } => {
             let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
             let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
-            apply_op(doc, st, f, vec![b], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
             let axis = direction(vals, axis, "axis")?;
             let tool = more::cone(cylinder_base(vals, st, f, base, axis)?, axis, radius, top_radius, height)?;
-            apply_traced(doc, st, f, vec![tool], *operation, &[])
+            primitive_applied(st, *operation, warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Combine { target, tools, operation, keep_tools, offset, offset_edges, offset_faces, offset_radius, placement } => {
             if tools.iter().any(|t| t == target) {

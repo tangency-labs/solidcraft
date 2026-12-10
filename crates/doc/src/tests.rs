@@ -2954,6 +2954,84 @@ fn primitives_and_combine() {
     assert!(rel(measure(&st.bodies[0].body).unwrap().volume, 1000.0 - std::f64::consts::PI * 40.0) < 1e-3);
 }
 
+/// A cut by a solid drawn on its own (a Box, Cylinder, Sphere, Torus, Wedge or Cone) that lies
+/// clear of the body changes nothing and says so, as a cut extrude does (#9969); one that takes
+/// material says nothing. A 10 mm cube is cut by each solid 2 mm across, at x 4 (inside the
+/// cube's top) and at x 40 (beside it).
+#[test]
+fn a_primitive_cut_that_removes_nothing_says_so() {
+    let at = |x: f64| point_expr(Vec3::new(x, 4.0, 8.0));
+    let solids: [(&str, &dyn Fn(f64) -> FeatureKind); 6] = [
+        ("box", &|x| FeatureKind::Box {
+            corner: at(x),
+            length: "2".into(),
+            width: "2".into(),
+            height: "4".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        }),
+        ("cylinder", &|x| FeatureKind::Cylinder {
+            base: at(x + 1.0),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "1".into(),
+            height: "4".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        }),
+        ("sphere", &|x| FeatureKind::Sphere { center: at(x + 1.0), radius: "1".into(), operation: Operation::Cut }),
+        ("torus", &|x| FeatureKind::Torus { center: at(x + 1.0), major: "1.5".into(), minor: "0.5".into(), operation: Operation::Cut }),
+        ("wedge", &|x| FeatureKind::Wedge {
+            corner: at(x),
+            length: "2".into(),
+            width: "2".into(),
+            height: "4".into(),
+            top_x_min: "0".into(),
+            top_x_max: "1".into(),
+            top_z_min: "0".into(),
+            top_z_max: "2".into(),
+            operation: Operation::Cut,
+            turn: None,
+        }),
+        ("cone", &|x| FeatureKind::Cone {
+            base: at(x + 1.0),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "1".into(),
+            top_radius: "0.5".into(),
+            height: "4".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        }),
+    ];
+    for (name, solid) in solids {
+        for (x, misses) in [(4.0, false), (40.0, true)] {
+            let mut doc = Document::new("p");
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::ZERO),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+            let cut = doc.add_feature(solid(x), None).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            let r = m.result(cut).unwrap();
+            assert!(r.error.is_none(), "{name} at x {x}: {:?}", r.error);
+            let volume = measure(&m.state().bodies[0].body).unwrap().volume;
+            assert_eq!(rel(volume, 1000.0) < 1e-9, misses, "{name} at x {x}: {volume}");
+            let said = r.warning.as_deref().unwrap_or_default();
+            assert_eq!(said.contains("the cut removes no material"), misses, "{name} at x {x}: {said:?}");
+        }
+    }
+}
+
 #[test]
 fn hostile_expressions_never_panic() {
     // A deterministic stream of nasty inputs: random tokens, deep nesting, huge numbers.
