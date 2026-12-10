@@ -803,10 +803,17 @@ fn manufacture_tab_shows_every_cam_command_with_a_drawn_icon() {
     assert!(crate::toolbar::TABS.contains(&"MANUFACTURE"));
     let specs = solidcraft_engine::command_specs();
     let on_tab: Vec<_> = specs.iter().filter(|c| c.tab == "MANUFACTURE").collect();
-    assert_eq!(on_tab.len(), 11, "cam.op.edit and the removals are reached from the window");
+    assert_eq!(
+        on_tab.len(),
+        13,
+        "cam.op.edit and the removals are reached from the window; cam.list, cam.engagement, cam.op.vcarve and cam.op.engagement_driven are on the tab"
+    );
     for c in on_tab {
         assert!(crate::toolbar::panels("MANUFACTURE").contains(&c.panel), "{}: panel {}", c.id, c.panel);
-        assert!(c.icon.starts_with("cam_"), "{}", c.id);
+        // The window's actions use the generic list, measure and play icons; every other command
+        // on the tab draws its own CAM icon.
+        let generic = [("cam.list", "list"), ("cam.engagement", "measure"), ("cam.simulate", "play")];
+        assert!(c.icon.starts_with("cam_") || generic.contains(&(c.id, c.icon)), "{}: icon {}", c.id, c.icon);
         let mut h = lab();
         h.app.start(c.id);
         assert_eq!(
@@ -817,4 +824,45 @@ fn manufacture_tab_shows_every_cam_command_with_a_drawn_icon() {
         );
         h.frames(2);
     }
+}
+
+#[test]
+fn engagement_driven_form_sends_its_own_inputs_and_edits_them() {
+    let mut h = sketched();
+    h.app.run("cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6, "spindle_rpm": 10000, "feed": 600})).unwrap();
+    h.app.run("cam.setup.create", json!({})).unwrap();
+    // It is on the Manufacture tab, under Milling, and its icon is its own.
+    let specs = solidcraft_engine::command_specs();
+    let spec = solidcraft_engine::find_command("cam.op.engagement_driven").expect("registered");
+    assert_eq!((spec.tab, spec.panel, spec.icon), ("MANUFACTURE", "MILLING", "cam_clearing"));
+    let (milling, _) = crate::workspace::layout("MANUFACTURE", "MILLING", &specs).expect("a Milling section");
+    assert!(milling.iter().any(|c| c.id == "cam.op.engagement_driven"));
+
+    // The tab's button starts its form, which sends the engaged arc and the allowances it holds.
+    h.app.start("cam.op.engagement_driven");
+    let form = h.app.manufacture.form.clone().expect("engagement-driven form");
+    let Form::Op(op) = &form else { panic!("not an operation form") };
+    assert_eq!(op.kind, OpKind::Clearing);
+    let mut op = op.as_ref().clone();
+    op.bottom = "-3 mm".into();
+    op.max_arc = "60 deg".into();
+    op.min_cut = "0.5 mm".into();
+    op.wall_allowance = "0.2 mm".into();
+    op.ramp_angle = "10 deg".into();
+    let (id, p) = command(&Form::Op(Box::new(op))).unwrap();
+    assert_eq!(id, "cam.op.engagement_driven");
+    assert_eq!((p["max_arc"].as_str(), p["min_cut"].as_str()), (Some("60 deg"), Some("0.5 mm")));
+    assert_eq!((p["wall_allowance"].as_str(), p["ramp_angle"].as_str()), (Some("0.2 mm"), Some("10 deg")));
+    assert_eq!(p["climb"].as_bool(), Some(true));
+
+    // Run for real, then the row's Edit fills the form from the operation it made.
+    h.app.run("cam.op.engagement_driven", p).unwrap();
+    let listed = h.app.session.execute("cam.list", &json!({})).unwrap();
+    let setup = listed["setups"][0].clone();
+    let op = setup["operations"][0].clone();
+    assert_eq!(op["kind"].as_str(), Some("engagement-driven"));
+    let form = edit_form(&h.app, &setup, &op).expect("the operation has a form");
+    let Form::Op(op) = &form else { panic!("not an operation form") };
+    assert_eq!(op.kind, OpKind::Clearing);
+    assert_eq!((op.max_arc.as_str(), op.wall_allowance.as_str()), ("60 deg", "0.2 mm"));
 }
