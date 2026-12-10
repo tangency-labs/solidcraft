@@ -4157,6 +4157,8 @@ impl Session {
             return Vec::new();
         }
         let mut restored = Vec::new();
+        let active = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
+        let holds = |other: &solidcraft_doc::Feature, base: &str| other.body_names.iter().chain(&other.kept_names).any(|name| name == base);
         for feature in &doc.features {
             if matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
@@ -4170,11 +4172,19 @@ impl Session {
                 let mut names = current.clone();
                 for (index, slot) in names.iter_mut().enumerate() {
                     let Some(base) = requested.get(index).filter(|name| !name.is_empty()) else { continue };
-                    if doc.features.iter().any(|other| {
+                    // An active body outside the alternatives keeps the name: evaluation would not
+                    // give it to this feature, so restoring it would only rebuild for nothing.
+                    let held_by_active = doc.features.iter().take(active).any(|other| {
                         other.id != feature.id
-                            && other.body_names.iter().chain(&other.kept_names).any(|name| name == base)
-                            && Self::doc_configuration_alternatives(doc, feature.id, other.id)
-                    }) {
+                            && !other.suppressed
+                            && holds(other, base)
+                            && !Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                    });
+                    if !held_by_active
+                        && doc.features.iter().any(|other| {
+                            other.id != feature.id && holds(other, base) && Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                        })
+                    {
                         *slot = base.to_string();
                     }
                 }
