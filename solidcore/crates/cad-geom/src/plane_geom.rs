@@ -253,13 +253,8 @@ mod flush_tests {
     fn faces_that_do_not_face_or_overlap_do_not_snap() {
         let top = square(10.0, Vec3::Z).flush_target().expect("target");
         assert!(flush_gap(&square(12.0, Vec3::Z), Vec3::ZERO, &top, 2e-4).is_none());
-        assert!(flush_gap(
-            &square(12.0, Vec3::new(0.1, 0.0, -1.0)),
-            Vec3::ZERO,
-            &top,
-            2e-4
-        )
-        .is_none());
+        let tilted = square(12.0, Vec3::new(0.1, 0.0, -1.0));
+        assert!(flush_gap(&tilted, Vec3::ZERO, &top, 2e-4).is_none());
         assert!(flush_gap(&square(12.0, DOWN), Vec3::new(20.0, 0.0, 0.0), &top, 2e-4).is_none());
         assert!(flush_gap(&square(12.0, Vec3::ZERO), Vec3::ZERO, &top, 2e-4).is_none());
         assert_eq!(FlatOutline::default().flush_target(), None);
