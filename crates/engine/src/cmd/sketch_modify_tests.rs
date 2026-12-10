@@ -6665,6 +6665,91 @@ fn mirror_origin_axis_in_rotated_plane_reuses_projection_and_rejects_invalid_lin
     }
 }
 
+/// #29270: a component's origin axis, by the key the Browser picks it by (`o:<id>/origin/Y`), is a
+/// mirror line: in a sketch of that component, and from another component where it stands. Its
+/// axis square to the sketch is refused, leaving the design as it was.
+#[test]
+fn a_components_origin_axis_is_a_mirror_line() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let part = s.doc.occurrence_of(s.doc.find_component("Part").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [100, 0, 0], "move_grounded": true}));
+    let copy_of = |s: &mut Session, axis: String| {
+        let out = run(s, "sketch.mirror", json!({"entities": ["source"], "line": {"axis": axis}}));
+        let sk = sketch(s);
+        let copy = out["curves"][0].as_str().unwrap().to_string();
+        let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
+        (at("source.start"), at("source.end"), at(&format!("{copy}.end")), at(&format!("{copy}.start")))
+    };
+    // In a sketch of the active component, on its own XY: its Y axis is the sketch's y line.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.mirror", &json!({"entities": ["source"], "line": {"axis": format!("o:{part}/origin/Z")}})).unwrap_err().to_string();
+    assert!(err.contains("perpendicular"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.finish", json!({}));
+    // From the design, on XY: the component's Y axis stands at x = 100.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, format!("o:{part}/origin/Y"));
+    assert!(ca.dist(Vec2::new(200.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(200.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let from_root = s.active_sketch.unwrap();
+    // A construction axis, by its name: x = 30 in the design's XY.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": "Guide"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, "Guide".to_string());
+    assert!(ca.dist(Vec2::new(60.0 - a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(60.0 - b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A construction axis named as the part's X axis, at y = 20, comes before that axis (at
+    // y = 0), as everywhere a name or Browser key is read.
+    let shadowed = format!("o:{part}/origin/X");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 20, 0]}, "b": {"point": [10, 20, 0]}, "name": shadowed}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let (a, b, ca, cb) = copy_of(&mut s, shadowed);
+    assert!(ca.dist(Vec2::new(a.x, 40.0 - a.y)) < 1e-6 && cb.dist(Vec2::new(b.x, 40.0 - b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // In a sketch of a part turned a quarter about Z and moved: the part's Y axis is the sketch's
+    // own y line, where the mirror puts its line straight away.
+    run(&mut s, "component.create", json!({"name": "Turned", "parent": 0}));
+    let turned = s.doc.occurrence_of(s.doc.find_component("Turned").unwrap()).unwrap().id;
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": turned, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [15, 8]], "ids": ["source"]}));
+    let key = format!("o:{turned}/origin/Y");
+    let (a, b, ca, cb) = copy_of(&mut s, key.clone());
+    assert!(ca.dist(Vec2::new(-a.x, a.y)) < 1e-6 && cb.dist(Vec2::new(-b.x, b.y)) < 1e-6, "{a:?} {b:?}: {ca:?} {cb:?}");
+    let sk = sketch(&s);
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the part's Y axis is a link");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!(a.x.abs() < 1e-6 && b.x.abs() < 1e-6, "the sketch's y line: {a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+    // A construction axis given the part's Y key later in the timeline leaves the earlier
+    // sketch's link on the part's axis: it is not lost, and the copy stays at 200 - x.
+    run(&mut s, "sketch.finish", json!({}));
+    let key = format!("o:{part}/origin/Y");
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 10, 0]}, "name": key}));
+    let st = s.model.state();
+    let sk = &st.sketch(from_root).unwrap().sketch;
+    let link = sk.links.iter().find(|l| matches!(&l.source, LinkSource::Axis { name } if *name == key)).expect("the earlier sketch's link");
+    assert!(!link.lost, "the earlier sketch keeps the part's axis");
+    match sk.shape(sk.link_curves(&link.id)[0]) {
+        Some(solidcraft_sketch::Shape::Line { a, b }) => assert!((a.x - 100.0).abs() < 1e-6 && (b.x - 100.0).abs() < 1e-6, "{a:?} {b:?}"),
+        other => panic!("the part's Y axis is not a line: {other:?}"),
+    }
+}
+
 /// #8201: a sketch on a face or on any other plane that an origin axis does not lie in still
 /// mirrors about that axis, using the axis's projection into the sketch plane.
 #[test]

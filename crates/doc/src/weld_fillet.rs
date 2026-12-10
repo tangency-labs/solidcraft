@@ -1473,4 +1473,32 @@ mod tests {
         let flat = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), FilletFace::Flat)).unwrap().notices;
         assert!(throats_told(&flat).is_empty(), "{flat:?}");
     }
+
+    /// A 20 mm branch tube from the axis of a 40 mm main tube along x, as one part, the branch
+    /// turned `turn` degrees about its own axis first (its seam elsewhere, the same tubes), and
+    /// points picking the branch's side and the main's far side.
+    fn tube_branch(turn: f64) -> (Body, [[f64; 3]; 2]) {
+        let (o, x) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let main = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -60.0), Vec3::new(0.0, 0.0, 1.0), 20.0, 120.0).unwrap();
+        let branch = solidcraft_kernel::cylinder(o, x, 10.0, 60.0).unwrap();
+        let branch = solidcraft_kernel::transform(&branch, o, o, x, turn.to_radians()).unwrap();
+        let part = solidcraft_kernel::boolean(&main, &branch, BoolOp::Union).unwrap().unwrap();
+        (part, [[40.0, 10.0, 0.0], [-20.0, 0.0, -30.0]])
+    }
+
+    /// #24180 W80: round a 20 mm branch on a 40 mm main a fillet weld of constant legs builds at
+    /// the sizes whose feet cross a tube's seam: 2.5 and 4 as the branch is made, 3 and 4 with
+    /// it turned 90 degrees. Before, a foot just past the seam did not converge, so the weld
+    /// failed at those sizes and built at the ones between.
+    #[test]
+    fn a_fillet_weld_round_a_branch_tube_builds_where_its_feet_cross_a_seam() {
+        for (turn, legs) in [(0.0, 2.5), (0.0, 4.0), (90.0, 3.0), (90.0, 4.0)] {
+            let (part, picks) = tube_branch(turn);
+            let before = part.record().clone();
+            let got = fillet_weld(&weld(&part, vec![FilletPick::Faces(picks)], FilletSize::Legs([legs, legs]), FilletFace::Flat))
+                .unwrap_or_else(|e| panic!("turned {turn}, legs {legs}: {e}"));
+            assert!(got.body.volume_at(1e-6).is_some_and(|v| v > 0.0), "turned {turn}, legs {legs}");
+            assert!(part.record() == &before, "the tubes changed");
+        }
+    }
 }

@@ -128,10 +128,19 @@ mod tests {
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":script,"holes":[]}]})).is_ok());
         let oversized = (0..=MAX_WHOLE_LOOP_CURVES).map(|index| format!("c{index}")).collect::<Vec<_>>();
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":oversized,"holes":[]}]})).is_err());
-        let too_many_holes = (0..129).map(|index| vec![format!("hole{index:03}")]).collect::<Vec<_>>();
-        assert!(
-            whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":too_many_holes}]})).is_err()
-        );
+        // A profile is read with as many holes as a pick of it may name (#18759), in a pick given
+        // by itself and in a design. One hole more is refused.
+        use crate::profile_refs::MAX_MODEL_WHOLE_HOLES;
+        let holey = |count: usize| {
+            let holes = (0..count).map(|index| vec![format!("hole{index:04}")]).collect::<Vec<_>>();
+            json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":holes}]})
+        };
+        for count in [129, MAX_MODEL_WHOLE_HOLES] {
+            assert!(whole_profile_selection_from_value(&holey(count)).is_ok(), "{count} holes");
+            assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(count)}]})).is_ok(), "{count} holes in a design");
+        }
+        assert!(whole_profile_selection_from_value(&holey(MAX_MODEL_WHOLE_HOLES + 1)).is_err());
+        assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(MAX_MODEL_WHOLE_HOLES + 1)}]})).is_err());
         let full = |profile: usize| {
             let outer = (0..MAX_WHOLE_LOOP_CURVES).map(|curve| format!("p{profile}c{curve}")).collect::<Vec<_>>();
             json!({"outer":outer,"holes":[]})
@@ -376,6 +385,7 @@ mod tests {
                             from_ref: None,
                             extend_to_face: false,
                             to_snapped_face: false,
+                            to_next: false,
                         },
                         operation: crate::Operation::NewBody,
                         targets: vec![],

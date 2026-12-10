@@ -236,8 +236,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let located = if locate {
         // The freedom left once the shape and its sizes are in, read from the sketch itself: `added`
-        // is keyed by role, so its last entry is not the last dimension placed.
-        let dof = solve_now(&scratch, &params).map(|solve| solve.dof as u64);
+        // is keyed by role, so its last entry is not the last dimension placed. Counted as
+        // [`dof_of`] reads each placement's reply (the planar sketch's, an infinite line's
+        // sliding points included, #28843), so a dimension that locates something lowers it.
+        let dof = solve_now(&scratch, &params).map(|solve| solve.planar_dof.unwrap_or(solve.dof) as u64);
         place_from_origin(&mut scratch, &out, &params, dof)
     } else {
         Vec::new()

@@ -430,6 +430,7 @@ impl Canvas<'_> {
                     shifted.visible(self.painter.clip_rect()),
                     ppp,
                     &page.pictures,
+                    self.objects,
                     &[object.object],
                     t.accent,
                 );

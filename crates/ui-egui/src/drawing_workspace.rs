@@ -417,14 +417,22 @@ pub fn can_open_options(id: &str) -> bool {
         || to_sheet(id).is_some()
 }
 
-/// Planned ribbon ids whose click runs a working command on the open drawing (#18995). The ids
-/// stay planned, so a script calls the real commands; the click passes what the page knows.
+/// Planned ribbon ids whose click runs a working command on the open drawing (#18985, #18995). The
+/// ids stay planned, so a script calls the real commands; the click passes what the page knows.
 fn runs_for_the_sheet(id: &str) -> bool {
-    matches!(id, "drawing.view.flat_pattern" | "drawing.dimension.from_model.planned")
+    matches!(
+        id,
+        "drawing.update.planned"
+            | "drawing.check.planned"
+            | "drawing.revision_table"
+            | "drawing.view.flat_pattern"
+            | "drawing.dimension.from_model.planned"
+    )
 }
 
-/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view
-/// selected on it. A refusal, or what Model Dimensions added, goes on the status line.
+/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view selected
+/// on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's
+/// answer or what Model Dimensions added goes on the status line.
 fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
     if id == "drawing.view.flat_pattern" {
@@ -433,17 +441,41 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
         }
         return;
     }
-    let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
-        app.set_status(tr!(app, "ui.drawing_ribbon.select_view_first").to_string(), true);
+    if id == "drawing.dimension.from_model.planned" {
+        let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
+            app.set_status(tr!(app, "ui.drawing_ribbon.select_view_first").to_string(), true);
+            return;
+        };
+        match app.run("drawing.dimension.from_model", serde_json::json!({"view": encode(view)})) {
+            Ok(reply) => {
+                let count = |list: &str| reply[list].as_array().map_or(0, Vec::len).to_string();
+                let text = tr!(app, "ui.drawing_ribbon.model_dimensions_added", added = &count("added"), skipped = &count("skipped"));
+                app.set_status(text, false);
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    let Some(sheet) = active_sheet(app) else {
+        app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
         return;
     };
-    match app.run("drawing.dimension.from_model", serde_json::json!({"view": encode(view)})) {
-        Ok(reply) => {
-            let count = |list: &str| reply[list].as_array().map_or(0, Vec::len).to_string();
-            let text = tr!(app, "ui.drawing_ribbon.model_dimensions_added", added = &count("added"), skipped = &count("skipped"));
+    let reply = match id {
+        "drawing.update.planned" => app.run("drawing.update", serde_json::json!({})),
+        "drawing.check.planned" => app.run("drawing.check", serde_json::json!({})),
+        _ => app.run("drawing.table.add", serde_json::json!({"sheet": encode(sheet), "kind": "revision"})),
+    };
+    match reply {
+        Err(why) => app.set_status(why, true),
+        Ok(answer) if id == "drawing.check.planned" => {
+            let found = answer["findings"].as_array().map_or(0, Vec::len);
+            let text = match found {
+                0 => app.tr("ui.drawing_ribbon.check_clean").to_string(),
+                n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+            };
             app.set_status(text, false);
         }
-        Err(why) => app.set_status(why, true),
+        Ok(_) => {}
     }
 }
 
@@ -2677,10 +2709,8 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
-        for id in ["drawing.update.planned", "drawing.view.section.planned"] {
-            let spec = solidcraft_engine::find_command(id).unwrap();
-            assert!(crate::toolbar::coming_soon(&h.app, spec), "{id} opens nothing yet: faded, coming soon");
-        }
+        let section = solidcraft_engine::find_command("drawing.view.section.planned").unwrap();
+        assert!(crate::toolbar::coming_soon(&h.app, section), "Section View opens nothing yet: faded, coming soon");
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
     }
 
@@ -3508,7 +3538,63 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
             assert_eq!(h.app.cam, cam);
         }
-        assert!(!can_open_options("drawing.update.planned"));
+        assert!(!can_open_options("drawing.view.section.planned"));
+    }
+
+    /// Update Drawing, Check Drawing and Revision Table run their commands on the open drawing
+    /// (#18985). Revision Table adds a revision table to the open sheet in one undo step; Check
+    /// Drawing changes nothing and says what it found on the status line.
+    #[test]
+    fn the_review_and_table_buttons_run_their_commands() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        let buttons = ["drawing.update.planned", "drawing.check.planned", "drawing.revision_table"];
+        for id in buttons {
+            assert!(can_open_options(id), "{id}");
+            assert!(start(&mut h.app, id), "{id}");
+            let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(status, Some((h.app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true)), "{id} with no drawing");
+        }
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        h.frames(3);
+        let drawing = |h: &Harness| h.app.session.drawing("test").unwrap().clone();
+        let tables = |h: &Harness| drawing(h).tables.iter().filter(|t| t.kind == solidcraft_engine::doc::drawing::table::Kind::Revision).count();
+
+        h.app.ui.tab = "DRAWING PARTS".into();
+        h.frames(2);
+        crate::test_support::click(&mut h, "button:drawing.revision_table");
+        assert_eq!(tables(&h), 1, "a revision table on the open sheet");
+        let sheet = drawing(&h).sheets[0].id;
+        assert!(drawing(&h).tables.iter().all(|t| t.sheet == sheet));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(tables(&h), 0, "in one undo step");
+
+        h.app.ui.tab = "DRAWING REVIEW".into();
+        h.frames(2);
+        let before = drawing(&h);
+        crate::test_support::click(&mut h, "button:drawing.check.planned");
+        let found = h.app.run("drawing.check", json!({})).unwrap()["findings"].as_array().map_or(0, Vec::len);
+        let said = match found {
+            0 => h.app.tr("ui.drawing_ribbon.check_clean").to_string(),
+            n => h.app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+        };
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((said.as_str(), false)));
+        assert_eq!(drawing(&h), before, "Check Drawing changes nothing");
+        h.app.status = None;
+        crate::test_support::click(&mut h, "button:drawing.update.planned");
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "Update Drawing runs: {:?}", h.app.status);
+        for id in buttons {
+            let spec = solidcraft_engine::find_command(id).unwrap();
+            assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
+        }
+        // Scripts call the real commands: the ribbon ids stay planned and refuse.
+        for id in buttons {
+            assert!(h.app.run(id, json!({})).is_err(), "{id}");
+        }
     }
 
     fn app_width(h: &Harness) -> f32 {

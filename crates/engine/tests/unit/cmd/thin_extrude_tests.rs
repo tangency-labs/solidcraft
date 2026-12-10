@@ -130,6 +130,72 @@ fn chosen_curves_make_an_open_wall_that_joins_and_cuts() {
     assert_eq!(body_count(&mut s), 1);
 }
 
+/// The smallest and largest x and y of the model's triangles.
+fn plan_bounds(s: &Session) -> [f64; 4] {
+    let world = s.world_state().unwrap();
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for body in &world.bodies {
+        let mesh = body.mesh();
+        for p in mesh.triangles.iter().filter_map(|t| mesh.tri(t)).flatten() {
+            b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+        }
+    }
+    b
+}
+
+/// Three lines that cross and run on past each other bound one area, the triangle (0, 0),
+/// (60, 0), (30, 40) (#29484). A thin extrude of that area walls its outline only: 2 thick
+/// about sides of 60, 50 and 50, mitred at the corners, so the wall's plan is the outline moved
+/// 1 out less the outline moved 1 in, perimeter × thickness = 160 × 2 (the corners' squares of
+/// the miters are the same on both and cancel), 10 high. The lines' ends past the corners carry
+/// no wall; picked as curves, the same lines wall their whole length, out to x -20 and 80.
+#[test]
+fn a_thin_wall_of_an_area_follows_its_outline_not_the_whole_curves() {
+    let lines = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+        for points in [[[-20, 0], [80, 0]], [[-15, -20], [45, 60]], [[75, -20], [15, 60]]] {
+            run(s, "sketch.line", json!({ "points": points }));
+        }
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut s = Session::default();
+    lines(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Lines", "thin": true, "profiles": [0], "thickness": 2, "distance": 10, "name": "Wall"}));
+    close(volume(&mut s), 160.0 * 2.0 * 10.0);
+    let [x0, y0, x1, y1] = plan_bounds(&s);
+    // The miters reach 1 / sin(half the corner's angle) past a corner: at most √5 at (0, 0).
+    assert!(x0 > -2.3 && y0 > -1.01 && x1 < 62.3 && y1 < 42.3, "{x0} {y0} {x1} {y1}");
+    // The extrude keeps the area as its pick, and names the three lines as the wall's curves.
+    let f = s.doc.features.iter().find(|f| f.name == "Wall").cloned().unwrap();
+    let solidcraft_doc::FeatureKind::Extrude { thin: Some(thin), profiles, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert!(thin.outline);
+    assert!(!matches!(profiles, solidcraft_doc::ProfileSel::All), "{profiles:?}");
+    let mut curves = thin.curves.clone();
+    curves.sort();
+    assert_eq!(curves, ["l1", "l2", "l3"]);
+    // Its sides are named by the lines they run beside, as a wall along the lines' are.
+    let world = s.world_state().unwrap();
+    let names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    for line in ["l1", "l2", "l3"] {
+        for side in ["left", "right"] {
+            assert!(names.iter().any(|n| n.ends_with(&format!(":wall:{line}:{side}"))), "{line} {side}: {names:?}");
+        }
+    }
+    // The thickness changes, and the design reopens, with the wall on the outline.
+    let t = f.param_names.iter().zip(f.kind.inputs()).find(|(_, (label, _, _))| *label == "Thickness").map(|(n, _)| n.clone()).unwrap();
+    run(&mut s, "parameters.change", json!({"name": t, "expression": "4"}));
+    close(volume(&mut s), 160.0 * 4.0 * 10.0);
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
+    reopened.refresh();
+    close(volume(&mut reopened), 160.0 * 4.0 * 10.0);
+    // The same lines picked as curves: each wall runs their whole length.
+    let mut s = Session::default();
+    lines(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Lines", "thin": true, "curves": ["l1", "l2", "l3"], "thickness": 2, "distance": 10}));
+    let [x0, _, x1, _] = plan_bounds(&s);
+    assert!(x0 < -19.0 && x1 > 79.0, "{x0} {x1}");
+}
+
 #[test]
 fn a_ring_and_a_cross_of_walls_are_one_body() {
     let mut s = Session::default();
@@ -157,7 +223,7 @@ fn bad_thin_walls_are_refused_and_change_nothing() {
         (json!({"thin": true, "thickness": 2, "distance": 5, "side": "two_sides"}), "thickness2"),
         (json!({"thin": true, "thickness": 2, "thickness2": 1, "distance": 5}), "two_sides"),
         (json!({"thin": true, "thickness": 2, "distance": 5, "side": "sideways"}), "unknown side"),
-        (json!({"thin": true, "thickness": 2, "distance": 5, "profiles": [0]}), "profiles"),
+        (json!({"thin": true, "thickness": 2, "distance": 5, "profiles": [0], "curves": ["nope"]}), "not both"),
         (json!({"thin": true, "thickness": 0, "distance": 5}), "thickness"),
         (json!({"thin": true, "thickness": -1, "distance": 5}), "thickness"),
         (json!({"thin": "yes", "thickness": 1, "distance": 5}), "`thin`"),
