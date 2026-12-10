@@ -257,12 +257,22 @@ const SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
 const CORNER_PEAK: f64 = 0.171;
 /// The largest value in a fit's end span, in units of the span's width `h`, of the cubic spline
 /// with values 0 at every break, slope 1 at that end and slope `m₁` at the next break: the
-/// misfit a slope error of 1 at the end leaves there ([`fit_direction`]). In the end span it
+/// misfit a slope error of 1 at an end that gives one derivative leaves there
+/// ([`fit_direction`]; two derivatives: [`G2_LEAN_PEAK`]). In the end span it
 /// is `h (τ (1 − τ)² − m₁ τ² (1 − τ))`. The continuity of the second derivative at the next
 /// break gives `2 (h + h₁) m₁ = −h₁ − h m₂`; with `|m₂|` below `|m₁|` (each slope a fraction of
 /// the one before), `|m₁| < 1/2` for any next span `h₁` (`2 − √3` on even spans), and the cubic
 /// stays below `0.193 h`.
 const LEAN_PEAK: f64 = 0.2;
+/// [`LEAN_PEAK`] at an end that gives two derivatives (G2). The end span has a knot at its
+/// middle and no value there. In units of the span's width, the error with value 0, slope 1 and
+/// second derivative 0 at the end is `e = τ + a τ³` up to `τ = 1/2`, and
+/// `τ + a τ³ − 8 (1 + a) (τ − 1/2)³` past it (0 at `τ = 1`). Its slope there is `m₁ = −5 − 3a`
+/// and its second derivative `−24 − 18a`, which continuity sets to `−λ m₁` for a `λ > 0` that
+/// the spans beyond decide: `a = −(24 + 5λ) / (18 + 3λ)`, from −4/3 to −5/3 (−1.455 on even
+/// spans). The peak, `(2/3) / √(−3a)`, is then at most 1/3. On even spans the error is 0.227,
+/// 0.318 and 0.193 at the samples ([`SAMPLES`]).
+const G2_LEAN_PEAK: f64 = 1.0 / 3.0;
 /// The misfit a kink leaves at the quarter point nearer it, in units of `h J` (`h` the span's
 /// width, `J` the jump of the slope), when the kink sits at a break of equal spans
 /// ([`fit_direction`]'s length floor). Take `|x|` (`J = 2`) on breaks at the integers: the
@@ -294,8 +304,19 @@ const KINK_QUARTER: f64 = 0.0766;
 /// an untyped failure, when the end span is about 2.7e-6 wide (a prototype of the system on
 /// 8 spans with the end span halved, measured for the design in #24604). A miss
 /// splits such an end span only while its half width is at least the floor, which leaves it at
-/// least 1e-4 wide, 37 times that; grading leaves it at least 2e-4 wide.
+/// least 1e-4 wide, 37 times that; grading leaves it at least 2e-4 wide. A miss that the leans
+/// account for has its own floor ([`G2_LEAN_FLOOR`]).
 const G2_END_FLOOR: f64 = 1e-4;
+/// [`G2_END_FLOOR`] for a miss that the target's leans account for at every sample that misses
+/// ([`lean_responses`]). Such a miss falls in proportion to the end span's width (at most
+/// `h |d1| sin θ / 3`, [`G2_LEAN_PEAK`]), so the span that fits can be narrower than the
+/// general floor leaves it: a line 10 long leaning 0.5° at strength 3 misses by 1.02e-5 at the
+/// middle of a span `2^-13` wide, at a tolerance of 1e-5. Such a miss splits the end span while
+/// its half width is at least this floor, which leaves it at least 2e-5 wide: 7 times the
+/// singular width, so 55 times the pivot at which the LU refuses (it goes as the width squared).
+/// Halving reaches a width below 4e-5, where a lean with `|d1| sin θ` up to 0.75 fits at 1e-5; a
+/// larger one is refused.
+const G2_LEAN_FLOOR: f64 = 2e-5;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
@@ -1734,6 +1755,8 @@ struct Miss {
     /// Every quarter point that misses does so by no more than the target's leans leave there
     /// ([`lean_responses`]).
     leaned: bool,
+    /// The same of every sample that misses, the midpoint too ([`G2_LEAN_FLOOR`]).
+    leaned_all: bool,
 }
 
 /// For each end of `tg` where it leans out of a face and takes a derivative, the spline of
@@ -1822,6 +1845,8 @@ fn lean_responses(fit: &EndFit, tg: &Target) -> Step<Vec<Vec<Vec3>>> {
 /// down to the numerical floors below: the end span, and the spans beside it that the end
 /// slope's error carries into ([`lean_responses`]). The error falls with the end span's width,
 /// so narrowing compensates for an increased tangent strength without widening the tolerance.
+/// An end span with two derivatives goes down to [`G2_LEAN_FLOOR`], not [`G2_END_FLOOR`], when
+/// the leans account for every sample that misses, the midpoint included.
 ///
 /// - half the target's polyline through the span's ends and its quarter points is shorter than
 ///   `L* = tol / (2 · 0.0766 sin(TANGENT_TOL / 2))` (about 746 tol). A kink of angle `θ` at a
@@ -1832,9 +1857,10 @@ fn lean_responses(fit: &EndFit, tg: &Target) -> Step<Vec<Vec<Vec3>>> {
 ///   `TANGENT_TOL`, and larger ones in the first spans from an end, can be fitted past `K`. The
 ///   polyline, not the chord, so that a hairpin is split;
 /// - it is an end span at an end where a target gives two derivatives and its half width is
-///   below [`G2_END_FLOOR`] (the mesh is shared, so a miss of any target there counts, and
-///   grading leaves such an end span as it is), or any span whose half width is below
-///   `2 BREAK_GAP` ([`BREAK_GAP`]).
+///   below [`G2_END_FLOOR`] ([`G2_LEAN_FLOOR`] for a miss the leans account for; the mesh is
+///   shared, so a miss of any target there counts, and grading leaves an end span below the
+///   general floor as it is), or any span whose half width is below `2 BREAK_GAP`
+///   ([`BREAK_GAP`]).
 ///
 /// More than [`MAX_SPANS`] spans refuse as the worst misfit of the round. Each round that does
 /// not return splits a span or refuses, so at most `MAX_SPANS` rounds run; the kernel's cancel
@@ -1956,7 +1982,8 @@ fn fit_direction(
             for s in 0..spans {
                 let h = br(s + 1) - br(s);
                 // A lean at the crossing this span ends at, if it accounts for a misfit here:
-                // the end slope error leaves at most LEAN_PEAK h |d1| sin θ in the end span, and
+                // the end slope error leaves at most LEAN_PEAK h |d1| sin θ in the end span
+                // (G2_LEAN_PEAK with two derivatives), and
                 // that is at least the part of the misfit past the tolerance, so without the lean
                 // the span would be within it.
                 let end = match (s == 0, s + 1 == spans) {
@@ -1965,25 +1992,30 @@ fn fit_direction(
                     _ => None,
                 };
                 let lean = end.and_then(|e| tg.lean.get(e).copied().flatten());
+                let two = end.and_then(|e| given.get(e)).is_some_and(|n| *n >= 2);
+                let peak = if two { G2_LEAN_PEAK } else { LEAN_PEAK };
                 let (mut miss, mut quarter) = (0.0f64, 0.0f64);
                 // only a target with a leaning end can have a miss the lean accounts for
                 let mut leaned = !responses.is_empty();
+                let mut leaned_all = leaned;
                 for q in SAMPLES {
                     let t = br(s) + h * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
                     if off > tg.tol {
                         miss = miss.max(off);
+                        let mut carried = 0.0;
+                        for e in &responses {
+                            carried += space.eval(e, t, 0)?.length();
+                        }
+                        let accounted = off - tg.tol <= carried;
+                        leaned_all &= accounted;
                         // the late-miss rules judge the quarter points only
                         if q != 0.5 {
                             quarter = quarter.max(off);
-                            let mut carried = 0.0;
-                            for e in &responses {
-                                carried += space.eval(e, t, 0)?.length();
-                            }
-                            leaned &= off - tg.tol <= carried;
+                            leaned &= accounted;
                         }
                         if worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
-                            let lean = lean.filter(|l| LEAN_PEAK * h * l.slope >= off - tg.tol);
+                            let lean = lean.filter(|l| peak * h * l.slope >= off - tg.tol);
                             worst = Some((off / tg.tol, tg.what, off, tg.joint, lean));
                         }
                     }
@@ -1996,6 +2028,7 @@ fn fit_direction(
                         ratio: miss / tg.tol,
                         quarter,
                         leaned,
+                        leaned_all,
                     });
                 }
             }
@@ -2026,6 +2059,7 @@ fn fit_direction(
             off,
             quarter,
             leaned,
+            leaned_all,
             ..
         } in late
         {
@@ -2037,7 +2071,12 @@ fn fit_direction(
                 _ => None,
             };
             let two = end.and_then(|e| g2.get(e)).copied().unwrap_or(false);
-            let floor = (two && h / 2.0 < G2_END_FLOOR) || h / 2.0 < 2.0 * BREAK_GAP;
+            let g2_floor = if leaned_all {
+                G2_LEAN_FLOOR
+            } else {
+                G2_END_FLOOR
+            };
+            let floor = (two && h / 2.0 < g2_floor) || h / 2.0 < 2.0 * BREAK_GAP;
             // A miss at the midpoint only is split, unless a floor forbids it: the rules below
             // take quarter-point values (KINK_QUARTER, the length floor).
             if quarter <= 0.0 {
@@ -8270,6 +8309,9 @@ mod tests {
     /// A lean that builds at strength 1 also builds at strengths from 0.1 to 3: the slope error
     /// of the leaning curve's fit is its speed at the crossing times `sin θ`, and the strength
     /// scales that speed. Grading narrows the end span until its error is within tolerance.
+    /// G2 at 0.5° and strength 3 needs an end span `2^-14` wide: at `2^-13` only its midpoint
+    /// misses (1.02e-5 at the tolerance of 1e-5), below the general floor of a G2 end span
+    /// ([`G2_LEAN_FLOOR`]).
     #[test]
     fn a_lean_builds_independently_of_tangent_strength() {
         let net = |sigma: f64, theta: f64, continuity| {
