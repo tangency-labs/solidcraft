@@ -3437,6 +3437,17 @@ impl Body {
         }
     }
 
+    /// [`Body::mesh`] at `t`, given the plan [`Body::mesh_plan_shared`] made of this body at `t`:
+    /// the same mesh to the bit, without planning the body again. A body whose mesh is not its
+    /// own plan's (a mesh body, one another kernel holds, a placed copy showing its original's, one
+    /// keeping its meshes) is meshed as [`Body::mesh`] meshes it.
+    pub fn mesh_with_plan(&self, t: &MeshTolerance, plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        if !self.mesh_flagged_for_itself() {
+            return self.mesh(t);
+        }
+        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
+    }
+
     /// The mesh of a plan this body made.
     fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
         self.flagged(made.plan.evaluate().0)
