@@ -798,6 +798,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An optional label for the Run button of a command entry.
+    pub fn submit_label(&self) -> Option<&str> {
+        self.input_schema.get("x-solidcraft-submit-label").and_then(Value::as_str).map(str::trim)
+    }
+
     /// Whether the entry's dialog may preview it: false when the root input schema says
     /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
     /// a file or a setting), so a preview has nothing to show.
@@ -1117,6 +1122,17 @@ impl RuntimeManifest {
                 && order.as_str() != Some("declared")
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
+            }
+            if let Some(label) = entry.input_schema.get("x-solidcraft-submit-label")
+                && (entry.kind != EntryKind::Command
+                    || !label
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 60 && !text.chars().any(char::is_control)))
+            {
+                return Err(invalid(
+                    format!("{field}.x-solidcraft-submit-label"),
+                    "must be single-line text of 1 to 60 characters on a command entry",
+                ));
             }
             if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
                 return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
