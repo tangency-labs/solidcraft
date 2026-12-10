@@ -846,7 +846,10 @@ pub(crate) mod seeded {
 
     /// The calls and the entities this thread visited since the last [`take`].
     pub(crate) fn take() -> (u64, u64) {
-        (CALLS.with(|c| c.replace(0)), ENTITIES.with(|c| c.replace(0)))
+        (
+            CALLS.with(|c| c.replace(0)),
+            ENTITIES.with(|c| c.replace(0)),
+        )
     }
 }
 
