@@ -346,6 +346,9 @@ pub struct ViewportState {
     /// None before the host's early confirmation paint; Some(NOTHING) means
     /// no visible pair this pass. Late controls retain the already drawn rect.
     pub(crate) host_confirm: Option<Rect>,
+    /// Where the axis navigator is drawn while it glides to `layout.axis_view`.
+    /// What lays out around it keeps using the settled place.
+    pub(crate) axis_glide: Option<Rect>,
     /// Snapshot of this host pass's shared persistent Window paint. None is a
     /// bounded-ledger failure; the usable seam then refuses placement/framing.
     pub(crate) host_windows: Option<Vec<Rect>>,
@@ -637,8 +640,6 @@ pub struct ViewportState {
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
-    /// Fillet by pulling an edge (Creative Mode).
-    pub(crate) drag_fillet: crate::drag_fillet::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
@@ -11669,11 +11670,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::pencil::finish_sketch_stroke(app);
     }
     // A Trim drag's path follows the pointer; letting go trims what it crossed. A path that
-    // crossed nothing was a click that moved on the way (#2448): the release clicks.
+    // crossed nothing was a click that moved on the way (#2448): the release clicks. A move that
+    // arrives with the release (a quick flick) joins the path before it ends, however short its
+    // last step; a move after the release in the same frame does not. A release outside the view
+    // ends the path where it last was in the view; only a frame without a release event (the
+    // button went up unseen) takes the pointer's latest position.
     if app.viewport.trim_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let at = match released {
+                Some(p) => Some(p).filter(|p| rect.contains(*p)),
+                None => at,
+            };
+            if let Some(p) = at {
+                crate::sketch_tools::trim_drag_release_at(app, &proj, p);
+            }
             if !crate::sketch_tools::trim_drag_end(app)
                 && let Some(p) = at
                 && app.tool.is_some()
@@ -12091,9 +12109,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .collect();
             let _ = app.run("select.set", json!({ "items": items, "add": add }));
         }
-        // Double-click a face: edit a linked component in place, activate another component, in
-        // Creative Mode move the body, or else open the editor of the feature that made the face
-        // (as the Browser's row does).
+        // Double-click a face: edit a linked component in place, activate another component, or
+        // else open the editor of the feature that made the face (as the Browser's row does).
         if resp.double_clicked()
             && !pen_select
             && !held
@@ -12105,10 +12122,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
             && !crate::edit_in_place::double_click_face(app, &body)
         {
-            // In Creative Mode a double-click picks the body up to move it instead.
-            if !crate::creative_mode::move_body(app, &body) {
-                app.edit_feature_of_face(&body, index, point);
-            }
+            app.edit_feature_of_face(&body, index, point);
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
@@ -12482,7 +12496,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.session.assembling()
         {
             crate::drag_extrude::press(app, &proj, a);
-            crate::drag_fillet::press(app, &proj, a);
         }
         if crate::plane_resize::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -12533,13 +12546,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
     if pulling && let Some(p) = drag_at {
         crate::drag_extrude::to(app, &proj, p);
-        crate::drag_fillet::to(app, &proj, p);
     }
     if resp.drag_stopped() || !primary_down {
-        // Where it was let go: the release frame's movement counts before the gesture ends.
-        let release = hover.filter(|_| resp.drag_stopped()).map(|p| (&proj, p));
-        crate::drag_extrude::end(app, release);
-        crate::drag_fillet::end(app, release);
+        crate::drag_extrude::end(app);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
@@ -12567,7 +12576,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::occurrence_drag::active(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
-        && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
@@ -14899,6 +14907,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
 }
 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
+    app.viewport.axis_glide = None;
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
             let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
@@ -14937,6 +14946,9 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 )
             };
             app.viewport.layout = Some(layout.beneath(&full));
+            if !crate::view_tiles::shown(app) {
+                ease_axis_view(app, ctx);
+            }
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -14949,6 +14961,93 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             crate::view_confirm::size(app),
             navigation,
         ));
+    }
+}
+
+/// Every place the axis navigator takes with no panel in the way, with its
+/// clearance: where it sits alone and where it sits below the OK and Cancel pair
+/// a dialog or sketch shows, both clear of the navigation bar. Side columns start
+/// below all of it, so neither docking a panel nor opening a dialog pushes the
+/// navigator aside or moves the column. `None` when the view shows no navigator.
+pub(crate) fn axis_home(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    domain: Rect,
+    chrome: &[solidcraft_engine::panels::LogicalRect],
+) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
+    // The render workspace keeps its approved fixed layout: the stage's inspector
+    // stays level with its browser.
+    if !compass_enabled(app)
+        || !crate::navigation_bar_view::canvas_caps(app).orbit
+        || crate::view_tiles::shown(app)
+        || crate::render_workspace::active(app)
+    {
+        return None;
+    }
+    let usable = crate::panel_runtime::resolve_usable_region(crate::panel_runtime::logical_rect(domain), chrome).ok()?;
+    let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, domain).rect } else { Rect::NOTHING };
+    let style = crate::view_gizmo::style(app);
+    let corners = [Some(egui::Vec2::ZERO), app.preferences.view_confirm_corner.then(crate::view_confirm::shown_size)];
+    let places: Vec<_> = corners
+        .into_iter()
+        .flatten()
+        .map(|corner| crate::viewport_layout::Layout::host_with_axis(domain, &usable, style, corner, navigation, true).axis_view)
+        .filter(|place| place.is_positive() && place.is_finite())
+        .collect();
+    let alone = *places.first()?;
+    let union = places.iter().fold(alone, |all, place| all.union(*place));
+    Some((crate::panel_runtime::logical_rect(union.expand(solidcraft_theme::Tokens::get().space_4)), crate::panel_runtime::logical_rect(alone)))
+}
+
+/// The axis navigator glides to a new place when a panel moves it, instead of
+/// jumping on the release. A resized view or reduced motion places it at once.
+fn ease_axis_view(app: &mut SolveApp, ctx: &egui::Context) {
+    #[derive(Clone, Copy)]
+    struct Glide {
+        viewport: Rect,
+        from: Rect,
+        to: Rect,
+        started: f64,
+        revision: Option<u64>,
+        revised: f64,
+    }
+    let id = egui::Id::unique("viewport.axis_view.glide");
+    let revision = app.panel_runtime().map(|runtime| solidcraft_engine::panels::ActionSink::inspect(runtime.layout()).revision);
+    app.viewport.axis_glide = None;
+    let reduced = app.panel_runtime().is_some_and(|runtime| runtime.environment().motion == crate::panel_runtime::Motion::Reduced);
+    let Some(layout) = app.viewport.layout.as_ref() else { return };
+    let (viewport, target) = (layout.viewport, layout.axis_view);
+    if !viewport.is_finite() || !target.is_finite() || !target.is_positive() {
+        ctx.data_mut(|data| data.remove::<Glide>(id));
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let duration = solidcraft_theme::panel_motion_duration(ctx, reduced);
+    let at = |glide: &Glide| {
+        let time = if duration > 0.0 { ((now - glide.started) as f32 / duration).clamp(0.0, 1.0) } else { 1.0 };
+        let progress = solidcraft_theme::panel_motion_ease(time);
+        (Rect::from_min_max(glide.from.min.lerp(glide.to.min, progress), glide.from.max.lerp(glide.to.max, progress)), time < 1.0)
+    };
+    let glide = match ctx.data(|data| data.get_temp::<Glide>(id)) {
+        // Only a panel move glides it (the place follows the layout a frame or two
+        // later); a dialog or a resize places it at once.
+        Some(glide) if glide.viewport == viewport && duration > 0.0 && !crate::render_workspace::active(app) => {
+            let revised = if glide.revision != revision { now } else { glide.revised };
+            if glide.to == target {
+                Glide { revision, revised, ..glide }
+            } else if now - revised <= 0.3 {
+                Glide { viewport, from: at(&glide).0, to: target, started: now, revision, revised }
+            } else {
+                Glide { viewport, from: target, to: target, started: now, revision, revised }
+            }
+        }
+        _ => Glide { viewport, from: target, to: target, started: now, revision, revised: f64::NEG_INFINITY },
+    };
+    ctx.data_mut(|data| data.insert_temp(id, glide));
+    let (shown, moving) = at(&glide);
+    if moving {
+        app.viewport.axis_glide = Some(shown);
+        ctx.request_repaint();
     }
 }
 
@@ -15015,7 +15114,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .layout
         .as_ref()
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
-        .map(|layout| layout.axis_view)
+        .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
             let size = axis_view_size(crate::view_gizmo::style(app));
             Rect::from_min_size(pos2(rect.right() - size, rect.top()), vec2(size, size))

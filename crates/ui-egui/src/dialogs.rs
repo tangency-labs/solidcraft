@@ -116,19 +116,60 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
     Some(OPS.get(operation).copied().unwrap_or("new") == "new")
 }
 
+/// The primitives whose cut can keep the material it removes (#29393): every one with an
+/// operation.
+pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 7] =
+    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"];
+
+/// Whether the window's feature cuts with an operation that can keep the material it removes
+/// (#29393): an Extrude, Revolve, Loft, Sweep, Pipe, Thicken or solid primitive set to Cut.
+pub(crate) fn keep_removed_offered(kind: &Kind) -> bool {
+    match kind {
+        Kind::Extrude { operation, .. }
+        | Kind::Revolve { operation, .. }
+        | Kind::Loft { operation, .. }
+        | Kind::Sweep { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => OPS.get(*operation) == Some(&"cut"),
+        Kind::Primitive { cmd, operation, .. } => KEEP_REMOVED_PRIMITIVES.contains(cmd) && OPS.get(*operation) == Some(&"cut"),
+        _ => false,
+    }
+}
+
+/// Whether the window's cut keeps the material it removes as a new body: Keep Removed Material
+/// is ticked, and the operation is still Cut.
+pub(crate) fn keeps_removed(d: &Dialog) -> bool {
+    keep_removed_offered(&d.kind) && d.extra.get("keep_removed").and_then(Value::as_bool) == Some(true)
+}
+
 /// The body name typed in a dialog's Body Name row: what a New Body feature names its body. Empty
 /// is no name, so the command names the body as it always has.
 pub(crate) fn typed_body_name(d: &Dialog) -> Option<&str> {
     d.extra.get("body_name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty())
 }
 
-/// Send the typed body name as `body_name` when the operation is New Body, and no stale one
-/// (from a feature opened for editing, then switched to Join or Cut) otherwise. Every command the
-/// dialog made loses any copied name, and only the first, the one that makes the body, gets the
-/// typed one. An edit's `timeline.redefine` holds the feature's parameters under `params`.
+/// Keep Removed Material is sent only with Cut (#29393): a window switched to another operation
+/// drops it. An edit's `timeline.redefine` holds the feature's parameters under `params`.
+fn apply_keep_removed(d: &Dialog, cmds: &mut [(String, Value)]) {
+    if keep_removed_offered(&d.kind) {
+        return;
+    }
+    for (cmd, params) in cmds.iter_mut() {
+        let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
+        if let Some(map) = target.and_then(Value::as_object_mut) {
+            map.remove("keep_removed");
+        }
+    }
+}
+
+/// Send the typed body name as `body_name` when the operation is New Body, or a Cut that keeps
+/// the material it removes (#29393), and no stale one (from a feature opened for editing, then
+/// switched to Join or Cut) otherwise. Every command the dialog made loses any copied name, and
+/// only the first, the one that makes the body, gets the typed one. An edit's
+/// `timeline.redefine` holds the feature's parameters under `params`.
 fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(new_body) = body_name_slot(&d.kind) else { return };
-    let name = typed_body_name(d).filter(|_| new_body);
+    let name = typed_body_name(d).filter(|_| new_body || keeps_removed(d));
     for (i, (cmd, params)) in cmds.iter_mut().enumerate() {
         let target = if cmd == "timeline.redefine" { params.get_mut("params") } else { Some(params) };
         let Some(map) = target.and_then(Value::as_object_mut) else { continue };
@@ -991,9 +1032,6 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
-    /// The pull or edge drag that opened this window (its token, [`crate::drag_extrude::token`]):
-    /// only that gesture moves its value or applies it on release.
-    pub(crate) gesture: Option<u64>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1382,7 +1420,6 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
-            gesture: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
@@ -6808,7 +6845,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ChatContext => true,
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
-        Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
+        Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
@@ -9127,6 +9164,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     }
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands(app, &normalized)?;
+    apply_keep_removed(d, &mut cmds);
     apply_body_name(d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
@@ -14115,6 +14153,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         && let Some(name) = f.body_names.first().filter(|name| !name.trim().is_empty())
     {
         d.extra.insert("body_name".into(), json!(name));
+    }
+    // A cut that keeps the material it removes shows Keep Removed Material ticked (#29393).
+    if f.keep_removed {
+        d.extra.insert("keep_removed".into(), json!(true));
     }
     // Every feature with an edit dialog can be named there (#16088). Extrude's
     // existing Name row also works when creating the feature.

@@ -437,6 +437,68 @@ fn a_split_sphere_with_a_blind_notch_across_its_seam_shells_closed() {
     assert_eq!(b.counts().unwrap(), [9, 17, 12]);
 }
 
+/// The two original pre-shell operands of #29686. The section calculation in the
+/// corpus entries gives the same answer in either chart; at 1.6 mm its cavity
+/// section has `A_t` = 1626.76694379 and `I_t` = 19.64600227 mm². Volume alone does
+/// not prove that the wall or floor of the blind bore survived.
+#[test]
+fn a_blind_bore_breaking_out_of_a_periodic_spline_shells_in_either_chart() {
+    use crate::measure::PointClass::{Inside, OnBoundary, Outside};
+    use crate::test_corpus::{operand, rig_fixes, valid};
+    use solidcore_record::brep::Surface;
+
+    rig_fixes();
+    for (place, id) in [("at", "b7"), ("off", "b17")] {
+        let case = format!("shell/29686-shell-bore-{place}-spline-seam");
+        for (t, want) in [(0.4, 3072.997354), (1.6, 11501.435214)] {
+            let (body, order) = operand(&case, id);
+            let before = body.to_record().unwrap().0;
+            let outer = &before
+                .faces
+                .iter()
+                .find(|f| matches!(f.surface, Surface::Spline { .. }))
+                .unwrap()
+                .surface;
+            shell(&body, &order, &[], -t).unwrap_or_else(|e| panic!("{place}, t={t}: {e}"));
+            body.check_solid().unwrap();
+            valid(&case, &body);
+            assert_eq!(body.solid_count().unwrap(), 1);
+            let after = body.to_record().unwrap().0;
+            assert_eq!(after.shells.len(), 2);
+            assert!(
+                after.faces.iter().any(|f| &f.surface == outer),
+                "outer chart changed"
+            );
+            let vol = volume(&body);
+            let budget = before.tolerance * 12.5 * (2.0 * PI) * (1.9 + 1.9 + t);
+            assert!(
+                (vol - want).abs() <= budget,
+                "{place}, t={t}: {vol} vs {want}"
+            );
+
+            let samples = [
+                ([28.1, 0., 12.6], Outside),
+                ([28.1, 0., 12.5], OnBoundary),
+                ([28.1, 0., 12.5 - t / 2.], Inside),
+                ([28.1, 0., 12.5 - t], OnBoundary),
+                ([28.1, 0., 12.5 - t - 0.2], Outside),
+                ([28.1 - 1.9, 0., 18.], OnBoundary),
+                ([28.1 - 1.9 - t / 2., 0., 18.], Inside),
+                ([28.1 - 1.9 - t, 0., 18.], OnBoundary),
+                ([28.1 - 1.9 - t - 0.2, 0., 18.], Outside),
+                // At the old chart cut the opening is above the floor only.
+                ([30., 0., 18.], OnBoundary),
+                ([30. - t / 2., 0., 18.], Outside),
+                ([30. - t / 2., 0., 6.], Inside),
+            ];
+            let classes = body.classify_points(&samples.map(|s| s.0)).unwrap();
+            for ((p, want), got) in samples.into_iter().zip(classes) {
+                assert_eq!(got.unwrap(), want, "{place}, t={t}: {p:?}");
+            }
+        }
+    }
+}
+
 /// The block's top, `z = 10`, by its record index.
 fn top(b: &Body, order: &Order) -> usize {
     face(b, order, |bx| {
