@@ -2958,6 +2958,99 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(Some((vd0, hull)))
     }
 
+    /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
+    /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
+    /// stretch on a face that must be absorbed into `vd0` instead of creating a dangling degree-1
+    /// spur on that face.
+    ///
+    /// Absorbs only when:
+    /// - `vd0` lies on a face in at least one B-rep (sharp edge-edge crossings stay split),
+    /// - at most one other proto edge meets `pv` (so splitting `vd0` into two vertices joined by
+    ///   `pe` cannot close a face loop: at least one end would have no other edge on the face),
+    /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
+    ///   ([`Self::points_not_proved_apart_at`]),
+    /// - every edge definition's certified convex hull stays within the grazing span around
+    ///   `vd0`'s position and within the wide-vertex ceiling, and
+    /// - covering that hull does not grow `vd0` into another vertex definition (`#18312`).
+    #[allow(clippy::too_many_arguments)]
+    fn grazing_self_loop_absorbable(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        pe: ProtoEdgeId,
+        vd0: VertexDefId,
+        eds: &[EdgeDefId],
+        pt0: Point3,
+        pt1: Point3,
+        pe_tol: f64,
+    ) -> Result<Option<Vec<(Point3, f64)>>> {
+        let v0 = self.vd_ref(vd0)?;
+        let on_face = v0.src_topo_type(1) == PointClassType::Face
+            || v0.src_topo_type(2) == PointClassType::Face;
+        if !on_face {
+            return Ok(None);
+        }
+        let mut other_pes: Vec<ProtoEdgeId> = self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .proto_edges()
+            .iter()
+            .copied()
+            .filter(|&other| other != pe)
+            .collect();
+        other_pes.sort_unstable();
+        other_pes.dedup();
+        if other_pes.len() > 1 {
+            return Ok(None);
+        }
+        let centre = v0.position();
+        let vd_tol = v0.tolerance(k);
+        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
+            return Ok(None);
+        }
+        let end_dist = pt0.distance(pt1);
+        let span_bound = max2(centre.distance(pt0), centre.distance(pt1)) + vd_tol + pe_tol;
+        let chord_bound = end_dist + vd_tol + pe_tol;
+        let mut hull = Vec::new();
+        let mut max_cover = vd_tol;
+        for &ed in eds {
+            let d = self.ed_ref(ed)?;
+            let ivl = d.xsect_interval();
+            let curve = curve_of(brep, d.xsect_curve_3d())?;
+            let Some(pts) = curve.piece_hull_points(&ivl) else {
+                return Ok(None);
+            };
+            for (hp, err) in pts {
+                let r = centre.distance(hp) + err;
+                let from_ends = max2(pt0.distance(hp), pt1.distance(hp)) + err;
+                let needed = hp.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
+                if !r.is_finite()
+                    || !from_ends.is_finite()
+                    || !needed.is_finite()
+                    || r > span_bound
+                    || from_ends > chord_bound
+                {
+                    return Ok(None);
+                }
+                max_cover = max2(max_cover, needed);
+                hull.push((hp, err));
+            }
+        }
+        if hull.is_empty() {
+            return Ok(None);
+        }
+        let limit = self.wide_vertex_limit();
+        let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
+        if !(max_cover.is_finite() && max_cover < ceiling) {
+            return Ok(None);
+        }
+        if self.growth_reaches_another(k, centre, vd_tol, centre, max_cover, Some(pv), &[vd0])? {
+            return Ok(None);
+        }
+        Ok(Some(hull))
+    }
+
     /// Not upstream (WR-306): the refusal of a split that would move a definition holding
     /// an absorbed curve where its tolerance cannot cover that curve without reaching
     /// another vertex definition, of its own proto vertex or of any other listed one (or
@@ -3200,58 +3293,77 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             .ok_or(dangling("proto edge is deleted"))?
                             .clear_edge_definitions();
                     } else if add_vtx_def {
-                        // Create a new VtxDef, and set pVD0 to sPt0, and NewVD to sPt1.
                         let vd0 = vd0.ok_or(dangling("proto vertex has no vertex definition"))?;
-                        // Not upstream (WR-306): vd0 may hold a curve it absorbed earlier,
-                        // which the move must keep within its tolerance (`set_position`
-                        // grows it). A move at no finite distance from that curve is
-                        // refused before anything changes.
-                        let Some(cover) = self.vd_ref(vd0)?.covering_tolerance(k, pt0) else {
-                            return Err(self.refuse_moving_absorbed(None));
-                        };
-                        let v0 = self.vd_ref(vd0)?;
-                        let mut pc1 = *v0.brep_point_classif(1);
-                        let mut pc2 = *v0.brep_point_classif(2);
-                        let created = self.create_vertex_definition(k, brep, &mut pc1, &mut pc2);
-                        // the classifications are vd0's own (passed by reference)
-                        let v0 = self.vd_mut(vd0)?;
-                        *v0.brep_point_classif_mut(1) = pc1;
-                        *v0.brep_point_classif_mut(2) = pc2;
-                        let new_vd = created?;
+                        if let Some(hull) = self.grazing_self_loop_absorbable(
+                            k, &*brep, start, pe, vd0, &eds, pt0, pt1, pe_tol,
+                        )? {
+                            let v0 = self.vd_mut(vd0)?;
+                            v0.absorb_hull(hull);
+                            let pos = v0.position();
+                            v0.set_position(k, pos)?;
+                            self.proto_vertex_mut(start)
+                                .ok_or(dangling("proto vertex is deleted"))?
+                                .set_absorbed_proto_edge();
+                            for &ed in &eds {
+                                deleted.extend(self.destruct_and_delete(ed));
+                            }
+                            self.proto_edge_mut(pe)
+                                .ok_or(dangling("proto edge is deleted"))?
+                                .clear_edge_definitions();
+                        } else {
+                            // Create a new VtxDef, and set pVD0 to sPt0, and NewVD to sPt1.
+                            // Not upstream (WR-306): vd0 may hold a curve it absorbed earlier,
+                            // which the move must keep within its tolerance (`set_position`
+                            // grows it). A move at no finite distance from that curve is
+                            // refused before anything changes.
+                            let Some(cover) = self.vd_ref(vd0)?.covering_tolerance(k, pt0) else {
+                                return Err(self.refuse_moving_absorbed(None));
+                            };
+                            let v0 = self.vd_ref(vd0)?;
+                            let mut pc1 = *v0.brep_point_classif(1);
+                            let mut pc2 = *v0.brep_point_classif(2);
+                            let created =
+                                self.create_vertex_definition(k, brep, &mut pc1, &mut pc2);
+                            // the classifications are vd0's own (passed by reference)
+                            let v0 = self.vd_mut(vd0)?;
+                            *v0.brep_point_classif_mut(1) = pc1;
+                            *v0.brep_point_classif_mut(2) = pc2;
+                            let new_vd = created?;
 
-                        // Not upstream (WR-306): vd0's growth may not make it reach another
-                        // vertex definition, of this proto vertex or of any other listed
-                        // one, the new one at pt1 included, that its tolerance before the
-                        // move kept clear of, or the two would make overlapping vertices;
-                        // refused then, with the new definition deleted. An overlap the
-                        // growth does not cause (or a NaN distance) is left as upstream
-                        // leaves it.
-                        let old_tol = self.vd_ref(vd0)?.tolerance(k);
-                        let new_tol = self.vd_ref(new_vd)?.tolerance(k);
-                        if grown_into(pt0, old_tol, pt0, cover, pt1, new_tol)
-                            || self.growth_reaches_another(
-                                k,
-                                pt0,
-                                old_tol,
-                                pt0,
-                                cover,
-                                Some(start),
-                                &[vd0],
-                            )?
-                        {
-                            self.delete_vertex_definition(new_vd);
-                            return Err(self.refuse_moving_absorbed(Some(cover)));
+                            // Not upstream (WR-306): vd0's growth may not make it reach another
+                            // vertex definition, of this proto vertex or of any other listed
+                            // one, the new one at pt1 included, that its tolerance before the
+                            // move kept clear of, or the two would make overlapping vertices;
+                            // refused then, with the new definition deleted. An overlap the
+                            // growth does not cause (or a NaN distance) is left as upstream
+                            // leaves it.
+                            let old_tol = self.vd_ref(vd0)?.tolerance(k);
+                            let new_tol = self.vd_ref(new_vd)?.tolerance(k);
+                            if grown_into(pt0, old_tol, pt0, cover, pt1, new_tol)
+                                || self.growth_reaches_another(
+                                    k,
+                                    pt0,
+                                    old_tol,
+                                    pt0,
+                                    cover,
+                                    Some(start),
+                                    &[vd0],
+                                )?
+                            {
+                                self.delete_vertex_definition(new_vd);
+                                return Err(self.refuse_moving_absorbed(Some(cover)));
+                            }
+
+                            let v0 = self.vd_mut(vd0)?;
+                            v0.set_position(k, pt0)?;
+                            v0.set_point_parameters(k, brep)?;
+                            let nv = self.vd_mut(new_vd)?;
+                            nv.set_position(k, pt1)?;
+                            nv.set_point_parameters(k, brep)?;
+
+                            // status ignored upstream (passed on as the fork does, bcc6f01)
+                            self.add_vertex_definition(start, new_vd)?;
                         }
-
-                        let v0 = self.vd_mut(vd0)?;
-                        v0.set_position(k, pt0)?;
-                        v0.set_point_parameters(k, brep)?;
-                        let nv = self.vd_mut(new_vd)?;
-                        nv.set_position(k, pt1)?;
-                        nv.set_point_parameters(k, brep)?;
-
-                        // status ignored upstream (passed on as the fork does, bcc6f01)
-                        self.add_vertex_definition(start, new_vd)?;
                     }
                 }
             }
@@ -4950,6 +5062,159 @@ mod tests {
         assert_eq!(
             m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
             2
+        );
+    }
+
+    /// solidcraft#29332: a self-loop proto edge at a proto vertex whose single vertex
+    /// definition lies on a face (at least one side) with at most one other incident proto
+    /// edge and ends not proved apart by the vertex's grazing uncertainty regions is absorbed
+    /// into that vertex definition instead of splitting into a dangling degree-1 spur; when
+    /// two or more other proto edges meet the vertex, without overlapping grazing regions, or
+    /// on an `(Edge, Edge)` definition it stays split into two vertex definitions.
+    #[test]
+    fn grazing_self_loop_absorbs_only_when_unproved_apart_on_face_without_closed_loop() {
+        use super::super::p1::DeclaredContact;
+
+        let k = Kernel::default();
+        let e0 = H(30, ClassObjectKind::Edge);
+        let e1 = H(31, ClassObjectKind::Edge);
+        let p0 = Point3::new(-0.000525, 16.1, 12.5);
+        let p1 = Point3::new(0.000525, 16.1, 12.5);
+        let chord = line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]);
+        let ivl = chord.natural_interval();
+        let edge_pc = |e: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+
+        let run_case = |pc1: PointClassification<H>,
+                        pc2: PointClassification<H>,
+                        other_edges: usize,
+                        with_grazing: bool|
+         -> (bool, usize, bool) {
+            let mut geo = Geo {
+                curves: vec![line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z])],
+                edge_ivl: vec![
+                    (e0.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+                    (e1.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+                ],
+                ..Geo::default()
+            };
+            let mut m = manager();
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, 16.1, 12.5), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            let vd = m
+                .insert_vertex_definition(
+                    VertexDefinition::new(
+                        &k,
+                        &geo,
+                        &pc1,
+                        &pc2,
+                        Point3::new(0.0, 16.1, 12.5),
+                        1e-5,
+                        1e-6,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            m.add_vertex_definition(pv, vd).unwrap();
+            if with_grazing {
+                m.note_region(
+                    pv,
+                    DeclaredContact {
+                        a: Point3::new(-0.005, 16.1, 12.5),
+                        b: Point3::new(0.005, 16.1, 12.5),
+                        radius: 1e-5,
+                    },
+                );
+            }
+            for i in 0..other_edges {
+                let far = m
+                    .new_proto_vertex(Point3::new(0.0, 16.1, 20.0 + i as f64), 1e-5)
+                    .unwrap();
+                m.add_proto_vertex(far);
+                let other_pe = m.new_proto_edge(&k, Some(pv), Some(far), ivl).unwrap();
+                m.add_proto_edge(other_pe);
+                m.proto_vertex_mut(pv).unwrap().add_proto_edge(other_pe);
+            }
+            let pe = m.new_proto_edge(&k, Some(pv), Some(pv), ivl).unwrap();
+            m.add_proto_edge(pe);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            let ed = m
+                .insert_edge_definition(EdgeDefinition::new(
+                    Some(H(0, ClassObjectKind::Curve)),
+                    ivl,
+                    R0,
+                    R1,
+                    1e-5,
+                    None,
+                    None,
+                    Some(pe),
+                ))
+                .unwrap();
+            m.add_edge_definition(&k, &mut geo, pe, ed).unwrap();
+
+            let absorbable = m
+                .grazing_self_loop_absorbable(&k, &geo, pv, pe, vd, &[ed], p0, p1, 1e-5)
+                .unwrap()
+                .is_some();
+            let res = m.resolve_proto_edge(&k, &mut geo, pe);
+            if absorbable {
+                res.unwrap();
+            } else if let Err(err) = res {
+                // `Geo` has no face surfaces or edge curves, so `CreateVertexDefinition`
+                // stops at `SmFace::GetSurface` or `SmEdge::GetCurve` when the split branch runs.
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("SmFace::GetSurface") || msg.contains("SmEdge::GetCurve"),
+                    "unexpected error on split branch: {msg}"
+                );
+            }
+            let pv_ref = m.proto_vertex(pv).unwrap();
+            let pe_ref = m.proto_edge(pe).unwrap();
+            if absorbable {
+                let tol = m.vertex_def(vd).unwrap().tolerance(&k);
+                let half_span = p0.distance(Point3::new(0.0, 16.1, 12.5));
+                assert!(
+                    tol >= half_span,
+                    "absorbed grazing hull must be covered by vertex tolerance: tol={tol} half_span={half_span}"
+                );
+            }
+            (
+                absorbable,
+                pe_ref.num_edge_definitions(),
+                pv_ref.absorbed_proto_edge(),
+            )
+        };
+
+        // (Face, Edge) + 1 other proto edge + grazing uncertainty region: absorbed.
+        assert_eq!(
+            run_case(face_pc(F0), edge_pc(e0), 1, true),
+            (true, 0, true),
+            "grazing face self-loop with one other proto edge must absorb"
+        );
+        // (Face, Edge) + 2 other proto edges: stays split so a closed loop keeps both ends.
+        assert_eq!(
+            run_case(face_pc(F0), edge_pc(e0), 2, true),
+            (false, 1, false),
+            "vertex with two other proto edges must keep both ends"
+        );
+        // (Face, Edge) without grazing uncertainty region: stays split.
+        assert_eq!(
+            run_case(face_pc(F0), edge_pc(e0), 1, false),
+            (false, 1, false),
+            "unmarked sharp crossing must keep both ends"
+        );
+        // (Edge, Edge) pair even with grazing uncertainty region: stays split.
+        assert_eq!(
+            run_case(edge_pc(e0), edge_pc(e1), 1, true),
+            (false, 1, false),
+            "(Edge, Edge) self-loop must keep both ends"
         );
     }
 

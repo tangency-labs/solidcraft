@@ -1,5 +1,6 @@
 //! Split Face: the top of a box divided by a plane, by another body's face and by sketch curves.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -346,7 +347,7 @@ fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
 const R: f64 = 29.0;
 
 fn half() -> f64 {
-    (20.0 / R).asin()
+    (20.0 / R).det_asin()
 }
 
 /// The whole sheet's area.
@@ -393,7 +394,7 @@ fn split_face_by_a_3d_line_lying_on_a_curved_sheet() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.split_face", json!({"faces": [[20, 8, 15]], "body": "Sheet", "sketch": "Marks"}));
     let a = sheet_faces(&mut s);
-    let side = R * (half() - (10.0 / R).asin()) * 30.0;
+    let side = R * (half() - (10.0 / R).det_asin()) * 30.0;
     assert_eq!(a.len(), 2, "{a:?}");
     assert!(close(a[0], side) && close(a[1], sheet_area() - side), "{a:?} against {side} and {}", sheet_area() - side);
     assert!(close(a[0] + a[1], sheet_area()));
@@ -547,9 +548,9 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
 /// 1 807 848.90 mm² (measured before the change; the split's geometry is not touched by it).
 #[test]
 fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
-    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5)];
+    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.det_powi(5)];
     let (nu, nv) = (5, 4);
-    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).det_powf(1.6)).collect();
     let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
     let mut s = crate::session();
     run(&mut s, "sketch.create3d", json!({"name": "Net"}));
@@ -569,7 +570,7 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     let mut pts: Vec<[f64; 3]> = (0..n)
         .map(|k| {
             let a = 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(n);
-            let (c, sn) = (a.cos(), a.sin());
+            let (c, sn) = (a.det_cos(), a.det_sin());
             [380.0 * c.abs().sqrt().copysign(c), 1900.0, 950.0 + 90.0 * sn.abs().sqrt().copysign(sn)]
         })
         .collect();
