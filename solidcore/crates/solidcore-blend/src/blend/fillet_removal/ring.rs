@@ -2133,16 +2133,24 @@ mod tests {
 
         let (mut k, mut b, chamfer) = boss_with_a_chamfer_past_its_top();
         crate::blend::fillet_removal::delete_fillet_face(&mut k, &mut b, chamfer, None).unwrap();
+        // The native B-rep also has the oppositely oriented shell of the infinite region.
         let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+        let material_shells: Vec<_> = shells
+            .into_iter()
+            .filter(|&id| shell::shell_region(&b, id).unwrap() != b.infinite_region())
+            .collect();
         assert_eq!(
             (
                 b.face_list().len(),
                 b.edge_list().len(),
                 b.vertex_list().len(),
-                shells.len(),
+                material_shells.len(),
             ),
             (3, 3, 2, 1)
         );
+        let shell = b.shell(material_shells[0]).unwrap();
+        assert_eq!(shell.get_faceuses().unwrap().len(), 3);
+        assert!(shell.is_closed(&b, material_shells[0]).unwrap());
         let cylinders = b.face_list().iter().filter(|&&face| {
             matches!(face_surface(&b, face).unwrap().kind(), SurfaceKind::Cone(c) if c.is_cylinder_class())
         });
