@@ -482,6 +482,25 @@ impl ProceduralBlend {
     }
 }
 
+/// Whether `interval` runs from one breakpoint of `knots` to another with at least `spans`
+/// spans of non-zero length between them: no part of a span at either end.
+fn whole_spans_at_least(knots: &[f64], interval: [f64; 2], spans: usize) -> bool {
+    let [t0, t1] = interval;
+    let mut breaks: Vec<f64> = Vec::new();
+    for &t in knots {
+        if breaks.last() != Some(&t) {
+            breaks.push(t);
+        }
+    }
+    let (Some(i0), Some(i1)) = (
+        breaks.iter().position(|&b| b == t0),
+        breaks.iter().position(|&b| b == t1),
+    ) else {
+        return false;
+    };
+    i1.checked_sub(i0).is_some_and(|n| n >= spans)
+}
+
 /// `sm_ReadCurve`: a curve of a definition (its type header with its dimension, then its
 /// record), which must be a B-spline; it evaluates past its ends.
 fn read_curve(k: &Kernel, db: &mut DatabaseReader, version: u64) -> Result<BSplineCurve> {
@@ -1508,6 +1527,109 @@ impl ProceduralBlend {
         )
     }
 
+    /// Not the fork's: a bound of how far every point of `curve` over `interval` lies from S,
+    /// where the curve runs along one of the net's boundary rows (a round's rail: the build
+    /// makes each rail the net's row of its foot, on the net's own parameter). `constant` and
+    /// `at` name the row as the iso line of an edge use's trim names it: [`SurfParamType::V`]
+    /// for the row at `v = at`, run along u, and `at` must be an end of the net's domain in
+    /// that parameter, where the row is the net's own control points.
+    ///
+    /// The bound is `bound + h`: every point of the curve is within `h` of a point of the row
+    /// (their Hausdorff distance over `interval`, [`crv_deviation::certified_hausdorff`],
+    /// which pairs equal parameters, so a curve on the row's parameter gives rounding), that
+    /// point is the net's `B(uv)`, and `|B(uv) - S(uv)| <= bound`. A row of one weight is
+    /// divided by it first (each coordinate rounded once, added). Every rounding is included.
+    ///
+    /// The bound is the one the kernel holds the net to ([`ProceduralBlend::recertify`]): proved
+    /// for a net built certified; for one built with "Certify geometry" off, the bound it states,
+    /// which every reader takes for it until something asks for the proof
+    /// ([`ProceduralBlend::prove`]).
+    ///
+    /// `None` where nothing is bounded this way: a row that is not a boundary row, a rational
+    /// or 2D curve, a row whose weights differ, an interval outside either curve's domain, or,
+    /// for a net whose bound is stated (measured at the quarters of each span, not proved), an
+    /// interval of fewer than five whole spans of the net or with part of a span at an end,
+    /// where the gap function samples points that bound never measured. The caller measures
+    /// those as before.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure is `None`.
+    pub fn rail_distance(
+        &self,
+        curve: &BSplineCurve,
+        interval: [f64; 2],
+        constant: SurfParamType,
+        at: f64,
+    ) -> Result<Option<f64>> {
+        use crate::nurbs::crv_deviation;
+        use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
+        use crate::nurbs::srf_basic::Direction;
+        let domain = self.net.natural_uv_domain();
+        let (lo, hi, dir) = match constant {
+            SurfParamType::V => (domain.min().y, domain.max().y, Direction::U),
+            SurfParamType::U => (domain.min().x, domain.max().x, Direction::V),
+            _ => return Ok(None),
+        };
+        if at != lo && at != hi {
+            return Ok(None);
+        }
+        let Some(net) = self.net.gw_nurb() else {
+            return Ok(None);
+        };
+        let Ok(c) = curve.nurb_ref() else {
+            return Ok(None);
+        };
+        if c.cpts().iter().any(|p| p.w != NOW || p.z == NOZ) {
+            return Ok(None);
+        }
+        let passes = |e: &SolidError| e.is_unported_or_cancelled() || e.is_out_of_fuel();
+        let row = match crate::nurbs::srf_tool::p1::extract_iso_crv(net, at, dir) {
+            Ok(row) => row,
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        // A stated bound (a net built with "Certify geometry" off) was measured at a quarter, half
+        // and three quarters of each of the net's spans. It holds every sample the gap function
+        // takes only over whole spans, five or more: over n >= 10 spans that function samples the
+        // middle and end of each, over 5 to 9 the quarters, all points the bound measured; over
+        // fewer, or with part of a span at an end, it samples points the bound never measured.
+        if self.def.uncertified && !whole_spans_at_least(row.knots(), interval, 5) {
+            return Ok(None);
+        }
+        // the row's own points: a rational row of one weight is the plain curve of its points
+        // divided by that weight, each coordinate rounded once
+        let mut divided = 0.0_f64;
+        let row = match row.cpts().first().map(|p| p.w) {
+            Some(w) if w != NOW => {
+                if w <= 0.0 || !w.is_finite() || row.cpts().iter().any(|p| p.w != w) {
+                    return Ok(None);
+                }
+                let mut pw = Vec::new();
+                for p in row.cpts() {
+                    let q = CPoint::new(p.x / w, p.y / w, p.z / w, NOW);
+                    divided = divided.max(q.x.abs()).max(q.y.abs()).max(q.z.abs());
+                    pw.push(q);
+                }
+                match crate::nurbs::crv_basic::Curve::new(pw, row.degree(), row.knots().to_vec()) {
+                    Ok(c) => c,
+                    Err(e) if passes(&e) => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
+            _ => row,
+        };
+        let h = match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
+            Ok(h) => h,
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        // a coordinate rounded once moves its point by at most sqrt(3) gamma_1 of the largest
+        let rounding = 2.0 * gamma(1) * divided;
+        let d = (self.def.bound + h + rounding) * (1.0 + gamma(3));
+        Ok(d.is_finite().then_some(d))
+    }
+
     /// Whether the net answers an evaluation on `k` (#2510): the innermost [`NetScope`]
     /// asks for a tolerance at or above the net's certified bound, `|B - S| <= bound`.
     /// Outside every scope, or where the scope asks for less than the bound, S answers.
@@ -1523,6 +1645,25 @@ impl ProceduralBlend {
             count_net_evaluation(k);
         }
         answers
+    }
+
+    /// Not upstream (#29960): the domain [`ProceduralBlend::evaluate`] clamps `uv` into:
+    /// the net's ([`BSplineSurface::evaluation_domain`]) where the net answers the
+    /// [`NetScope`], else the definition's ([`ProceduralBlend::definition_evaluation_domain`]).
+    #[must_use]
+    pub fn evaluation_domain(&self, k: &Kernel) -> Option<Extent2d> {
+        if self.net_answers(k) {
+            self.net.evaluation_domain()
+        } else {
+            Some(self.definition_evaluation_domain())
+        }
+    }
+
+    /// The domain the definition's evaluation clamps `uv` into
+    /// ([`ProceduralBlend::evaluate_simple_definition`]): the net's natural domain, whether or
+    /// not the net itself evaluates out of bounds.
+    fn definition_evaluation_domain(&self) -> Extent2d {
+        self.net.natural_uv_domain()
     }
 
     /// `Evaluate`: the definition's partials at `uv` in the surface's parameters (the
@@ -1631,11 +1772,8 @@ impl ProceduralBlend {
                 "only the upper half needs equal orders",
             ));
         }
-        let mut s_uv = uv;
         let domain = self.net.natural_uv_domain();
-        if !domain.contains_point(s_uv, 0.0) {
-            s_uv = domain.clamp_point(s_uv);
-        }
+        let s_uv = self.definition_evaluation_domain().clamp_point(uv);
         let st = self.definition_parameters(s_uv);
         let swapped = self.def.swapped;
         let (ls, lt) = if swapped {
@@ -2771,6 +2909,80 @@ mod tests {
     }
 
     #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        let k = Kernel::default();
+        let s0 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 10.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(0.0, 10.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let s1 = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::ZERO,
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let leader = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(2.0, 2.0, 10.0),
+        )
+        .unwrap();
+        let seed0 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.2, 0.0, 0.0),
+            Point3::new(0.2, 1.0, 0.0),
+        )
+        .unwrap();
+        let seed1 = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.2, 0.0),
+            Point3::new(1.0, 0.2, 0.0),
+        )
+        .unwrap();
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, 1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &leader,
+            seeds: [&seed0, &seed1],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = ProceduralBlend::create(&k, &square(0.5), &input, |_, w| w < 1.0).unwrap();
+        for u in [0.0, 0.25, 0.37, 0.75, 1.0] {
+            for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                let uv = Point2::new(u, v);
+                let flags = EvaluateFlags {
+                    only_upper_half: true,
+                    ..EvaluateFlags::default()
+                };
+                let a = blend.evaluate(&k, uv, 1, 1, flags).unwrap();
+                let b = blend.evaluate(&k, uv, 2, 2, flags).unwrap();
+                for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                    let a = a[i][j];
+                    let b = b[i][j];
+                    assert_eq!(
+                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                        "blend uv={uv:?}, entry=({i},{j})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inside_a_net_scope_it_evaluates_as_its_net() {
         let k = Kernel::default();
         let b = Surface::from(blend(&k, 1, [1.0, 1.0], [2.0, 2.0], 1e-6).unwrap());
@@ -2846,6 +3058,34 @@ mod tests {
         assert_eq!(
             got.evaluate_point(uv).unwrap(),
             net.evaluate_point(uv).unwrap()
+        );
+    }
+
+    #[test]
+    fn certified_net_bound_rejects_uncertified_blend_and_covering_scope() {
+        let k = Kernel::default();
+        let mut pb = blend(&k, 1, [1.0, -1.0], [2.0, 2.0], 1e-6).unwrap();
+        let bound = pb.bound();
+        let certified_surf = Surface::from(pb.clone());
+        assert_eq!(
+            crate::heal::gap::certified_net_bound(&k, &certified_surf),
+            Some(bound)
+        );
+        // When the active NetScope already answers from the net, return None so callers
+        // do not re-enter NetScope redundantly.
+        assert_eq!(
+            NetScope::with_net(&k, || crate::heal::gap::certified_net_bound(
+                &k,
+                &certified_surf
+            )),
+            None
+        );
+        // An uncertified blend holds only an estimated bound and must fall through to exact S.
+        pb.mark_uncertified();
+        let uncertified_surf = Surface::from(pb);
+        assert_eq!(
+            crate::heal::gap::certified_net_bound(&k, &uncertified_surf),
+            None
         );
     }
 

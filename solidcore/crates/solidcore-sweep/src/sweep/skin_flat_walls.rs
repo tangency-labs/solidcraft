@@ -4,16 +4,17 @@
 //! flat: a loft whose sections' corners line up (through three or more sections, or with lines
 //! beside arcs) gets planar trapezoids as bilinear, quadratic or cubic B-splines. Such a face is
 //! free-form to everything that asks for a plane (sheet metal, offsets, a sketch on it,
-//! solidcraft#13331). A B-spline (or a NURBS with positive weights) whose control points lie in
-//! one plane lies in that plane, so the wall is that plane exactly: each such wall takes the
-//! plane ([`plane_of`], `IsPlanar` at [`EFF_ZERO`]) and its UV trims are made again from its
-//! edges' 3D curves (`ReplaceSurface` with `bCreateUVTrimCurves`).
+//! solidcraft#13331). A B-spline (or a NURBS with positive weights) lies in the hull of its
+//! control points, so where those lie within `d` of one plane the wall does too: each wall whose
+//! net is that flat ([`plane_within`], `IsPlanar` within a hundredth of the B-rep's tolerance,
+//! [`wall_flatness`]) takes the plane, and its UV trims are made again from its edges' 3D curves
+//! (`ReplaceSurface` with `bCreateUVTrimCurves`).
 
-use crate::blend::fillet_cliff_overflow::{plane_of, PlaneFrame};
+use crate::blend::fillet_cliff_overflow::{plane_within, PlaneFrame};
 use crate::error::{EntityRef, Result};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{Vec2, Vec3};
+use crate::math::{Vec2, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::surface::plane::Plane;
@@ -25,6 +26,31 @@ use crate::topology::{Brep, FaceId};
 /// How far the plane's domain reaches past the wall's control net, as a fraction of its size.
 const MARGIN: f64 = 0.01;
 
+/// The share of the B-rep's tolerance a wall's control net may stand off its plane and still be
+/// that plane.
+const FLAT_SHARE: f64 = 0.01;
+
+/// How far a wall's control net may lie from its plane for the wall to be that plane: a hundredth
+/// of the B-rep's tolerance `tol` (`EFF_ZERO` for a tolerance that is not a positive number). A
+/// wall flat within `IsPlanar`'s scaled zero of the box is its plane whatever this gives.
+///
+/// Sections drawn to a few decimals put their corners a few 1e-9 off the plane a wall was meant
+/// to lie in (a pleat's sides at ±4.5° with corners given to 8 decimals: 1.0e-9 to 5.2e-9), over
+/// `IsPlanar`'s scaled zero of the box (1e-12 times its size, about 2e-10 for a 170 mm loft), so
+/// such a wall stayed a B-spline. The wall lies in the hull of its control net (positive
+/// weights), so within the net's distance of the plane through the middle of the net's box, and
+/// taking the plane moves it by no more. A skin's edges are its walls' boundary curves, on the
+/// B-spline, so they lie within that hundredth of the tolerance of the plane: far inside their
+/// tolerance (the skin is checked after, in the tests).
+fn wall_flatness(tol: f64) -> f64 {
+    let share = tol * FLAT_SHARE;
+    if share.is_finite() && share > 0.0 {
+        share
+    } else {
+        EFF_ZERO
+    }
+}
+
 /// Each of `faces` of `b` whose surface is a flat B-spline made that plane, its natural normal
 /// the way the B-spline's points, its UV trims made from its edges. A face that is not flat, has
 /// no clear side, or whose replacement fails is left as it was (the replacement is rolled back):
@@ -34,13 +60,14 @@ const MARGIN: f64 = 0.01;
 ///
 /// Those of [`Brep::with_rollback`]'s snapshot only.
 pub fn flat_walls_as_planes(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<Vec<FaceId>> {
+    let flat = wall_flatness(b.tolerance());
     let mut made = Vec::new();
     for &f in faces {
         let Some(plane) = b
             .face(f)
             .ok()
             .and_then(|face| face.surface.as_ref())
-            .and_then(|s| flat_spline_plane(k, s))
+            .and_then(|s| flat_spline_plane_within(k, s, flat).or_else(|| flat_spline_plane(k, s)))
         else {
             continue;
         };
@@ -78,10 +105,15 @@ fn axes(frame: &PlaneFrame, normal: Vec3) -> Option<(Vec3, Vec3)> {
 /// normal (x × y) points the way the B-spline's does at the middle of its domain, over the box
 /// of its control points in the plane with a margin. `None` otherwise.
 pub fn flat_spline_plane(k: &Kernel, surface: &Surface) -> Option<Surface> {
+    flat_spline_plane_within(k, surface, EFF_ZERO)
+}
+
+/// [`flat_spline_plane`] for a control net within `tol_3d` of its plane ([`plane_within`]).
+pub fn flat_spline_plane_within(k: &Kernel, surface: &Surface, tol_3d: f64) -> Option<Surface> {
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return None;
     };
-    let frame = plane_of(k, surface).ok()??;
+    let frame = plane_within(k, surface, tol_3d).ok()??;
     let middle = surface
         .natural_uv_domain_with_nurb(k)
         .ok()?
@@ -313,5 +345,38 @@ mod tests {
         let (planes, splines, volume) = skin(&sections, 2);
         assert_eq!((planes, splines), (4, 0));
         assert!(near(volume, want), "{volume} vs {want}");
+    }
+
+    /// The squares in line turned 4.5° about their axis, each corner drawn to 8 decimals as a
+    /// sketch command gives it (a pleat's sections: the corners 1e-9 to 5e-9 off the planes the
+    /// walls are meant to lie in, over `IsPlanar`'s scaled zero of about 2e-10): the walls are
+    /// still flat within a hundredth of the tolerance, so they are planes. Corners moved 1e-6 off
+    /// their planes, a tenth of the tolerance, leave the walls B-splines.
+    #[test]
+    fn walls_drawn_to_a_few_decimals_are_planes() {
+        let (s, c) = det::sin_cos(4.5f64.to_radians());
+        let drawn = move |off: f64| {
+            move |p: [f64; 3]| {
+                let round = |x: f64| (x * 1e8).round() / 1e8;
+                // (`off` along the corner's own diagonal, out of both its walls' planes)
+                let (x, y) = (p[0] + off * p[0].signum(), p[1] + off * p[1].signum());
+                [round(x * c - y * s), round(x * s + y * c), p[2]]
+            }
+        };
+        let skin_of = |off: f64| {
+            let sections = [55.0, 77.5, 100.0]
+                .iter()
+                .zip([0.0, 60.0, 120.0])
+                .enumerate()
+                .map(|(i, (&h, z))| square_by(h, z, false, drawn(if i == 1 { off } else { 0.0 })))
+                .collect::<Vec<_>>();
+            skin(&sections, 2)
+        };
+        let want = frustum(120.0, 4.0 * 55.0 * 55.0, 4.0 * 100.0 * 100.0);
+        let (planes, splines, volume) = skin_of(0.0);
+        assert_eq!((planes, splines), (4, 0), "drawn to 8 decimals");
+        assert!(near(volume, want), "{volume} vs {want}");
+        let (planes, splines, _) = skin_of(1e-6);
+        assert_eq!((planes, splines), (0, 4), "1e-6 off");
     }
 }

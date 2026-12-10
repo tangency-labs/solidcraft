@@ -72,8 +72,11 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
             f.kind.transform_geometry(&delta);
         }

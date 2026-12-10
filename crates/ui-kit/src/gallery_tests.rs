@@ -1461,6 +1461,12 @@ pub const ELEMENTS: &[Element] = &[
     element!("add_column_button", |ui, _| {
         add_column_button(ui, |_| {});
     }),
+    element!("add_row_button", |ui, _| {
+        add_row_button(ui, |_| {});
+    }),
+    element!("plus_button", |ui, _| {
+        plus_button(ui, "Add configuration");
+    }),
     element!("grid", |ui, _| {
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
     }),
@@ -1743,6 +1749,26 @@ pub const ELEMENTS: &[Element] = &[
     element!("mixed_color_field", |ui, _| {
         mixed_color_field(ui, &mut [120, 150, 180], Some(&mut 0.5), Some("Mixed"));
     }),
+    element!("named_icon_button", |ui, _| {
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::Normal);
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::SmallSelected);
+    }),
+    element!("buffered_field", |ui, _| {
+        let mut draft = String::from("width / 2");
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+    }),
+    element!("slider_with_clamping", |ui, _| {
+        crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);
+    }),
+    element!("tree_row_with_badges", |ui, _| {
+        crate::tree::tree_row_with_badges(
+            ui,
+            ui.scope_id().with("tree_badges"),
+            &Row { label: "Body:1", fold: Some(true), ..Default::default() },
+            |_| None,
+            |_, _| 0.0,
+        );
+    }),
     element!("slider", |ui, _| {
         slider(ui, &mut 0.5, 0.0..=1.0, Default::default());
     }),
@@ -1861,6 +1887,10 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
+    }),
+    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+        let mut level = 2;
+        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
     }),
     element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
         multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
@@ -2122,6 +2152,9 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("checkbox_row", "sketch_palette:toggle:gallery", Some("sketch_palette:toggle:gallery"), |ui, _| {
         checkbox_row(ui, "gallery", "Option", true);
+    }),
+    element!("checkbox_row_with_help", "sketch_palette:toggle:gallery_help", Some("sketch_palette:toggle:gallery_help"), |ui, _| {
+        checkbox_row_with_help(ui, "gallery_help", "Option", false, "What the option does");
     }),
     element!("checkbox_grid", "dialog:checkbox:First", Some("dialog:First"), |ui, s| {
         checkbox_grid(ui, &mut [("First", &mut s.checked), ("Second", &mut false)], 2);
@@ -2745,6 +2778,33 @@ fn compact_star_toggle_uses_ink_hover_and_focus_without_a_selected_square() {
     );
 }
 
+/// #26755: no bundled face draws the favourite star, so a system fallback draws it, and
+/// `Align2::CENTER_CENTER` centres that fallback's metrics box — whose ink the star does not
+/// fill — on the button, which puts the star high on machines whose fallback ink sits high.
+/// The kit centres the ink itself, so the glyph lands optically centred whatever font answers.
+/// The ellipsis stands in for the star: the test font draws it, and its ink sits far from the
+/// box's centre, which is what makes the check meaningful on every machine.
+#[test]
+fn compact_buttons_centre_glyph_ink_not_the_metrics_box() {
+    let ctx = crate::test_support::context();
+    let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            rect.set(compact_toggle(ui, "…", "Favourite", true, false).rect);
+        });
+    });
+    let text = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == "…").expect("the glyph is painted");
+    // The drift the old metrics-centred paint produced; without it this test would prove nothing.
+    let drift = text.galley.mesh_bounds.center().y - text.galley.rect.height() / 2.0;
+    assert!(drift.abs() > 1.0, "the test glyph needs ink drift, got {drift:.2} px");
+    let ink_centre = text.pos.y + text.galley.mesh_bounds.center().y;
+    assert!(
+        (ink_centre - rect.get().center().y).abs() < 0.05,
+        "the ink centre {ink_centre:.2} is not on the button centre {:?}",
+        rect.get().center()
+    );
+}
+
 /// CPU-rendered review board using the actual gallery widgets, without a window.
 #[test]
 fn material_widgets_board_in_both_themes() {
@@ -3224,4 +3284,31 @@ fn compact_table_comparison_board_in_both_themes() {
         }
     }
     solidcraft_theme::set_dark(previous);
+}
+
+/// A step label cut to fit its row (`...`) is read in full on hover and by assistive tools; a label
+/// that fits gets no tooltip.
+#[test]
+fn steps_cut_label_shows_in_full_on_hover() {
+    const LONG: &str = "Dutchman: Checking the history in SolidCraft (8)";
+    let tooltip_open = |ctx: &egui::Context| ctx.memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip));
+    for (label, width, cut) in [(LONG, 160.0, true), ("Read", 160.0, false)] {
+        let ctx = super::test_support::context();
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 120.0));
+        let mut labels = Vec::new();
+        for frame in 0..4 {
+            let events = if frame == 0 { vec![] } else { vec![egui::Event::PointerMoved(egui::pos2(60.0, 10.0))] };
+            let output = super::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                ui.set_width(width);
+                steps(ui, "cut", &[label], 0, None);
+            });
+            if let Some(update) = output.platform_output.accesskit_update {
+                labels.extend(update.nodes.iter().filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_owned)));
+            }
+        }
+        assert!(labels.iter().any(|l| l == label), "the row's accessibility label is the full text: {labels:?}");
+        assert_eq!(tooltip_open(&ctx), cut, "tooltip for {label:?}");
+    }
 }

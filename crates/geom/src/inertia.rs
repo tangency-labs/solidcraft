@@ -4,7 +4,7 @@
 use crate::MassProperties;
 use crate::mesh_distance::apply_point;
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// A symmetric 3 × 3 tensor, row by row.
 pub type Tensor3 = [[f64; 3]; 3];

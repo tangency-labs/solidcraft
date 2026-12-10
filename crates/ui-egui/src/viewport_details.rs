@@ -75,7 +75,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
-        StatusSetting::Environment => "",
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } => "",
     }
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 details.settings.push(DetailSetting { stacked: true, ..field("pick", "ui.isolate_pick", DetailValue::Choice { selected, options }) });
             }
         }
-        StatusSetting::Environment => {}
+        StatusSetting::Environment | StatusSetting::ControlNet { .. } => {}
     }
     if effect.command != "inspect.continuity"
         && effect.has_key
@@ -343,7 +343,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "angle_tolerance_deg":if id=="angle"{scalar(value)?}else{row.angle_tolerance_deg},
                 "curvature_tolerance_per_mm":if id=="curvature"{scalar(value)?*scale}else{row.curvature_tolerance_per_mm}}))
         }
-        StatusSetting::Environment | StatusSetting::Isolate { .. } => None,
+        StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
     }
 }
 fn scalar(value: &DetailValue) -> Option<f64> {
@@ -447,6 +447,10 @@ pub(crate) fn legacy_description(app: &SolveApp) -> Details {
 /// Returns the rects the legends take, so the scale bar keeps clear of them (#375).
 pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::Rect) -> Vec<egui::Rect> {
     let mut descriptions = Vec::new();
+    // The Surface Types view's colours, whatever else the view shows (`inspect.surface_types`).
+    if let Some(legend) = crate::surface_types_view::legend(app) {
+        descriptions.push(("surface_types:legend", legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }

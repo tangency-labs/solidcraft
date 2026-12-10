@@ -16,10 +16,13 @@
 
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
+use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{narrowest_wedge_station, widest_wedge_bound};
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_solver::p5::is_knife_edge;
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
@@ -128,6 +131,180 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
         }
         _ => size_invalid(id),
     }
+}
+
+/// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
+/// where its faces bend in an exact section ([`exact_section`]) on their curves, with those
+/// offsets in the order first size, second ([`crate::blend::chamfer_section`]); and whether it
+/// is solved at every station.
+#[derive(Clone, Copy)]
+struct Prepared {
+    straight: ChamferDefinition,
+    curved: Option<(ChamferDefinition, [f64; 2])>,
+    stationwise: bool,
+}
+
+/// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
+/// to the edge at parameter `t` (1/length, [`crate::blend::chamfer_section`]): its normal
+/// curvature along the direction into the face, signed towards the other face. `None` where a
+/// face has no curvature there (a pole), which leaves the section straight.
+fn section_bends(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+    t: f64,
+) -> Result<Option<[f64; 2]>> {
+    let o = BinormalOptions::default();
+    let e0 = evaluate_binormal(k, b, u0, t, false, &o)?;
+    let e1 = evaluate_binormal(k, b, u1, t, false, &o)?;
+    let mut bends = [0.0; 2];
+    for (slot, (e, other, u)) in bends.iter_mut().zip([(&e0, &e1, u0), (&e1, &e0, u1)]) {
+        let face = eu1::face(b, u)?.ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::session::section_bends",
+                "an edge use bounds no face",
+            )
+        })?;
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, face, e.point)? else {
+            return Ok(None);
+        };
+        let along = e.binormal.unitize()?;
+        // towards the other face: the part of its direction square to this one
+        let toward = (other.binormal - along * other.binormal.dot(along)).unitize()?;
+        let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
+        let convex = p.k1 * c1 * c1 + p.k2 * c2 * c2;
+        *slot = -convex * p.normal.dot(toward);
+    }
+    Ok(Some(bends))
+}
+
+/// A face's surface by the motions that carry it onto itself, which decide whether its section
+/// across an edge is exactly a circle or a line ([`exact_section`]).
+#[derive(Clone, Copy, Debug)]
+enum Symmetry {
+    /// A plane, of unit normal `normal`: turned about any line along its normal, slid along any
+    /// line in it.
+    Plane { normal: Vec3 },
+    /// A sphere: turned about any line through its centre.
+    Sphere { centre: Point3 },
+    /// A cylinder, a cone or a torus: turned about the line through `origin` along the unit
+    /// `axis`; a cylinder is also slid along it.
+    Axis {
+        origin: Point3,
+        axis: Vec3,
+        cylinder: bool,
+    },
+}
+
+/// The symmetry of the face of edge use `u`, by its surface's kind: `None` for a face of no
+/// plane, cylinder, cone, sphere or torus kind (a spline, a general surface of revolution).
+fn symmetry(b: &crate::Brep, u: EdgeuseId) -> Result<Option<Symmetry>> {
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(None);
+    };
+    let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+        return Ok(None);
+    };
+    Ok(AnalyticSupport::of(surface).map(|a| match a.implicit() {
+        Implicit::Plane { normal, .. } => Symmetry::Plane { normal },
+        Implicit::Sphere { centre, .. } => Symmetry::Sphere { centre },
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => Symmetry::Axis {
+            origin,
+            axis,
+            cylinder: tan_angle == 0.0,
+        },
+        Implicit::Torus { centre, axis, .. } => Symmetry::Axis {
+            origin: centre,
+            axis,
+            cylinder: false,
+        },
+    }))
+}
+
+/// How far `p` is from the line through `origin` along the unit `axis`.
+fn off_line(p: Point3, origin: Point3, axis: Vec3) -> f64 {
+    let v = p - origin;
+    (v - axis * v.dot(axis)).length()
+}
+
+/// Whether the section across an edge between faces of symmetries `faces` is exactly a circle
+/// or a line on each face, the same all along the edge: where one motion carries both faces onto
+/// themselves and runs along the edge.
+///
+/// - A turn about one axis: each face is a plane square to it, a sphere centred on it, or a
+///   cylinder, cone or torus about it. The edge is then a circle about the axis, the plane
+///   square to it at any point holds the axis, and each face's section there is its meridian: a
+///   line, or a sphere's or a torus's circle.
+/// - A slide along one line: each face is a plane along it or a cylinder whose axis is along it.
+///   The edge is then a line along it, and each face's section square to it is a line or the
+///   cylinder's circle.
+///
+/// Any other pair (a cylinder cut by a slanted plane, a cylinder on an ellipse, a sphere off a
+/// cylinder's axis) has a section that is no circle or one that varies along the edge.
+///
+/// Within `tol`, decided at the edge's point `at` from the first face's axis: the other face's
+/// axis, normal or centre is within `tol` of it at `at`'s foot on it and as far along it as
+/// `at` is from it (where a tilt moves the edge's circle most), and for a slide over `span`,
+/// the most the edge's ends and middle are apart.
+fn exact_section(faces: [Symmetry; 2], at: Point3, span: f64, tol: f64) -> bool {
+    let axis_of = |f: &Symmetry| match *f {
+        Symmetry::Axis { origin, axis, .. } => Some((origin, axis)),
+        _ => None,
+    };
+    let Some((origin, axis)) = faces.iter().find_map(axis_of) else {
+        // planes and spheres: two planes, a plane and a sphere (about the line through its
+        // centre along the plane's normal) and two spheres (about the line through both
+        // centres) share a turn
+        return true;
+    };
+    let foot = origin + axis * (at - origin).dot(axis);
+    let reach = (at - foot).length();
+    let turns = reach > tol
+        && faces.iter().all(|f| match *f {
+            Symmetry::Plane { normal } => normal.cross(axis).length() * reach <= tol,
+            Symmetry::Sphere { centre } => off_line(centre, origin, axis) <= tol,
+            Symmetry::Axis {
+                origin: o, axis: a, ..
+            } => [foot, foot + axis * reach]
+                .iter()
+                .all(|&p| off_line(p, o, a) <= tol),
+        });
+    let slides = || {
+        span > tol
+            && faces.iter().all(|f| match *f {
+                Symmetry::Plane { normal } => normal.dot(axis).abs() * span <= tol,
+                Symmetry::Sphere { .. } => false,
+                Symmetry::Axis {
+                    axis: a, cylinder, ..
+                } => cylinder && a.cross(axis).length() * span <= tol,
+            })
+    };
+    turns || slides()
+}
+
+/// Whether a tangent chain whose edges' offsets on curves are `members` (in the sizes' frame,
+/// `None` for an edge that keeps its straight section) takes them: one decision for the whole
+/// chain, the same from each of its edges. Every edge has them and they agree: each offset's
+/// spread over the chain is at most `tol`.
+fn chain_takes_curved(members: impl IntoIterator<Item = Option<[f64; 2]>>, tol: f64) -> bool {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for member in members {
+        let Some(r) = member else {
+            return false;
+        };
+        for ((lo, hi), x) in low.iter_mut().zip(high.iter_mut()).zip(r) {
+            *lo = lo.min(x);
+            *hi = hi.max(x);
+        }
+    }
+    low.iter().zip(high).all(|(lo, hi)| hi - lo <= tol)
 }
 
 /// Whether edge use `u` bounds a face on a plane.
@@ -849,10 +1026,10 @@ impl FilletSession<'_> {
                 && matches!(size, ChamferSize::Distances([a, b]) if a == b);
             measured.push((wedge, stationwise));
         }
-        let mut chamfers = Vec::new();
+        // each edge's chamfers (`None` for a knife)
+        let mut built: Vec<Option<Prepared>> = Vec::new();
+        let mut knife_sizes: Vec<Option<f64>> = Vec::new();
         let mut knives = Vec::new();
-        let mut first = Vec::new();
-        let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &crate::Brep = &*self.objects.target;
@@ -893,9 +1070,8 @@ impl FilletSession<'_> {
                     return Err(size_invalid(id));
                 }
                 setback_below_resolution(OP_ALONG, id, [d, d2], self.objects.target.tolerance())?;
-                first.push(d);
-                second.push(d);
-                chamfers.push(None);
+                built.push(None);
+                knife_sizes.push(Some(d));
                 knives.push(id);
                 continue;
             }
@@ -942,6 +1118,139 @@ impl FilletSession<'_> {
                     })?
             } else {
                 asked
+            };
+            let curved = {
+                let own = wedges.get(index).copied().unwrap_or(f64::NAN);
+                let interval = self.objects.target.edge(id)?.interval;
+                let target: &mut crate::Brep = &mut *self.objects.target;
+                let tol = target.tolerance();
+                let o = BinormalOptions::default();
+                let middle = interval.evaluate(0.5);
+                let mut point = |t: f64| -> Result<Point3> {
+                    Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point)
+                };
+                let (start, at, end) = (
+                    point(interval.evaluate(0.0))?,
+                    point(middle)?,
+                    point(interval.evaluate(1.0))?,
+                );
+                // A face that bends in the section: the sizes are measured along its curve, not
+                // on the straight section the planar offsets read, where that section is exactly
+                // a circle or a line on each face and the same all along the edge
+                // (`exact_section`, from the faces' kinds), and the edge is measured at its own
+                // wedge. Elsewhere (a face of another kind, a section that is no circle or that
+                // varies along the edge, an edge measured at its chain's wedge) the sizes are
+                // read on the straight section at the measured wedge, as before.
+                let exact = (own - wedge).abs() <= 1e-5
+                    && match (symmetry(target, u0)?, symmetry(target, u1)?) {
+                        (Some(a), Some(b)) => {
+                            // the edge's span: a closed edge's ends meet, so its middle too
+                            let span = (end - start)
+                                .length()
+                                .max((at - start).length())
+                                .max((end - at).length());
+                            exact_section([a, b], at, span, tol)
+                        }
+                        _ => false,
+                    };
+                let bends = if exact {
+                    section_bends(k, target, u0, u1, middle)?
+                } else {
+                    None
+                };
+                match bends {
+                    Some(bends) if bends.iter().any(|x| x.abs() > chamfer_section::STRAIGHT) => {
+                        let bends = if on_second {
+                            [bends[1], bends[0]]
+                        } else {
+                            bends
+                        };
+                        // No chamfer of these sizes on the exact section (the angle's line
+                        // misses the other face, the distances fold on the faces' curves, the
+                        // chord does not fit, the offsets' setbacks on the straight section
+                        // fold at this wedge), so the size is measured on the straight section,
+                        // as on main: the exact section never refuses a chamfer the straight
+                        // section builds.
+                        match chamfer_section::offsets(wedge, bends, size)? {
+                            chamfer_section::Section::Fits(along_first) => {
+                                let r = if on_second {
+                                    [along_first[1], along_first[0]]
+                                } else {
+                                    along_first
+                                };
+                                let c = ChamferDefinition::of_offsets(r, wedge).map_err(|_| {
+                                    defect(
+                                        OP_ALONG,
+                                        "the section's offsets were checked to give positive setbacks at this wedge",
+                                    )
+                                })?;
+                                Some((c, along_first))
+                            }
+                            chamfer_section::Section::NoChamfer(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            built.push(Some(Prepared {
+                straight: chamfer,
+                curved,
+                stationwise,
+            }));
+            knife_sizes.push(None);
+        }
+        // The offsets on curves are taken only by a whole tangent chain, one decision for the
+        // chain (`chain_takes_curved`): by every edge on it when each of them has them and they
+        // agree (a circle, or one split at a seam), compared in the sizes' frame, the first
+        // size's face first, as `alike` compares the sizes for the chain's wedge: an edge's own
+        // face order can differ along a chain (a cut face first on one edge and second on the
+        // next), and offsets in that order would never agree there. An edge on a chain whose
+        // other edges keep straight sections, or other offsets, would meet them at a smooth join
+        // with offsets they do not have, and the chamfer would find no room there: then the
+        // whole chain keeps its straight sections. They agree within half the body's tolerance,
+        // as `planar_anchor_within_tolerance` takes planar offsets to.
+        let chain_tol = 0.5 * self.objects.target.tolerance();
+        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
+            built
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|p| p.curved)
+                .map(|(_, r)| r)
+        };
+        let mut chamfers = Vec::new();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        for (index, &id) in edges.iter().enumerate() {
+            let entry = built
+                .get(index)
+                .copied()
+                .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            let Some(Prepared {
+                straight,
+                curved,
+                stationwise,
+            }) = entry
+            else {
+                let d = knife_sizes
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| defect(OP_ALONG, "a knife edge's size was kept"))?;
+                first.push(d);
+                second.push(d);
+                chamfers.push(None);
+                continue;
+            };
+            let whole_chain = chain_takes_curved(
+                (0..edges.len())
+                    .filter(|&other| chains.get(other) == chains.get(index))
+                    .map(curved_offsets),
+                chain_tol,
+            );
+            let chamfer = match curved {
+                Some((c, _)) if whole_chain => c,
+                _ => straight,
             };
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             if conic && (r1 <= 0.0 || r2 <= 0.0) {
@@ -1036,7 +1345,7 @@ mod tests {
         let mut k = Kernel::default();
         let mut body = crate::primitive::api_primitives::create_box(
             &mut k,
-            crate::math::Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
             1.0,
             1.0,
             1.0,
@@ -1093,7 +1402,7 @@ mod tests {
         let mut k = Kernel::default();
         let mut body = crate::primitive::api_primitives::create_box(
             &mut k,
-            crate::math::Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
             1.0,
             1.0,
             1.0,
@@ -1186,8 +1495,8 @@ mod tests {
                 let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
                 Curve::from(
                     crate::primitive::api_curves::create_line_segment(
-                        crate::math::Vec3::new(a.0, a.1, 0.0),
-                        crate::math::Vec3::new(b.0, b.1, 0.0),
+                        Vec3::new(a.0, a.1, 0.0),
+                        Vec3::new(b.0, b.1, 0.0),
                     )
                     .unwrap(),
                 )
@@ -1196,7 +1505,7 @@ mod tests {
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         let body =
             crate::sweep::api_brep::create_taper_extrude(k, &refs, 1.0, 0.0, 3, false).unwrap();
-        let at = crate::math::Point3::new(1.0, if obtuse { 0.5 } else { 0.0 }, 0.5);
+        let at = Point3::new(1.0, if obtuse { 0.5 } else { 0.0 }, 0.5);
         let e = body
             .edge_list()
             .iter()
@@ -1292,5 +1601,139 @@ mod tests {
             planar_anchor_within_tolerance(&slanted, &planes, size, 0.5e-5, all).unwrap(),
             None
         );
+    }
+
+    /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
+    /// and 1 + 2 * 2^-16 spread 2^-15 = 3.1e-5, past a 2e-5 tolerance, so no edge takes them,
+    /// though the middle one is within the tolerance of each of the others (and was taken from
+    /// there before); the first two spread 2^-16 = 1.5e-5, so both take them, whichever comes
+    /// first. An edge with none keeps the whole chain straight.
+    #[test]
+    fn a_chain_s_offsets_on_curves_are_one_decision_for_all_its_edges() {
+        // 2^-16, exactly
+        let step = 1.0 / 65536.0;
+        let r = |x: f64| Some([x, x + 1.0]);
+        let three = [r(1.0), r(1.0 + step), r(1.0 + 2.0 * step)];
+        for turn in 0..3 {
+            let mut order = three;
+            order.rotate_left(turn);
+            assert!(!chain_takes_curved(order, 2e-5), "{order:?}");
+        }
+        assert!(chain_takes_curved([r(1.0), r(1.0 + step)], 2e-5));
+        assert!(chain_takes_curved([r(1.0 + step), r(1.0)], 2e-5));
+        assert!(!chain_takes_curved([r(1.0), None], 2e-5));
+    }
+
+    /// The section is exact where both faces turn about one axis or slide along one line, from
+    /// their kinds: a cylinder r 2 about z with a plane square to it, a cone, a torus or a
+    /// sphere about the same axis, or a plane along it at a line edge; not a slanted plane
+    /// (an ellipse), a sphere off the axis, a cone at a line edge, or an axis tilted by 1e-3.
+    #[test]
+    fn the_section_is_exact_where_both_faces_share_a_turn_or_a_slide() {
+        let tol = 1e-6;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let cylinder = Symmetry::Axis {
+            origin,
+            axis: z,
+            cylinder: true,
+        };
+        let about_z = |origin: Point3, cylinder: bool| Symmetry::Axis {
+            origin,
+            axis: z,
+            cylinder,
+        };
+        let plane = |x: f64, y: f64, z: f64| Symmetry::Plane {
+            normal: Vec3::new(x, y, z).unitize().unwrap(),
+        };
+        // a circle edge r 2 at z 5
+        let rim = Vec3::new(2.0, 0.0, 5.0);
+        let span = 4.0;
+        assert!(exact_section(
+            [cylinder, plane(0.0, 0.0, 1.0)],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                about_z(Vec3::new(0.0, 0.0, -3.0), false),
+                plane(0.0, 0.0, -1.0)
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                cylinder,
+                Symmetry::Sphere {
+                    centre: Vec3::new(0.0, 0.0, 7.0)
+                }
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                Symmetry::Sphere {
+                    centre: Vec3::new(1.0, 1.0, 1.0)
+                },
+                plane(1.0, 2.0, 3.0)
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(!exact_section(
+            [cylinder, plane(0.0, 0.6, 0.8)],
+            rim,
+            span,
+            tol
+        ));
+        assert!(!exact_section(
+            [
+                cylinder,
+                Symmetry::Sphere {
+                    centre: Vec3::new(0.1, 0.0, 7.0)
+                }
+            ],
+            rim,
+            span,
+            tol
+        ));
+        let tilted = Symmetry::Axis {
+            origin,
+            axis: Vec3::new(1e-3, 0.0, 1.0).unitize().unwrap(),
+            cylinder: true,
+        };
+        assert!(!exact_section([cylinder, tilted], rim, span, tol));
+        // a line edge along z at x 2, 10 long, on a plane along z (a flat on a shaft)
+        let line = Vec3::new(2.0, 0.0, 5.0);
+        assert!(exact_section(
+            [cylinder, plane(1.0, 0.0, 0.0)],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(exact_section(
+            [plane(0.0, 1.0, 0.0), cylinder],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(!exact_section(
+            [about_z(origin, false), plane(1.0, 0.0, 0.0)],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(!exact_section(
+            [cylinder, plane(1.0, 0.0, 1e-3)],
+            line,
+            10.0,
+            tol
+        ));
     }
 }

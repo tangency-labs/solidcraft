@@ -14,7 +14,7 @@ use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::line::LineKind;
-use solidcraft_geom::paper::{GridReport, Pictures, Prepared};
+use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
 use solidcraft_io::paper::{DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
@@ -284,7 +284,9 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             // Each stroke is read against its own view's line group, or its sheet's.
             let sheet_group = d.sheets.iter().find(|s| s.id == sheet).and_then(|s| s.line_group).unwrap_or(d.line_group);
             let wide = |object: u64| {
-                let group = d.resolve_view(object).map_or(sheet_group, |view| view.line_group.value);
+                // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
+                let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
+                let group = d.resolve_view(view).map_or(sheet_group, |view| view.line_group.value);
                 LineKind::Visible.width_mm(group)
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;
@@ -408,6 +410,18 @@ fn stamp_sheets(
         let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
         let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
         lines.push((line, group, fonts));
+    }
+    // A sheet drawn up to the paper scene's record limit has no room for the line: every sheet is
+    // checked before any takes it, so a file is stamped on all its pages or on none.
+    for (built, (_, group, fonts)) in drawn.iter().zip(&lines) {
+        let held = built.scene.groups.iter().map(Group::records).fold(0usize, usize::saturating_add);
+        let font_records = Scene::new(built.scene.size_mm, Vec::new()).font_records_beyond(&built.scene.fonts);
+        let more = group.records().saturating_add(built.scene.font_records_beyond(fonts));
+        if held.saturating_add(font_records).saturating_add(more) > MAX_RECORDS {
+            return Err(format!(
+                "its line of {more} records does not fit in the sheet beside what it already holds, within the {MAX_RECORDS} records a paper scene takes"
+            ));
+        }
     }
     let mut first = None;
     for (built, (line, group, fonts)) in drawn.iter_mut().zip(lines) {

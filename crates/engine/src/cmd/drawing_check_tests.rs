@@ -290,6 +290,36 @@ fn plate_views() -> (Session, Value, Value) {
     (s, front, left)
 }
 
+/// Each sheet says what it holds of the record limit and what each view's lines count, so a sheet
+/// near the limit is seen before an export refuses it (#28280).
+#[test]
+fn each_sheet_reports_its_records_against_the_limit() {
+    let (mut s, front, left) = plate_views();
+    let empty = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let reply = checked(&mut s, json!({}));
+    let sheets = reply["records"].as_array().unwrap();
+    assert_eq!(sheets.len(), 2, "{reply}");
+    assert_eq!((&sheets[1]["sheet"], sheets[1]["views"].as_array().map(Vec::len)), (&empty, Some(0)), "{reply}");
+    let limit = solidcraft_geom::paper::MAX_RECORDS as u64;
+    assert!(sheets.iter().all(|sheet| sheet["limit"] == json!(limit)), "{reply}");
+    let views = sheets[0]["views"].as_array().unwrap();
+    // A sheet's views come in id order, and ids are random, so the two views are compared as a set.
+    let mut listed: Vec<_> = views.iter().map(|v| v["view"].as_str().unwrap()).collect();
+    let mut placed = [front.as_str().unwrap(), left.as_str().unwrap()];
+    listed.sort_unstable();
+    placed.sort_unstable();
+    assert_eq!(listed, placed, "{reply}");
+    let of = |v: &Value| v["records"].as_u64().unwrap();
+    // A view's group, and at least the four lines of the plate's outline with their stroke.
+    assert!(views.iter().all(|v| of(v) >= 6), "{reply}");
+    // The sheet holds its views and its border besides; a sheet with no view still holds its border.
+    assert!(of(&sheets[0]) > views.iter().map(of).sum::<u64>() && of(&sheets[0]) < limit, "{reply}");
+    assert!(of(&sheets[1]) > 0, "{reply}");
+    // One sheet asked for is one sheet reported.
+    let one = checked(&mut s, json!({"sheet": empty}));
+    assert_eq!(one["records"], json!([sheets[1]]), "{one}");
+}
+
 /// Change the plate's length in the model, then reopen its drawing.
 fn change_plate_length(s: &mut Session, expression: &str) {
     let drawing = ids::encode(s.drawing("test").unwrap().id);
@@ -483,10 +513,30 @@ fn each_status_gives_its_kind() {
         assert_eq!(finding.as_ref().map(|f| f.kind), kind, "{status:?}");
         assert!(finding.is_none_or(|f| !f.why.is_empty() && f.sheet == ids::encode(7) && f.object == dimension), "{status:?}");
     }
-    let failed = ViewState { view: 9, status: ViewStatus::Failed("too many lines".into()), stats: None, why: None, label: None, hatches: Vec::new() };
+    let failed = ViewState {
+        view: 9,
+        status: ViewStatus::Failed("too many lines".into()),
+        stats: None,
+        why: None,
+        label: None,
+        hatches: Vec::new(),
+        records: None,
+    };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new() }).is_none());
+    assert!(
+        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
+            .is_none()
+    );
+    // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
+    let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
+    for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
+        let finding = table_finding(7, &left_out).unwrap();
+        assert_eq!((finding.kind, finding.object, finding.sheet), (FindingKind::Failed, object_of(CheckedKind::Table, 4), ids::encode(7)));
+        assert_eq!(Some(finding.why), left_out.why);
+    }
+    assert!(table_finding(7, &table(true, false, "two rows are hidden")).is_none());
+    assert!(!table_finding(7, &TableState { table: 4, drawn: false, failed: true, why: None }).unwrap().why.is_empty());
 }
 
 /// A note on the chamfer's edge is lost with it; a note on the sheet reads no model.
@@ -698,6 +748,41 @@ fn a_dimension_off_the_paper_is_listed() {
         let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind, "set": set}))["table"].clone();
         let reply = checked(&mut s, json!({}));
         assert!(of_kind(&reply, "outside_sheet").contains(&named("table", &table)), "{kind}: {reply}");
+    }
+}
+
+/// A near-border radius and overall width fit with a negative offset. The same measurements
+/// with an explicit positive offset keep their placement, even when it takes them off the paper.
+#[test]
+fn default_radial_and_overall_dimensions_fit_inside_the_sheet_border() {
+    let radius = 12.0;
+    let rim = radius * std::f64::consts::FRAC_1_SQRT_2;
+    let radial = json!({"radial": {"edge": [80.0 - radius + rim, 0.0, 30.0 - radius + rim]}});
+    let overall = json!({"overall": {"body": "Box"}});
+    for (is_radial, x, kind, value) in [(true, 370.0, radial, radius), (false, 200.0, overall, 80.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+        if is_radial {
+            run(&mut s, "solid.fillet", json!({"edges": [[80, 20, 30]], "radius": radius, "body": "Box"}));
+        }
+        let sheet = json!("Sheet 1");
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [x, 271.0]}));
+        let view = &view["view"];
+        let automatic = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+        let explicit = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+        let drawing = Arc::clone(s.drawing("test").unwrap());
+        let sheet_record = &drawing.sheets[0];
+        let space = sheet_record.drawing_space().unwrap();
+        let shown = crate::drawing_scene::as_shown(&mut s, &drawing, sheet_record.id).unwrap();
+        let automatic_id = id(&automatic["dimension"]);
+        let bounds = shown.objects.iter().find(|object| object.object == automatic_id).unwrap().bounds_mm;
+        assert!(space.contains(bounds.min) && space.contains(bounds.max), "{kind} draws at {bounds:?} outside {space:?}");
+        assert!((automatic["value"].as_f64().unwrap() - value).abs() < 1e-9, "{automatic}");
+        assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+        assert_eq!(explicit["record"]["offset_mm"], json!(10.0));
+        let reply = checked(&mut s, json!({"sheet": sheet}));
+        assert_eq!(of_kind(&reply, "outside_sheet"), [named("dimension", &explicit["dimension"])], "{kind}: {reply}");
     }
 }
 
@@ -1151,7 +1236,7 @@ fn a_note_on_an_exploded_view_is_checked_as_any_views_and_covers_its_feature() {
 #[test]
 fn automatic_mark_findings_name_the_view_and_check_accepted_geometry() {
     use crate::drawing_scene::{AnnotationFailure, SheetObject};
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     use solidcraft_geom::paper::Group;
 
     let (mut s, _) = plate();
