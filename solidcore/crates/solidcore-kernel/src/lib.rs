@@ -45,10 +45,10 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
-pub mod develop;
 pub mod eval;
 pub mod faceted_exchange;
 pub mod geom;
@@ -65,8 +65,8 @@ pub mod profile;
 pub mod query;
 pub mod surface;
 pub mod sweep;
-pub mod threads;
 
+pub use beside::{work_out_beside, works_alone, Beside};
 pub use error::EntityRef;
 pub use error::Result;
 pub use error::SolidError;

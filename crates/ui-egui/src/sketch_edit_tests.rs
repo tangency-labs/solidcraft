@@ -1046,7 +1046,6 @@ mod remembered_sketch_views {
     use super::*;
     use crate::scenario::Harness;
     use crate::sketch_palette::SketchOpenView;
-    use solidcraft_engine::Session;
 
     #[test]
     fn three_modes_keep_the_old_default_and_distinguish_finish_from_cancel() {
@@ -1118,7 +1117,7 @@ mod remembered_sketch_views {
         h.app.finish_sketch();
         h.settle();
 
-        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert!(h.app.sketch_last_views.last.is_empty(), "another design has no remembered views");
         crate::documents::switch(&mut h.app, 0);
         assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&saved), "returning to the tab restores its own history");
@@ -1387,7 +1386,7 @@ fn malformed_explicit_sketch_view_is_never_replaced_by_a_fallback() {
     use solidcraft_engine::schema::ParamCheck;
     for check in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         for view in [json!("1"), json!(-1), json!(1.5)] {
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.param_check = check;
             let mut app = SolveApp::new(session, Default::default());
             let before = app.docs.views.to_json();
@@ -1746,7 +1745,7 @@ fn stopped_sketch_catch_up_rejects_even_an_already_finished_worker_result() {
 fn sketch_model_refreshes_are_bounded_and_current_design_gets_the_first_slot() {
     use serde_json::json;
     fn pending() -> solidcraft_engine::Session {
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
         // An empty sketch a person entered goes when it finishes, which the model must catch up on.
         session.mark_sketch_entered_by_person();
@@ -1948,6 +1947,16 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.label = None;
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
+    // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    let cut = app
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .unwrap();
+    let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
+    let drawing = app.session.drawing("drawing.inspect").unwrap();
+    let section = drawing.view(cut).unwrap();
+    assert_eq!(drawing.label_text(cut).as_deref(), Some("A-A"));
+    assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, section, 2), "A-A");
+    assert_eq!(crate::drawing_workspace::browser::name_of(&app, cut).as_deref(), Some("A-A"));
 }
 
 #[test]
@@ -2067,7 +2076,7 @@ fn ownerless_sheet_sketch_does_not_receive_hosted_tool_input() {
     use serde_json::json;
     // Headless callers legitimately own no UI tile. Importing that state into a
     // host must not treat the missing owner as permission for every tile.
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":5})).unwrap();
     let made = session.execute("drawing.create", &json!({})).unwrap();
     session.execute("drawing.sketch.create", &json!({"owner":made["sheets"][0]["id"]})).unwrap();
@@ -2138,7 +2147,6 @@ fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
 fn finish_sketch_adds_the_spline_still_being_placed() {
     use crate::scenario::Harness;
     use serde_json::json;
-    use solidcraft_engine::Session;
     use solidcraft_engine::doc::Document;
     use solidcraft_engine::sketch::CurveKind;
 
@@ -2171,7 +2179,7 @@ fn finish_sketch_adds_the_spline_still_being_placed() {
 
             // What the file holds, read back the way a reopened design reads it.
             let saved = h.app.session.doc.to_json();
-            let reopened = Session::new(Document::from_json(&saved).unwrap());
+            let reopened = solidcraft_engine_app::session_new(Document::from_json(&saved).unwrap());
             let state = reopened.model.state();
             let sk = &state.sketch(sid).unwrap().sketch;
             let spline = sk

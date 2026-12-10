@@ -20,7 +20,8 @@
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
 //!   shows them, each dimension stacked above the last on paper, nearest first.
 //! - **Ordinate** (W41, #13052): the same distances, each shown as a number at the end of a leader
-//!   from its target, the origin's as 0, with no dimension lines.
+//!   from its target, the origin's as 0, with no dimension lines. A target before the origin reads
+//!   negative (#15539): the line runs right, or up when it is upright, as its layout runs it.
 //! - **Cylinder** (W20b): a whole cylinder's diameter between its two silhouettes, on a view that
 //!   doesn't look along its axis (a face, [`ModelFace`]).
 //! - **Sphere** (R2b): a sphere's size on any view (a face, [`ModelFace`]): SØ, its diameter, when
@@ -68,6 +69,7 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -141,14 +143,23 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) ->
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
-/// `decimals`. The one rule for a dimension's text and a view's measurements.
+/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that reads
+/// zero at those decimals reads `0`, never `-0`: an ordinate a hair before its origin is at it.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
 
 /// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
-    let length = || length_in_format(value, units, decimals, format);
+    let length = || {
+        let zero = length_in_format(0.0, units, decimals, format);
+        // A length before its origin that reads as zero is at it: `0`, never `-0`.
+        if value <= 0.0 && length_in_format(-value, units, decimals, format) == zero {
+            zero
+        } else {
+            length_in_format(value, units, decimals, format)
+        }
+    };
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
@@ -672,8 +683,9 @@ pub struct Resolved {
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
-    /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
-    /// is then the chain's overall, or the set's farthest target.
+    /// order, each as it reads and its text (an ordinate set's with a sign): empty unless measured,
+    /// and for other kinds. `measured` is then the chain's overall, or how far the set's farthest
+    /// target is.
     pub members: Vec<Member>,
     /// Every name it measures was found by exact history, each as one edge.
     pub exact: bool,
@@ -1312,7 +1324,7 @@ impl Curved {
             (Curved::Cylinder(a), Curved::Cylinder(b)) => same_cylinder(a, b, tol),
             (Curved::Sphere(a), Curved::Sphere(b)) => a.center.dist(b.center) < tol && (a.radius - b.radius).abs() < tol,
             (Curved::Cone(a), Curved::Cone(b)) => {
-                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).cos() > SAME_WAY
+                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).det_cos() > SAME_WAY
             }
             _ => false,
         }
@@ -1363,7 +1375,7 @@ impl OnCylinder {
     /// a triangle of them lies across it.
     fn covers(&self, way: Vec3) -> bool {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).atan2((p - origin).dot(way));
+        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).det_atan2((p - origin).dot(way));
         self.corners.iter().any(|t| straddles(t.map(round), self.tol / radius.max(self.tol)))
     }
 
@@ -1599,7 +1611,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
+        let length = |m: Measured| reading_label_in(LabelKind::Length, m.value, units, d.decimals, format);
         let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
@@ -1682,7 +1694,10 @@ impl<'a> Lookup<'a> {
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
-                let mut set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
+                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
+                // An ordinate set reads a target before its origin as negative, a baseline set refuses it.
+                let kind = if baseline { SetKind::Baseline } else { SetKind::Ordinate };
+                let mut set = measure::from_origin(basis, *origin, targets, *direction, kind).map_err(unmeasurable)?;
                 let origin_3d = in_3d.first().copied().unwrap_or(true);
                 for (member, target_3d) in set.members.iter_mut().zip(in_3d.iter().skip(1)) {
                     if !origin_3d || !*target_3d {
@@ -1693,7 +1708,6 @@ impl<'a> Lookup<'a> {
                     set.farthest.foreshortened = true;
                 }
                 // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
-                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }
@@ -1913,7 +1927,7 @@ impl<'a> Lookup<'a> {
             let c_axis = Vec3::from(c.axis);
             let from = c.start - c.center;
             let whole = c.angle >= TAU - SAME_ANGLE;
-            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
+            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).det_atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
             for p in [c.start, c.end]
                 .into_iter()
                 .chain([along, -along].into_iter().map(|side| side * c.radius).filter(|u| on_arc(*u)).map(|u| c.center + u))
@@ -2507,7 +2521,7 @@ fn needed_decimals(display_val: f64) -> u8 {
     let abs = display_val.abs();
     let tol = 1e-9 * abs.max(1.0);
     for p in 0..=MAX_DECIMALS {
-        let factor = 10_f64.powi(i32::from(p));
+        let factor = 10_f64.det_powi(i32::from(p));
         let rounded = (abs * factor).round() / factor;
         if (abs - rounded).abs() <= tol {
             return p;

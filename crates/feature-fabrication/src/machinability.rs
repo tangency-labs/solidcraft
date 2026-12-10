@@ -41,8 +41,8 @@
 
 use crate::{Refused, Result};
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Face, Loop, Shell, Surface};
 use solidcraft_feature_holes::hole_stacks::{edge_points, frame_axis};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Face, Loop, Shell, Surface};
 use solidcraft_kernel::query::{Query, face_form_turns};
 use solidcraft_math::prelude::*;
 

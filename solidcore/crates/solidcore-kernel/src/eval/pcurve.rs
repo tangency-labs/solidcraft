@@ -2199,22 +2199,22 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
     Some(n)
 }
 
-/// Most knots a cut takes (the neutral `cad-nurbs`' bound, which its cut checks).
-use cad_nurbs::knot_cut::MAX_KNOTS;
+/// Most knots a cut takes (the neutral `solidcore-nurbs`' bound, which its cut checks).
+use solidcore_nurbs::knot_cut::MAX_KNOTS;
 
-/// The knot span of a parameter (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::find_span;
+/// The knot span of a parameter (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::find_span;
 
-/// Boehm insertion and the exact cut (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::knot_cut::insert_guide_knot;
+/// Boehm insertion and the exact cut (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::knot_cut::insert_guide_knot;
 #[cfg(test)]
-use cad_nurbs::knot_cut::insert_knot;
-pub use cad_nurbs::knot_cut::segment;
-use cad_nurbs::knot_cut::{segment_data, SegmentError};
+use solidcore_nurbs::knot_cut::insert_knot;
+pub use solidcore_nurbs::knot_cut::segment;
+use solidcore_nurbs::knot_cut::{segment_data, SegmentError};
 
 /// The kernel's error for a cut refusal of `operation`.
 fn into_solid(error: SegmentError, operation: &'static str) -> SolidError {
-    use cad_nurbs::knot_cut::Kind;
+    use solidcore_nurbs::knot_cut::Kind;
     match error.kernel_reason() {
         (Kind::InvalidInput, reason) => SolidError::invalid_input(operation, reason),
         (Kind::PortInvariant, reason) => SolidError::port_invariant(operation, reason),
@@ -2231,7 +2231,7 @@ pub(crate) fn segment_guide(
     a: f64,
     b: f64,
 ) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    cad_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
+    solidcore_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
         .map_err(|error| into_solid(error, "eval::pcurve::segment_guide"))
 }
 

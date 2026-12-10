@@ -4,7 +4,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{ViewPickParams, ViewPickResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -17,7 +16,22 @@ fn ray() -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ViewPickParams>(),
-        &["all", "bodies", "cloud_radius", "clouds", "edge_px", "edges", "frame", "height", "include_ghosted", "pixels", "point_px", "rays", "width"],
+        &[
+            "all",
+            "bodies",
+            "cloud_radius",
+            "clouds",
+            "edge_px",
+            "edges",
+            "frame",
+            "height",
+            "include_ghosted",
+            "pixels",
+            "point_px",
+            "rays",
+            "sketch",
+            "width",
+        ],
     );
 }
 
@@ -70,7 +84,7 @@ fn keys(v: &Value) -> BTreeSet<&str> {
 /// without `bodies` and `all`: a hit, a miss, the body named and one left out.
 #[test]
 fn view_pick_replies_with_its_schema() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for p in [
         json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0], "operation": "new", "body_name": "Box"}),
         json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -30], "operation": "new", "body_name": "Below"}),

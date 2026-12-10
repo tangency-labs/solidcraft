@@ -585,7 +585,11 @@ fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
             let spot = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
             h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
         }
-        assert!(h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into() }), "{order:?}: {:?}", h.app.session.selection);
+        assert!(
+            h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }),
+            "{order:?}: {:?}",
+            h.app.session.selection
+        );
         assert_eq!(h.app.session.selection.len(), 3, "{order:?}: {:?}", h.app.session.selection);
         h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
         let (p, q) = (point(&h, "p"), point(&h, "q"));
