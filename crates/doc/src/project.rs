@@ -5180,26 +5180,6 @@ fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result
     Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
 }
 
-/// Remove identical exact section curves emitted by two faces that share a boundary lying in the
-/// cutting plane (for example, a split cylinder or tangent plane meeting along the section plane).
-fn dedup_axial_pieces(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
-    const TOL: f64 = 1e-7;
-    let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
-    let same = |a: &LinkGeom, b: &LinkGeom| match (a, b) {
-        (LinkGeom::Line(a0, a1), LinkGeom::Line(b0, b1)) => (near(*a0, *b0) && near(*a1, *b1)) || (near(*a0, *b1) && near(*a1, *b0)),
-        (LinkGeom::Arc { c: ca, a: aa, b: ba }, LinkGeom::Arc { c: cb, a: ab, b: bb }) => near(*ca, *cb) && near(*aa, *ab) && near(*ba, *bb),
-        (LinkGeom::Circle(ca, ra), LinkGeom::Circle(cb, rb)) => near(*ca, *cb) && (ra - rb).abs() <= TOL * (1.0 + ra.abs().max(rb.abs())),
-        _ => false,
-    };
-    let mut out: Vec<LinkGeom> = Vec::with_capacity(geom.len());
-    for piece in geom {
-        if !out.iter().any(|existing| same(existing, &piece)) {
-            out.push(piece);
-        }
-    }
-    out
-}
-
 /// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
 /// ([`revolved_section`]: cylinders, cones, spheres and tori whose axis lies in `plane`, and flat
 /// faces square to `plane`) is sectioned from its exact B-rep geometry; any remaining faces fall
@@ -5223,7 +5203,10 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         let mesh = mesh();
         return Ok(section(plane, &mesh, None, shaded_flat(body)));
     }
-    let mut out = dedup_axial_pieces(exact);
+    let size = body.body.size().max(1e-9);
+    let exact: Vec<_> = exact.into_iter().map(outline_piece).collect();
+    let mut out: Vec<LinkGeom> =
+        solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
     if exact_faces.len() < face_count {
         let mesh = mesh();
         if mesh.tri_face.iter().any(|f| !exact_faces.contains(f)) {

@@ -876,15 +876,38 @@ fn intersect_whole_turned_body_uses_exact_face_sections() {
     run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Ring"}]}));
     let mixed = inspect(&mut s);
     let mixed_curves = mixed["curves"].as_array().unwrap();
-    // Outer cylindrical line (y = 9) remains exact, and the tilted boss above z = 0 also
-    // contributes curves via the mesh fallback.
+    // Outer cylindrical line (y = 9) remains exact, and the tilted boss above z = 0 contributes
+    // its two vertical side walls (from the mesh fallback, spanning x = 0..5) and its exact top
+    // cap at x = 5.
     let has_exact_outer = mixed_curves.iter().any(|c| {
         c["type"] == "line" && (c["start_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12 && (c["end_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12
     });
-    let has_boss_curve =
-        mixed_curves.iter().any(|c| c["start_at"][0].as_f64().is_some_and(|x| x > 0.5) || c["end_at"][0].as_f64().is_some_and(|x| x > 0.5));
+    let boss_walls = mixed_curves
+        .iter()
+        .filter(|c| {
+            c["type"] == "line" && {
+                let x0 = c["start_at"][0].as_f64().unwrap();
+                let x1 = c["end_at"][0].as_f64().unwrap();
+                x0.min(x1).abs() < 1e-6 && (x0.max(x1) - 5.0).abs() < 1e-6
+            }
+        })
+        .count();
+    let has_boss_top = mixed_curves.iter().any(|c| {
+        c["type"] == "line" && (c["start_at"][0].as_f64().unwrap() - 5.0).abs() < 1e-9 && (c["end_at"][0].as_f64().unwrap() - 5.0).abs() < 1e-9
+    });
     assert!(has_exact_outer, "expected exact outer cylinder line at r=9: {mixed_curves:?}");
-    assert!(has_boss_curve, "expected mesh-fallback curves for tilted boss above z=0: {mixed_curves:?}");
+    assert_eq!(boss_walls, 2, "expected 2 tilted boss side walls from mesh fallback spanning x=0..5: {mixed_curves:?}");
+    assert!(has_boss_top, "expected boss top line at x=5: {mixed_curves:?}");
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Far-from-origin thin box: size-based deduplication must keep both parallel walls separated
+    // by 0.05 mm at x = 1_000_000 (instead of scaling tolerance with distance from the origin).
+    run(&mut s, "solid.box", json!({"corner": [1_000_000.0, 0.0, 0.0], "length": 0.05, "width": 10.0, "height": 10.0, "body_name": "FarThin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5.0, "name": "FarSection"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "FarThin"}]}));
+    let far = inspect(&mut s);
+    assert_eq!(far["curves"].as_array().unwrap().len(), 4, "thin box far from origin must keep all 4 walls: {far}");
+    assert_eq!(far["profiles"].as_array().unwrap().len(), 1, "thin box far from origin must stay a closed profile: {far}");
 }
 
 /// The linked points of an Intersect with edge `at` of `body` on the plane through `origin`
