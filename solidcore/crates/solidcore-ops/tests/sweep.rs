@@ -315,7 +315,7 @@ fn case(name: &str) -> Case {
                 ]),
                 Z,
                 1.0 + 0.5 * std::f64::consts::SQRT_2,
-                0.25 * std::f64::consts::PI,
+                0.25 * PI,
                 DraftCorner::Curvature,
                 true,
             ),
