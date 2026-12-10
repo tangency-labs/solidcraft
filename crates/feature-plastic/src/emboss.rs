@@ -25,10 +25,10 @@ mod wall;
 
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcore_record::brep::history::Change;
-use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::forms as form;
+use solidcraft_kernel::api::record::brep::history::Change;
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::Surf;

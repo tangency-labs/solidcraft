@@ -2568,6 +2568,50 @@ fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material()
     Ok(())
 }
 
+/// A Thicken cut and a Boundary Fill cut whose tool lies clear of the body remove nothing and
+/// say so, naming what to move, as a primitive cut does. Over the body each removes material and
+/// warns of nothing. `Base` is a 10 mm cube at the origin.
+#[test]
+fn a_thicken_or_boundary_fill_cut_that_misses_the_body_says_it_removes_no_material() -> crate::Result<()> {
+    for command in ["surface.thicken", "solid.boundary_fill"] {
+        for x in [0.0, 20.0] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            let (params, removed, hint) = if command == "surface.thicken" {
+                // A sheet half across the cube at x + 5, 10 high, made a slab 2 thick about it.
+                s.execute("sketch.create", &json!({"plane":"XY","name":"S"}))?;
+                s.execute("sketch.line", &json!({"points":[[x + 5.0,-5],[x + 5.0,5]],"ids":["l1"]}))?;
+                s.execute("sketch.finish", &json!({}))?;
+                s.execute("surface.extrude", &json!({"sketch":"S","curves":["l1"],"distance":10,"body_name":"Sheet"}))?;
+                (
+                    json!({"bodies":["Sheet"],"thickness":2,"symmetric":true,"operation":"cut"}),
+                    100.0,
+                    "check that the thickened surface overlaps a body",
+                )
+            } else {
+                // The cell two cubes share, x + 5 to x + 10.
+                s.execute("solid.box", &json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":"A","operation":"new"}))?;
+                s.execute("solid.box", &json!({"corner":[x + 5.0,0,0],"length":10,"width":10,"height":10,"body_name":"B","operation":"new"}))?;
+                (
+                    json!({"tools":["A","B"],"cells":[[x + 7.0,5,5]],"remove_tools":true,"operation":"cut"}),
+                    500.0,
+                    "check that the cells overlap a body",
+                )
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if x > 10.0 {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}");
+                assert!(said.contains(&format!("the cut removes no material; {hint}")), "{command}: {said:?}");
+            } else {
+                assert!((volume(&s, "Base") - (1000.0 - removed)).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("removes no material"), "{command}: {said:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn empty_intersection_in_a_saved_design_fails_and_keeps_the_target() -> crate::Result<()> {
     let mut s = crate::session();
@@ -2883,6 +2927,48 @@ fn cut_that_leaves_a_closed_cavity_says_so() {
         .execute("solid.box", &json!({"length": 16, "width": 16, "height": 10, "center": [0, -10, 6], "operation": "cut", "targets": ["Plot"]}))
         .unwrap();
     assert!(!cup["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{cup}");
+
+    // A Mirror or a Pattern of a closed cut beside the middle leaves a second cavity, and says so
+    // as the cut does; a copy that opens on the outside says nothing.
+    let side = |x: f64, height: f64| json!({"base": [x, -2.2, 5], "axis": [0, 1, 0], "radius": 3.1, "height": height, "operation": "cut", "targets": ["Plot"], "name": "Logement"});
+    let copies = [
+        ("solid.mirror", json!({"features": ["Logement"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"features": ["Logement"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 8})),
+    ];
+    for (command, params) in &copies {
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.0)).unwrap();
+        let copy = s.execute(command, params).unwrap();
+        assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{command}");
+        let note = copy["warning"].as_str().unwrap_or_default();
+        assert!(note.contains("closed cavity inside `Plot`") && note.contains("60.38"), "{command}: {copy}");
+        let mut s = plot();
+        s.execute("solid.cylinder", &side(4.0, 2.3)).unwrap();
+        let open = s.execute(command, params).unwrap();
+        assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{command}: {open}");
+    }
+
+    // A Combine that cuts with a 4 mm cube lying wholly inside the plot leaves a 64 mm³ cavity and
+    // says so, and so does its Mirror; a cube that pokes out of the top face says nothing.
+    let combine = |top: f64| {
+        let mut s = plot();
+        s.execute(
+            "solid.box",
+            &json!({"corner": [3, -12, top - 4.0], "length": 4, "width": 4, "height": 4, "operation": "new", "body_name": "Magnet"}),
+        )
+        .unwrap();
+        let cut = s.execute("solid.combine", &json!({"target": "Plot", "tools": ["Magnet"], "operation": "cut"})).unwrap();
+        (s, cut)
+    };
+    let (mut s, closed) = combine(7.0);
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(2));
+    let note = closed["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("closed cavity inside `Plot`") && note.contains("64"), "{closed}");
+    let copy = s.execute("solid.mirror", &json!({"features": ["Combine1"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    assert_eq!(s.model.state().body("Plot").map(|b| b.body.shell_count()), Some(3), "{copy}");
+    assert!(copy["warning"].as_str().unwrap_or_default().contains("closed cavity inside `Plot`"), "{copy}");
+    let (_, open) = combine(12.0);
+    assert!(!open["warning"].as_str().unwrap_or_default().contains("closed cavity"), "{open}");
 }
 
 /// Issue #10: fuzzer seed 73. Extrude an arc-sided profile, fillet two top edges, then join a box.
@@ -3481,8 +3567,8 @@ fn crossed_hollow_twisted_vanes_join() {
         ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
         ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "3 mm", "symmetric": true, "body_name": "Vane"})),
         ("solid.move", json!({"bodies": ["Vane"], "angle": "90 deg", "origin": [0, 0, 25], "copy": true})),
-        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F4:inner(F3:side:l1)#1@F5.1", "F4:inner(F3:side:l1)#2@F5.1"], "thickness": "3 mm"})),
-        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)#2", "F4:inner(F3:side:l1)#1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane (2)", "faces": ["F3:side:l1@F5.1", "F4:inner(F3:side:l1)@F5.1"], "thickness": "3 mm"})),
+        ("solid.shell", json!({"body": "Vane", "faces": ["F4:inner(F3:side:l1)", "F3:side:l1"], "thickness": "3 mm"})),
     ] {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
@@ -4816,4 +4902,37 @@ fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
         assert!(m.centroid.x.abs() < 1e-6, "chamfer={chamfer} Band centroid not symmetric in X: {:?}", m.centroid);
         assert!((m.centroid.z - 7.0).abs() < 1e-6, "chamfer={chamfer} Band centroid not centered at z = 7: {:?}", m.centroid);
     }
+}
+
+/// #19256: two radius-0.18 bosses on a radius-1.5 cylindrical base.
+/// The bosses' centres are 0.35999 mm apart: their walls almost touch.
+#[test]
+fn joining_almost_overlapping_cylindrical_bosses_builds() {
+    let mut s = crate::session();
+    s.execute("solid.cylinder", &json!({"radius": 1.5, "height": 4, "body_name": "Base"})).unwrap();
+    for y in [-0.179995, 0.179995] {
+        for (command, params) in [
+            ("sketch.create", json!({"plane": {"origin": [1.2, y, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 0.18})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 0.36, "operation": "join", "targets": ["Base"]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Base").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    // The base plus two discs, less their lens, extruded through 0.36 mm.
+    // For equal radii r and centre separation d, the lens has area
+    // 2 r² acos(d/(2r)) - d/2 sqrt(4r²-d²).
+    let r: f64 = 0.18;
+    let d: f64 = 0.35999;
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let want = std::f64::consts::PI * 1.5 * 1.5 * 4.0 + (2.0 * std::f64::consts::PI * r * r - lens) * 0.36;
+    let got = volume(&s, "Base");
+    assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }

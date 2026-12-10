@@ -2035,6 +2035,11 @@ fn engine_for(stack_bytes: usize, tier: Tier, parallel: bool, disk: Option<wasmt
     });
     // Wasmtime refuses a Wasm stack larger than its async stack, even for synchronous calls.
     config.async_stack_size(stack_bytes.saturating_add(1 << 20));
+    // No tables for the system unwinder outside Windows, whose ABI needs them (#29796). Only
+    // outside unwinders read them: Wasmtime walks Wasm frames itself, and a host function's panic
+    // is caught before it reaches them. Dropping code removes its tables from libgcc's list, and
+    // a drop on the background compile's thread while the process exits aborted it.
+    config.native_unwind_info(cfg!(windows));
     Engine::new(&config).map_err(|e| trap(e.to_string()))
 }
 
