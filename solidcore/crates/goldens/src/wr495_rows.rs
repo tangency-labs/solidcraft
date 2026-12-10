@@ -18,9 +18,10 @@
 //!
 //! Each test runs its unit's moved rows again and asserts, row by row:
 //! 1. (retired with the committed goldens: the row is no longer compared with a stored line);
-//! 2. the bodies are sound exactly where main's are, with main's check line counts and
-//!    manifold result. Their counts are main's, except in [`ONE_CIRCLE`]. There, main split an
-//!    inner circle into two arcs at a degree-2 vertex. This branch keeps it as one closed
+//! 2. the bodies are sound exactly where main's are, with main's manifold result and check
+//!    line counts, with the tolerance reports of four small box shells checked explicitly.
+//!    Their counts are main's, except in [`ONE_CIRCLE`]. There, main split an inner circle
+//!    into two arcs at a degree-2 vertex. This branch keeps it as one closed
 //!    circle, like the outer circles, so it has one edge and one vertex fewer and every circle
 //!    edge is closed ([`assert_one_circle`]). The four [`CROSSING_INSETS`] rows are not held to
 //!    main's body: main's faces cross there, and the inset is refused
@@ -86,6 +87,8 @@ struct Row {
 }
 
 include!("wr495_rows/main_facts.rs");
+
+const OFFSET_UNIT: &str = "offset.offset_executive_p2";
 
 /// The offset rows where main split a circle into two arcs and this branch keeps it whole.
 const ONE_CIRCLE: [&str; 3] = [
@@ -343,6 +346,45 @@ fn overlap((a, b): (f64, f64), (c, d): (f64, f64)) -> bool {
     a <= d && c <= b
 }
 
+/// An outward shell of a box removes the original box from a larger one. The larger box
+/// extends by one wall thickness along the opened face's axis and two along the other axes.
+/// The generated boxes have sides `2s`, `3s`, `4s` and a wall of `0.05s`.
+fn outward_box_shell_volume(unit: &str, case: &str) -> Option<f64> {
+    if unit != OFFSET_UNIT {
+        return None;
+    }
+    match case {
+        // x opening, s = 0.1: (2.05 * 3.1 * 4.1 - 24) * s^3
+        "gen0013" => Some(0.002_055_5),
+        // y opening, s = 0.01: (2.1 * 3.05 * 4.1 - 24) * s^3
+        "gen0054" | "gen0226" => Some(0.000_002_260_5),
+        // z opening, s = 0.01: (2.1 * 3.1 * 4.05 - 24) * s^3
+        "gen0195" => Some(0.000_002_365_5),
+        _ => None,
+    }
+}
+
+/// The copied-edge proof from #29349 brings the eight original box edges off the opening
+/// rim and the four far-side corners within the result's tolerance limit. Test #59 still
+/// reports the twelve outer edges and the four edges on the original rim. Test #82 still
+/// reports the eight outer corners and four original rim corners. Those reports stop the
+/// check before `AssertValid`, which supplies the last line.
+fn outward_box_shell_checks(lines: &[String]) -> bool {
+    let edges = lines
+        .iter()
+        .filter(|line| line.starts_with("SmBrep::Test #59 "))
+        .count();
+    let vertices = lines
+        .iter()
+        .filter(|line| line.starts_with("SmBrep::Test #82 "))
+        .count();
+    let skipped = lines
+        .iter()
+        .filter(|line| line.as_str() == "AssertValid skipped: ValidatePointers failed")
+        .count();
+    (edges, vertices, skipped) == (16, 12, 1) && lines.len() == edges + vertices + skipped
+}
+
 /// Asserts each of `rows` of unit `id` (module docs, steps 1 to 4).
 fn assert_rows(id: &str, rows: &[Row]) {
     let u = unit(id);
@@ -358,10 +400,15 @@ fn assert_rows(id: &str, rows: &[Row]) {
                 }
             }
             (Some(main), [now]) => {
-                if now.sound() != main.sound
-                    || now.check.as_ref().ok().map(Vec::len) != main.lines
-                    || now.manifold != main.manifold
-                {
+                let box_shell_volume = outward_box_shell_volume(id, case);
+                let checks_match = if box_shell_volume.is_some() {
+                    now.check
+                        .as_ref()
+                        .is_ok_and(|lines| outward_box_shell_checks(lines))
+                } else {
+                    now.check.as_ref().ok().map(Vec::len) == main.lines
+                };
+                if now.sound() != main.sound || !checks_match || now.manifold != main.manifold {
                     failures.push(format!("{case}: soundness {}", now.line()));
                 }
                 let mut counts = main.counts;
@@ -380,6 +427,13 @@ fn assert_rows(id: &str, rows: &[Row]) {
                     (None, None) => {}
                     (Some(m), Some(n)) if overlap(m, n) => {}
                     (m, n) => failures.push(format!("{case}: volume {n:?} against main's {m:?}")),
+                }
+                if let Some(expected) = box_shell_volume {
+                    if !volume.is_some_and(|(lo, hi)| (lo..=hi).contains(&expected)) {
+                        failures.push(format!(
+                            "{case}: volume {volume:?} does not enclose {expected}"
+                        ));
+                    }
                 }
             }
             (m, n) => failures.push(format!(
@@ -415,7 +469,7 @@ fn assert_rows(id: &str, rows: &[Row]) {
 
 #[test]
 fn offset_rows_keep_mains_facts() {
-    assert_rows("offset.offset_executive_p2", &OFFSET);
+    assert_rows(OFFSET_UNIT, &OFFSET);
 }
 
 #[test]
@@ -540,7 +594,7 @@ fn main_facts() {
     );
     let units: [(&str, &str, &[Row]); 3] = [
         ("FILLET", "blend.fillet_executive_p3", &FILLET),
-        ("OFFSET", "offset.offset_executive_p2", &OFFSET),
+        ("OFFSET", OFFSET_UNIT, &OFFSET),
         ("LOCAL", "topology.brep_local_operation", &LOCAL),
     ];
     for (name, id, rows) in units {

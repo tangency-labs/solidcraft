@@ -603,6 +603,41 @@ fn a_turned_source_keeps_its_face_projection_and_ids() {
     assert_eq!(ids(&reopened, false), before);
 }
 
+/// A design file may turn a placement by a rotation written to five decimals (0.86603 for
+/// cos 30°): the document takes it, within `ROTATION_TOLERANCE`. A projection from that
+/// placement was refused as "not rigid" (a check of 1e-6), and one made before was lost when the
+/// design opened. Both now follow the turned placement.
+#[test]
+fn a_placement_turned_by_a_rounded_rotation_keeps_its_projection() {
+    let rounded = [[0.86603, 0.5, 0.0, 0.0], [-0.5, 0.86603, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+    let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+    let turned = Vec2::new(100.0 + 20.0 * c - 20.0 * n, 20.0 * n + 20.0 * c);
+    let reopen = |s: &Session, a2: u64| {
+        let mut doc = (*s.doc).clone();
+        doc.occurrences.iter_mut().find(|o| o.id == a2).unwrap().transform = rounded;
+        let mut s = Session { doc: solidcraft_doc::format::read(&doc.to_json()).unwrap().into(), ..Default::default() };
+        s.refresh();
+        s
+    };
+    // Projected after the design opened with the rounded rotation.
+    let (s, _, a2, sketch) = holed_parts();
+    let mut s = reopen(&s, a2);
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    let face = run(&mut s, "sketch.project", json!({"refs":[{"face":[101.83,6.83,10],"body":"Plate","path":[a2]}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-3, "{:?}", hole_centre(&s, sketch, &face));
+    // Projected before, then opened with it: found, not lost.
+    let (mut s, _, a2, sketch) = holed_parts();
+    let face = top_face_of_second(&mut s, a2);
+    run(&mut s, "sketch.finish", json!({}));
+    let s = reopen(&s, a2);
+    let st = s.model.state();
+    assert!(!st.sketch(sketch).unwrap().sketch.link(&face).unwrap().lost, "{:?}", s.model.result(sketch).and_then(|r| r.warning.clone()));
+    assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-3, "{:?}", hole_centre(&s, sketch, &face));
+}
+
 #[test]
 fn a_tilted_source_changes_shape_visibly_and_never_panics() {
     let (mut s, _, a2, sketch) = holed_parts();
