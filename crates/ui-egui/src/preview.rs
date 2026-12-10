@@ -21,6 +21,7 @@
 //! A Mirror of bodies shows its copies as green see-through ghosts, joined or not, and says
 //! whether a copy meets the body it was made from: the dialog sets its operation from that.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -30,8 +31,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
-use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::progress::Progress;
+use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
 use solidcraft_engine::kernel::history::Change;
 
@@ -181,6 +182,9 @@ pub struct Built {
     /// The plate bodies an Endplate Connector's report names, with their preview meshes: hovering
     /// a Member Ends row lights its end's plate.
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The bodies of a previewed Frame Member, with their member ids and meshes
+    /// ([`crate::dialogs_frame::member_bodies`]): a Path row and its member light together.
+    pub members: Vec<(String, String, Arc<Mesh>)>,
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
@@ -376,6 +380,11 @@ pub struct PreviewState {
     pub hovered_corner: Option<usize>,
     /// The plates of an Endplate Connector's preview (see [`Built::plates`]).
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The members of a Frame Member's preview (see [`Built::members`]).
+    pub members: Vec<(String, String, Arc<Mesh>)>,
+    /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
+    /// body's mesh under the pointer only where the ray meets its box.
+    row_boxes: Vec<(String, Aabb3)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -449,12 +458,22 @@ impl PreviewState {
         self.flange_faces.get(self.hovered_corner?)
     }
 
-    /// The preview mesh of the plate body `name`, while the preview shows without an error.
-    pub(crate) fn plate(&self, name: &str) -> Option<&Arc<Mesh>> {
-        if !self.active || self.rolled_back || self.error.is_some() {
-            return None;
-        }
-        self.plates.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    /// The bodies a dialog's rows stand for (an Endplate Connector's plates, a Frame Member's
+    /// members) with their preview meshes, while the preview shows without an error.
+    pub(crate) fn row_bodies(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>)> {
+        let shown = self.active && !self.rolled_back && self.error.is_none();
+        let plates = self.plates.iter().map(|(n, m)| (n.as_str(), m));
+        plates.chain(self.members.iter().map(|(_, n, m)| (n.as_str(), m))).filter(move |_| shown)
+    }
+
+    /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
+    pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+    }
+
+    /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
+    pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
+        self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -526,6 +545,8 @@ impl PreviewState {
         self.flange_faces.clear();
         self.hovered_corner = None;
         self.plates.clear();
+        self.members.clear();
+        self.row_boxes.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -665,6 +686,9 @@ impl PreviewState {
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
                 self.plates = b.plates;
+                self.members = b.members;
+                let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
+                self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -907,9 +931,9 @@ fn shapes_loft(cmds: &[(String, Value)]) -> bool {
     })
 }
 
-/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets and
-/// chamfers instead build their full result; allow successful intermediate distances (a
-/// fillet's radii, a chamfer's distances and angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
+/// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets,
+/// chamfers and drafts instead build their full result; allow successful intermediate distances (a
+/// fillet's radii, a chamfer's distances and angle, a draft's angle) only within the same setup. Preserve selections, feature identity, extent mode, revision and colours. The
 /// exact job key still ensures the latest distance is computed and errors never go stale.
 fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option<u64> {
     if let Some(key) = motion_key(cmds, revision, colors) {
@@ -918,6 +942,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
+    let renames_an_edit = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -934,6 +959,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // swap has its own setup, so the previous side's result is discarded.
             "solid.fillet" => &["radius", "radius2", "mid", "distance", "distance2"],
             "solid.chamfer" => &["distance", "distance2", "angle"],
+            // An angle typed on the way to another (1 on the way to 15) is dropped as soon as
+            // the next is typed, not waited for; other faces or another plane are a new setup.
+            "solid.draft" => &["angle"],
             // Every value is its own setup: a count, spacing or extent typed on the way to
             // another (a spacing of 1 on the way to 15 over an 80 mm extent makes 81 copies) is
             // left behind as soon as the next is typed, not waited for (#8523).
@@ -941,6 +969,10 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // Edit Feature adds a rename after the redefine when the name changed. The name is
+            // part of the setup (another name is another setup), and the values still stream. A
+            // rename on its own has nothing to stream.
+            "timeline.rename" if renames_an_edit => &[],
             _ => return None,
         };
         let params = params.as_object_mut()?;
@@ -1418,20 +1450,28 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
 
 /// The whole result of `cmds`, drawn in place of the bodies it changes (a Join as the joined body,
 /// not only its tool). A body the view lights (`lit`) is drawn lit where it is drawn changed, as
-/// the view draws it unchanged.
-fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
+/// the view draws it unchanged. It is drawn where the view shows it, placed through its
+/// component's occurrence (#29475): the model's own frame drew the joined body of a part turned
+/// in the assembly upright beside it. Without components the world is the model.
+pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
     let (p, evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
-        Some(all) => s.preview(&all).or_else(|_| s.preview(cmds)).map(|p| (p, None)),
-        None => s.preview_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
+        Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
+        None => s.preview_world_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
     }
     .map_err(|e| e.to_string())?;
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
     let mut combine = combine_of(cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
+    // The design as the view shows it: with occurrence moves not captured yet.
+    let shown = s.placed_document();
     if let Some(k) = combine.as_mut() {
-        k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+        k.placed = combine_feature(cmds, &p).and_then(|id| {
+            let (target, tool) = combine_bodies(&p, id)?;
+            let frames = Frames { shown: &shown, evaluated: &p.doc, st: &p.model.state_before(id) };
+            frames.placed_move(&target, &tool, p.model.combine_tool_move(&p.doc, id)?)
+        });
     }
     // A plugin run's new bodies in the colours Run gives them (#19707).
     let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
@@ -1450,14 +1490,25 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[S
     b.bounds = state_bounds(&p.after);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
+    // What a feature reports of its result is in its own result's state, as the command's reply
+    // reads it: the world state the preview draws holds the bodies placed and not these (review
+    // of #29480). Its points are placed as the view shows the feature's component.
+    let result = |id: u64| p.model.result(id).map(|r| &r.state);
     let features = || p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
-    b.applied = features().find_map(|id| p.after.fitted_range(id));
+    b.applied = features().find_map(|id| result(id)?.fitted_range(id));
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
-    b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
-    if let Some((id, grown)) = features().find_map(|id| Some((id, p.after.grown_faces(id)?))) {
-        mark_grown(&mut b.scene, &p.model.state_before(id), grown, colors);
+    b.tapered = features()
+        .find_map(|id| Some((id, result(id)?.tapered(id)?)))
+        .map(|(id, tapers)| {
+            let frame = feature_frame(&shown, &p.doc, id);
+            tapers.iter().map(|(at, taper)| (frame.as_ref().map_or(*at, |m| solidcraft_engine::doc::apply_point(m, *at)), taper.clone())).collect()
+        })
+        .unwrap_or_default();
+    if let Some((id, grown)) = features().find_map(|id| Some((id, result(id)?.grown_faces(id)?))) {
+        let before = p.model.state_before(id);
+        mark_grown(&mut b.scene, &before, grown, colors, world_frame(&shown, &before, &grown.body));
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
@@ -1472,6 +1523,7 @@ fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[S
     b.report = report(cmds, &p.replies);
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
+    b.members = crate::dialogs_frame::member_bodies(&p);
     Ok(b)
 }
 
@@ -1646,7 +1698,8 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
     let fill = sc.color(c.mirrored);
     let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
     let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
-    for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = a.mesh();
         ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
@@ -1669,6 +1722,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1704,8 +1758,16 @@ fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge:
     }
 }
 
-fn state_bounds(st: &ModelState) -> Aabb3 {
-    st.bodies.iter().fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh().bounds()))
+/// The box around the bodies of `st`, from the boxes they keep ([`ModelBody::mesh_bounds`]): a
+/// placed copy's mesh, its part's every triangle moved, is not made for it.
+pub(crate) fn state_bounds(st: &ModelState) -> Aabb3 {
+    st.bodies.iter().fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh_bounds()))
+}
+
+/// The bodies of `st` by name, each the one [`ModelState::body`] finds, for a reader that asks
+/// after every body of the design.
+pub(crate) fn by_name(st: &ModelState) -> HashMap<&str, &ModelBody> {
+    st.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect()
 }
 
 /// The tool bodies a join/cut/intersect adds: opaque and tinted for join, see-through for cut
@@ -1716,7 +1778,8 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
     let intersect = sc.color([c.added[0], c.added[1], c.added[2], c.removed[3]]);
     let added = sc.color(c.added);
     let edge = if op == "cut" { sc.color([c.removed[0], c.removed[1], c.removed[2], 255]) } else { sc.color(c.edge) };
-    for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = a.mesh();
         for t in &m.triangles {
             for k in t {
@@ -1758,6 +1821,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1786,10 +1850,11 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
         {
             *op = Value::from("new");
             changed = Some(o);
-            // Whether the body a Join runs to joins too means nothing to a new body, and is
-            // refused there.
+            // Whether the body a Join runs to joins too, and whether a cut keeps the material it
+            // removes (#29393), mean nothing to a new body, and are refused there.
             if let Some(map) = p.as_object_mut() {
                 map.remove("to_body_apart");
+                map.remove("keep_removed");
             }
         }
     }
@@ -1955,6 +2020,7 @@ fn build_scene(
     // Bodies a feature took material off: drawn with their cut faces red (or, for a fillet or
     // chamfer, as they are), never with a ghost of the old shape.
     let mut shrunk = Vec::new();
+    let mut changed = std::collections::HashSet::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     for construct in &after.construct {
@@ -1977,12 +2043,20 @@ fn build_scene(
             }
         }
     }
+    let (was, now) = (by_name(before), by_name(after));
     for a in &after.bodies {
-        let am = a.mesh();
-        let old_body = before.body(&a.name);
+        let old_body = was.get(a.name.as_str()).copied();
         // A placement changes no surface: compare the shared source geometry before asking
         // which faces differ in world coordinates (or reading the source's old history).
-        let moved = old_body.is_some_and(|b| a.display_moved_from(b).is_some());
+        let place = old_body.and_then(|b| a.display_moved_from(b));
+        // The same solid where it stood has the same mesh, which is not made to see that: this
+        // asks about every body of the design, and a placed copy's is its part's every triangle
+        // moved.
+        if place == Some(IDENTITY) {
+            continue;
+        }
+        let moved = place.is_some();
+        let am = a.mesh();
         let old = old_body.map(|b| b.mesh());
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
@@ -2075,6 +2149,7 @@ fn build_scene(
         }
         if old.is_some() {
             replaced.push(a.name.clone());
+            changed.insert(a.name.as_str());
         }
     }
     // The surface of a combine's result (its target and the pieces split off it), which a tool's
@@ -2085,17 +2160,17 @@ fn build_scene(
         Some(k) if k.op != "join" => after
             .bodies
             .iter()
-            .filter(|a| a.name == k.target || before.body(&a.name).is_none())
+            .filter(|a| a.name == k.target || !was.contains_key(a.name.as_str()))
             .filter_map(|a| SurfaceIndex::new(&a.mesh()))
             .collect(),
         _ => Vec::new(),
     };
     for b in &before.bodies {
-        let gone = after.body(&b.name).is_none();
+        let gone = !now.contains_key(b.name.as_str());
         let tool = combine.is_some_and(|k| k.tools.contains(&b.name));
         // A cut's tool is shown as a ghost even when the cut keeps it, the preview standing in.
         let kept_cutter = !gone && tool && combine.is_some_and(|k| k.op == "cut");
-        if !gone && !replaced.contains(&b.name) && !kept_cutter {
+        if !gone && !changed.contains(b.name.as_str()) && !kept_cutter {
             continue;
         }
         let m = match combine.and_then(|k| k.placed.as_ref()) {
@@ -2129,7 +2204,7 @@ fn build_scene(
             // lies on the new body's face, and where that face is curved and meshed anew (its
             // boundary moved) the two triangulations cross by up to their chord error, far past the
             // ghost's depth bias, so the ghost showed through the new face in slivers.
-            let own = if motion || gone || combine.is_some() { None } else { after.body(&b.name).and_then(|a| SurfaceIndex::new(&a.mesh())) };
+            let own = if motion || gone || combine.is_some() { None } else { now.get(b.name.as_str()).and_then(|a| SurfaceIndex::new(&a.mesh())) };
             for t in &m.triangles {
                 let Some(corners) = m.tri(t) else { continue };
                 if own.iter().chain(&result).any(|k| on_surface(k, corners)) {
@@ -2181,6 +2256,7 @@ fn build_scene(
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2193,10 +2269,85 @@ fn build_scene(
 
 /// The faces a Delete Face deletes beyond its pick, on the body as it was: drawn through the
 /// model in the colour of material a preview drops, apart from the picked faces' selection blue.
-fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine::doc::GrownFaces, c: Colors) {
+fn mark_grown(
+    sc: &mut GpuScene,
+    before: &ModelState,
+    grown: &solidcraft_engine::doc::GrownFaces,
+    c: Colors,
+    frame: Option<solidcraft_engine::doc::Mat>,
+) {
     let Some(body) = before.body(&grown.body) else { return };
     let colour = sc.color(c.lost);
-    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(p, n, colour));
+    // The faces are those of the body's own mesh; a body of a placed component is drawn in the
+    // world, through `frame` (#29480).
+    let place = |v: [f32; 3], point: bool| match &frame {
+        None => v,
+        Some(m) => {
+            let x = Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+            let y = if point { solidcraft_engine::doc::apply_point(m, x) } else { solidcraft_engine::doc::apply_vector(m, x) };
+            [y.x as f32, y.y as f32, y.z as f32]
+        }
+    };
+    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(place(p, true), place(n, false), colour));
+}
+
+/// Combine `id`'s target and first tool, the body its placement moves.
+fn combine_bodies(p: &solidcraft_engine::Preview, id: u64) -> Option<(String, String)> {
+    let f = p.doc.features.iter().find(|f| f.id == id)?;
+    let solidcraft_engine::doc::FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+    Some((target.to_string(), tools.first()?.to_string()))
+}
+
+/// The frame `body`'s geometry in `st` is in, placed in the world by `doc` (#29475): its
+/// component's occurrence and its own offset. `None` without occurrences, where the world is the
+/// model and the geometry is drawn as it is.
+pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelState, body: &str) -> Option<solidcraft_engine::doc::Mat> {
+    if doc.occurrences.is_empty() {
+        return None;
+    }
+    doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+}
+
+/// Where feature `id` of `evaluated` is drawn in the world as `shown` places its component.
+/// `None` without occurrences.
+fn feature_frame(
+    shown: &solidcraft_engine::doc::Document,
+    evaluated: &solidcraft_engine::doc::Document,
+    id: u64,
+) -> Option<solidcraft_engine::doc::Mat> {
+    if shown.occurrences.is_empty() {
+        return None;
+    }
+    let component = evaluated.features.iter().find(|f| f.id == id)?.component;
+    Some(shown.component_transform(component))
+}
+
+/// The world frames of the bodies of `st`: as the view shows them (`shown`, with occurrence moves
+/// not captured yet) and as evaluation places them (`evaluated`, the design's placements).
+pub(crate) struct Frames<'a> {
+    pub(crate) shown: &'a solidcraft_engine::doc::Document,
+    pub(crate) evaluated: &'a solidcraft_engine::doc::Document,
+    pub(crate) st: &'a ModelState,
+}
+
+impl Frames<'_> {
+    fn frame(&self, doc: &solidcraft_engine::doc::Document, body: &str) -> solidcraft_engine::doc::Mat {
+        world_frame(doc, self.st, body).unwrap_or(solidcraft_engine::doc::IDENTITY)
+    }
+
+    /// A placed Combine's move `m` of its tool, given in the tool's own frame
+    /// ([`Model::combine_tool_move`]), as a move of the tool's mesh as the view shows it onto
+    /// where the cut is (reviews of #29480): out of the tool as shown, the move, into the target
+    /// as evaluated places them, and out to the target as shown. Without occurrence moves not
+    /// captured, `F m F⁻¹` for the tool's frame `F`; without occurrences, `m` as given.
+    pub(crate) fn placed_move(&self, target: &str, tool: &str, m: solidcraft_engine::doc::Mat) -> Option<solidcraft_engine::doc::Mat> {
+        use solidcraft_engine::doc::{mat_inverse, mat_mul};
+        let (s_doc, s_shown) = (self.frame(self.evaluated, tool), self.frame(self.shown, tool));
+        let (t_doc, t_shown) = (self.frame(self.evaluated, target), self.frame(self.shown, target));
+        // shown target · into the target as evaluated · the move · out of the tool as shown
+        let into = mat_mul(&mat_inverse(&t_doc)?, &s_doc);
+        Some(mat_mul(&t_shown, &mat_mul(&into, &mat_mul(&m, &mat_inverse(&s_shown)?))))
+    }
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
@@ -2329,7 +2480,7 @@ impl SurfaceIndex {
         let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
         let lo = [bb.min.x - tol, bb.min.y - tol, bb.min.z - tol];
         let ext = [bb.max.x - bb.min.x + 2.0 * tol, bb.max.y - bb.min.y + 2.0 * tol, bb.max.z - bb.min.z + 2.0 * tol];
-        let mut res = ((tris.len() as f64).cbrt().round() as usize).clamp(1, 48);
+        let mut res = ((tris.len() as f64).det_cbrt().round() as usize).clamp(1, 48);
         loop {
             let cell = [ext[0] / res as f64, ext[1] / res as f64, ext[2] / res as f64];
             let mut index = SurfaceIndex { tris: Vec::new(), tol, lo, cell, res, cells: vec![Vec::new(); res * res * res] };
@@ -2709,6 +2860,7 @@ mod tests {
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             plates: Vec::new(),
+            members: Vec::new(),
             report: None,
             layer: None,
             joints: Vec::new(),
@@ -3180,7 +3332,7 @@ mod tests {
                 vec![(json!({"count":20}), 19), (json!({"count":2}), 1)],
             ),
         ] {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("sketch.create", &json!({"plane":"XY"}))?;
             s.execute("sketch.circle.center", &json!({"center":[-50,0],"radius":2,"id":"seed"}))?;
             let pattern = s.execute(command, &initial)?;
@@ -3203,7 +3355,7 @@ mod tests {
 
     #[test]
     fn sketch_preview_includes_changed_curve_shapes() -> Result<(), Box<dyn std::error::Error>> {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane":"XY"}))?;
         s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":2,"id":"circle"}))?;
         s.execute("sketch.line", &json!({"points":[[10,0],[20,0]],"ids":["line"]}))?;
@@ -3234,7 +3386,7 @@ mod tests {
     /// intersect".
     #[test]
     fn combine_previews_its_result_without_an_error() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [10, 10, -5], "diameter": 6, "height": 30, "body_name": "Pin"})).unwrap();
         for op in ["cut", "join", "intersect"] {
@@ -3248,7 +3400,7 @@ mod tests {
     /// it replaced the hidden body with a drilled one while the dialog was open.
     #[test]
     fn a_hole_preview_leaves_hidden_bodies_out() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate"})).unwrap();
         s.execute("solid.box", &json!({"corner": [0, 0, 5], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Block"}))
             .unwrap();
@@ -3267,7 +3419,7 @@ mod tests {
     /// not drawn as a new body.
     #[test]
     fn combine_fills_only_what_it_takes_away() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "center": [10, 10, 10], "body_name": "Cube"})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [10, 10, -5], "diameter": 6, "height": 30, "body_name": "Pin"})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 4, "center": [10, 10, 10], "body_name": "Slab"})).unwrap();
@@ -3341,7 +3493,7 @@ mod tests {
     /// body, and nothing is ghosted in the body colour. Edit Feature's redefinition does the same.
     #[test]
     fn a_kept_conversion_body_is_ghosted_so_its_sheet_shows() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
         let c = colors();
         let ghost = [c.body[0], c.body[1], c.body[2], c.removed[3]];
@@ -3374,7 +3526,7 @@ mod tests {
     /// shown, on its top face, not at right angles to it in the component's own frame.
     #[test]
     fn a_tool_on_a_turned_component_previews_where_it_is_shown() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let made = s.execute("component.create", &json!({"name": "Plate", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 8, "height": 30, "corner": [0, 0, -30], "body_name": "Plate"})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": made["occurrence"], "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
@@ -3406,7 +3558,7 @@ mod tests {
     /// and plane apart from the operation.
     #[test]
     fn a_mirror_previews_its_copy_as_a_ghost_and_says_whether_it_meets() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         let c = colors();
         let mirror = |x: f64, combine: bool| {
@@ -3446,7 +3598,7 @@ mod tests {
         let pick = |h: &mut Harness, plane: &str| {
             let d = h.app.dialog.as_mut().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
         };
         // The operation once the preview of the current picks is in and has set it.
         let operation = |h: &mut Harness| {
@@ -3490,7 +3642,7 @@ mod tests {
         let ok_now = |h: &mut Harness, plane: &str| {
             let mut d = h.app.dialog.take().unwrap();
             d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-            d.inputs[1].items = vec![Sel::Plane { name: plane.into() }];
+            d.inputs[1].items = vec![Sel::Plane { name: plane.into(), feature: None }];
             decide_mirror_operation(&mut h.app, &mut d);
             h.app.dialog = Some(d);
         };
@@ -3500,7 +3652,7 @@ mod tests {
         assert_eq!(combine(&h), Some(false), "apart: New Body");
         // About the face again, New Body picked by hand before any preview: OK keeps it.
         let mut d = h.app.dialog.take().unwrap();
-        d.inputs[1].items = vec![Sel::Plane { name: "Face".into() }];
+        d.inputs[1].items = vec![Sel::Plane { name: "Face".into(), feature: None }];
         d.extra.insert("combine".into(), json!(false));
         mirror_operation_picked(&mut h.app, &d);
         decide_mirror_operation(&mut h.app, &mut d);
@@ -3522,7 +3674,7 @@ mod tests {
     /// lands in the view, not where it lies in the component's own frame.
     #[test]
     fn a_point_along_a_path_in_a_moved_component_previews_where_it_lands() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [50, 0, 0]})).unwrap();
@@ -3534,7 +3686,7 @@ mod tests {
 
     #[test]
     fn a_hole_shows_its_cut_faces_red() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let p = s.preview(&[("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))]).unwrap();
         let c = colors();
@@ -3556,7 +3708,7 @@ mod tests {
     /// feature replaces are left out, and the body itself is still drawn.
     #[test]
     fn removed_material_can_be_left_fully_transparent() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let cmds = [("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))];
         let p = s.preview(&cmds).unwrap();
@@ -3581,8 +3733,8 @@ mod tests {
 
     #[test]
     fn assembly_motion_keeps_the_real_part_solid_and_only_the_original_pose_red() {
-        let mut a = Session::default();
-        let mut b = Session::default();
+        let mut a = solidcraft_engine_app::session();
+        let mut b = solidcraft_engine_app::session();
         a.execute("solid.box", &json!({"length":100,"width":80,"height":10})).unwrap();
         // Stand in for the small volume drift of a moved display mesh. The caller knows
         // these are two placements, not a material-removing feature.
@@ -3600,7 +3752,7 @@ mod tests {
     }
 
     fn plate() -> Session {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
@@ -3797,7 +3949,7 @@ mod tests {
     /// the fillet generated can tell.
     #[test]
     fn a_small_round_on_a_large_part_is_tinted_as_new() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in [
             ("sketch.create", json!({"plane": "XY"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 150]})),
@@ -3832,7 +3984,7 @@ mod tests {
     /// A new body is all new surface and replaces nothing; a bad value is an error.
     #[test]
     fn extrude_preview_scene() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
@@ -3852,7 +4004,7 @@ mod tests {
     /// commands' new bodies keep it whatever their look.
     #[test]
     fn new_bodies_are_drawn_in_the_colour_they_are_given() {
-        let s = Session::default();
+        let s = solidcraft_engine_app::session();
         let cmds = [
             ("solid.box".to_owned(), json!({"length": 10, "width": 10, "height": 2, "body_name": "Plate"})),
             ("solid.box".to_owned(), json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Text"})),
@@ -3871,7 +4023,7 @@ mod tests {
     }
 
     fn session_of(cmds: &[(&str, Value)]) -> Session {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (id, p) in cmds {
             s.execute(id, p).unwrap();
         }

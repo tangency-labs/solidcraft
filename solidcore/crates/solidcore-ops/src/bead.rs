@@ -997,9 +997,14 @@ pub fn pair_angle(
 
 /// The kernel's refusal `e` of the beads on `b` as ops': a leg or a sagitta too large with
 /// the size that builds, its edge's middle and the point the kernel names on the limiting
-/// face; a failure the kernel states in words with its statement ([`crate::blend::failure`]);
-/// any other error as it is.
+/// face; no room where the kernel found that no leg or sagitta builds
+/// ([`SolidError::none_builds`]); a failure the kernel states in words with its statement
+/// ([`crate::blend::failure`]); any other error as it is.
 fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
+    // no leg or sagitta builds: nothing to retry with
+    if matches!(e.none_builds(), Some(FitMeasure::Leg | FitMeasure::Sagitta)) {
+        return Ok(Error::NoRoom);
+    }
     if let Some(fit) = e.fit() {
         let kind = match fit.measure {
             FitMeasure::Leg => Some(FitKind::Leg),
@@ -1007,10 +1012,6 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
             _ => None,
         };
         if let Some(kind) = kind {
-            // no size builds: nothing to retry with
-            if !fit.size.is_finite() || fit.size <= 0.0 {
-                return Ok(Error::NoRoom);
-            }
             let site = e.site();
             let edge = fit.edge.or_else(|| site.and_then(|s| s.edge));
             let too_large = Error::TooLarge {
@@ -1020,6 +1021,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
                 face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
                 why: None,
                 builds: false,
+                below: None,
             };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }

@@ -419,6 +419,13 @@ pub fn checkbox_row(ui: &mut egui::Ui, key: &str, label: &str, on: bool) -> bool
     response.clicked()
 }
 
+/// [`checkbox_row`] whose tooltip is `help`, for an option its label can't explain alone.
+pub fn checkbox_row_with_help(ui: &mut egui::Ui, key: &str, label: &str, on: bool, help: &str) -> bool {
+    let (rect, response) = checkbox_response(ui, label, on, Some(help), ui.available_width());
+    solidcraft_ui_registry::publish_target(&format!("sketch_palette:toggle:{key}"), rect);
+    response.clicked()
+}
+
 /// A labeled boolean with one accessible click target spanning both columns.
 pub fn form_checkbox_with_help(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str>) -> egui::Response {
     // A wide sibling may expand a scrolling body's content width beyond its visible panel.

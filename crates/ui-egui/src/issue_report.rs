@@ -463,12 +463,38 @@ fn home_text() -> Option<String> {
     (home.chars().count() > 1).then_some(home)
 }
 
+/// `text` with the home folder `home` shown as `~`. Windows paths ignore case and scripts often
+/// write them with forward slashes (`C:/Users/name`), so the match ignores ASCII case and treats
+/// `/` and `\` alike, as the crash report does. A match followed by a letter or digit is another
+/// folder (`C:\Users\sam` in `C:\Users\samuel`) and is kept.
+fn hide_home(text: &str, home: &str) -> String {
+    // Both changes keep every byte's position, so indices found in `seen` fit `text`.
+    let fold = |s: &str| s.to_ascii_lowercase().replace('\\', "/");
+    let (seen, wanted) = (fold(text), fold(home.trim_end_matches(['/', '\\'])));
+    if wanted.chars().count() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in seen.match_indices(&wanted) {
+        let end = at + wanted.len();
+        if seen.get(end..).and_then(|rest| rest.chars().next()).is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        out.push_str(text.get(copied..at).unwrap_or_default());
+        out.push('~');
+        copied = end;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
 /// Untrusted text (messages, feature errors) as one quoted line: the home folder shown as `~`,
 /// cut to `MAX_ENTRY_CHARS` characters.
 fn report_text(text: &str, home: Option<&str>) -> String {
     let mut text = limited(text, MAX_ENTRY_CHARS * 8);
     if let Some(home) = home.filter(|h| h.chars().count() > 1) {
-        text = text.replace(home, "~");
+        text = hide_home(&text, home);
     }
     if text.chars().count() > MAX_ENTRY_CHARS {
         text = format!("{}…", text.chars().take(MAX_ENTRY_CHARS).collect::<String>());
@@ -610,6 +636,9 @@ pub fn draft_for(app: &SolveApp, dialog: Option<&dialogs::Dialog>, error: Option
 /// A draft from a crash report (`solidcraft_engine::crash`): what happened, where, the command
 /// and how to replay it. The design stays on this computer; the draft says how to share it.
 pub fn crash_draft(report: &serde_json::Value) -> Draft {
+    use serde::Deserialize as _;
+    use solidcraft_engine::crash::ProcessExit;
+
     let s = |k: &str| report.get(k).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let kind = report.get("kind").and_then(serde_json::Value::as_str);
     let what = match kind {
@@ -677,8 +706,15 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let title = ticket::readable(&format!("Crash: {headline}"), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
-    draft.description =
-        limited(&format!("{what}{}.", command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default()), MAX_ANSWER);
+    let while_running = command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default();
+    let mut description = format!("{what}{while_running}");
+    if kind == Some("unclean_exit")
+        && let Some(exit) = report.get("exit_status").and_then(|v| ProcessExit::deserialize(v).ok())
+    {
+        let _ = write!(description, " ({exit})");
+    }
+    description.push('.');
+    draft.description = limited(&description, MAX_ANSWER);
     draft.opened_with.description.clone_from(&draft.description);
     draft
 }
@@ -1743,6 +1779,7 @@ mod tests {
 
     #[test]
     fn public_crash_draft_does_not_print_private_paths_or_names() {
+        solidcraft_engine_app::install();
         let marker = "Batch21PrivatePart";
         let path = format!("/Users/Example/Design Work/{marker}.sc");
         let report = json!({
@@ -1788,6 +1825,24 @@ mod tests {
     }
 
     #[test]
+    fn the_filed_crash_description_keeps_the_exit_status_when_the_title_is_cut_short() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        for (status, suffix) in [(Some(json!({"signal": 9})), " (signal 9)"), (Some(json!({"code": 42})), " (exit code 42)"), (None, "")] {
+            let mut report = json!({"id":"c1", "kind":"unclean_exit", "message": format!("{}{}", "long command name ".repeat(16), suffix)});
+            if let Some(status) = status {
+                report["exit_status"] = status;
+            }
+            begin_crash(&mut app, &ctx, &report);
+            let draft = app.issue_report.draft.take().unwrap();
+            let ticket = ticket::new_ticket(&mut app, &draft, None);
+            let out = ticket::outgoing(&draft, &ticket);
+            assert!(ticket.form.title.ends_with('…'));
+            assert_eq!(out.ticket["body"], format!("An earlier SolidCraft session ended without recording a clean exit{suffix}."));
+        }
+    }
+
+    #[test]
     fn issue_report_actual_pending_boolean_settings_and_failure_are_read_only() {
         let mut app = app();
         combine(&mut app);
@@ -1803,7 +1858,7 @@ mod tests {
 
     /// The sample with Fillet1 failing (the plate made narrower than its fillets).
     fn failing_sample() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
         SolveApp::new(s, Default::default())
@@ -1840,6 +1895,17 @@ mod tests {
     fn issue_report_messages_and_feature_errors_hide_the_home_folder_and_stay_bounded() {
         assert_eq!(report_text("Could not write /home/sample/Designs/part.step", Some("/home/sample")), "\"Could not write ~/Designs/part.step\"");
         assert_eq!(report_text("/home/sample", Some("/")), "\"/home/sample\"", "a bare root is never replaced");
+        // A Windows home folder written with forward slashes or in another case (script and agent
+        // parameters, errors that quote them) is hidden too; a longer folder name is not cut.
+        let home = Some(r"C:\Users\Sample");
+        for written in [r"C:\Users\Sample", "C:/Users/Sample", r"c:\users\sample", "C:/USERS/SAMPLE"] {
+            assert_eq!(report_text(&format!("Could not write {written}/part.step"), home), "\"Could not write ~/part.step\"", "{written}");
+        }
+        assert_eq!(report_text("Could not write C:/Users/Sample/part.step", Some(r"C:\Users\Sample\")), "\"Could not write ~/part.step\"");
+        assert_eq!(report_text("C:/Users/Sampler/part.step", home), "\"C:/Users/Sampler/part.step\"");
+        assert_eq!(report_text("Folder C:/Users/Sample.", home), "\"Folder ~.\"");
+        let step = ticket::step("solid.box", Some(&json!({"note": "C:/Users/Sample/x"})), Some("C:/users/sample/x is locked"), home);
+        assert!(!step.to_string().to_lowercase().contains("sample"), "the home folder leaks: {step}");
         let mut app = app();
         if let Some(home) = home_text() {
             app.messages.push(&format!("Export failed: {home}/Designs/part.step is read-only"), true, crate::now_ms());
@@ -2057,7 +2123,7 @@ mod tests {
         click_commands(&mut h, "Save design…");
         assert!(h.widget("Design saved. Drag the .json file into the GitHub draft to attach it.").is_some());
         assert_eq!((h.app.session.path.clone(), h.app.session.undo.len()), before, "a copy: the design keeps its file");
-        let mut reopened = Session::default();
+        let mut reopened = solidcraft_engine_app::session();
         reopened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(reopened.model.state().body("Stock").is_some(), "the saved design holds the body");
         let volume = reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
@@ -3538,7 +3604,7 @@ mod tests {
     #[test]
     fn a_failed_fillets_report_carries_its_kernel_code() {
         let wall = || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             for (c, p) in [
                 ("parameters.change", json!({"name":"top_radius", "expression":"0.5 mm"})),
                 ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
@@ -3738,7 +3804,7 @@ mod tests {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("crash-design");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut crashed = Session::default();
+        let mut crashed = solidcraft_engine_app::session();
         crashed.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let bytes = solidcraft_engine::io::write_design(&crashed.doc).unwrap();
         let design = dir.join("design.sc");
@@ -3793,7 +3859,7 @@ mod tests {
     fn ticket_report_in_an_empty_design_attaches_the_design_left_for_recovery() {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("recovery");
-        let mut left = Session::default();
+        let mut left = solidcraft_engine_app::session();
         left.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         std::sync::Arc::make_mut(&mut left.doc).name = "Light Switch".into();
         let mut saver = solidcraft_engine::recovery::Autosaver::new(&dir, std::time::Duration::from_secs(1)).unwrap();

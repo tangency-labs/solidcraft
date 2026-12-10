@@ -90,6 +90,9 @@ pub(super) struct SourceTree {
     pub nested: Vec<u64>,
     /// What of the design's joints a flexible link cannot carry, in words.
     pub notes: Vec<String>,
+    /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
+    /// hides them here too (#29358).
+    pub hidden: Vec<Vec<u64>>,
 }
 
 /// How a link is to keep its linked design, as a command asks.
@@ -517,6 +520,37 @@ pub(super) fn sync_doc(
     as_it_was: Option<&ModelState>,
     warnings: &mut Vec<String>,
 ) -> Result<SyncedDoc> {
+    sync_doc_inner(d, Some(state), top, feature, source, keep, as_it_was, &[], warnings)
+}
+
+/// Sync a structured link's component tree, occurrences, and body assignments onto `d` before
+/// evaluation (used by `read_left_out_bodies` when opening a design saved with
+/// `linked_bodies: false` so bodies or components added to a nested linked part reach every
+/// reused placement, #29575).
+pub(super) fn sync_doc_before_eval(
+    d: &mut Document,
+    top: u64,
+    feature: u64,
+    source: &SourceTree,
+    keep: Keep,
+    removed: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<SyncedDoc> {
+    sync_doc_inner(d, None, top, feature, source, keep, None, removed, warnings)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_doc_inner(
+    d: &mut Document,
+    state: Option<&ModelState>,
+    top: u64,
+    feature: u64,
+    source: &SourceTree,
+    keep: Keep,
+    as_it_was: Option<&ModelState>,
+    removed: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<SyncedDoc> {
     let top_name = d.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     let fail = |e: solidcraft_doc::DocError| EngineError::Other(format!("{top_name}: {e}"));
     fits_doc(d, top, source, keep)?;
@@ -541,7 +575,10 @@ pub(super) fn sync_doc(
     // leave the linked component for the ones kept inside it. A joint side or a joint origin
     // found on a face or an edge of those bodies stays where it is, as a frame on the linked
     // component's occurrence, and is named so it can be picked again.
-    if kept.components.is_empty() && !source.is_empty() {
+    if kept.components.is_empty()
+        && !source.is_empty()
+        && let Some(found_on) = as_it_was.or(state)
+    {
         let top_occs: HashSet<u64> = d.occurrences.iter().filter(|x| x.component == top).map(|x| x.id).collect();
         let on_top = |o: &JointOrigin| {
             o.inside.is_empty()
@@ -556,7 +593,6 @@ pub(super) fn sync_doc(
         // Where each stands is read from the bodies it was found on. The bodies just built
         // have only the first placement of a part the design places several times, so a side
         // on another placement would be read on the first one, or not be found.
-        let found_on = as_it_was.unwrap_or(state);
         let frozen = |o: &JointOrigin| {
             let frame = solidcraft_doc::joints::resolve_origin(d, found_on, o).ok()?;
             Some(JointOrigin::new(o.occurrence, solidcraft_doc::joints::frame_snap(&frame)))
@@ -641,7 +677,7 @@ pub(super) fn sync_doc(
         let name = c.name.trim();
         !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
     });
-    let placed_before = will_rename.then(|| d.body_frames_with_source(state));
+    let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
     let mut parent_before: Vec<(u64, u64)> = Vec::new();
     for c in &source.components {
         let Some(&id) = components.get(&c.id) else { continue };
@@ -920,11 +956,23 @@ pub(super) fn sync_doc(
     // a body that a later feature here removes or takes up shifts no other body's component,
     // and a feature that is suppressed or rolled back keeps its bodies' components.
     let slots_for = |d: &Document, feat: u64, expected: usize| -> (Vec<&str>, Vec<(String, usize)>) {
-        let built: Vec<&str> = state.bodies.iter().filter(|b| b.feature == feat).map(|b| b.name.as_str()).collect();
+        let built: Vec<&str> = state.map_or_else(Vec::new, |st| st.bodies.iter().filter(|b| b.feature == feat).map(|b| b.name.as_str()).collect());
         let stored: Vec<String> = d.feature(feat).map(|f| f.body_names.clone()).unwrap_or_default();
         let named: BTreeSet<&str> = stored.iter().map(String::as_str).filter(|name| !name.is_empty()).collect();
         let by_slot: Vec<(String, usize)> = if stored.len() >= expected && !named.is_empty() && built.iter().all(|name| named.contains(name)) {
             stored.iter().enumerate().filter(|(_, name)| !name.is_empty()).map(|(slot, name)| (name.clone(), slot)).collect()
+        } else if state.is_none()
+            && let Some(solidcraft_doc::FeatureKind::MeshImport { meshes, .. }) = d.feature(feat).map(|f| &f.kind)
+            && !meshes.is_empty()
+        {
+            meshes
+                .iter()
+                .enumerate()
+                .map(|(slot, m)| {
+                    let name = stored.get(slot).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| m.name.clone());
+                    (name, slot)
+                })
+                .collect()
         } else {
             // Names the feature has not kept: the bodies it builds now, in the order it builds them.
             let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
@@ -941,10 +989,11 @@ pub(super) fn sync_doc(
         .chain(by_slot.iter().map(|(name, _)| name.as_str()))
         .chain(mesh_built.iter().copied())
         .chain(mesh_by_slot.iter().map(|(name, _)| name.as_str()))
+        .chain(removed.iter().map(String::as_str))
         .collect();
     let all: BTreeSet<u64> = was.union(&taken).copied().collect();
     // A body the feature builds no more leaves no stale assignment behind.
-    let stale = |name: &str, component: u64| linked.contains(name) || (all.contains(&component) && state.body(name).is_none());
+    let stale = |name: &str, component: u64| linked.contains(name) || (all.contains(&component) && state.is_some_and(|st| st.body(name).is_none()));
     let dropped: Vec<String> = d.body_components.iter().filter(|(name, c)| stale(name.as_str(), **c)).map(|(name, _)| name.clone()).collect();
     let affected: Vec<String> = if changed {
         Vec::new()
@@ -1134,9 +1183,9 @@ pub(super) fn sync_doc(
         link.tree = tree;
         changed = true;
     }
-    if let Some(placed_before) = placed_before {
+    if let (Some(st), Some(placed_before)) = (state, placed_before) {
         // A sketch that projects a body of one of the renamed occurrences keeps it.
-        super::super::sketch_project::follow_placed_renames(d, state, &placed_before, None);
+        super::super::sketch_project::follow_placed_renames(d, st, &placed_before, None);
     }
     Ok(SyncedDoc { synced: Synced { changed, components: components.len(), joints: carried_joints }, gone_joints, needs_refresh: changed })
 }
