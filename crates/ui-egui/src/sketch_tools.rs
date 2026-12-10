@@ -6,6 +6,7 @@
 use crate::i18n::tr_engine_error;
 use crate::icons::markers::{glyph_icon, snap_icon};
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
@@ -1839,8 +1840,10 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name, .. } => json!({"axis": name}),
-        Hit::Plane { name, .. } => json!({"plane": name}),
+        // A construction axis or plane by its id when the pick carries one: another can share its
+        // name (#28984); an origin axis or plane by its name.
+        Hit::Axis { name, feature } => json!({"axis": solidcraft_engine::Sel::pick_key(name, *feature)}),
+        Hit::Plane { name, feature, .. } => json!({"plane": solidcraft_engine::Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -1931,7 +1934,7 @@ fn round_nice(x: f64) -> f64 {
     if !(x.is_finite() && x > 0.0) {
         return 1.0;
     }
-    let p = 10f64.powf(x.log10().floor());
+    let p = 10f64.det_powf(x.det_log10().floor());
     let m = x / p;
     let n = if m < 1.5 {
         1.0
@@ -2054,7 +2057,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
             let (_, ray) = proj.ray(pos);
-            let seen = |name: &str| crate::dialogs::plane_by_name(&app.session, name).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len());
+            // The picked plane by its id when it carries one (#28984), else by name.
+            let seen = |name: &str, feature: Option<u64>| {
+                crate::dialogs::plane_of_pick(&app.session, name, feature).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len())
+            };
             let target = hits.iter().find_map(|h| match h {
                 // The picked body and face, as Create Sketch sends them: a point alone makes the
                 // engine search every face of every body, which gives up on a large design.
@@ -2065,7 +2071,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point, .. } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, feature } if !decal && seen(name, *feature) => {
+                    Some((json!(solidcraft_engine::Sel::pick_key(name, *feature)), *point))
+                }
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -2856,6 +2864,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }
@@ -4340,6 +4360,7 @@ mod trim_drag_ui_tests;
 
 #[cfg(test)]
 mod project_surface_tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
@@ -4381,7 +4402,7 @@ mod project_surface_tests {
         let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert_eq!(sketch.wires.len(), 4, "the four sides on the cylinder");
         for w in &sketch.wires {
-            assert!(w.pts.iter().all(|p| (p.x.hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
+            assert!(w.pts.iter().all(|p| (p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
         }
         drop(state);
 

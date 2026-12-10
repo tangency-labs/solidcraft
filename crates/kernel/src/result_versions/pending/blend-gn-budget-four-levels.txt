@@ -1,0 +1,1 @@
+blend: a curvature-continuous round whose certificate needs more than two levels of halving per first span (a 6.4 m shoulder's G2 fillet) builds where it was refused as not certified

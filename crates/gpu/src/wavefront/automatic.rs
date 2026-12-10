@@ -47,20 +47,21 @@ impl Automatic {
     }
 }
 
+/// Resolve against the tiled output envelope: a whole-film estimate here
+/// would reject jobs before plan/admit can select a bounded tile layout.
+fn automatic_descriptor(mut tiled: ExecutorDescriptor, whole: ExecutorDescriptor) -> ExecutorDescriptor {
+    tiled.profiles.extend(whole.profiles.into_iter().filter(|p| p.mode == RenderMode::Preview));
+    for profile in &mut tiled.profiles {
+        if !profile.features.contains(&RenderFeature::Progressive) {
+            profile.features.push(RenderFeature::Progressive);
+        }
+    }
+    tiled
+}
+
 impl ImageExecutor for Automatic {
     fn descriptor(&self) -> Result<ExecutorDescriptor> {
-        let mut d = self.tiled.descriptor()?;
-        let whole = self.whole.descriptor()?;
-        d.profiles.extend(whole.profiles.into_iter().filter(|p| p.mode == RenderMode::Preview));
-        for p in &mut d.profiles {
-            if !p.features.contains(&RenderFeature::Progressive) {
-                p.features.push(RenderFeature::Progressive);
-            }
-        }
-        // Admission remains authoritative. Do not understate the worst case
-        // working set in metadata for full-frame jobs.
-        d.scratch = whole.scratch;
-        Ok(d)
+        Ok(automatic_descriptor(self.tiled.descriptor()?, self.whole.descriptor()?))
     }
     fn supports_aging(&self) -> bool {
         true
@@ -111,6 +112,49 @@ impl ImageExecutor for Automatic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_final_resolver_keeps_the_tiled_output_envelope() {
+        use solidcraft_render::{BackendDescriptor, BackendId, RenderRequest, resolve_request};
+        let profile = |mode| RenderProfile { mode, operation: RenderOperation::Image, formats: vec![RenderFormat::Png], features: vec![] };
+        let tiled = ExecutorDescriptor {
+            id: ExecutorId::new(EXECUTOR_ID).unwrap(),
+            availability: Availability::Available,
+            profiles: vec![profile(RenderMode::Final)],
+            limits: RenderLimits {
+                max_dimension: 8192,
+                max_pixels: solidcraft_render::job::MAX_OUTPUT_PIXELS,
+                max_scratch_bytes: film::TILED_WORK_LIMIT,
+            },
+            scratch: ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 0, output_bytes_per_pixel: 4, encoding_bytes_per_pixel: 8 },
+        };
+        let mut whole = tiled.clone();
+        whole.profiles = vec![profile(RenderMode::Preview), profile(RenderMode::Final)];
+        whole.scratch = ScratchLayout { sample_scale: 1, sample_bytes_per_pixel: 192, output_bytes_per_pixel: 20, encoding_bytes_per_pixel: 24 };
+        let descriptor = automatic_descriptor(tiled, whole);
+        assert_eq!(descriptor.profiles.len(), 2);
+        let backend = [BackendDescriptor {
+            id: BackendId::new("builtin").unwrap(),
+            label: "Builtin".into(),
+            availability: Availability::Available,
+            executors: vec![descriptor],
+        }];
+        let mut request = RenderRequest {
+            backend: None,
+            mode: RenderMode::Final,
+            operation: RenderOperation::Image,
+            width: 3840,
+            height: 2160,
+            format: Some(RenderFormat::Png),
+            features: vec![RenderFeature::Progressive],
+            policy: Default::default(),
+        };
+        assert_eq!(resolve_request(&backend, &request).unwrap().estimated_scratch_bytes, 3840 * 2160 * 12);
+        (request.width, request.height) = (7680, 4320);
+        assert!(resolve_request(&backend, &request).is_ok());
+        request.width = 8193;
+        assert!(resolve_request(&backend, &request).is_err());
+    }
+
     #[test]
     fn only_a_capacity_refusal_reroutes_or_explicit_two_x() {
         assert_eq!(select(1, || Ok(1), || panic!("unneeded tiles")).unwrap(), (Film::Whole, 1));
