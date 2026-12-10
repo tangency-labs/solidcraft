@@ -351,7 +351,7 @@ fn a_full_circle_keeps_its_axis_and_radius_in_the_adapter() {
     }
     let recovered = import_thread_cylinders(&conflicting);
     let (x, y, radius) = cylinder(&recovered);
-    assert!(x.hypot(y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
+    assert!(cad_geom::det::hypot(x, y) < 1e-12 && (radius - 5.0).abs() < 1e-12, "the NURBS form still has radius 5");
 }
 
 /// A 6 mm wide patch of an extruded circle of radius 3000 whose trims straddle the knot where
