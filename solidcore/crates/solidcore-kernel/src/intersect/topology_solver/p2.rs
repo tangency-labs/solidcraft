@@ -6,6 +6,7 @@
 //! |------|----------|
 //! | [`LocalSolver::new`] (shared in p1) | `SmTLSVertexEdge` / `SmTLSEdgeEdge` constructors |
 //! | [`TopologySolver::local_solve_branch`] | `SmTopologySolver::LocalSolve` |
+//! | `TopologySolver::query_segment`, `TopologySolver::segment_may_reach`, `TopologySolver::object_tolerance`, `segment_meets_box` (private) | not upstream (#26758): a straight query's segment cull |
 //! | `LocalSolver::solve_vertex_face` | `SmTLSVertexFace::SolveIt` |
 //! | `LocalSolver::solve_curve_vertex` | `SmTLSCurveVertex::SolveIt` |
 //! | `LocalSolver::solve_edge_vertex` | `SmTLSEdgeVertex::SolveIt` |
@@ -15,12 +16,18 @@
 //! | [`TopologySolver::brep_point_solve`] | `SmTopologySolver::BrepPointSolve` |
 //! | [`TopologySolver::shape_point_solve`] | `SmTopologySolver::ShapePointSolve` |
 //! | [`TopologySolver::brep_curve_solve`] | `SmTopologySolver::BrepCurveSolve` |
+//! | [`TopologySolver::brep_curve_solve_counted`] | not upstream (#26758): the same, with its count of local solves |
 //! | [`TopologySolver::shape_curve_solve`] | `SmTopologySolver::ShapeCurveSolve` |
 //! | [`TopologySolver::shape_shape_solve`] | not upstream: selected shapes through the B-rep pair comparisons |
 //! | [`TopologySolver::solve_two_tree_sets`] | `sm_SolveTwoTrees` |
 //! | [`TopologySolver::brep_brep_solve`] | `SmTopologySolver::BrepBrepSolve` |
 //!
 //! Deviations:
+//! - (#26758) A straight line's intersection with a B-rep or a shape also skips each
+//!   object whose box its segment passes farther from than any answer's tolerance
+//!   (`segment_may_reach`), not only those its one box misses: a long oblique ray's box
+//!   spans the body and kept nearly every object for an exact solve. The answers are
+//!   the same; only solves that could find none are skipped.
 //! - Topology pointers are adapter handles. [`TopologyTrees`] borrows cache trees;
 //!   the default B-rep cache lookup uses the adapter's `BrepCache`. Shape topology keys
 //!   resolve to vertices, edge curves and face surfaces before tree traversal.
@@ -47,15 +54,16 @@ use crate::error::intersect::IntersectFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::Branch;
 use crate::geom::global_solver::{
     GlobalSolve, OperationCategory, SolutionRequested, SolverOperation,
 };
 use crate::geom::object::{Shape, ShapeMember};
-use crate::geom::solution_array::SolutionObject;
+use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::solution_array::{Solution, SolutionArray, SolutionType, SortKey};
 use crate::geom::tol::{are_same, zone_tol3d};
-use crate::geom::tree::{AuxDataType, Tree};
+use crate::geom::tree::{AuxDataType, Tree, TreeOwner};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p4::ClassificationInit;
 use crate::kernel::Kernel;
@@ -87,6 +95,14 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         } else {
             Vec::new()
         };
+        // (not upstream, #26758) a straight query is culled by its segment, not only by
+        // its box: an oblique ray's one box spans the whole body and keeps every object
+        let segment = self.query_segment(k);
+        // a B-rep cache's tree holds each vertex, edge curve and face surface grown by
+        // its own tolerance (`build_trees`, `sm_AddToSpatialTree`): its objects need no
+        // tolerance lookup, which costs an owner search per object
+        let boxes_hold_tolerance = tree2.owner() == Some(TreeOwner::BrepCache);
+        let surface_boxes_exact = boxes_hold_tolerance && tree2.surface_boxes_exact();
         for list1 in first_objects {
             let object1 = tree1.list(list1)?;
             if !self.may_contain_answer(&object1.bbox, &node2.bbox)? {
@@ -102,12 +118,24 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                 if !self.may_contain_answer(&object1.bbox, &object2.bbox)? {
                     continue;
                 }
+                if let Some(segment) = &segment {
+                    if !self.segment_may_reach(
+                        segment,
+                        object2.object,
+                        &object2.bbox,
+                        boxes_hold_tolerance,
+                        surface_boxes_exact,
+                    ) {
+                        continue;
+                    }
+                }
                 // `solve_trees` puts the local solver in place; a caller running the
                 // traversal itself has not
                 let mut local = self
                     .local_solver
                     .take()
                     .ok_or_else(|| SolidError::intersect(OP_LOCAL, IntersectFailure::NotSetUp))?;
+                self.local_solves = self.local_solves.saturating_add(1);
                 let result = local.solve_it(k, self, object1.object, object2.object);
                 self.local_solver = Some(local);
                 result?;
@@ -115,6 +143,252 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         }
         Ok(node1.child1.is_some() || node2.child1.is_some())
     }
+}
+
+/// (not upstream, #26758) A straight query of an intersection solve: the segment
+/// between the line's ends over the solved interval, and the slack its answers may
+/// have beyond `tolerance_3d` and the solved object's own tolerance.
+struct QuerySegment {
+    ends: [Point3; 2],
+    /// The query curve's zone tolerance (its edge's, face's or the default zone the
+    /// curve/face solve classifies with), plus the kernel's default zone tolerance (what
+    /// a curve/vertex solve's zone may add), plus twice the rounding enclosure of the
+    /// computed ends ([`crate::curve::line::Line::segment_over`]).
+    slack: f64,
+}
+
+impl<O: SolutionObject> TopologySolver<'_, '_, O> {
+    /// (not upstream, #26758) The query of an intersection of a straight line with a
+    /// B-rep or a shape ([`TopologySolver::brep_curve_solve`],
+    /// [`TopologySolver::shape_curve_solve`], the boolean's edge/B-rep solves) as a
+    /// segment. `None` for any other solve, or when a value is not at hand: the boxes
+    /// alone cull those.
+    fn query_segment(&self, k: &Kernel) -> Option<QuerySegment> {
+        #[cfg(test)]
+        if tests::SEGMENT_CULL_OFF.with(std::cell::Cell::get) {
+            return None;
+        }
+        if self.base.operation != SolverOperation::Intersect {
+            return None;
+        }
+        let local = self.local_solver.as_ref()?;
+        let curve_query = matches!(
+            local.kind,
+            LocalSolverKind::CurveVertex | LocalSolverKind::CurveEdge | LocalSolverKind::CurveFace
+        );
+        if local.swap_order || !curve_query {
+            return None;
+        }
+        let curve = local.curve?;
+        let crate::curve::curve::CurveKind::Line(line) = curve.curve.kind() else {
+            return None;
+        };
+        // a curve/vertex solve of an edge's curve runs over the edge's interval
+        // (`solve_curve_vertex`): the segment spans both
+        let (mut from, mut to) = (local.interval.min(), local.interval.max());
+        if let Some(edge) = local.curve_edge {
+            let edge_interval = self.objects.edge_interval(edge).ok()?;
+            from = from.min(edge_interval.min());
+            to = to.max(edge_interval.max());
+        }
+        // the computed ends, each with an enclosure of its rounding: the exact line over
+        // the interval is within the larger of them of the computed segment, and the
+        // solver's own evaluation of a point between the ends is within it of the exact
+        // line, so an answer may stand twice that farther from the computed segment
+        let [(start, start_error), (end, end_error)] =
+            line.segment_over(&Extent1d::from_min_max(from, to))?;
+        let rounding = 2.0 * start_error.max(end_error);
+        // the tolerance `solve_curve_face` classifies the answer's face point with
+        let query_tol = if let Some(edge) = local.curve_edge {
+            self.objects.edge_tolerance(edge).ok()?
+        } else if let Some(face) = local.curve_face {
+            self.objects.face_tolerance(face).ok()?
+        } else {
+            p1::curve_zone_tol_3d(k, self.objects, Some(curve.handle)).ok()?
+        };
+        let default_zone =
+            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize);
+        Some(QuerySegment {
+            ends: [start, end],
+            slack: sum_of_tolerances(&[query_tol, default_zone, rounding])?,
+        })
+    }
+
+    /// (not upstream, #26758) Whether the local solve of `object` (a vertex, a curve or a
+    /// surface of the B-rep's trees, by the local solver's kind) may find an answer on
+    /// `segment`: false only when the segment stays farther from the object's tree box
+    /// `bbox` than any answer can be. An answer is within `tolerance_3d` plus the
+    /// object's tolerance of the object (a curve/face solve's `tol`), and its face point
+    /// may stand outside the face by the query's classification tolerance; a curve/vertex
+    /// solve's zone adds at most the default zone. The box holds the object (the box
+    /// cull relies on that too), so the answer lies within the sum of these of the box.
+    /// An object whose tolerance is not at hand is kept.
+    ///
+    /// When `boxes_hold_tolerance` (a B-rep cache's tree) and the object is a B-rep
+    /// vertex, edge curve or face surface, its box already holds the object grown by its
+    /// own tolerance, so that term is in the box and is not looked up: the lookup's
+    /// owner search per object cost more than the solves the cull saves (#26758).
+    /// Every other tree or kind (a shape's trees, a polyhedral face) adds the looked-up
+    /// tolerance as before.
+    ///
+    /// A surface is culled only when its box holds what its solve evaluates: not when it
+    /// keeps a procedural definition or a fitted net (a blend's or a sweep's), whose
+    /// evaluation may leave the box of its net. In a B-rep cache's tree that is
+    /// `surface_boxes_exact`, set once for the whole B-rep when its trees are built.
+    fn segment_may_reach(
+        &self,
+        segment: &QuerySegment,
+        object: Option<O>,
+        bbox: &Extent3d,
+        boxes_hold_tolerance: bool,
+        surface_boxes_exact: bool,
+    ) -> bool {
+        let Some(object) = object else {
+            return true;
+        };
+        let Some(local) = self.local_solver.as_ref() else {
+            return true;
+        };
+        // only a face whose box is known to hold it is skipped ([`face_box_holds_surface`]);
+        // any other is kept for its exact solve. A B-rep cache's tree records whether all
+        // its faces are such (one flag, set when it is built); another tree's surface is
+        // read itself
+        if object.kind() == ObjectKind::Surface {
+            let exact = if boxes_hold_tolerance {
+                surface_boxes_exact
+            } else {
+                self.objects
+                    .surface(object)
+                    .is_ok_and(face_box_holds_surface)
+            };
+            if !exact {
+                return true;
+            }
+        }
+        let in_box = boxes_hold_tolerance
+            && matches!(
+                (local.kind, object.kind()),
+                (LocalSolverKind::CurveVertex, ObjectKind::Vertex)
+                    | (LocalSolverKind::CurveEdge, ObjectKind::Curve)
+                    | (LocalSolverKind::CurveFace, ObjectKind::Surface)
+            );
+        let object_tol = if in_box {
+            Some(0.0)
+        } else {
+            self.object_tolerance(local.kind, object)
+        };
+        let Some(object_tol) = object_tol else {
+            return true;
+        };
+        let Some(reach) = sum_of_tolerances(&[self.base.tolerance_3d, object_tol, segment.slack])
+        else {
+            return true;
+        };
+        segment_meets_box(segment.ends, bbox, reach)
+    }
+
+    /// (not upstream, #26758) The own tolerance of a solved vertex, edge curve or face
+    /// surface, by the local solver's kind; `None` when it is not at hand.
+    fn object_tolerance(&self, kind: LocalSolverKind, object: O) -> Option<f64> {
+        #[cfg(test)]
+        tests::TOLERANCE_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
+        match kind {
+            LocalSolverKind::CurveVertex => self.objects.vertex_tolerance(object).ok(),
+            LocalSolverKind::CurveEdge => match self.objects.curve_edge(object) {
+                Ok(Some(edge)) => self.objects.edge_tolerance(edge).ok(),
+                Ok(None) => Some(0.0),
+                Err(_) => None,
+            },
+            LocalSolverKind::CurveFace => match self.objects.surface_face(object) {
+                Ok(Some(face)) => self.objects.face_tolerance(face).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// (not upstream, #26758) The sum of the tolerances an answer of the segment cull may
+/// have, a negative one counted as zero; `None` when one is NaN or infinite, so the
+/// caller keeps the object for its exact solve rather than cull on a value it cannot
+/// trust.
+fn sum_of_tolerances(tolerances: &[f64]) -> Option<f64> {
+    if tolerances.iter().any(|t| !t.is_finite()) {
+        return None;
+    }
+    let sum = tolerances.iter().map(|t| t.max(0.0)).sum::<f64>();
+    sum.is_finite().then_some(sum)
+}
+
+/// (not upstream, #26758) Whether the segment `segment` may come within `tol` of `bbox`;
+/// false only when it provably cannot. The box, grown by `tol` along each axis (a box
+/// holding every point within `tol` of it) and by a margin far above this test's
+/// rounding, is clipped against the segment one axis at a time (the slab test). A box that holds its object (the cache's boxes hold their vertex, edge or face
+/// grown by its tolerance, which the box cull already relies on) is then met by every
+/// segment that comes within `tol` of the object. An empty box or a non-finite value
+/// answers true, leaving the decision to the box cull.
+/// (not upstream, #26758) Whether a face on `surface` lies inside the box the B-rep gives it,
+/// so the segment cull may skip the face when the query segment misses that box. A face box
+/// is made from the face's edges and vertices when the surface is linear in one direction
+/// (`query::face::p1::loose_face_box`): that holds the face only where the lines of that
+/// direction are straight across the face, ending on its edges, as on a plane (a planar face
+/// lies in the hull of its edges) or a cylinder or cone. A spline linear in a direction of
+/// several spans bends at an inner knot that is no edge, and may leave that box (a review case
+/// on #26759); a surface of revolution or extrusion may be such a spline; a sphere's or a
+/// torus's box is that of the surface itself. A surface that keeps a procedural definition or
+/// a fitted net may be evaluated off the net its box holds. So only planes, cones (cylinders),
+/// spheres and tori with neither are skipped; every other face is kept.
+pub(crate) fn face_box_holds_surface(surface: &Surface) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    matches!(
+        surface.kind(),
+        SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    ) && surface.procedural_definition().is_none()
+        && !surface.net_is_fitted()
+}
+
+pub(crate) fn segment_meets_box(segment: [Point3; 2], bbox: &Extent3d, tol: f64) -> bool {
+    let [start, end] = segment;
+    let (lo, hi) = (bbox.min(), bbox.max());
+    let values = [
+        start.x, start.y, start.z, end.x, end.y, end.z, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, tol,
+    ];
+    if values.iter().any(|v| !v.is_finite()) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+        return true;
+    }
+    let scale = values.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+    let margin = tol.max(0.0) + 64.0 * f64::EPSILON * scale;
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (from, to, low, high) in [
+        (start.x, end.x, lo.x, hi.x),
+        (start.y, end.y, lo.y, hi.y),
+        (start.z, end.z, lo.z, hi.z),
+    ] {
+        let (low, high) = (low - margin, high + margin);
+        let step = to - from;
+        if step == 0.0 {
+            if from < low || from > high {
+                return false;
+            }
+            continue;
+        }
+        let (a, b) = ((low - from) / step, (high - from) / step);
+        // finite ends far apart (near the double range) can overflow the step or the
+        // parameters: what cannot be told is kept, as for input that is not finite
+        if !step.is_finite() || !a.is_finite() || !b.is_finite() {
+            return true;
+        }
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+        // the parameters' rounding is far below the margin's share of the segment
+        if enter > leave + 1e-12 {
+            return false;
+        }
+    }
+    true
 }
 
 impl<'a, O: SolutionObject> LocalSolver<'a, O> {
@@ -368,7 +642,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
         // for a real vertex that cast is invalid. Validate the selected object class
         // instead of reinterpreting memory or silently correcting the operand.
         let curve_object = vertex;
-        if curve_object.kind() != crate::geom::solution_array::ObjectKind::Curve {
+        if curve_object.kind() != ObjectKind::Curve {
             return Err(SolidError::invalid_input(
                 OP_EV,
                 "upstream selects a vertex as a curve",
@@ -978,8 +1252,25 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         brep: Option<O>,
         curve: CurveRef<'_, O>,
         interval: &Extent1d,
-        mut options: TopologySolveOptions<'_>,
+        options: TopologySolveOptions<'_>,
     ) -> Result<SolutionArray<O>> {
+        Self::brep_curve_solve_counted(kernel, objects, brep, curve, interval, options)
+            .map(|(solutions, _)| solutions)
+    }
+
+    /// (not upstream, #26758) [`Self::brep_curve_solve`], with how many object pairs its
+    /// local solvers solved ([`TopologySolver::local_solves`]).
+    ///
+    /// # Errors
+    /// Those of [`Self::brep_curve_solve`].
+    pub fn brep_curve_solve_counted(
+        kernel: &Kernel,
+        objects: &dyn TopologyObjects<O>,
+        brep: Option<O>,
+        curve: CurveRef<'_, O>,
+        interval: &Extent1d,
+        mut options: TopologySolveOptions<'_>,
+    ) -> Result<(SolutionArray<O>, u64)> {
         const OP: &str = "intersect::topology_solver::p2::TopologySolver::brep_curve_solve";
         if !valid_curve_operation(options.operation, true) {
             return Err(SolidError::invalid_input(OP, "unsupported operation"));
@@ -1014,14 +1305,16 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                     kernel,
                     objects,
                     local_solver: None,
+                    local_solves: 0,
                 };
                 let result = scoped.solve_trees(&query, trees.surfaces, &mut faces);
+                ts.local_solves = ts.local_solves.saturating_add(scoped.local_solves);
                 ts.restore_base(scoped.base, trees.surfaces);
                 result?;
                 rewrite_endpoint_solutions(&mut ts.base.solutions, curve.handle, parameter);
             }
         }
-        Ok(ts.base.solutions)
+        Ok((ts.base.solutions, ts.local_solves))
     }
 
     /// Solves a curve against `shape` (`ShapeCurveSolve`).
@@ -1066,8 +1359,10 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                 kernel,
                 objects,
                 local_solver: None,
+                local_solves: 0,
             };
             let result = scoped.solve_trees(&query, trees.surfaces, &mut faces);
+            ts.local_solves = ts.local_solves.saturating_add(scoped.local_solves);
             ts.restore_base(scoped.base, trees.surfaces);
             result?;
             rewrite_endpoint_solutions(&mut ts.base.solutions, curve.handle, parameter);
@@ -1191,7 +1486,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::p1::tests::{scene, Obj};
     use super::*;
     use crate::math::BIG_DOUBLE;
@@ -1295,5 +1590,203 @@ mod tests {
             ));
             assert!(solver.base.solutions.is_empty());
         }
+    }
+
+    // ---- #26758: a straight query's segment cull -----------------------------------------
+
+    thread_local! {
+        /// Test only: switches the segment cull off, so a test compares the solves with
+        /// it against the solves without it (the box cull alone, as before #26758).
+        pub(crate) static SEGMENT_CULL_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    thread_local! {
+        /// Test only: how many object tolerances the segment cull looked up
+        /// ([`TopologySolver::object_tolerance`]), so a test can show a B-rep cache's
+        /// objects need none.
+        pub(crate) static TOLERANCE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Runs `f` with the segment cull off ([`SEGMENT_CULL_OFF`]), restoring it after.
+    pub(crate) fn without_segment_cull<T>(f: impl FnOnce() -> T) -> T {
+        SEGMENT_CULL_OFF.with(|c| c.set(true));
+        let out = f();
+        SEGMENT_CULL_OFF.with(|c| c.set(false));
+        out
+    }
+
+    fn pt([x, y, z]: [f64; 3]) -> Point3 {
+        Point3::new(x, y, z)
+    }
+
+    fn unit_box() -> Extent3d {
+        Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 1.0, 1.0))
+    }
+
+    /// A review case on #26759: a line through the origin whose base point is far
+    /// away. Its computed ends round by more than the cull's reach, so the segment between
+    /// them misses the origin's box by more than the reach, although the exact line passes
+    /// through the origin: the cull would drop a vertex there that the box cull keeps.
+    /// The ends' rounding enclosure from `Line::segment_over`, which `query_segment` adds
+    /// twice to the slack, brings the origin back within reach.
+    #[test]
+    fn a_far_line_s_rounded_ends_are_padded_by_their_enclosure() {
+        use crate::curve::line::Line;
+        use crate::math::Vec3;
+        let line = Line::infinite(
+            Point3::new(-6e11, -8e11, 0.0),
+            Vec3::new(6e11, 8e11, 0.0),
+            3,
+            false,
+        );
+        let h = 1.0 / 67_108_864.0; // 2^-26
+        let [(a, a_error), (b, b_error)] = line
+            .segment_over(&Extent1d::from_min_max(1.0 - h, 1.0 + h))
+            .unwrap();
+        let origin = Extent3d::from_point(Point3::ZERO);
+        // the solve tolerance and two default zones, about the reach of this query
+        let reach = 2.1e-5;
+        assert!(
+            !segment_meets_box([a, b], &origin, reach),
+            "the rounded ends alone reach the origin, so this case shows nothing"
+        );
+        let rounding = 2.0 * a_error.max(b_error);
+        assert!(
+            segment_meets_box([a, b], &origin, reach + rounding),
+            "{rounding}"
+        );
+    }
+
+    /// A review case on #26759: a segment whose finite ends lie near the double range on
+    /// either side (-1e308 to 1e308) overflows its step to infinity. Such a segment now
+    /// keeps every box explicitly. (Before, the overflowing axis gave the parameters
+    /// [0, 0], and the margin, which grows with the coordinates to about 1e294, let every
+    /// other axis pass, so the box was kept as well: this pins the behaviour, it does not
+    /// catch an old loss.)
+    #[test]
+    fn a_segment_whose_step_overflows_keeps_the_box() {
+        let along_x = [Point3::new(-1e308, 0.0, 0.0), Point3::new(1e308, 0.0, 0.0)];
+        let at_origin = Extent3d::from_point(Point3::ZERO);
+        assert!(segment_meets_box(along_x, &at_origin, 1e-6));
+        let beside = Extent3d::from_point(Point3::new(5.0, 0.0, 0.0));
+        assert!(segment_meets_box(along_x, &beside, 1e-6));
+    }
+
+    /// A tolerance the cull cannot trust (NaN or infinite) gives no reach, so the object
+    /// is kept for its exact solve; `f64::max(NaN, 0.0)` is 0.0, which would have culled
+    /// with no tolerance at all. Negative tolerances count as zero.
+    #[test]
+    fn a_tolerance_that_is_nan_or_infinite_gives_no_reach() {
+        assert_eq!(sum_of_tolerances(&[1e-6, 2e-6, 0.0]), Some(1e-6 + 2e-6));
+        assert_eq!(sum_of_tolerances(&[1e-6, -5.0]), Some(1e-6));
+        assert_eq!(sum_of_tolerances(&[1e-6, f64::NAN]), None);
+        assert_eq!(sum_of_tolerances(&[f64::NAN, 1e-6]), None);
+        assert_eq!(sum_of_tolerances(&[1e-6, f64::INFINITY]), None);
+        assert_eq!(sum_of_tolerances(&[f64::MAX, f64::MAX]), None);
+    }
+
+    /// A segment through the box, one ending inside it, and one along a face meet it; a
+    /// segment wholly to one side does not.
+    #[test]
+    fn a_segment_meets_the_boxes_it_crosses_and_no_other() {
+        let b = unit_box();
+        let meets = |a: [f64; 3], e: [f64; 3]| segment_meets_box([pt(a), pt(e)], &b, 0.0);
+        assert!(meets([-1.0, 0.5, 0.5], [2.0, 0.5, 0.5]));
+        assert!(meets([0.5, 0.5, 0.5], [9.0, 9.0, 9.0]));
+        assert!(meets([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0])); // along an edge
+        assert!(meets([0.2, 0.3, 0.4], [0.2, 0.3, 0.4])); // a point inside
+        assert!(!meets([2.0, -1.0, 0.5], [2.0, 3.0, 0.5]));
+        assert!(!meets([-3.0, -3.0, 0.5], [-1.0, -1.0, 0.5]));
+    }
+
+    /// The case the cull is for: an oblique segment whose own box holds the box, though
+    /// the segment passes beside it. The box cull keeps it; the segment cull does not.
+    #[test]
+    fn an_oblique_segment_beside_a_box_misses_it_though_its_box_holds_it() {
+        let b = unit_box();
+        let segment = [Point3::new(-10.0, -8.0, 0.5), Point3::new(10.0, 12.0, 0.5)];
+        let segment_box = Extent3d::from_points(segment[0], segment[1]);
+        assert!(
+            !segment_box.are_disjoint(&b, 0.0),
+            "the segment's box holds the box"
+        );
+        assert!(!segment_meets_box(segment, &b, 0.0));
+        // The tolerance grows the box along each axis (a superset of the points within
+        // it, so the test errs only towards keeping): the line y = x + 2 meets the box
+        // grown by m, [-m, 1 + m]^2, from m = 1/2, though its true distance from the box
+        // is 1 / sqrt 2.
+        assert!(!segment_meets_box(segment, &b, 0.45));
+        assert!(segment_meets_box(segment, &b, 0.55));
+    }
+
+    /// The tolerance grows the box on every side: a segment that passes within `tol`
+    /// of a face, an edge or a corner meets it; one just beyond does not.
+    #[test]
+    fn the_tolerance_grows_the_box() {
+        let b = unit_box();
+        let tol = 1e-3;
+        let beside = |d: f64| {
+            [
+                Point3::new(-1.0, 1.0 + d, 0.5),
+                Point3::new(2.0, 1.0 + d, 0.5),
+            ]
+        };
+        assert!(segment_meets_box(beside(0.9 * tol), &b, tol));
+        assert!(!segment_meets_box(beside(1.1 * tol), &b, tol));
+        // past a corner, diagonally: within tol of (1, 1, 1) along each axis
+        let corner = [
+            Point3::new(1.0 + 0.9 * tol, 1.0 + 0.9 * tol, -5.0),
+            Point3::new(1.0 + 0.9 * tol, 1.0 + 0.9 * tol, 5.0),
+        ];
+        assert!(segment_meets_box(corner, &b, tol));
+        // a segment ending short of the box by less than tol meets it
+        let short = [
+            Point3::new(-1.0, 0.5, 0.5),
+            Point3::new(-0.5 * tol, 0.5, 0.5),
+        ];
+        assert!(segment_meets_box(short, &b, tol));
+        let shorter = [
+            Point3::new(-1.0, 0.5, 0.5),
+            Point3::new(-2.0 * tol, 0.5, 0.5),
+        ];
+        assert!(!segment_meets_box(shorter, &b, tol));
+    }
+
+    /// Far from the origin the rounding margin keeps a segment through the box's face
+    /// meeting it, in every direction along each axis.
+    #[test]
+    fn a_segment_touching_a_far_box_meets_it_in_both_directions() {
+        let far = 1.0e6;
+        let b = Extent3d::from_points(
+            Point3::new(far, far, far),
+            Point3::new(far + 1.0, far + 1.0, far + 1.0),
+        );
+        for axis in 0..3 {
+            let mut a = [far + 0.5; 3];
+            let mut e = [far + 0.5; 3];
+            if let (Some(a), Some(e)) = (a.get_mut(axis), e.get_mut(axis)) {
+                *a = far - 10.0;
+                *e = far; // ends on the box's face
+            }
+            for [from, to] in [[a, e], [e, a]] {
+                assert!(segment_meets_box([pt(from), pt(to)], &b, 0.0));
+            }
+        }
+    }
+
+    /// An empty box, a non-finite segment or tolerance answer true: the box cull, run
+    /// first, decides those.
+    #[test]
+    fn undefined_input_leaves_the_decision_to_the_box_cull() {
+        let segment = [Point3::new(5.0, 5.0, 5.0), Point3::new(6.0, 6.0, 6.0)];
+        assert!(segment_meets_box(segment, &Extent3d::new(), 0.0));
+        let nan = [Point3::new(f64::NAN, 5.0, 5.0), Point3::new(6.0, 6.0, 6.0)];
+        assert!(segment_meets_box(nan, &unit_box(), 0.0));
+        let inf = [
+            Point3::new(f64::INFINITY, 5.0, 5.0),
+            Point3::new(6.0, 6.0, 6.0),
+        ];
+        assert!(segment_meets_box(inf, &unit_box(), 0.0));
+        assert!(segment_meets_box(segment, &unit_box(), f64::NAN));
     }
 }

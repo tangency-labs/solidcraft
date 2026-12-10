@@ -301,32 +301,45 @@ impl Document {
         for (name, e, _) in self.all_param_exprs() {
             refs_map.insert(name, expr::references(&e));
         }
+        // For each name, the latest driven dimension it reaches: `(owner feature index, driven
+        // name, owner name)`. Found once for all names, from the latest sketch back, so a check
+        // is one lookup: walking the references again for every input of every feature took
+        // minutes on a long chain of parameters (#23823).
+        let mut readers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, refs) in &refs_map {
+            for r in refs {
+                readers.entry(r.as_str()).or_default().push(name.as_str());
+            }
+        }
+        let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
+        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
+        for (driven, idx, owner) in latest_first {
+            let mut pending = vec![driven];
+            while let Some(cur) = pending.pop() {
+                if reaches.contains_key(cur) {
+                    continue;
+                }
+                reaches.insert(cur, (idx, driven, owner));
+                pending.extend(readers.get(cur).into_iter().flatten().copied());
+            }
+        }
         // `own`: a driven dimension of the feature itself is allowed (a sketch's planar
         // dimensions, #11138; `own_driven_problem` refuses the loops).
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
-            let mut stack: Vec<String> = start.to_vec();
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            while let Some(cur) = stack.pop() {
-                if !seen.insert(cur.clone()) || seen.len() > 10_000 {
-                    continue;
+            start.iter().rev().find_map(|name| {
+                let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                    return None;
                 }
-                if let Some(&(owner_idx, owner_name)) = driven_owner.get(cur.as_str())
-                    && owner_idx >= feat_idx
-                    && !(own && owner_idx == feat_idx)
-                {
-                    return Some(if owner_idx == feat_idx {
-                        format!("circular reference: driven dimension `{cur}` cannot be used in the sketch `{owner_name}` that defines it")
-                    } else {
-                        format!(
-                            "forward reference: driven dimension `{cur}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                        )
-                    });
-                }
-                if let Some(next) = refs_map.get(&cur) {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            None
+                Some(if owner_idx == feat_idx {
+                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                } else {
+                    format!(
+                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
+                    )
+                })
+            })
         };
         let first_bad = |start: &[String], feat_idx: usize| first_bad_in(start, feat_idx, false);
         let mut param_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -404,6 +417,17 @@ impl Document {
         (1..=taken.len() + 1)
             .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
             .find(|name| !taken.contains(name.as_str()))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
+    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    pub fn free_param_name(&self, base: &str) -> String {
+        // One candidate more than there are names, so one of them is free.
+        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        (1..=names + self.driven_params().len() + 1)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
+            .find(|name| !self.name_taken(name))
             .unwrap_or_else(|| base.to_string())
     }
 
@@ -655,11 +679,13 @@ impl Document {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
-                let text = crate::text_params::unquote(expression);
-                if p.text != text {
+                let built = crate::text_params::is_built(expression);
+                let text = if built { expression.trim().to_string() } else { crate::text_params::unquote(expression) };
+                if p.text != text || p.built != built {
                     changed.insert(name.clone());
                 }
                 p.text = text;
+                p.built = built;
                 continue;
             }
             if let Some(p) = next.params.iter_mut().find(|p| p.name == *name) {
@@ -682,10 +708,17 @@ impl Document {
             }
             *target = normalized.into();
         }
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         for (name, error) in errors {
             if changed.contains(&name) || !before_errors.contains_key(&name) {
                 return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
+            }
+        }
+        // A text built from parameters must come to a text, read with this batch's numbers: an unknown
+        // name or a circle is refused here as it is for one change (#26038).
+        for p in next.text_params.iter().filter(|p| p.built && changed.contains(&p.name)) {
+            if let Err(e) = next.text_value(&p.name, &vals) {
+                return Err(DocError::Expr(format!("parameter `{}`: {}", p.name, e.to_string().trim_start_matches("expression: "))));
             }
         }
         next.check_driven_timeline()?;
@@ -700,27 +733,60 @@ impl Document {
 
     /// [`Document::param_rows`], using live evaluated driven dimension values when provided (#14426).
     pub fn param_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, true)
+    }
+
+    /// Lighter [`Document::param_rows_with`] for expression completions: skips reference and
+    /// `used_by` analysis across all features, which completion suggestions never read (#24011).
+    pub fn param_completion_rows_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> Vec<ParamRow> {
+        self.param_rows_inner(live_driven, false)
+    }
+
+    fn param_rows_inner(&self, live_driven: Option<&BTreeMap<String, Value>>, with_usage: bool) -> Vec<ParamRow> {
         let (vals, errs) = self.param_values_with(live_driven);
-        let all = self.all_param_exprs();
-        let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
-        // Who uses each name, in name order: one pass over the references (a design an agent
-        // built names every feature input, so a search per row was quadratic).
-        let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for (k, r) in &refs {
-            for x in r {
-                users.entry(x.as_str()).or_default().push(k.clone());
+        // The names each text parameter built from parameters reads (#26038).
+        let text_refs: BTreeMap<String, Vec<String>> =
+            self.text_params.iter().filter(|p| p.built).map(|p| (p.name.clone(), crate::text_params::references(&p.text))).collect();
+        let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
+        {
+            let all = self.all_param_exprs();
+            let refs: BTreeMap<String, Vec<String>> = all.iter().map(|(n, e, _)| (n.clone(), expr::references(e))).collect();
+            // Who uses each name, in name order: one pass over the references (a design an agent
+            // built names every feature input, so a search per row was quadratic).
+            let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, r) in refs.iter().chain(&text_refs) {
+                for x in r {
+                    users.entry(x.clone()).or_default().push(k.clone());
+                }
             }
-        }
-        // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
-        // too, named as `parameters.graph` names it (#12293).
-        let rules = self.rule_reads();
-        let reads: Vec<(String, BTreeSet<String>)> =
-            self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-        for (feature, names) in &reads {
-            for n in names {
-                users.entry(n.as_str()).or_default().push(feature.clone());
+            // A feature that reads a parameter itself (a sketch point at `a`) is one of its users
+            // too, named as `parameters.graph` names it (#12293).
+            let rules = self.rule_reads();
+            let reads: Vec<(String, BTreeSet<String>)> =
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
+            for (feature, names) in &reads {
+                for n in names {
+                    users.entry(n.clone()).or_default().push(feature.clone());
+                }
             }
-        }
+            // The sketches whose texts' words read each name, in timeline order, found in one pass
+            // over the features. Asking for each text parameter's readers in turn walked every
+            // feature once per text parameter.
+            let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for f in &self.features {
+                let mut names = BTreeSet::new();
+                if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+                }
+                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                for n in names {
+                    text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
+                }
+            }
+            (refs, users, text_readers)
+        } else {
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        };
         let used_by = |n: &str| -> Vec<String> { users.get(n).cloned().unwrap_or_default() };
         let value = |n: &str, k: Kind| {
             vals.get(n).and_then(|v| v.to_kind(k).ok()).map(|x| if k == Kind::Angle { x.to_degrees() } else { x }).map(expr::round_reported)
@@ -733,20 +799,6 @@ impl Document {
         let mut units: BTreeMap<&str, &str> = BTreeMap::new();
         for p in &self.params {
             units.entry(p.name.as_str()).or_insert(p.unit.as_str());
-        }
-        // The sketches whose texts' words read each name, in timeline order, found in one pass
-        // over the features. Asking for each text parameter's readers in turn walked every
-        // feature once per text parameter.
-        let mut text_readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for f in &self.features {
-            let mut names = BTreeSet::new();
-            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
-            }
-            names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
-            for n in names {
-                text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
-            }
         }
         let mut rows = Vec::new();
         for p in &self.params {
@@ -815,21 +867,33 @@ impl Document {
             }
         }
         for p in &self.text_params {
+            // A text built from parameters shows what it comes to now, or why it can't. A plain text
+            // shows its own text: looking it up by name would show another row's when two share a name.
+            let (text, error) = if !p.built {
+                (p.text.clone(), None)
+            } else {
+                match self.text_value(&p.name, &vals) {
+                    Ok(text) => (text, None),
+                    Err(e) => (p.text.clone(), Some(e.to_string())),
+                }
+            };
+            let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
+            readers.extend(text_refs.iter().filter(|(_, r)| r.contains(&p.name)).map(|(n, _)| n.clone()));
             rows.push(ParamRow {
                 name: p.name.clone(),
                 expression: p.text.clone(),
                 unit: crate::text_params::TEXT_UNIT.into(),
                 value: None,
                 display_value: None,
-                error: None,
+                error,
                 comment: p.comment.clone(),
                 source: "user",
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
-                uses: Vec::new(),
-                used_by: text_readers.get(&p.name).cloned().unwrap_or_default(),
-                text: Some(p.text.clone()),
+                uses: text_refs.get(&p.name).cloned().unwrap_or_default(),
+                used_by: readers,
+                text: Some(text),
                 read_only: false,
             });
         }
@@ -874,11 +938,12 @@ impl Document {
         let q = crate::csv::field;
         let mut out = String::from("name,unit,expression,value,comment,favorite\n");
         for r in self.param_rows().into_iter().filter(|r| r.source == "user") {
+            let expression = self.text_param(&r.name).map_or_else(|| r.expression.clone(), |p| crate::text_params::exported(&p.text, p.built));
             out += &format!(
                 "{},{},{},{},{},{}\n",
                 q(&r.name),
                 q(&r.unit),
-                q(&r.expression),
+                q(&expression),
                 r.display_value.or(r.value).map(|v| format!("{v}")).unwrap_or_default(),
                 q(&r.comment),
                 r.favorite
@@ -1345,6 +1410,11 @@ impl Document {
                 out.push(ParamUser::Parameter { name: p.name.clone() });
             }
         }
+        for p in &self.text_params {
+            if p.built && p.name != name && crate::text_params::references(&p.text).iter().any(|r| r == name) {
+                out.push(ParamUser::Parameter { name: p.name.clone() });
+            }
+        }
         for f in &self.features {
             for (k, (label, e, _)) in f.kind.inputs().into_iter().enumerate() {
                 if expr::references(&e).iter().any(|r| r == name) {
@@ -1607,6 +1677,13 @@ impl Document {
             if p.name == old {
                 p.name = new.to_string();
             }
+            if p.built {
+                let r = crate::text_params::rename_reference(&p.text, old, new);
+                if r != p.text {
+                    p.text = r;
+                    n += 1;
+                }
+            }
         }
         for p in &mut self.params {
             if p.name == old {
@@ -1671,10 +1748,30 @@ impl Document {
         }
         // A text parameter's cells are texts, not expressions.
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
+        // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            for (column, cell) in self.configs.columns.iter().zip(&mut r.cells) {
-                if !text && matches!(column, crate::config::Column::Param(c) if !texts.contains(c)) {
-                    *cell = rename(cell, old, new);
+            if text {
+                break;
+            }
+            let changed: Vec<(usize, String)> = self
+                .configs
+                .columns
+                .iter()
+                .zip(&r.cells)
+                .enumerate()
+                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
+                .filter_map(|(i, (_, cell))| {
+                    let renamed = rename(cell, old, new);
+                    (renamed != *cell).then_some((i, renamed))
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            let r = std::sync::Arc::make_mut(r);
+            for (i, renamed) in changed {
+                if let Some(cell) = r.cells.get_mut(i) {
+                    *cell = renamed;
                 }
             }
         }
@@ -2014,22 +2111,68 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
 
 /// Parameters whose definitions depend on each other in a loop.
 pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
-    let refs: BTreeMap<&str, Vec<String>> = list.iter().map(|(n, e, _)| (n.as_str(), expr::references(e))).collect();
-    let mut bad = BTreeSet::new();
-    for (start, _, _) in list {
-        // Depth-first from `start`; reaching it again is a cycle.
-        let mut stack: Vec<(String, usize)> = refs.get(start.as_str()).map(|r| r.iter().map(|x| (x.clone(), 1)).collect()).unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        while let Some((n, d)) = stack.pop() {
-            if &n == start {
-                bad.insert(start.clone());
-                break;
+    // The loops are the groups of parameters that reach each other, found in one pass over the
+    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
+    // minutes on a long chain of them (#23823).
+    let ids: BTreeMap<&str, usize> = list.iter().enumerate().map(|(i, (n, _, _))| (n.as_str(), i)).collect();
+    let reads: Vec<Vec<usize>> = list
+        .iter()
+        .enumerate()
+        .map(|(i, (n, e, _))| {
+            if ids.get(n.as_str()) == Some(&i) {
+                expr::references(e).iter().filter_map(|r| ids.get(r.as_str()).copied()).collect()
+            } else {
+                Vec::new()
             }
-            if d > 10_000 || !seen.insert(n.clone()) {
+        })
+        .collect();
+    const UNSEEN: usize = usize::MAX;
+    let mut order = vec![UNSEEN; list.len()];
+    let mut low = vec![0usize; list.len()];
+    let mut open = vec![false; list.len()];
+    let mut group: Vec<usize> = Vec::new();
+    let mut walk: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0usize;
+    let mut bad = BTreeSet::new();
+    for &root in ids.values() {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        walk.push((root, 0));
+        while let Some(&(node, at)) = walk.last() {
+            if at == 0 {
+                order[node] = next;
+                low[node] = next;
+                next += 1;
+                group.push(node);
+                open[node] = true;
+            }
+            if let Some(&to) = reads[node].get(at) {
+                if let Some(top) = walk.last_mut() {
+                    top.1 += 1;
+                }
+                if order[to] == UNSEEN {
+                    walk.push((to, 0));
+                } else if open[to] {
+                    low[node] = low[node].min(order[to]);
+                }
                 continue;
             }
-            if let Some(r) = refs.get(n.as_str()) {
-                stack.extend(r.iter().map(|x| (x.clone(), d + 1)));
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] != order[node] {
+                continue;
+            }
+            // `node` closes a group: a loop when it has several members or reads itself.
+            let from = group.iter().rposition(|&m| m == node).unwrap_or(0);
+            let looped = group.len() - from > 1 || reads[node].contains(&node);
+            for member in group.drain(from..) {
+                open[member] = false;
+                if looped && let Some((name, _, _)) = list.get(member) {
+                    bad.insert(name.clone());
+                }
             }
         }
     }
@@ -2170,8 +2313,8 @@ pub(crate) mod param_rows_tests {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
     use super::{ParamRow, thread_size_references};
@@ -2415,7 +2558,7 @@ pub(crate) mod param_rows_tests {
         for i in 0..n {
             let (expr, unit) = (pick.from(&exprs).into(), pick.from(&["mm", "in", "", "deg"]).into());
             doc.params.push(Param { name: name(&mut pick, "p", i), expr, unit, comment: format!("c{i}"), model: pick.of(4) == 0 });
-            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new() });
+            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new(), built: false });
         }
         let template = template();
         let words = ["t0", "t1 + '-' + t0", "'A' + t2", "nobody", "'x'", "t0 + number(a)", "t3 + t3", "'open"];
@@ -2504,7 +2647,8 @@ pub(crate) mod param_rows_tests {
         doc.params = (0..params)
             .map(|i| Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
             .collect();
-        doc.text_params = (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new() }).collect();
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new(), built: false }).collect();
         let template = template();
         doc.features =
             (0..sketches).map(|i| feature(&template, i as u64 + 1, &format!("S{i}"), sketch(vec![text_link(0, "t0", "5")]), Vec::new())).collect();

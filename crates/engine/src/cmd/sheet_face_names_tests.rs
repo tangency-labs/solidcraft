@@ -1,5 +1,5 @@
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -171,7 +171,7 @@ fn a_contour_flanges_first_leg_names_its_rims_as_the_others_do() {
 /// of the plane the face lies on, and inside the boundary its edges trace there (each a line,
 /// counted by crossings).
 fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
-    use solidcore_record::brep::{Curve, Loop};
+    use solidcraft_kernel::api::record::brep::{Curve, Loop};
     let rounding = 1e-12 * body.size().max(1.0);
     let surface = solidcraft_kernel::face_surface(body, face).unwrap();
     let on = surface.nearest(p).unwrap();

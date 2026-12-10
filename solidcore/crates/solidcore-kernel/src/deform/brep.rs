@@ -22,7 +22,7 @@ use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::deform::surface_map::{surface_jet_ivl, PreparedSurface};
-use crate::deform::{Box3, SpaceMap};
+use crate::deform::{Box3, Hessian3, SpaceMap};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -703,6 +703,7 @@ fn certify_surface_fit(
     let mut any_uncertified = false;
 
     while let Some((ua, ub, va, vb, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
         inspected += 1;
         if inspected > MAX_CERT_SURFACE_CELLS {
             any_uncertified = true;
@@ -753,7 +754,7 @@ fn certify_surface_fit(
             (orig_cell.p.z.lo, orig_cell.p.z.hi),
         ];
 
-        let bound = if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
+        let first_order = if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
             let du = u_ivl - Ivl::from(um);
             let dv = v_ivl - Ivl::from(vm);
             let dphi_du = mat_mul_v3(jac, orig_cell.su);
@@ -764,6 +765,22 @@ fn certify_surface_fit(
             v3_norm_upper(total)
         } else {
             f64::INFINITY
+        };
+        // A cell the first-order bound certifies keeps that bound; only where it fails is
+        // the second-order bound tried.
+        let bound = if first_order <= tol {
+            first_order
+        } else {
+            first_order.min(surface_cell_taylor_bound(
+                k,
+                &orig_prep,
+                &fit_prep,
+                map,
+                (um, vm),
+                (u_ivl, v_ivl),
+                err_mid,
+                p_mid_box,
+            )?)
         };
 
         if bound <= tol {
@@ -786,6 +803,143 @@ fn certify_surface_fit(
         });
     }
     Ok(CertOutcome::Certified(worst))
+}
+
+/// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one UV cell, for a map that
+/// gives [`SpaceMap::enclose_second_jet`]. With `E = F - Φ∘S` and `m` the cell's middle,
+/// `E(cell) ⊂ E(m) + E_u(m) du + E_v(m) dv + ½ E_uu du² + E_uv du dv + ½ E_vv dv²`, where
+/// `E_a(m) = F_a(m) - J(S(m)) S_a(m)` and, over the cell, `E_ab = F_ab - (H(S_a, S_b) + J S_ab)`.
+/// Its overestimate shrinks with the cube of the cell size (the first-order bound's with the
+/// square). `INFINITY` where the map or either surface gives no second-order enclosure.
+#[allow(clippy::too_many_arguments)]
+fn surface_cell_taylor_bound(
+    k: &Kernel,
+    orig: &PreparedSurface<'_>,
+    fit: &PreparedSurface<'_>,
+    map: &dyn SpaceMap,
+    (um, vm): (f64, f64),
+    (u_ivl, v_ivl): (Ivl, Ivl),
+    err_mid: V3<Ivl>,
+    p_mid_box: Box3,
+) -> Result<f64> {
+    let Some((jac_mid, _)) = map.enclose_second_jet(k, p_mid_box)? else {
+        return Ok(f64::INFINITY);
+    };
+    let (u_mid, v_mid) = (Ivl::from(um), Ivl::from(vm));
+    let (Some(orig_mid), Some(fit_mid)) = (
+        orig.jet_ivl(u_mid, v_mid, 1)?,
+        fit.jet_ivl(u_mid, v_mid, 1)?,
+    ) else {
+        return Ok(f64::INFINITY);
+    };
+    let (Some(orig_cell), Some(fit_cell)) = (
+        orig.jet_ivl(u_ivl, v_ivl, 2)?,
+        fit.jet_ivl(u_ivl, v_ivl, 2)?,
+    ) else {
+        return Ok(f64::INFINITY);
+    };
+    let cell_box = [
+        (orig_cell.p.x.lo, orig_cell.p.x.hi),
+        (orig_cell.p.y.lo, orig_cell.p.y.hi),
+        (orig_cell.p.z.lo, orig_cell.p.z.hi),
+    ];
+    let Some((jac, hess)) = map.enclose_second_jet(k, cell_box)? else {
+        return Ok(f64::INFINITY);
+    };
+
+    let e_u = v3_sub(fit_mid.su, mat_mul_v3(jac_mid, orig_mid.su));
+    let e_v = v3_sub(fit_mid.sv, mat_mul_v3(jac_mid, orig_mid.sv));
+    let e_ab = |f_ab: V3<Ivl>, s_a: V3<Ivl>, s_b: V3<Ivl>, s_ab: V3<Ivl>| {
+        v3_sub(
+            f_ab,
+            v3_add(hess_apply(&hess, s_a, s_b), mat_mul_v3(jac, s_ab)),
+        )
+    };
+    let e_uu = e_ab(fit_cell.suu, orig_cell.su, orig_cell.su, orig_cell.suu);
+    let e_uv = e_ab(fit_cell.suv, orig_cell.su, orig_cell.sv, orig_cell.suv);
+    let e_vv = e_ab(fit_cell.svv, orig_cell.sv, orig_cell.sv, orig_cell.svv);
+
+    let du = u_ivl - u_mid;
+    let dv = v_ivl - v_mid;
+    let half = Ivl::from(0.5);
+    let linear = v3_add(v3_scale(e_u, du), v3_scale(e_v, dv));
+    let quadratic = v3_add(
+        v3_add(v3_scale(e_uu, half * ivl_sqr(du)), v3_scale(e_uv, du * dv)),
+        v3_scale(e_vv, half * ivl_sqr(dv)),
+    );
+    Ok(v3_norm_upper(v3_add(err_mid, v3_add(linear, quadratic))))
+}
+
+/// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one curve span `t_ivl` about
+/// its middle `tm`: `E(span) ⊂ E(tm) + E'(tm) dt + ½ E'' dt²`, with
+/// `E'(tm) = F'(tm) - J(C(tm)) C'(tm)` and, over the span, `E'' = F'' - (H(C', C') + J C'')`.
+/// `INFINITY` where the map or either curve gives no second-order enclosure.
+fn curve_span_taylor_bound(
+    k: &Kernel,
+    (orig, fitted): (&Curve, &Curve),
+    map: &dyn SpaceMap,
+    tm: f64,
+    t_ivl: Ivl,
+    err_mid: V3<Ivl>,
+    p_mid_box: Box3,
+) -> Result<f64> {
+    let Some((jac_mid, _)) = map.enclose_second_jet(k, p_mid_box)? else {
+        return Ok(f64::INFINITY);
+    };
+    let t_mid = Ivl::from(tm);
+    let (Some((_, orig_dm)), Some((_, fit_dm))) = (
+        curve_jet_ivl(orig, t_mid, 1)?,
+        curve_jet_ivl(fitted, t_mid, 1)?,
+    ) else {
+        return Ok(f64::INFINITY);
+    };
+    let (Some((orig_p, orig_d1, orig_d2)), Some((_, _, fit_d2))) =
+        (curve_jet2_ivl(orig, t_ivl)?, curve_jet2_ivl(fitted, t_ivl)?)
+    else {
+        return Ok(f64::INFINITY);
+    };
+    let p_box = [
+        (orig_p.x.lo, orig_p.x.hi),
+        (orig_p.y.lo, orig_p.y.hi),
+        (orig_p.z.lo, orig_p.z.hi),
+    ];
+    let Some((jac, hess)) = map.enclose_second_jet(k, p_box)? else {
+        return Ok(f64::INFINITY);
+    };
+    let e1 = v3_sub(fit_dm, mat_mul_v3(jac_mid, orig_dm));
+    let e2 = v3_sub(
+        fit_d2,
+        v3_add(
+            hess_apply(&hess, orig_d1, orig_d1),
+            mat_mul_v3(jac, orig_d2),
+        ),
+    );
+    let dt = t_ivl - t_mid;
+    let total = v3_add(
+        err_mid,
+        v3_add(v3_scale(e1, dt), v3_scale(e2, Ivl::from(0.5) * ivl_sqr(dt))),
+    );
+    Ok(v3_norm_upper(total))
+}
+
+/// `H(a, b)`: row `r` is `Σ_jk H[r][j][k] a_j b_k`.
+fn hess_apply(h: &Hessian3, a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
+    let row = |m: [[(f64, f64); 3]; 3]| {
+        let mb = mat_mul_v3(m, b);
+        a.x * mb.x + a.y * mb.y + a.z * mb.z
+    };
+    V3 {
+        x: row(h[0]),
+        y: row(h[1]),
+        z: row(h[2]),
+    }
+}
+
+/// `x²` over an interval: never negative, unlike `x * x` over an interval that holds 0.
+fn ivl_sqr(x: Ivl) -> Ivl {
+    let lo = Ivl::from(x.mig());
+    let hi = Ivl::from(x.mag());
+    Ivl::new((lo * lo).lo, (hi * hi).hi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,6 +1049,7 @@ fn certify_curve_fit(
     let mut inspected: usize = 0;
 
     while let Some((ta, tb, depth)) = work.pop() {
+        k.check_cancelled(OP)?;
         inspected += 1;
         if inspected > MAX_CERT_CURVE_SPANS {
             return Ok(CertOutcome::NeedsRefine {
@@ -943,7 +1098,7 @@ fn certify_curve_fit(
             (orig_p.y.lo, orig_p.y.hi),
             (orig_p.z.lo, orig_p.z.hi),
         ];
-        let bound = if let Some((jac, slack)) = map.enclose_jet(k, p_box)? {
+        let first_order = if let Some((jac, slack)) = map.enclose_jet(k, p_box)? {
             let dt = t_ivl - Ivl::from(tm);
             let dphi_dt = mat_mul_v3(jac, orig_dp);
             let rem = v3_scale(v3_sub(fit_dp, dphi_dt), dt);
@@ -951,6 +1106,20 @@ fn certify_curve_fit(
             v3_norm_upper(total)
         } else {
             f64::INFINITY
+        };
+        // As for surfaces: the second-order bound only where the first-order one fails.
+        let bound = if first_order <= tol {
+            first_order
+        } else {
+            first_order.min(curve_span_taylor_bound(
+                k,
+                (orig, fitted),
+                map,
+                tm,
+                t_ivl,
+                err_mid,
+                p_mid_box,
+            )?)
         };
 
         if bound <= tol {
@@ -1270,6 +1439,48 @@ fn curve_jet_ivl(curve: &Curve, t: Ivl, order: usize) -> Result<Option<(V3<Ivl>,
         }
     };
     Ok((v3_finite(pos) && v3_finite(dp)).then_some((pos, dp)))
+}
+
+/// A curve's position, first and second derivatives over a parameter interval.
+type CurveJet2 = (V3<Ivl>, V3<Ivl>, V3<Ivl>);
+
+/// [`curve_jet_ivl`] up to the second derivative: position, first and second derivatives
+/// over parameter interval `t`. `None` where a knot inside `t` breaks C1 (a slope jump).
+fn curve_jet2_ivl(curve: &Curve, t: Ivl) -> Result<Option<CurveJet2>> {
+    if let CurveKind::Line(_) = curve.kind() {
+        let zero = V3 {
+            x: IZ,
+            y: IZ,
+            z: IZ,
+        };
+        return Ok(curve_jet_ivl(curve, t, 1)?.map(|(p, dp)| (p, dp, zero)));
+    }
+    if !t.is_finite() {
+        return Ok(None);
+    }
+    let Some(bs) = curve.b_spline_base() else {
+        return Ok(None);
+    };
+    let Ok(nc) = NurbsCurve::of(bs) else {
+        return Ok(None);
+    };
+    // The Taylor remainder needs a continuous first derivative over `t`: the second
+    // derivative is hulled span by span, so it would miss a slope jump at a knot inside `t`
+    // (a degree-1 kink has a zero hull on both sides).
+    if nc.u.iter().any(|&x| {
+        x > t.lo && x < t.hi && crate::geom::nurbs_enclosure::below_continuity(&nc.u, nc.p, x, 1)
+    }) {
+        return Ok(None);
+    }
+    let derivs = match curve_derivs_over(&nc, t, 2, None) {
+        Ok(d) => d,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let (Some(&p), Some(&d1), Some(&d2)) = (derivs.first(), derivs.get(1), derivs.get(2)) else {
+        return Ok(None);
+    };
+    Ok((v3_finite(p) && v3_finite(d1) && v3_finite(d2)).then_some((p, d1, d2)))
 }
 
 fn box_to_v3(b: Box3) -> V3<Ivl> {
@@ -1757,5 +1968,316 @@ mod tests {
         assert!((hit - Point3::new(0.5, 0.5, 1.0)).length() < 1e-9);
         // Ray through (2, 0.5, 1) along +Z misses [0, 1]^2 and must be rejected.
         assert!(map.map_point(&k, Point3::new(2.0, 0.5, 1.0)).is_err());
+    }
+
+    /// The dome lift `Φ(x, y, z) = (x, y, z + h(x, y))`, `h` the dome over [0, 10]² (peak 3):
+    /// the xy plane as base (projected onto along its normal), the dome as control, Translate.
+    fn dome_lift_map<'a>(base: &'a Surface, dome: &'a Surface) -> SurfaceToSurfaceMap<'a> {
+        SurfaceToSurfaceMap::new(
+            base,
+            Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+            dome,
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Normal,
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A map with its second-order enclosure hidden: the fit proofs as they were before it.
+    struct FirstOrderOnly<'m>(&'m dyn SpaceMap);
+
+    impl SpaceMap for FirstOrderOnly<'_> {
+        fn map_point(&self, k: &Kernel, p: Point3) -> Result<Point3> {
+            self.0.map_point(k, p)
+        }
+        fn enclose_box(&self, k: &Kernel, p_box: Box3) -> Result<Option<Box3>> {
+            self.0.enclose_box(k, p_box)
+        }
+        fn enclose_jet(
+            &self,
+            k: &Kernel,
+            p_box: Box3,
+        ) -> Result<Option<crate::deform::JetEnclosure>> {
+            self.0.enclose_jet(k, p_box)
+        }
+    }
+
+    fn assert_encloses(what: &str, (lo, hi): (f64, f64), want: f64) {
+        assert!(
+            lo <= want + 1e-9 && hi >= want - 1e-9 && hi - lo < 1e-6,
+            "{what} = ({lo}, {hi}), want {want}"
+        );
+    }
+
+    /// With `h = 48 u(1-u) v(1-v)`, `u = x/10`, `v = y/10`, at (4, 3): `h_x = 0.2016`,
+    /// `h_y = 0.4608`, `h_xx = -0.2016`, `h_xy = 0.0384`, `h_yy = -0.2304`. The lift's
+    /// second-order enclosure holds `J = I + e_z ⊗ ∇h` and `H_z = ∇²h`. A curved base (either
+    /// projection: along a direction its root can jump between grid seeds inside one box) and
+    /// `NormalToNormal` give none.
+    #[test]
+    fn second_jet_encloses_the_dome_lift_derivatives() {
+        let k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let dome = dome_surface(10.0, 10.0, 3.0);
+        let lift = dome_lift_map(&base, &dome);
+        let p = [(4.0, 4.0), (3.0, 3.0), (0.5, 0.5)];
+        let grad = [0.2016, 0.4608, 0.0];
+        let hess_z = [[-0.2016, 0.0384, 0.0], [0.0384, -0.2304, 0.0], [0.0; 3]];
+
+        let (jac, hess) = lift.enclose_second_jet(&k, p).unwrap().unwrap();
+        for (r, (jrow, hrow)) in jac.iter().zip(hess.iter()).enumerate() {
+            for (c, &j) in jrow.iter().enumerate() {
+                let eye = if r == c { 1.0 } else { 0.0 };
+                let want = if r == 2 { eye + grad[c] } else { eye };
+                assert_encloses(&format!("J[{r}][{c}]"), j, want);
+            }
+            for (a, row) in hrow.iter().enumerate() {
+                for (b, &h) in row.iter().enumerate() {
+                    let want = if r == 2 { hess_z[a][b] } else { 0.0 };
+                    assert_encloses(&format!("H[{r}][{a}][{b}]"), h, want);
+                }
+            }
+        }
+
+        let flat = flat_sheet_surface(10.0, 10.0);
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        for (projection, map_mode) in [
+            (ProjectionMode::Normal, MapMode::Translate),
+            (
+                ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                MapMode::Translate,
+            ),
+            (
+                ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                MapMode::NormalToNormal,
+            ),
+        ] {
+            let map = SurfaceToSurfaceMap::new(
+                &dome,
+                unit,
+                &flat,
+                unit,
+                SurfaceToSurfaceOptions {
+                    projection,
+                    map_mode,
+                    ..SurfaceToSurfaceOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(map.enclose_second_jet(&k, p).unwrap().is_none());
+        }
+    }
+
+    /// A degree-1 curve with a kink at t = 0.5: its second derivative is zero on both sides,
+    /// so over a span across the kink the Taylor remainder would miss the slope jump. That
+    /// span gives no second-order jet; a span ending on the kink does.
+    #[test]
+    fn curve_second_jet_refuses_a_span_across_a_slope_jump() {
+        let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]
+            .map(|(x, y)| CPoint::from_point(Vec3::new(x, y, 0.0)))
+            .to_vec();
+        let nurb = NurbCurve::new(pts, 1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+        let kinked = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
+        assert!(curve_jet2_ivl(&kinked, Ivl::new(0.25, 0.75))
+            .unwrap()
+            .is_none());
+        assert!(curve_jet2_ivl(&kinked, Ivl::new(0.0, 0.5))
+            .unwrap()
+            .is_some());
+    }
+
+    /// Along Z onto the xy plane with control `C(u, v) = (u, v, u)`: `Φ(x, y, z) = (x, y,
+    /// z + x)`. Next to a seed of the grid search (4/9, 4/9) the iterative projection
+    /// stopped on the seed within its tolerance; the planar base now uses the exact affine
+    /// projection, the one the enclosures hold.
+    #[test]
+    fn plane_base_map_point_is_the_enclosed_affine_projection() {
+        let k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let grid = (0..=1_i32)
+            .map(|iu| {
+                let u = f64::from(iu);
+                (0..=1_i32)
+                    .map(|iv| CPoint::from_point(Vec3::new(u, f64::from(iv), u)))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(grid, 1, 1, knots.clone(), knots).unwrap();
+        let control = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let map = SurfaceToSurfaceMap::new(
+            &base,
+            unit,
+            &control,
+            unit,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                tolerance: 0.01,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let (x, y) = (4.0 / 9.0 + 1e-6, 4.0 / 9.0);
+        let q = map.map_point(&k, Point3::new(x, y, 0.5)).unwrap();
+        let want = 0.5 + x;
+        assert!(
+            (q.x - x).abs() < 1e-12 && (q.y - y).abs() < 1e-12 && (q.z - want).abs() < 1e-12,
+            "{q:?}, want z {want}"
+        );
+        let phi = map
+            .enclose_box(&k, [(x, x), (y, y), (0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        assert!(phi[2].0 <= q.z && q.z <= phi[2].1, "{phi:?} vs {}", q.z);
+    }
+
+    /// A 2 × 2 × 1 box lifted onto the dome certifies within 1e-4 mm and keeps its
+    /// volume (points move along Z only). With the first-order bound alone it ran out of its
+    /// sample budget (`dome_lift_timings_first_and_second_order`).
+    #[test]
+    fn dome_lift_certifies_within_a_tenth_of_a_micron() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let dome = dome_surface(10.0, 10.0, 3.0);
+        let map = dome_lift_map(&base, &dome);
+        let bx = create_box(&mut k, Point3::new(4.0, 4.0, 0.0), 2.0, 2.0, 1.0).unwrap();
+        let options = DeformOptions {
+            tolerance: 1e-4,
+            faces: None,
+        };
+        let mut lifted = deform_brep(&mut k, &bx, &map, &options).unwrap();
+        let vol = brep_volume_default(&k, &mut lifted, 1e-9).unwrap();
+        assert!((vol - 4.0).abs() < 1e-3, "volume {vol}");
+    }
+
+    /// Timings of the dome lift with the first-order bound alone and with the second-order
+    /// one, at 1e-3 and 1e-4 mm. Run by hand, one thread:
+    /// `cargo test -p solidcore-kernel --lib -- dome_lift_timings --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "timing comparison, run by hand"]
+    fn dome_lift_timings_first_and_second_order() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let dome = dome_surface(10.0, 10.0, 3.0);
+        let map = dome_lift_map(&base, &dome);
+        let first = FirstOrderOnly(&map);
+        let bx = create_box(&mut k, Point3::new(4.0, 4.0, 0.0), 2.0, 2.0, 1.0).unwrap();
+        for tolerance in [1e-3, 1e-4] {
+            let options = DeformOptions {
+                tolerance,
+                faces: None,
+            };
+            for (name, m) in [
+                ("first order", &first as &dyn SpaceMap),
+                ("second order", &map as &dyn SpaceMap),
+            ] {
+                let start = std::time::Instant::now();
+                let outcome = match deform_brep(&mut k, &bx, m, &options) {
+                    Ok(_) => "certified".to_owned(),
+                    Err(e) => format!("refused ({e})"),
+                };
+                println!(
+                    "TIMING dome lift, tolerance {tolerance:e}, {name}: {outcome} in {:.2} s",
+                    start.elapsed().as_secs_f64()
+                );
+            }
+        }
+    }
+
+    /// Projected along a direction onto a plane, a box well inside the domain is enclosed (its
+    /// point and first-order enclosures), and a box lifted along that direction deforms: inside
+    /// the domain the clamp adds no slack. It used to add `round_up(0.0)`, which sent every box
+    /// to the miss check, so no box over a plane could be enclosed.
+    #[test]
+    fn directional_projection_encloses_a_box_inside_the_domain() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let base = xy_plane();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let map = SurfaceToSurfaceMap::new(
+            &base,
+            dom,
+            &base,
+            dom,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                tolerance: 1e-4,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let cell = [(2.0, 3.0), (2.0, 3.0), (0.0, 1.0)];
+        assert!(
+            map.enclose_box(&k, cell).unwrap().is_some(),
+            "box enclosure"
+        );
+        assert!(
+            map.enclose_jet(&k, cell).unwrap().is_some(),
+            "jet enclosure"
+        );
+
+        let bx = create_box(&mut k, Point3::new(2.0, 2.0, 0.0), 6.0, 6.0, 1.0).unwrap();
+        let options = DeformOptions {
+            tolerance: 1e-4,
+            faces: None,
+        };
+        let mut out = deform_brep(&mut k, &bx, &map, &options).unwrap();
+        let vol = brep_volume_default(&k, &mut out, 1e-9).unwrap();
+        assert!((vol - 36.0).abs() < 1e-6, "volume {vol}");
+    }
+
+    #[test]
+    fn oblique_direction_normal_to_normal_on_one_plane_is_not_the_identity() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let options = SurfaceToSurfaceOptions {
+            projection: ProjectionMode::Direction(Vec3::new(1.0, 0.0, 1.0)),
+            map_mode: MapMode::NormalToNormal,
+            scale: 1.0,
+            tolerance: 1e-4,
+            ..SurfaceToSurfaceOptions::default()
+        };
+        // Along d = (1, 0, 1)/√2 onto z = 0 and back up the normal: (x, y, z) goes to
+        // (x - z, y, ±√2 z), a shear that scales volumes by √2.
+        let base = xy_plane();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let map = SurfaceToSurfaceMap::new(&base, dom, &base, dom, options).unwrap();
+        let q = map.map_point(&k, Point3::new(5.0, 5.0, 1.0)).unwrap();
+        let root2 = std::f64::consts::SQRT_2;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            close(q.x, 4.0) && close(q.y, 5.0) && close(q.z.abs(), root2),
+            "{q:?}"
+        );
+
+        // Through `deform_brep_by_surface` the box is sheared, not returned as it is.
+        let (mut base_sheet, base_f) = sheet_on(&mut k, xy_plane(), 1e-6).unwrap();
+        let (mut control_sheet, control_f) = sheet_on(&mut k, xy_plane(), 1e-6).unwrap();
+        let bx = create_box(&mut k, Point3::new(4.0, 4.0, 0.0), 2.0, 2.0, 1.0).unwrap();
+        let deform = DeformOptions {
+            tolerance: 1e-4,
+            faces: None,
+        };
+        let mut out = deform_brep_by_surface(
+            &mut k,
+            &bx,
+            &mut base_sheet,
+            base_f,
+            &mut control_sheet,
+            control_f,
+            options,
+            &deform,
+        )
+        .unwrap();
+        let vol = brep_volume_default(&k, &mut out, 1e-9).unwrap();
+        assert!((vol - 4.0 * root2).abs() < 1e-6, "volume {vol}");
     }
 }

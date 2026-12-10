@@ -4,9 +4,9 @@
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
 use crate::model::{ConstraintKind, Result, Sketch};
@@ -367,10 +367,23 @@ fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     }
 }
 
+/// Twice the signed area a closed spline's control polygon encloses (its start, its inner points,
+/// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
+/// it does not have.
+fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
+    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let next = ring.iter().skip(1).chain(ring.first());
+    Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
+}
+
 /// Names have already fixed a one-to-one whole-edge correspondence. Only
 /// witness its extent and direction here; endpoints never choose another edge.
-/// Closed or changed extents without a unique witness keep the ordinary refusal.
+/// A closed spline is the whole edge wherever its ends lie: the way its control polygon turns
+/// witnesses its direction ([`spline_turn`]). Changed extents without a unique witness keep the
+/// ordinary refusal.
 fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(usize, usize)]) -> BTreeMap<usize, (usize, bool)> {
+    let old_all = old;
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
         _ => None,
@@ -383,6 +396,14 @@ fn named_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(
             let [b0, b1] = ends(b)?;
             let old = [*old.get(a0)?, *old.get(a1)?];
             let fresh = [*lay.pts.get(b0)?, *lay.pts.get(b1)?];
+            // A closed spline (its ends one point, in both readings) is the whole named edge
+            // wherever its ends lie: the way its control polygon turns says whether the fresh
+            // reading runs the other way.
+            let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+            if near(old[0], old[1]) && near(fresh[0], fresh[1]) {
+                let (was, now) = (spline_turn(a, old_all)?, spline_turn(b, &lay.pts)?);
+                return ((was * now).abs() > 0.0).then_some((i, (j, was * now < 0.0)));
+            }
             let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
             match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
                 (true, false) => Some((i, (j, false))),

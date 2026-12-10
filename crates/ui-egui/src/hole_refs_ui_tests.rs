@@ -6,8 +6,8 @@
 //! Cone (#24230). A round edge
 //! picked as Reference 1 puts the hole on its centre, moved by Offset X and Y (#18047).
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
@@ -327,7 +327,10 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     h.step(&json!({"start": "solid.cylinder"})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).collect();
+    // Target Bodies come with the Join the window's operation check chooses for a cylinder over
+    // the plate (#6901). The check runs off the window thread and its answer lands on whichever
+    // frame it is ready, within these two on a loaded machine: they are not what this test is about.
+    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).filter(|l| *l != "Target Bodies").collect();
     assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
     assert!(matches!(d.kind, Kind::Primitive { at: None, .. }), "nothing picked: at the origin");
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
@@ -365,7 +368,7 @@ fn a_cone_is_placed_by_its_distances_from_two_edges() {
     h.step(&json!({"start": "solid.cone"})).unwrap();
     h.frames(2);
     let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
     h.step(&json!({"click": at})).unwrap();
     h.frames(2);

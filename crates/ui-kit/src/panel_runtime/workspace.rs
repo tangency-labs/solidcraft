@@ -136,8 +136,8 @@ pub struct HostOptions {
     /// Content toolbar space, separate from the shared title and tabs. The
     /// content/body split may fit transiently within the bounded outer host.
     pub content_header_height: f32,
-    /// Panels that Float leaves where they show, at their shown size; any other
-    /// panel floats at the free area's top-left corner at its saved size.
+    /// Panels that Float leaves at their shown size. Every panel floats from where
+    /// it shows; one not listed here floats at its saved size.
     pub float_in_place: Vec<InstanceId>,
 }
 impl Default for HostOptions {
@@ -390,14 +390,12 @@ impl WorkspacePanelHost {
         self.options.float_in_place = panels;
     }
 
-    /// Where Float starts from for `instance`: its card as shown, while it is expanded and
-    /// listed in `HostOptions::float_in_place`.
-    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<LogicalRect> {
-        if !self.options.float_in_place.contains(instance) {
-            return None;
-        }
+    /// Where Float starts from for `instance`: its card as shown. It keeps the shown size only
+    /// while it is expanded and listed in `HostOptions::float_in_place`.
+    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<FloatFrom> {
         let section = runtime.layout().layout().containing(instance).ok()?;
-        layout.sections.iter().find(|card| card.section == section.id && !card.collapsed).map(|card| card.outer)
+        let card = layout.sections.iter().find(|card| card.section == section.id)?;
+        Some(FloatFrom { shown: card.outer, keep_size: !card.collapsed && self.options.float_in_place.contains(instance) })
     }
 
     /// Override host paint opacity for this runtime only, without changing saved layout.
@@ -2841,7 +2839,14 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                         | HostPointerTarget::HeaderAction { .. }
                                 ),
                                 attention: data.is_some_and(|value| value.attention),
-                                selected: matches!(target, HostPointerTarget::Tab { instance } if *instance == section.instance),
+                                selected: match target {
+                                    HostPointerTarget::Tab { instance } => *instance == section.instance,
+                                    HostPointerTarget::HeaderAction { action, .. } => data
+                                        .and_then(|presentation| presentation.actions.iter().find(|entry| entry.id == *action))
+                                        .and_then(|entry| entry.pressed)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                },
                                 enabled: control.enabled,
                                 drag: matches!(target, HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }),
                                 title: matches!(target, HostPointerTarget::Header { .. }),
@@ -3849,13 +3854,20 @@ fn floated(shown: LogicalRect, capacity: LogicalRect) -> (Point, Size) {
     (Point { x: shown.origin.x + step, y: shown.origin.y - step }, Size { width, height: shown.size.height })
 }
 
+/// The card Float lifts a panel from, and whether the panel keeps the card's size.
+#[derive(Clone, Copy, Debug)]
+struct FloatFrom {
+    shown: LogicalRect,
+    keep_size: bool,
+}
+
 fn shared_action(
     runtime: &PanelRuntime,
     instance: &InstanceId,
     action: &HostSharedAction,
     native: &HostCapabilities,
     capacity: LogicalRect,
-    float_from: Option<LogicalRect>,
+    float_from: Option<FloatFrom>,
     reservations: &HostIdentityReservations,
 ) -> PanelResult<LayoutAction> {
     let service = runtime.layout();
@@ -3888,12 +3900,14 @@ fn shared_action(
             let location = if zone.docked() {
                 SectionLocation::Dock { zone: *zone }
             } else if *zone == Zone::Floating {
-                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |shown| floated(shown, capacity).0) }
+                // From where the panel shows, not the free area's top-left corner, where a
+                // left-docked Browser starts and the float would cover it (#17047).
+                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |from| floated(from.shown, capacity).0) }
             } else {
                 return Err(error(Rule::Capability, "window movement needs native pop-out"));
             };
             let size = match float_from {
-                Some(shown) if *zone == Zone::Floating => floated(shown, capacity).1,
+                Some(from) if *zone == Zone::Floating && from.keep_size => floated(from.shown, capacity).1,
                 _ => section.size,
             };
             vec![

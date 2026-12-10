@@ -3,6 +3,11 @@ use super::*;
 
 mod pipe_panel;
 
+/// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
+/// in the shared continuity picker. A level is the number the commands take (`order`, `continuity`).
+const MATCH_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(0, 2);
+const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(0, 1);
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
     Bridge,
@@ -492,7 +497,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
                 .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
             segments[i] = n as usize;
         }
-        let mut given = json!({"surface":{"partition":state.surface_partition,"body":body,"face":state.support_face,"segments":segments,"continuity":state.match_order.min(1)}});
+        let mut given = json!({"surface":{"partition":state.surface_partition,"body":body,"face":state.support_face,"segments":segments,"continuity":crate::ui_kit::continuity::word(state.match_order.min(1))}});
         if state.repair {
             let bits = state.surface_mapping.checked_sub(1).filter(|n| *n < 8).ok_or_else(|| tr!(app, "forms.repair.choose_mapping").to_owned())?;
             given["surface"]["reattach"] = json!({"swap":bits & 4 != 0,"reverse_u":bits & 1 != 0,"reverse_v":bits & 2 != 0});
@@ -522,7 +527,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
                 tolerances[i] = tolerances[i].to_degrees();
             }
         }
-        let mut given = json!({"matching":{"adjacent_faces":state.match_adjacent==1 && !state.match_wire,"body":body,"face":state.support_face,"wire_from_face":state.match_wire,"edge":[ring[0],ring[1]],"order":state.match_order,"position_mm":tolerances[0],"tangent_deg":tolerances[1],"curvature_relative":tolerances[2],"tolerance":controls::tolerance(app).unwrap_or(0.01)}});
+        let mut given = json!({"matching":{"adjacent_faces":state.match_adjacent==1 && !state.match_wire,"body":body,"face":state.support_face,"wire_from_face":state.match_wire,"edge":[ring[0],ring[1]],"order":crate::ui_kit::continuity::word(state.match_order),"position_mm":tolerances[0],"tangent_deg":tolerances[1],"curvature_relative":tolerances[2],"tolerance":controls::tolerance(app).unwrap_or(0.01)}});
         if state.match_wire && !state.support_edges.is_empty() {
             given["matching"].as_object_mut().ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?.remove("face");
             given["matching"]["wire_from_face"] = json!(false);
@@ -657,8 +662,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &openings.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             crate::scenario::publish_handle("forms_match_opening", r.rect.center());
-            let orders = ["G0", "G1", "G2"];
-            let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.continuity"), "forms_match_order", &mut state.match_order, &orders);
+            // The shared continuity picker: Position (G0) to Curvature (G2), sent as `order` 0 to 2.
+            let r = crate::ui_kit::continuity::row_ui(
+                ui,
+                tr!(app, "forms.prototype.continuity"),
+                "forms_match_order",
+                &mut state.match_order,
+                MATCH_LEVELS,
+            );
             crate::scenario::publish_handle("forms_match_order", r.rect.center());
             if state.match_order > 0 && !state.match_wire {
                 let modes: [String; 2] =
@@ -743,13 +754,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 );
                 crate::scenario::publish_handle("forms_repair_mapping", response.rect.center());
             }
-            let r = crate::ui_kit::choice_row(
-                ui,
-                tr!(app, "forms.prototype.continuity"),
-                "forms_surface_continuity",
-                &mut state.match_order,
-                &[tr!(app, "forms.prototype.continuity_g0"), tr!(app, "forms.prototype.continuity_g1")],
-            );
+            // The shared continuity picker: Position (G0) or Tangent (G1), sent as `continuity` 0
+            // or 1. Match's Curvature (G2) is kept for Match and shows here as the G1 it sends.
+            let mut level = state.match_order.min(SURFACE_LEVELS.highest());
+            let r =
+                crate::ui_kit::continuity::row_ui(ui, tr!(app, "forms.prototype.continuity"), "forms_surface_continuity", &mut level, SURFACE_LEVELS);
+            if r.changed() {
+                state.match_order = level;
+            }
             crate::scenario::publish_handle("forms_surface_continuity", r.rect.center());
             let response = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.surface_partition"), &mut state.surface_partition);
             crate::scenario::publish_handle("forms_surface_partition", response.rect.center());

@@ -136,7 +136,7 @@ fn a_stale_name_deletes_nothing_when_the_point_holds_no_face_or_several() {
         let f = s.doc_mut().feature_mut(id).unwrap();
         f.face_names = vec!["F99:side:l9".to_string()];
         for (p, q) in f.kind.face_points_mut().into_iter().zip([point]) {
-            *p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+            *p = cad_values::Vec3::new(q[0], q[1], q[2]);
         }
         s.refresh();
         assert!(volume(&mut s, "B") < 24000.0 - 1.0, "{point:?}: the fillet stays");

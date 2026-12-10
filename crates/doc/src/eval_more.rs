@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
@@ -291,10 +291,10 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
             let mut pts = Vec::new();
             for (e, forward) in edges {
                 let Some(edge) = b.edge_exact(e as usize) else { continue };
-                let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()) else { continue };
+                let Ok(eval) = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()) else { continue };
                 let [t0, t1] = edge.interval;
                 let n_samples = match &eval {
-                    solidcraft_geom::brep::eval::CurveEval::Line { .. } => 1,
+                    solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
                     _ => 8,
                 };
                 for k in 0..n_samples {
@@ -812,8 +812,8 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.component = mb.component;
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
-    next.source_transform = mb.source_transform;
-    next.support_frame = mb.support_frame;
+    next.source_transform = mb.source_transform.clone();
+    next.support_frame = mb.support_frame.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -896,6 +896,23 @@ fn convert_to_sheet(
             (sheet, solid)
         }
     };
+    // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
+    // and by how much.
+    if keep_body.is_none()
+        && let (Some(own), Some(first)) = (conversion.own_gap, conversion.cut_corners.first())
+    {
+        let n = conversion.cut_corners.len();
+        let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let less = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| was - now).filter(|d| *d > 1e-6);
+        let less = less.map_or(String::new(), |d| format!(": {d:.3} mm³ less"));
+        append_warning(
+            warning,
+            format!(
+                "{n} {corners} where flanges stand {own:.3} mm apart (one at {first}) {are} cut back to the rule's gap of {:.3} mm{less}",
+                conversion.reliefs.gap
+            ),
+        );
+    }
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
@@ -934,7 +951,7 @@ fn convert_to_sheet(
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
-                tool.source_transform = mb.source_transform;
+                tool.source_transform = mb.source_transform.clone();
                 tool.imported = mb.imported.clone();
                 st.bodies.push(tool);
             }
@@ -1302,11 +1319,29 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
+    /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
+    /// is less than the rule's own (see [`crate::recognized_gap`]).
+    pub fn recognized_gap(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        rule: &sheet::SheetRule,
+        mb: &ModelBody,
+        face: Option<Vec3>,
+        skip: &[Vec3],
+    ) -> Option<f64> {
+        let values = convert_rule(&self.rule_values_at(vals, rule, None).ok()?);
+        crate::recognized_gap(mb, face, skip, values, &crate::IDENTITY).filter(|own| *own < values.gap)
+    }
+
     /// The side a fold keeps put (see [`crate::FoldSide`]), decided as the fold is made, on the
     /// sheet as `st` has it before the fold: by its `fixed` point, else as the sheet joins on
     /// either side ([`crate::SurfaceSheet::fold_side`]). None for a feature that is no fold on a
     /// sheet made from surfaces.
     pub fn fold_side_at(&self, st: &ModelState, kind: &FeatureKind, component: u64) -> Result<Option<crate::FoldSide>> {
+        if let FeatureKind::SheetJog { .. } = kind {
+            return self.jog_side_at(st, kind, component);
+        }
         let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, body, .. } = kind else { return Ok(None) };
         let Some((i, a, b)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return Ok(None) };
         let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return Ok(None) };
@@ -1322,18 +1357,50 @@ impl Document {
         sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet).map(Some)
     }
 
-    /// Whether a fold's `fixed` point touches no material of the sheet made from surfaces the
-    /// fold is on, as `st` has it before the fold (see `SurfaceSheet::touches`): such a
-    /// point picks no side, and the `sheet.fold` command refuses it (#263). False for a fold with
-    /// no fixed point, or one on no folded sheet (which fails as it is evaluated).
+    /// Whether a fold's or a jog's `fixed` point touches no material of the sheet made from
+    /// surfaces the feature is on, as `st` has it before the feature (see `SurfaceSheet::touches`):
+    /// such a point picks no side, and the `sheet.fold` and `sheet.jog` commands refuse it (#263).
+    /// False for a feature with no fixed point, or one on no folded sheet (which fails as it is
+    /// evaluated).
     pub fn fold_fixed_off_sheet(&self, st: &ModelState, kind: &FeatureKind, component: u64) -> bool {
-        let FeatureKind::SheetFold { sketch, curve, a, b, fixed: Some(p), body, .. } = kind else { return false };
+        let (FeatureKind::SheetFold { sketch, curve, a, b, fixed: Some(p), body, .. }
+        | FeatureKind::SheetJog { sketch, curve, a, b, fixed: Some(p), body, .. }) = kind
+        else {
+            return false;
+        };
         let Some((i, _, _)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return false };
         let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return false };
         let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
         let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
         let p_sheet = apply_point(&m, p.0);
         !sk.touches(p_sheet, (sk.thickness * 1e-3).max(1e-6))
+    }
+
+    /// The side a jog keeps put, decided as the jog is made, as [`Self::fold_side_at`] decides a
+    /// fold's ([`crate::SurfaceSheet::jog_side`]). None for a feature that is no jog on a sheet
+    /// made from surfaces.
+    fn jog_side_at(&self, st: &ModelState, kind: &FeatureKind, component: u64) -> Result<Option<crate::FoldSide>> {
+        let FeatureKind::SheetJog { sketch, curve, a, b, offset, measure, angle, radius, position, flip, fixed, body, .. } = kind else {
+            return Ok(None);
+        };
+        let Some((i, a, b)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return Ok(None) };
+        let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return Ok(None) };
+        let vals = self.evaluation_values();
+        let rr = match radius {
+            Some(e) => val(&vals, e, Kind::Length)?,
+            None => self.rule_values_at(&vals, &self.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.bend_radius,
+        };
+        let step = crate::sheet_surface_jog::JogStep {
+            offset: val(&vals, offset, Kind::Length)?,
+            measure,
+            angle: val(&vals, angle, Kind::Angle)?,
+            radius: rr,
+            position,
+            flip: *flip,
+        };
+        let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
+        let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
+        sk.jog_side(a, b, step, fixed.map(|p| apply_point(&m, p.0))).map(Some)
     }
 
     /// This design with each fold that keeps no side that stays (a design saved before folds
@@ -1343,10 +1410,10 @@ impl Document {
     pub fn with_fold_sides(&self, model: &Model) -> Option<Document> {
         let mut out: Option<Document> = None;
         for f in &self.features {
-            let FeatureKind::SheetFold { stays: None, .. } = &f.kind else { continue };
+            let (FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }) = &f.kind else { continue };
             let Ok(Some(side)) = self.fold_side_at(&model.state_before(f.id), &f.kind, f.component) else { continue };
             let doc = out.get_or_insert_with(|| self.clone());
-            if let Some(FeatureKind::SheetFold { stays, .. }) = doc.feature_mut(f.id).map(|x| &mut x.kind) {
+            if let Some(FeatureKind::SheetFold { stays, .. } | FeatureKind::SheetJog { stays, .. }) = doc.feature_mut(f.id).map(|x| &mut x.kind) {
                 *stays = Some(side);
             }
         }
@@ -1670,7 +1737,7 @@ pub(super) fn sheet_eval(
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
             // their edges (see `SurfaceSheet::slit_inside_corners`).
             let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.3)).fold(0.0, f64::max);
-            let depth = (rr + t) * (steepest / 2.0).tan() + offset.abs() + t;
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
             // How much further out than the sheet unfolded about its sharp each flange lies flat:
             // its bend's allowance less the setbacks either side of the sharp, the bend's outside
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where
@@ -1941,6 +2008,48 @@ pub(super) fn sheet_eval(
                 None if !st.surface_sheets.is_empty() => DocError::Invalid("the fold line must lie on a flat face of the sheet".into()),
                 _ => no_sheet(body),
             })
+        }
+        FeatureKind::SheetJog { sketch, curve, a, b, offset, measure, angle, radius, position, flip, fixed, stays, body } => {
+            // The sketch line must still be a line; the sheet then takes it in its own frame.
+            if let (Some(sk), Some(c)) = (sketch, curve) {
+                let ss = st.sketch(sk.0).ok_or_else(|| DocError::Unknown(format!("sketch {sk}")))?;
+                let ci = ss.sketch.curve_index(c).ok_or_else(|| DocError::Unknown(format!("curve `{c}`")))?;
+                if !matches!(ss.sketch.segs(ci).as_slice(), [Seg2::Line { .. }]) {
+                    return Err(DocError::Invalid("the jog line must be a sketch line".into()));
+                }
+            }
+            let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component)
+                .ok_or_else(|| DocError::Invalid("the jog line must lie on a flat face of a sheet metal body".into()))?;
+            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
+            if sk.unfolded {
+                return Err(DocError::Invalid("refold the sheet before jogging it".into()));
+            }
+            let off = val(vals, offset, Kind::Length)?;
+            let ang = val(vals, angle, Kind::Angle)?;
+            // The rule's radius at the sheet's own thickness, as Fold takes it.
+            let rr = match radius {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.bend_radius,
+            };
+            let step = crate::sheet_surface_jog::JogStep { offset: off, measure, angle: ang, radius: rr, position, flip: *flip };
+            // The side that stays is the jog's own, decided when it was made.
+            let stays = match stays {
+                Some(side) => *side,
+                None => {
+                    let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
+                    let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
+                    sk.jog_side(a, b, step, fixed.map(|p| apply_point(&m, p.0)))?
+                }
+            };
+            if let Some(sk) = st.surface_sheets.get_mut(i) {
+                // Each of the two folds keys its new panels as a fold does, on the panel it
+                // folds and along its own line.
+                let mut made = |sk: &mut crate::SurfaceSheet, before: &crate::SurfaceSheet, line: [Vec3; 2]| {
+                    tag_panels(sk, Some(before), before.sheet.panels.len(), f.id, PanelsBy::Fold(line));
+                };
+                sk.add_jog(a, b, step, stays, &mut made)?;
+            }
+            rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetTab { sketch, profiles, body } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();

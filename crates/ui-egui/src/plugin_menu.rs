@@ -1007,6 +1007,9 @@ pub(crate) struct RibbonButton {
     pub(crate) name: String,
     /// The group's package icon, or the command's icon ([`command_icon`]).
     pub(crate) icon: String,
+    /// The command's description (its schema's `description`), under its name in the tooltip.
+    /// None for a group's or a screen's button.
+    pub(crate) description: Option<String>,
 }
 
 /// A saved individual pin always keeps the entry accessible as its own button. Toolbar layouts
@@ -1032,6 +1035,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 label: spec.title.clone(),
                 name: format!("{}: {}", plugin.name, spec.title),
                 icon: crate::plugin_images::GENERIC.to_owned(),
+                description: None,
             });
         }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
@@ -1041,6 +1045,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 label: group.label.trim().to_owned(),
                 name: format!("{}: {}", plugin.name, group.label.trim()),
                 icon: icon.to_owned(),
+                description: None,
             });
         }
         for entry in &plugin.entries {
@@ -1055,6 +1060,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 label: slot_label_or_name(entry, "ribbon").unwrap_or(title),
                 name,
                 icon: command_icon(plugin, entry).to_owned(),
+                description: schema_text(entry, "description").map(str::to_owned),
             });
         }
     }
@@ -1094,7 +1100,9 @@ fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
         .iter()
         .filter_map(|name| {
             let (e, entry) = plugin.entries.iter().enumerate().find(|(_, entry)| entry.name == *name)?;
-            Some(crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry)))
+            let mut item = crate::ui_kit::Item::action(&format!("entry:{p}:{e}"), &command_title(plugin, entry), command_icon(plugin, entry));
+            item.tip = schema_text(entry, "description").map(str::to_owned);
+            Some(item)
         })
         .collect()
 }
@@ -1185,7 +1193,10 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
             // Keep the menu's unillustrated rows for entries without an annotation.
             let icon = if entry.input_schema.get(crate::plugin_images::KEY).is_some() { command_icon(plugin, entry) } else { "" };
-            Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon)
+            let mut item = Item::action(&format!("entry:{p}:{e}"), &format!("{}…", command_title(plugin, entry)), icon);
+            // the command's description, as the ribbon's tooltip shows it
+            item.tip = schema_text(entry, "description").map(str::to_owned);
+            item
         };
         // Like the ribbon, the declared groups come first, each a nested submenu named after the
         // group with its entries in the group's order; entries in no group follow, flat.

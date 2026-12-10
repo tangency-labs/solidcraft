@@ -5,8 +5,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
+use cad_values::{Plane, Vec3};
 use serde_json::Value;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_derive::json;
 
 use crate::Session;
@@ -312,7 +312,7 @@ fn plane_at_angle_from_one_sketch_line_refuses_arcs_wires_faces_and_options_that
         // A face, a world axis, a 3D sketch line, a sketch arc and a curve that isn't there.
         (json!({"axis": {"face": [45, 0, 5]}, "angle": 10}), "`base` is required"),
         (json!({"axis": "X", "angle": 10}), "`base` is required"),
-        (json!({"axis": {"sketch": wire_sketch, "curve": wire}, "angle": 10}), "3D sketch line"),
+        (json!({"axis": {"sketch": wire_sketch, "curve": wire}, "angle": 10}), "pick a line of a 2D sketch"),
         (json!({"axis": {"sketch": flat, "curve": arc}, "angle": 10}), "not a line"),
         (json!({"axis": {"sketch": flat, "curve": "nope"}, "angle": 10}), "nope"),
         // The options that turn about a base.

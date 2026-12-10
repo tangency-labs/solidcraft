@@ -28,7 +28,8 @@ fn study_and_step_required(schema: &mut Schema) {
 }
 
 /// Play a motion study: set its joints to the study's values at one step (contact sets stop them
-/// where parts would pass through each other), and report where the parts went. One undo step.
+/// where parts would pass through each other), and report where the parts went. One undo step,
+/// or with `preview` none: the step is only shown.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = study_and_step_required)]
 pub struct PlayParams {
@@ -43,6 +44,13 @@ pub struct PlayParams {
     /// True: `positions` lists only the occurrences that moved. Default: false, every occurrence.
     #[serde(default)]
     pub quiet: Option<bool>,
+    /// True: only show the step, as a joint drag shows its frames: the design, its history and
+    /// its file stay as they are, so the step adds no undo step and is not autosaved, and
+    /// `positions` is empty. For playing a study live, step after step. A play without `preview`
+    /// applies its step and ends the preview. Studies that key configurations or parameters
+    /// can't be previewed. Default: false.
+    #[serde(default)]
+    pub preview: Option<bool>,
 }
 
 /// `step`: a number, with the handler's message for anything else, `null` included.
@@ -182,7 +190,8 @@ pub struct StudyPlayed {
     pub drive: DriveReport,
     /// Whether any occurrence moved.
     pub moved: bool,
-    /// Where the occurrences are now: every one, or with `quiet` only those that moved.
+    /// Where the occurrences are now: every one, or with `quiet` only those that moved; with
+    /// `preview` none.
     pub positions: Vec<PartPose>,
     /// The keyed joints that can move nothing, such as a chain joined to nothing grounded.
     pub unmoved: Vec<UnmovedJoint>,

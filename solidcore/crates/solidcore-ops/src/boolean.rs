@@ -26,6 +26,7 @@ use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
@@ -74,14 +75,20 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
     })
 }
 
-/// The tolerance update a boolean's result gets before the result contract checks it
+/// What a boolean's result gets before the result contract checks it. First each face whose
+/// B-spline surface's net doubles back on itself is shrunk to the part of the surface it uses
+/// ([`shrink_folded_faces`]): a sweep round a bend tighter than its profile folds through
+/// itself on the side towards the bend, and a cut that keeps only the wall's other side (its
+/// fold outside the body it cuts, inside a hole or in open space) then keeps a surface that
+/// does not fold. Faces whose surfaces pass are left alone. Then the tolerance update
 /// ([`update_tolerances_after_boolean`]): a vertex a grazing cut left wider than the check
 /// allows is centred on its edges' ends, then marginal edge/vertex, vertex/face and edge/face
 /// gaps are covered by growing tolerances. Only a vertex wider than the check allows moves;
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
-/// sound result for a sub-micron gap. The update can itself fail with the kernel's error, which
+/// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
+    shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r).map(|_| ())
 }
 
@@ -555,6 +562,30 @@ pub fn imprint(body: Body, tool: Body) -> Result<(Body, bool)> {
 /// As [`imprint`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] when a solid body
 /// comes out not proved a solid.
 pub fn imprint_with(body: Body, tool: Body, contract: Contract) -> Result<(Body, bool)> {
+    let (b, before, after) = imprinted(body, tool, contract)?;
+    let changed = match contract {
+        Contract::Closed => after[0] != before[0],
+        Contract::Proved => after != before,
+    };
+    Ok((b, changed))
+}
+
+/// [`imprint`], the flag saying whether the imprint placed anything on `body`: its face, edge
+/// or vertex count moved. Besides a face cut, that is an edge placed inside a face without
+/// cutting it (an intersection curve that ends inside the face, as where a wall swept from a
+/// spline meets a face wider than it) or an edge split where the tool touches it, which
+/// [`imprint`]'s flag (a face cut) leaves out (solidcore#3563). For callers that want where the
+/// tool meets `body`, not only whether it cut a face.
+///
+/// # Errors
+/// As [`imprint`].
+pub fn imprint_edges(body: Body, tool: Body) -> Result<(Body, bool)> {
+    let (b, before, after) = imprinted(body, tool, Contract::Closed)?;
+    Ok((b, after != before))
+}
+
+/// The imprint of [`imprint_with`] and `body`'s face, edge and vertex counts before and after it.
+fn imprinted(body: Body, tool: Body, contract: Contract) -> Result<(Body, [usize; 3], [usize; 3])> {
     let both = [body, tool];
     usable("SmApiBooleanWithOptions", &both)?;
     let mut before = [0; 3];
@@ -576,11 +607,7 @@ pub fn imprint_with(body: Body, tool: Body, contract: Contract) -> Result<(Body,
     match d {
         Done::Body(b, outward) => {
             let after = counts(&b);
-            let changed = match contract {
-                Contract::Closed => after[0] != before[0],
-                Contract::Proved => after != before,
-            };
-            Ok((Body::held(*b, outward), changed))
+            Ok((Body::held(*b, outward), before, after))
         }
         Done::Empty => Err(Error::Empty),
         Done::Refused(e) => Err(e),

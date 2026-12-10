@@ -5,7 +5,9 @@
 //! commands have their own tools: every point they take is a world point, with no on-plane
 //! downgrade.
 //! A drawn 3D point drags parallel to the sketch plane, as other sketch points do; moving along
-//! X, Y or Z is Move/Copy's job (its triad, `sketch.move` with `z`). A control point spline drawn
+//! X, Y or Z is Move/Copy's job (its triad, `sketch.move` with `z`). Seen along the sketch plane
+//! or nearly so, that plane gives the pointer nothing to follow, so there the point drags in the
+//! plane of the view instead, as the centre ball of Move/Copy's triad does (#27651). A control point spline drawn
 //! in 3D shows its control polygon, dashed: its inner control points lie off the curve.
 //! The 3D Blend Curve tool takes two curve ends instead of points: an end of a curve drawn in 3D
 //! or of a model edge included in the sketch, each picked near where it is on screen, and it shows
@@ -19,9 +21,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::tools::Tool;
@@ -633,47 +635,65 @@ pub fn delete_selected(app: &mut SolveApp) -> bool {
     true
 }
 
-/// A drag in progress: its axis or plane, the undo depth when it began and the pointer's offset.
+/// A drag in progress: its axis or its plane's normal, the undo depth when it began and the
+/// pointer's offset.
 #[derive(Clone, Copy)]
 struct Drag {
     axis: Option<Vec3>,
+    /// The drag plane's normal when there is no axis, chosen at the press: the sketch plane's
+    /// normal, or the view direction when the sketch plane is seen (nearly) edge-on.
+    normal: Vec3,
     depth: usize,
     grab: Vec3,
 }
+
+/// How steeply the view must look onto the sketch plane for a drawn point to drag parallel to it:
+/// the sine of the angle between the view direction and the plane (about 14.5°). At this angle a
+/// pointer movement across the plane's depth moves the point four times as far, and more below
+/// it; seen exactly along the plane the pointer's ray never meets it and the point did not move
+/// at all (#27651). Below it the point drags in the plane of the view.
+const EDGE_ON: f64 = 0.25;
 
 /// A drag starting on a drawn 3D point (true: taken).
 pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     if !active(app) {
         return false;
     }
-    let (axis, p) = if app.preferences.sketch_move_classic {
+    // The drag plane is chosen here, at the press, and kept for the whole drag.
+    let view = proj.ray(press).1;
+    let sketch = sketch_normal(app);
+    let (axis, normal, p) = if app.preferences.sketch_move_classic {
         let Some((axis, _, _)) = handles(app, proj).into_iter().find(|(_, tip, _)| tip.distance(press) < 9.0) else { return false };
         let Some((_, _, p)) = selected(app) else { return false };
-        (axis, p)
+        // The older handles' square stays in the sketch plane, as its hint says.
+        (axis, sketch.unwrap_or(view), p)
     } else {
         let Some((w, i, p)) = drawn_at(app, proj, press) else { return false };
         SELECTED.with(|t| *t.borrow_mut() = Some((w, i)));
-        (None, p)
+        // Parallel to the sketch plane, unless the view looks (nearly) along it (#27651).
+        let parallel = sketch.filter(|n| view.dot(*n).abs() >= EDGE_ON * (view.dot(view) * n.dot(*n)).sqrt());
+        (None, parallel.unwrap_or(view), p)
     };
-    let grab = target(app, proj, press, axis, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, depth: app.session.undo.len(), grab }));
+    let grab = target(proj, press, axis, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, normal, depth: app.session.undo.len(), grab }));
     true
 }
 
-/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p`
-/// parallel to the sketch plane.
-fn target(app: &SolveApp, proj: &Proj, pos: Pos2, axis: Option<Vec3>, p: Vec3) -> Option<Vec3> {
-    let (o, d) = proj.ray(pos);
-    if let Some(u) = axis {
-        let w0 = p - o;
-        let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
-        let den = a * c - b * b;
-        return (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den));
-    }
+/// The open sketch's plane normal, in the world.
+fn sketch_normal(app: &SolveApp) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(&app.session);
-    let n = app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal();
-    let den = d.dot(n);
-    (den.abs() > 1e-12).then(|| o + d * ((p - o).dot(n) / den))
+    Some(app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal())
+}
+
+/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p` with
+/// `normal`.
+fn target(proj: &Proj, pos: Pos2, axis: Option<Vec3>, normal: Vec3, p: Vec3) -> Option<Vec3> {
+    let Some(u) = axis else { return crate::gizmo::on_plane(proj, pos, p, normal) };
+    let (o, d) = proj.ray(pos);
+    let w0 = p - o;
+    let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
+    let den = a * c - b * b;
+    (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den))
 }
 
 pub fn dragging() -> bool {
@@ -681,9 +701,9 @@ pub fn dragging() -> bool {
 }
 
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
-    let Some(Drag { axis, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
+    let Some(Drag { axis, normal, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
     let Some((w, i, p)) = selected(app) else { return };
-    let Some(to) = target(app, proj, pos, axis, p).map(|t| t + grab) else { return };
+    let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
     if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
         app.session.undo.truncate(depth + 1);
     }
@@ -712,6 +732,11 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if let Some(s) = proj.to_screen(p) {
             let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);
             painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if on { tk.accent } else { tk.sketch_point_free });
+            // The selected point wears the ring a planar sketch point's selection wears (#26634),
+            // so a click on it reads as selected from any distance.
+            if on {
+                painter.circle_stroke(s, 6.0, Stroke::new(2.0, tk.sel_edge));
+            }
         }
     }
     for (p, lost) in linked_points(app) {

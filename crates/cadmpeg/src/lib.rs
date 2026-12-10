@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod assembly;
+mod cadir;
 mod decode;
 mod export_build;
 mod export_physics;
@@ -66,6 +67,9 @@ pub struct DesignHistory {
     /// id), in model coordinates: its carrier at the middle of its range. An edge whose point
     /// cannot be computed is absent.
     pub edge_points: std::collections::HashMap<String, solidcraft_kernel::api::record::Vec3>,
+    /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
+    /// import, only sketches or other edges.
+    pub faces: usize,
 }
 
 /// A component placement of a [`MeshScene`].
@@ -454,7 +458,7 @@ pub fn needs(format: Format, options: &ExportOptions) -> ExportNeeds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyMass {
     pub mass: f64,
-    pub centre: solidcraft_kernel::api::record::Vec3,
+    pub centre: cad_values::Vec3,
     pub inertia: [[f64; 3]; 3],
 }
 

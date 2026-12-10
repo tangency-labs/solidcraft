@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 use super::check::whole;
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
@@ -991,9 +991,11 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
         }
     } else if p.contains_key("direction") {
         form.direction = navigate_key(p, "direction", navigate_direction)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     } else {
         form.degrees = navigate_key(p, "degrees", navigate_degrees)?;
         form.action = navigate_key(p, "action", navigate_action)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     }
     Ok(form)
 }

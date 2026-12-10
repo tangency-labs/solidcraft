@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
         "exploded",
         "hide",
         "hide_bodies",
+        "overlays",
         "pose",
         "position_mm",
         "reference_hides_model",
@@ -75,6 +76,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         line_group: Some(Default::default()),
         exploded: Some(Default::default()),
         pose: Some(Default::default()),
+        overlays: Some(Vec::new().into()),
         configuration: Some(Default::default()),
     };
     let own = serde_json::to_value(all).unwrap_or_default();
@@ -175,7 +177,7 @@ fn strict_keeps_todays_errors() {
 fn exact_sheet_segments_do_not_broaden_projected_view_paths() {
     use crate::schema::drawing_scene::SheetPathSegResult;
     use crate::schema::output_schema_for;
-    use solidcore_record::{MAX_BEZIER_CTRL, Seg2, Vec2};
+    use cad_values::{MAX_BEZIER_CTRL, Seg2, Vec2};
     let projected = output_schema_for::<super::PathSegResult>();
     let sheet = output_schema_for::<SheetPathSegResult>();
     let accepts = |schema: &schemars::Schema, value: &Value| conforms(schema.as_value(), schema.as_value(), value);

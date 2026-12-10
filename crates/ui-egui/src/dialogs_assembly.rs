@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Control, Field};
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -197,6 +197,22 @@ pub enum Asm {
         /// Pairs closer than this (mm, as typed) are listed too.
         clearance: String,
         /// Compute's check under way (its reply lands here).
+        check: Option<Check>,
+    },
+    /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
+    SocketReach {
+        /// The socket's outside diameter and the length checked, as typed.
+        diameter: String,
+        length: String,
+        /// From the other side of the edge.
+        flip: bool,
+        result: Option<Value>,
+        /// The socket's space, then the part of each blocking body in it, in world placement.
+        shown: Vec<Mesh>,
+        /// The picks the result is for.
+        of: Vec<Sel>,
+        /// The diameter, length and flip the result, or the check under way, is for.
+        asked: (String, String, bool),
         check: Option<Check>,
     },
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
@@ -462,6 +478,7 @@ impl Asm {
             Asm::Cam(_) => "CAM",
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
+            Asm::SocketReach { .. } => "SOCKET REACH",
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -518,6 +535,19 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "inspect.interference" => (
             Asm::Interference { result: None, overlaps: Vec::new(), of: Vec::new(), clearance: "0".into(), check: None },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
+        ),
+        "inspect.socket_reach" => (
+            Asm::SocketReach {
+                diameter: crate::length_input::model(&s.doc, 19.0),
+                length: crate::length_input::model(&s.doc, 30.0),
+                flip: false,
+                result: None,
+                shown: Vec::new(),
+                of: Vec::new(),
+                asked: Default::default(),
+                check: None,
+            },
+            vec![SelInput::new("Circular edge", EDGES, false), SelInput::new("Bodies to ignore", BODIES, true)],
         ),
         _ => return None,
     };
@@ -695,6 +725,19 @@ fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     })
 }
 
+/// Joint Origin's Mode, above the picks: each mode has its own (a snap, or two faces and a snap
+/// between them).
+pub(crate) fn joint_origin_mode_row(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
+    let Kind::Assembly(Asm::JointOrigin { between_faces, .. }) = &mut d.kind else { return };
+    let mut mode = usize::from(*between_faces);
+    let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
+    host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
+    if (mode == 1) != *between_faces {
+        *between_faces = mode == 1;
+        sync_joint_origin_inputs(app, *between_faces, &mut d.inputs, &mut d.active);
+    }
+}
+
 fn sync_joint_origin_inputs(app: &SolveApp, between_faces: bool, inputs: &mut Vec<SelInput>, active: &mut usize) {
     let planar = |sel: &Sel| match sel {
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
@@ -863,13 +906,45 @@ fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&
     let (_, at) = s.doc.path_placement(&path)?;
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
-    let own: Vec<&solidcraft_engine::doc::ModelBody> = st.bodies.iter().filter(|b| placement_of_body(s, &b.name).as_ref() == Some(&path)).collect();
+    let own = bodies_placed_at(s, &st, &path);
     let named = match (face, edge) {
         (Some(name), _) => own.iter().filter_map(|b| named_face(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, Some(name)) => own.iter().filter_map(|b| named_edge(b, name, p)).min_by(|a, b| a.0.total_cmp(&b.0)),
         (None, None) => None,
     };
     named.map(|(_, sel)| sel).or_else(|| nearest_pick(&own, p, matches!(o.snap, Snap::Edge { .. })))
+}
+
+/// The bodies of `st` whose [`placement_of_body`] is `path`, from one walk of the placements
+/// (asking it of each body walked the whole design every time).
+fn bodies_placed_at<'a>(s: &Session, st: &'a solidcraft_engine::doc::ModelState, path: &[u64]) -> Vec<&'a solidcraft_engine::doc::ModelBody> {
+    let mut first: HashMap<&str, &solidcraft_engine::doc::ModelBody> = HashMap::new();
+    for b in &st.bodies {
+        first.entry(b.name.as_str()).or_insert(b);
+    }
+    let mut table: Option<HashMap<String, Vec<u64>>> = None;
+    let mut own = Vec::new();
+    for b in &st.bodies {
+        // `st.body(name)` finds the first body of that name, whichever one is asked.
+        let at = if s.doc.model_body_component(first[b.name.as_str()]) == 0 {
+            path.is_empty()
+        } else {
+            let table = table.get_or_insert_with(|| {
+                #[cfg(test)]
+                FRAME_WALKS.with(|c| c.set(c.get() + 1));
+                let mut t = HashMap::new();
+                for (world, _, _, p, _) in s.doc.body_frames_with_source(&s.model.state()) {
+                    t.entry(world).or_insert(p);
+                }
+                t
+            });
+            table.get(&b.name).is_some_and(|p| !p.is_empty() && p == path)
+        };
+        if at {
+            own.push(b);
+        }
+    }
+    own
 }
 
 /// The distance from `p` to the face `f` of `m`, measured to its triangles.
@@ -1282,6 +1357,12 @@ pub(crate) fn occurrence_of_body(s: &Session, body: &str) -> Option<u64> {
     placement_of_body(s, body).map(|path| path.last().copied().unwrap_or(0))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of the design's placements, by [`placement_of_body`] and [`bodies_placed_at`].
+    static FRAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The placement of a world body: the occurrence ids from the root (empty: the root design).
 /// The world name tells the instance, a copy of a sub-assembly placed more than once included.
 pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
@@ -1290,6 +1371,8 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
     if s.doc.model_body_component(b) == 0 {
         return Some(Vec::new());
     }
+    #[cfg(test)]
+    FRAME_WALKS.with(|c| c.set(c.get() + 1));
     let model = s.model.state();
     let (_, _, _, path, _) = s.doc.body_frames_with_source(&model).into_iter().find(|(world, ..)| world == body)?;
     (!path.is_empty()).then_some(path)
@@ -1410,7 +1493,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             };
             let upper = plane_name.to_ascii_uppercase();
             let (local_origin, local_normal) = if matches!(upper.as_str(), "XY" | "XZ" | "YZ") {
-                let p = solidcore_record::Plane::named(&upper)?;
+                let p = cad_values::Plane::named(&upper)?;
                 (p.origin, p.normal().normalized().unwrap_or(Vec3::Z))
             } else {
                 let selected_component = if occ == 0 { 0 } else { s.doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).unwrap_or(0) };
@@ -2133,14 +2216,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 host.request_frame_after(std::time::Duration::from_millis(30));
             }
         }
-        Asm::JointOrigin { name, frame, between_faces, .. } => {
-            let mut mode = usize::from(*between_faces);
-            let modes = [tr!("joint_origin.mode_simple"), tr!("joint_origin.mode_between_faces")];
-            host.show([Field::choice("jo_mode", tr!("joint_origin.mode"), &mut mode, &modes)]);
-            if (mode == 1) != *between_faces {
-                *between_faces = mode == 1;
-                sync_joint_origin_inputs(app, *between_faces, inputs, active);
-            }
+        Asm::JointOrigin { name, frame, .. } => {
+            // Its Mode stands above the picks it chooses (`joint_origin_mode_row`).
             enter |= host.show([
                 Field::text("origin_name", "Name", name, solidcraft_ui_text::tr_label("Joint Origin1")),
                 Field::toggle("robot_frame", "Export as a robot frame", frame),
@@ -2340,11 +2417,168 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 && let Some(r) = result.as_ref()
             {
                 interference_rows(app, host, r);
+                if let Some(text) = interference_csv(r) {
+                    let mut copy = false;
+                    host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
+                    if copy {
+                        app.clipboard_text = Some(text);
+                        app.set_status(tr!("dialog.interference_csv_copied"), false);
+                    }
+                }
+            }
+        }
+        Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
+            let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
+            if let Some(c) = check.take() {
+                match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
+                    Ok(None) => {
+                        *check = Some(c);
+                        host.request_frame_after(std::time::Duration::from_millis(100));
+                    }
+                    // Shown unless the design changed meanwhile, as Interference's.
+                    Ok(Some((r, m))) => {
+                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                            (*result, *shown, *of) = (Some(r), m, c.of);
+                        }
+                        host.request_frame_after(std::time::Duration::ZERO);
+                    }
+                    Err(()) => {}
+                }
+            }
+            enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
+            enter |= host.show([Field::toggle("flip", "Flip", flip)]);
+            // A result for other picks, another diameter, length or side is not this socket's:
+            // dropped with its shapes, so the dialog never shows it beside inputs it wasn't for.
+            let stale = result.is_some() && (*of != picked || *asked != (diameter.clone(), length.clone(), *flip));
+            if stale {
+                (*result, *shown) = (None, Vec::new());
+            }
+            let mut action = false;
+            let label = if let Some(started) = check.as_ref().map(|c| c.started) {
+                let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
+                host.show([Field::hint("socket_reach_running", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
+                tr!("ui.cancel")
+            } else if stale {
+                tr!("dialog.compute_again")
+            } else {
+                tr!("dialog.compute")
+            };
+            host.show([Field::action("socket_reach_check", label, true, &mut action)]);
+            if action {
+                if check.is_some() {
+                    *check = None;
+                } else {
+                    (*result, *shown) = (None, Vec::new());
+                    *asked = (diameter.clone(), length.clone(), *flip);
+                    *check = Some(socket_reach(app, inputs, diameter, length, *flip));
+                }
+                host.request_frame_after(std::time::Duration::ZERO);
+            }
+            if check.is_none()
+                && let Some(r) = result.as_ref()
+            {
+                socket_reach_rows(app, host, r);
             }
         }
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
+}
+
+/// Socket Reach's check for the picked edge, off the window thread as Interference's.
+fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
+    let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
+    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
+        Sel::Edge { point, .. } => Some(*point),
+        _ => None,
+    });
+    let ignore: Vec<String> = inputs.get(1).map(|i| i.items.body_names()).unwrap_or_default();
+    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
+    let size = |text: &str| crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0);
+    let reply = match (edge, size(diameter), size(length)) {
+        (None, ..) => (json!({ "error": solidcraft_ui_text::tr("dialog.socket_reach_pick") }), Vec::new()),
+        (Some(_), None, _) | (Some(_), _, None) => (json!({ "error": solidcraft_ui_text::tr("dialog.socket_reach_sizes") }), Vec::new()),
+        (Some(at), Some(d), Some(l)) => {
+            let p = json!({ "edge": pt(at), "diameter": d, "length": l, "flip": flip, "ignore": ignore });
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.apply_off_thread.is_some() {
+                let (ahead, world, out, params) =
+                    (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let spawned = solidcraft_engine::kernel::kernel_thread("socket reach").spawn(move || {
+                    let r = socket_reach_now(ahead, &world, params);
+                    if let Ok(mut slot) = out.lock() {
+                        *slot = Some(r);
+                    }
+                });
+                if spawned.is_ok() {
+                    return check;
+                }
+            }
+            socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+        }
+    };
+    if let Ok(mut slot) = check.reply.lock() {
+        *slot = Some(reply);
+    }
+    check
+}
+
+/// `inspect.socket_reach` with `p` on a copy of the session; the socket's space and the part of
+/// each blocking body in it, meshed in world placement for the view only.
+fn socket_reach_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::ModelState, p: Value) -> (Value, Vec<Mesh>) {
+    use solidcraft_engine::kernel;
+    let r = match ahead.replies(&[("inspect.socket_reach".to_string(), p)]).pop() {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return (json!({ "error": e.to_string() }), Vec::new()),
+        None => return (json!({}), Vec::new()),
+    };
+    let v = |key: &str| -> Option<Vec3> {
+        let a = r.get(key)?.as_array()?;
+        Some(Vec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+    };
+    let (Some(origin), Some(direction), Some(d), Some(l)) = (v("origin"), v("direction"), r["diameter_mm"].as_f64(), r["length_mm"].as_f64()) else {
+        return (r, Vec::new());
+    };
+    let Ok(space) = kernel::cylinder(origin, direction, d / 2.0, l) else { return (r, Vec::new()) };
+    let blockers: Vec<_> = r["blocked"].as_array().into_iter().flatten().filter_map(|b| world.body(b["body"].as_str()?)).collect();
+    let tolerance = |b: &kernel::Body| kernel::MeshTolerance::chord((b.size() * 2e-3).max(1e-3));
+    let mut meshes: Vec<Mesh> = space.mesh(&tolerance(&space)).into_iter().collect();
+    meshes.extend(
+        kernel::map_with_local_pools(&blockers, usize::MAX, |b| {
+            let Some(o) = kernel::boolean(&b.body, &space, kernel::BoolOp::Intersect)? else { return Ok(None) };
+            o.mesh(&tolerance(&o)).map(Some)
+        })
+        .into_iter()
+        .filter_map(|m| m.ok().flatten()),
+    );
+    (r, meshes)
+}
+
+/// Socket Reach's result: clear, or the bodies in the socket's way and how much of it each takes.
+fn socket_reach_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+    if let Some(e) = r.get("error").and_then(Value::as_str) {
+        host.show([Field::error_status("socket_reach_error", e)]);
+        return;
+    }
+    let list = |key: &str| r[key].as_array().map_or(Vec::new(), |a| a.iter().collect::<Vec<&Value>>());
+    let (blocked, unchecked) = (list("blocked"), list("unchecked"));
+    if blocked.is_empty() {
+        // Clear only as the check says so; with bodies left unchecked it says so instead.
+        if r["clear"].as_bool() == Some(true) {
+            host.show([Field::hint("socket_reach_clear", tr!("dialog.socket_reach_clear"))]);
+        } else if !unchecked.is_empty() {
+            host.show([Field::warning("socket_reach_incomplete", tr!("dialog.socket_reach_incomplete"))]);
+        }
+    }
+    for (i, b) in blocked.iter().enumerate() {
+        let from = crate::prefs::show_mm(app, b["from_mm"].as_f64().unwrap_or(0.0), 1);
+        let text = tr!("dialog.socket_reach_blocks", from = &from);
+        host.show([Field::value(&format!("socket_reach_block_{i}"), b["body"].as_str().unwrap_or(""), &text)]);
+    }
+    for (i, u) in unchecked.iter().enumerate() {
+        host.show([Field::value(&format!("socket_reach_unchecked_{i}"), u["body"].as_str().unwrap_or(""), u["reason"].as_str().unwrap_or(""))]);
+    }
 }
 
 fn capital(s: &str) -> String {
@@ -2589,6 +2823,36 @@ fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mes
     .into_iter()
     .filter_map(|m| m.ok().flatten())
     .collect()
+}
+
+/// The pairs an `inspect.clearance` reply lists, as CSV for a spreadsheet (#26225): the
+/// overlaps, then those closer than the clearance, then those not checked, in millimetres whatever
+/// the design shows. `None` when there are none.
+fn interference_csv(r: &Value) -> Option<String> {
+    use solidcraft_engine::doc::csv::quoted;
+    let number = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
+    let mut out = String::from("result,body_a,body_b,volume_mm3,distance_mm,x_mm,y_mm,z_mm,reason\n");
+    let mut rows = 0;
+    for (key, result, at) in [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("unchecked", "not checked", "")] {
+        for hit in r[key].as_array().into_iter().flatten() {
+            let text = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
+            let fields = [
+                result.to_string(),
+                text("a"),
+                text("b"),
+                number(&hit["volume_mm3"]),
+                number(&hit["distance_mm"]),
+                number(&hit[at][0]),
+                number(&hit[at][1]),
+                number(&hit[at][2]),
+                text("reason"),
+            ];
+            out.push_str(&fields.map(|f| quoted(&f)).join(","));
+            out.push('\n');
+            rows += 1;
+        }
+    }
+    (rows > 0).then_some(out)
 }
 
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
@@ -3009,7 +3273,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     Ok(names.join("|"))
                 };
                 match &edge.curve {
-                    solidcore_record::brep::Curve::Circle { .. } => {
+                    solidcraft_kernel::api::record::brep::Curve::Circle { .. } => {
                         let cylinders: Vec<_> = faces
                             .iter()
                             .copied()
@@ -3031,7 +3295,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                             _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
                         }
                     }
-                    solidcore_record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    solidcraft_kernel::api::record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
                     _ => return Err("alignment edge must be an exact line or circle".into()),
                 }
             } else {
@@ -3571,7 +3835,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
-        Asm::Interference { .. } => Vec::new(),
+        Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
@@ -3640,7 +3904,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     if cmds.is_empty() || !(was_placed || plugin) {
         return None;
     }
-    let preview = match s.preview_visible_world(cmds) {
+    let mut preview = match s.preview_visible_world(cmds) {
         Ok(preview) => preview,
         Err(error) => return Some(Err(error.to_string())),
     };
@@ -3670,7 +3934,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         colors
     };
     let joint_motion = cmds.iter().all(|(id, _)| id.starts_with("joint."));
-    Some(build_world_scene(&preview, colors, joint_motion).map(|mut built| {
+    Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.doc.body_frames_with_source(&raw);
@@ -3716,11 +3980,11 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
 }
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
-pub(crate) fn build_world_preview(preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
-    build_world_scene(&preview, colors, false)
+pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
+    build_world_scene(&mut preview, colors, false)
 }
 
-fn build_world_scene(preview: &solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if joint_motion { crate::preview::build_motion(before, after, colors) } else { crate::preview::build(before, after, colors) }
@@ -3733,6 +3997,7 @@ fn build_world_scene(preview: &solidcraft_engine::Preview, colors: Colors, joint
             b.bounds = after.bodies.iter().fold(Aabb3::EMPTY, |acc, x| acc.union(&x.mesh().bounds()));
             // The joints the preview posed: what a reader of the pose sees the preview show.
             b.joints = preview.joints.clone();
+            b.routes = preview.routes.take();
             Ok(b)
         }
         Err(_) => Err("the preview failed".into()),
@@ -3768,6 +4033,32 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
 
 /// Snap glyphs under the cursor and at the picked origins; the overlap of an interference.
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    /// A mesh's front faces in `colour` at `alpha`, shaded by how they face the view.
+    fn shaded_mesh(painter: &egui::Painter, proj: &Proj, m: &Mesh, colour: Color32, alpha: u8) {
+        let back = proj.cam.back();
+        let mut em = egui::Mesh::default();
+        for tri in &m.triangles {
+            let Some(ps) = m.tri(tri) else { continue };
+            let Some(n) = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalized() else { continue };
+            let facing = n.dot(back);
+            if facing <= 0.0 {
+                continue;
+            }
+            let k = 0.55 + 0.45 * facing;
+            let shade = |c: u8| (f64::from(c) * k) as u8;
+            let fill = Color32::from_rgba_unmultiplied(shade(colour.r()), shade(colour.g()), shade(colour.b()), alpha);
+            let sp: Vec<Pos2> = ps.iter().filter_map(|p| proj.to_screen(*p)).collect();
+            if sp.len() == 3 {
+                let base = em.vertices.len() as u32;
+                for p in sp {
+                    em.colored_vertex(p, fill);
+                }
+                em.add_triangle(base, base + 1, base + 2);
+            }
+        }
+        painter.add(egui::Shape::mesh(em));
+    }
+
     // Offset X and Y go along side A's solved plane (Perpendicular and Angle joints turn it away
     // from Component 2's); the arrows show the same axes.
     let a_normal = matches!(&d.kind, Kind::Assembly(Asm::Joint(f)) if !f.as_built).then(|| solved_a_normal(app, d)).flatten();
@@ -3792,31 +4083,19 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     let t = Tokens::get();
     let Kind::Assembly(k) = &mut d.kind else { return };
     if let Asm::Interference { overlaps, .. } = k {
-        // Front faces only, shaded by how they face the view.
-        let back = proj.cam.back();
         for m in overlaps.iter() {
-            let mut em = egui::Mesh::default();
-            for tri in &m.triangles {
-                let Some(ps) = m.tri(tri) else { continue };
-                let Some(n) = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalized() else { continue };
-                let facing = n.dot(back);
-                if facing <= 0.0 {
-                    continue;
-                }
-                let k = 0.55 + 0.45 * facing;
-                let shade = |c: u8| (f64::from(c) * k) as u8;
-                let ic = t.interference;
-                let fill = Color32::from_rgba_unmultiplied(shade(ic.r()), shade(ic.g()), shade(ic.b()), 210);
-                let sp: Vec<Pos2> = ps.iter().filter_map(|p| proj.to_screen(*p)).collect();
-                if sp.len() == 3 {
-                    let base = em.vertices.len() as u32;
-                    for p in sp {
-                        em.colored_vertex(p, fill);
-                    }
-                    em.add_triangle(base, base + 1, base + 2);
-                }
+            shaded_mesh(painter, proj, m, t.interference, 210);
+        }
+        return;
+    }
+    // The socket's space, see-through, then the parts of the bodies in its way.
+    if let Asm::SocketReach { shown, .. } = k {
+        for (i, m) in shown.iter().enumerate() {
+            if i == 0 {
+                shaded_mesh(painter, proj, m, t.accent, 70);
+            } else {
+                shaded_mesh(painter, proj, m, t.interference, 210);
             }
-            painter.add(egui::Shape::mesh(em));
         }
         return;
     }
@@ -4038,6 +4317,79 @@ pub(crate) fn joint_look(kind: JointKind, constraint: Option<Constraint>) -> (&'
     }
 }
 
+/// What a joint row and chip say on hover after the joint's name and kind.
+const JOINT_HINT: &str = "Double-click to edit · right-click for more";
+
+/// A joint's mark (#27039), as a failed feature has one: an error when the last solve after a
+/// change left it out (an origin no longer found, an expression that failed), a warning when it
+/// disagrees with where the other joints put its parts. None while it is suppressed: the solve
+/// leaves it out on purpose.
+pub(crate) fn joint_status(app: &SolveApp, id: u64, suppressed: bool) -> Option<crate::ui_kit::Status> {
+    let issues = app.session.joint_issues();
+    if suppressed || issues.is_empty() {
+        None
+    } else if issues.errors.contains_key(&id) {
+        Some(crate::ui_kit::Status::Error)
+    } else {
+        issues.conflicts.contains_key(&id).then_some(crate::ui_kit::Status::Warning)
+    }
+}
+
+/// What a marked joint's tooltip says: its name and `kind` (as [`joint_look`] words it), why the
+/// solve left it out or what it conflicts with, then `tail`. None for a joint without a mark.
+pub(crate) fn joint_status_tip(app: &SolveApp, id: u64, name: &str, kind: &str, tail: &str) -> Option<crate::ui_kit::StatusTip> {
+    let issues = app.session.joint_issues();
+    let error = issues.errors.get(&id).map(String::as_str);
+    let warning = error.is_none().then(|| issues.conflicts.get(&id).map(String::as_str)).flatten();
+    if error.is_none() && warning.is_none() {
+        return None;
+    }
+    Some(crate::ui_kit::StatusTip { tail: tail.to_string(), ..crate::timeline::status_tip(name, kind, error, warning) })
+}
+
+/// The worst mark among the joints `ids`, with the tooltip of the first joint that has it: what a
+/// folded folder, joint group or Joints folder holding them carries (#27039).
+pub(crate) fn worst_joint_status(app: &SolveApp, ids: &[u64]) -> (Option<crate::ui_kit::Status>, Option<crate::ui_kit::StatusTip>) {
+    // Nearly always nothing is in error: no table is built for every joint at every frame.
+    if app.session.joint_issues().is_empty() || ids.is_empty() {
+        return (None, None);
+    }
+    let wanted: HashSet<u64> = ids.iter().copied().collect();
+    let worst = app
+        .session
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| wanted.contains(&j.id))
+        .filter_map(|j| joint_status(app, j.id, j.suppressed).map(|status| (status, j)))
+        .reduce(|a, b| if b.0 > a.0 { b } else { a });
+    match worst {
+        Some((status, j)) => (Some(status), joint_status_tip(app, j.id, &j.name, &joint_look(j.kind, j.constraint).1, "")),
+        None => (None, None),
+    }
+}
+
+/// The worse of two marks and the tooltip that goes with it; the first on a tie.
+pub(crate) fn worse_status(
+    a: (Option<crate::ui_kit::Status>, Option<crate::ui_kit::StatusTip>),
+    b: (Option<crate::ui_kit::Status>, Option<crate::ui_kit::StatusTip>),
+) -> (Option<crate::ui_kit::Status>, Option<crate::ui_kit::StatusTip>) {
+    if b.0 > a.0 { b } else { a }
+}
+
+/// Paints a joint chip's or row's `status` mark in `rect`'s top right corner (a chip) or at its
+/// right end (a named row), as a feature's is painted, and publishes it for scenarios as
+/// `status:<error|warning>:<handle>`.
+fn paint_joint_status(p: &egui::Painter, rect: egui::Rect, status: crate::ui_kit::Status, row: bool, handle: &str) {
+    let t = Tokens::get();
+    let side = if row { t.space_12 } else { t.space_10 };
+    let at = if row { egui::pos2(rect.right() - t.space_3 - side, rect.center().y - side / 2.0) } else { rect.right_top() - vec2(side, 0.0) };
+    let mark = egui::Rect::from_min_size(at, vec2(side, side));
+    crate::icons::paint_icon(p, mark, status.icon(), 1.0);
+    crate::scenario::publish_handle(&format!("status:{}:{handle}", status.icon()), mark.center());
+}
+
 /// The dialog a joint row's double-click and its menu's Edit open: Constrain on a constraint (to
 /// change its rule), Edit Joint on any other joint.
 pub fn open_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
@@ -4045,12 +4397,20 @@ pub fn open_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     if tagged { crate::dialogs_constrain::edit_constraint(app, id) } else { edit_joint(app, id) }
 }
 
-/// A joint's menu (timeline and browser): Edit, Drive, Suppress, Delete.
+/// The joint menu's Rename. The menu's owner starts it, because only the owner knows where the
+/// joint's name is drawn (`run_joint_menu_item` leaves it alone).
+pub(crate) const JOINT_MENU_RENAME: &str = "joint_menu.rename";
+
+/// A joint's menu (timeline and browser): Edit, Rename, Drive, Suppress, Delete.
 pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, JointKind, bool)) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let tagged = app.session.doc.assembly.joints.iter().any(|j| j.id == id && j.constraint.is_some());
     let edit = if tagged { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
-    let mut items = vec![Item::action("joint_menu.edit", edit, "edit")];
+    let mut items = vec![
+        Item::action("joint_menu.edit", edit, "edit"),
+        // F2 renames the picked joint too, and a right-click picks it (#15331).
+        Item::action(JOINT_MENU_RENAME, solidcraft_ui_text::tr_label("Rename"), "rename").key("F2"),
+    ];
     if kind != JointKind::Rigid {
         items.push(Item::action("joint_menu.drive", solidcraft_ui_text::tr_label("Drive Joint"), "joint"));
     }
@@ -4166,6 +4526,7 @@ fn joint_group_button(
     open: bool,
     accent: solidcraft_theme::TabAccent,
     run: JointRun,
+    status: (Option<crate::ui_kit::Status>, Option<crate::ui_kit::StatusTip>),
 ) -> (f32, bool) {
     let chip = crate::ui_kit::HistoryGroupChip {
         icon: "joint",
@@ -4175,8 +4536,8 @@ fn joint_group_button(
         selected: false,
         hovered: false,
         dim: false,
-        error: false,
-        warning: false,
+        error: status.0 == Some(crate::ui_kit::Status::Error),
+        warning: status.0 == Some(crate::ui_kit::Status::Warning),
         accent,
     };
     let br = egui::Rect::from_min_size(at, chip.size(p));
@@ -4189,7 +4550,16 @@ fn joint_group_button(
     crate::scenario::publish_count(&format!("{handle}_arrow_hot"), f64::from(u8::from(on_arrow)));
     chip.paint(p, br, pointer);
     let tip = if open { "click to group them" } else { "click to show each one" };
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(format!("{count} joints: {tip}"));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = match status {
+        // Folded, it says which joint inside is in error first (#27039).
+        (Some(mark), Some(mut why)) if !open => {
+            crate::scenario::publish_handle(&format!("status:{}:{handle}", mark.icon()), br.right_top());
+            why.tail = format!("{count} joints: {tip}");
+            resp.backing_on_hover_status(&why)
+        }
+        _ => resp.backing_on_hover_text(format!("{count} joints: {tip}")),
+    };
     (br.width(), resp.clicked())
 }
 
@@ -4217,7 +4587,8 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
     if grouped(app, joints.len()) {
         let open = joints_open(app, joints.len(), set);
         let accent = crate::workspace::tab_accent(&t, &app.ui.tab);
-        let (width, clicked) = joint_group_button(ui, p, egui::pos2(x, r.top() + 6.0), joints.len(), open, accent, set);
+        let status = if open { (None, None) } else { worst_joint_status(app, ids) };
+        let (width, clicked) = joint_group_button(ui, p, egui::pos2(x, r.top() + 6.0), joints.len(), open, accent, set, status);
         if clicked {
             toggle_joints(app, set);
         }
@@ -4241,19 +4612,32 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         }
         let (id, name, kind, suppressed) = (j.id, j.name.as_str(), j.kind, j.suppressed);
         let resp = ui.interact(br, ui.scope_id().with(("joint", id)), egui::Sense::click());
-        let bg = if app.tree.picked_joints.contains(&id) {
+        let status = joint_status(app, id, suppressed);
+        // In error, it is filled and edged as a failed feature's chip is.
+        let error = status == Some(crate::ui_kit::Status::Error);
+        let bg = if error {
+            t.form_error_fill
+        } else if app.tree.picked_joints.contains(&id) {
             t.accent_soft
         } else if resp.hovered() {
             t.hover
         } else {
             t.timeline_item
         };
-        p.rect(br, t.radius_sm.saturating_sub(1), bg, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
+        let edge = if error { Stroke::new(1.0, t.form_error) } else { t.control_border_stroke(t.border) };
+        p.rect(br, t.radius_sm.saturating_sub(1), bg, edge, egui::StrokeKind::Inside);
         crate::icons::paint_icon(p, br.shrink(4.0), "joint", f32::from((if suppressed { t.border } else { t.icon }).a()) / 255.0);
         if suppressed {
             p.line_segment([br.left_bottom() + vec2(4.0, -4.0), br.right_top() + vec2(-4.0, 4.0)], Stroke::new(1.5, t.text_dim));
         }
-        let resp = resp.backing_on_hover_text(format!("{name}  ({kind:?} joint)\nDouble-click to edit · right-click for more"));
+        if let Some(status) = status {
+            paint_joint_status(p, br, status, false, &format!("timeline-joint:{name}"));
+        }
+        let kind_tip = format!("{kind:?} joint");
+        let resp = match joint_status_tip(app, id, name, &kind_tip, JOINT_HINT) {
+            Some(tip) => resp.backing_on_hover_status(&tip),
+            None => resp.backing_on_hover_text(format!("{name}  ({kind_tip})\n{JOINT_HINT}")),
+        };
         if resp.double_clicked() {
             open = open_joint(app, id);
         } else if resp.clicked() {
@@ -4265,7 +4649,12 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         if crate::ui_kit::Menu::context_active(&resp) {
             let items = joint_menu_items(app, (id, kind, suppressed));
             if let Some(picked) = crate::ui_kit::Menu::context_items(&resp, &items) {
-                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                if picked.id == JOINT_MENU_RENAME {
+                    // A chip has no name to edit in place: the Rename box F2 opens.
+                    crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(id), br.left_bottom());
+                } else {
+                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                }
             }
         }
         x += 32.0;
@@ -4300,6 +4689,8 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
         if grouped(app, joints.len()) {
             let shown = joints_open(app, joints.len(), JointRun::Loose);
             let header = format!("JOINTS ({})", joints.len());
+            // Folded, the header carries the worst mark of the joints under it (#27039).
+            let (status, status_tip) = if shown { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.0).collect::<Vec<_>>()) };
             let clicked = ui
                 .horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(vec2(t.form_section_icon_size, t.form_section_icon_size), egui::Sense::hover());
@@ -4309,6 +4700,15 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
                             .sense(egui::Sense::click()),
                     );
                     crate::scenario::publish_handle("timeline:joints", response.rect.center());
+                    if let Some(status) = status {
+                        // Painted just past the label, not laid out.
+                        let mark = egui::Rect::from_min_size(response.rect.right_top() + vec2(t.space_4, 0.0), vec2(t.space_12, t.space_12));
+                        paint_joint_status(ui.painter(), mark, status, false, "timeline:joints");
+                    }
+                    let response = match &status_tip {
+                        Some(tip) => response.backing_on_hover_status(tip),
+                        None => response,
+                    };
                     fold.clicked() || response.clicked()
                 })
                 .inner;
@@ -4342,6 +4742,9 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
         if suppressed {
             ui.painter().line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
         }
+        if let Some(status) = joint_status(app, id, suppressed) {
+            paint_joint_status(ui.painter(), rect, status, true, &format!("timeline-joint:{name}"));
+        }
         ui.painter().text(
             egui::pos2(icon.right() + 7.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -4349,19 +4752,37 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
             egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             if suppressed { t.text_dim } else { t.text },
         );
-        let response = response.backing_on_hover_text(format!("{name}  ({kind:?} joint)\nDouble-click to edit · right-click for more"));
+        let kind_tip = format!("{kind:?} joint");
+        let response = match joint_status_tip(app, id, &name, &kind_tip, JOINT_HINT) {
+            Some(tip) => response.backing_on_hover_status(&tip),
+            None => response.backing_on_hover_text(format!("{name}  ({kind_tip})\n{JOINT_HINT}")),
+        };
+        // A slower second click on the name renames the joint in its row, as in the browser
+        // (`row_rename`).
+        let row = egui::Id::unique(("history_joint_row", id));
+        let click = crate::row_rename::slow_click(ui, row, response.clicked(), response.clicked(), response.double_clicked(), true);
         if response.double_clicked() {
             open = open_joint(app, id);
-        } else if response.clicked() {
+        } else if click.rename {
+            app.tree.picked_joints = vec![id];
+            crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
+        } else if click.clicked {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
+        let label = egui::Rect::from_min_max(egui::pos2(icon.right() + 7.0, rect.top() + 1.0), egui::pos2(rect.right() - 3.0, rect.bottom() - 1.0));
+        crate::row_rename::editor(app, ui, row, label, &format!("history-joint-rename:{name}"));
         if response.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
             pick_joint(app, id, false);
         }
         if crate::ui_kit::Menu::context_active(&response) {
             let items = joint_menu_items(app, (id, kind, suppressed));
             if let Some(picked) = crate::ui_kit::Menu::context_items(&response, &items) {
-                run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                if picked.id == JOINT_MENU_RENAME {
+                    // The menu's Rename edits the name in the row, as a slow second click does.
+                    crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
+                } else {
+                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                }
             }
         }
     }
@@ -4400,6 +4821,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let start_open = crate::browser::rows_start_open(app);
     let open = is_open(app, key, start_open);
     let folder_shown = !app.session.folder_hidden(key);
+    // Folded, it carries the worst mark of the joints in it (#27039).
+    let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.0).collect::<Vec<_>>()) };
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
@@ -4410,6 +4833,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             icon: "folder",
             label: "Joints",
             dim: !folder_shown || searching,
+            status,
+            status_tip: status_tip.as_ref(),
             ..Default::default()
         },
     );
@@ -4429,6 +4854,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let joint_key = format!("joint:{id}");
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let (icon, tip) = joint_look(kind, constraint);
+        let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
             Spec { key: &joint_key, ..Default::default() },
@@ -4442,10 +4868,13 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 selected,
                 dim: suppressed || !visible || !folder_shown,
                 emphasis,
+                status: joint_status(app, id, suppressed),
+                status_tip: status_tip.as_ref(),
                 ..Default::default()
             },
         );
-        if let Some(resp) = &r.resp {
+        // A marked row's tooltip is its status (name, kind and why), drawn by the row.
+        if let Some(resp) = r.resp.as_ref().filter(|_| status_tip.is_none()) {
             resp.clone().backing_on_hover_text(tip);
         }
         if r.hovered {
@@ -4640,10 +5069,11 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
     }
     let key = format!("{key}/joints");
     let open = is_open(app, &key, false);
+    let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
         rows,
         Spec { key: &key, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "folder", label: "Joints", ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: "Joints", status, status_tip: status_tip.as_ref(), ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, &key, false);
@@ -4661,6 +5091,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("{key}/joint:{id}");
         let (icon, tip) = joint_look(j.kind, j.constraint);
+        let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
             Spec { key: &joint_key, ..Default::default() },
@@ -4671,25 +5102,32 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
                 label: &j.name,
                 secondary: &j.other,
                 name: true,
+                rename: true,
                 selected,
                 dim: j.suppressed || !visible || !folder_shown,
+                status: joint_status(app, id, j.suppressed),
+                status_tip: status_tip.as_ref(),
                 ..Default::default()
             },
         );
         if r.hovered {
             hovered = Some(id);
         }
-        if let Some(resp) = &r.resp {
+        if let Some(resp) = r.resp.as_ref().filter(|_| status_tip.is_none()) {
             resp.clone().backing_on_hover_text(tip);
         }
         if r.eye {
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
-        } else if r.clicked {
+        // The slower second click on the only selected joint renames it and keeps it selected.
+        } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
             pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
-        if r.double {
+        if r.slow_rename {
+            crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
+        } else if r.double {
             dialog = open_joint(app, id);
         }
+        crate::browser::inline_rename(app, rows.ui(), r.name_at(), &j.name);
         if let Some(at) = r.secondary {
             if !app.tree.picked_joints.contains(&id) {
                 pick_joint(app, id, false);
@@ -4765,6 +5203,10 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collect
 #[cfg(test)]
 #[path = "dialogs_assembly_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dialogs_assembly_pick_tests.rs"]
+mod pick_tests;
 
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.

@@ -1,9 +1,9 @@
 //! Interactive sketch tools: click points on the sketch plane (or pick sketch entities) and the
 //! tool runs the matching command. Tools are UI state only; the work is done by commands.
 
+use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -147,6 +147,9 @@ pub struct Tool {
     /// The degree Control Point Spline draws at (#12323): the Degree row of the sketch palette's
     /// Feature Options, 3 (a cubic) unless changed there.
     pub spline_degree: u8,
+    /// Orientation mode chosen for the Sketch Dimension tool before placing (#26398): Auto follows
+    /// the cursor; Aligned, Horizontal, or Vertical forces that constraint kind.
+    pub dimension_orientation: crate::dim_view::DimensionOrientation,
     /// True when the constraint/dimension tool was entered from a valid preselection: once that
     /// single operation commits, the tool unselects itself (`app.tool = None`).
     pub preselected: bool,
@@ -222,6 +225,7 @@ impl Tool {
             arc_modes: false,
             rotatable: crate::sketch_dims::last_rectangle_rotatable(),
             spline_degree: 3,
+            dimension_orientation: Default::default(),
             preselected: false,
             finished: false,
             spline_handles: Vec::new(),
@@ -526,7 +530,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
-    if crate::dim_view::editing() && crate::dim_view::live().is_none() {
+    if crate::dim_view::editing() && (crate::dim_view::live().is_none() || crate::dim_view::on_pad(pos)) {
         return;
     }
     let Some(mut tool) = app.tool.take() else { return };
@@ -645,20 +649,22 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 // An origin axis under it gives way too, as an axis does to a point.
                 hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
             }
-            let entity = if app.ui.project_link_tools {
-                active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
-                    hits.iter().find_map(|h| match h {
-                        Hit::Axis { name } => axis_pick(app, &tool, name),
-                        _ => None,
-                    })
-                })
-            } else {
-                // Keep main's hit order unless the enhanced projection workflow is enabled.
+            // The active sketch's own entity first, then an origin axis; anything else of
+            // the model is projected before the command uses it. A foreign sketch's curve
+            // never reaches the command as a bare id: ids repeat from one sketch to the
+            // next, so that id would name one of the active sketch's own curves.
+            let entity = active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
                 hits.iter().find_map(|h| match h {
-                    Hit::SketchPoint { id, .. } | Hit::SketchCurve { id, .. } => Some(id.clone()),
                     Hit::Axis { name } => axis_pick(app, &tool, name),
                     _ => None,
                 })
+            });
+            // Coincident at a sketch line's middle takes that middle, as the model edge's below
+            // (#26244): the line's middle goes onto the other pick instead of the two lines
+            // becoming collinear. A point there keeps the pick.
+            let entity = match (tool.cmd == "sketch.constraint.coincident", midpoint_of(app, proj, &hits, pos, LINE_MIDDLE_PX)) {
+                (true, Some((_, line))) if entity.as_deref() == Some(line.as_str()) => Some(json!({"midpoint": line}).to_string()),
+                _ => entity,
             };
             // Fix never projects model or foreign-sketch geometry.
             let projects = tool.cmd != "sketch.constraint.fix";
@@ -680,7 +686,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             if let Some(id) = entity
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
-                .or_else(|| if projects && app.ui.project_link_tools { project_pick(app, &hits).map(|(id, _)| id) } else { None })
+                .or_else(|| if projects { project_pick(app, &hits).map(|(id, _)| id) } else { None })
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -714,7 +720,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let hits = crate::viewport::pick_with_tool(app, Some(&tool), proj, pos);
             // The snap identifies the intended line even when another (projected) edge
             // overlaps it and wins the ordinary curve hit. Both picks can be midpoints.
-            let snapped = sketch_point_at(app, proj, pos);
+            let snapped = sketch_point_at(app, proj, pos).filter(|_| app.viewport.select_other.forced.is_none());
             crate::sketch_tools::clear_snap();
             let midpoint = snapped.and_then(|(_, snap)| snap).and_then(|id| {
                 if id.starts_with("mid:") { return Some(id); }
@@ -788,7 +794,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let typed = crate::dim_view::live();
             // A model edge or vertex (or another sketch's curve) joins as its projection, but a
             // click that only places the text of a dimension being typed projects nothing.
-            let joins = app.ui.project_link_tools && typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
+            let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
             let hit = hit.or_else(|| {
                 let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
                 let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
@@ -803,7 +809,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     // place-first flow (a distance, an angle between lines).
                     Some((id, _, midpoint_target)) if !typed && fresh(&tool, &id) => {
                         let picks = dimension_picks(&tool, id, midpoint.as_deref(), midpoint_target);
-                        match crate::dim_view::begin_live(app, picks.clone(), Some(pos)) {
+                        match crate::dim_view::begin_live(app, picks.clone(), Some(pos), tool.dimension_orientation) {
                             Ok(live) => {
                                 if !live {
                                     crate::dim_view::cancel();
@@ -836,14 +842,14 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     // second entity), its value takes the keyboard: D, click, type. A pick that
                     // doesn't keeps the place-first flow; placing reports why.
                     if curve || tool.picks.len() == 2 {
-                        let _ = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos));
+                        let _ = crate::dim_view::begin_live(app, tool.picks.clone(), Some(pos), tool.dimension_orientation);
                     }
                 }
             } else if !tool.picks.is_empty()
                 && let Some((at, _)) = sketch_point_at(app, proj, pos)
             {
                 crate::sketch_tools::clear_snap();
-                match crate::dim_view::begin_dimension(app, tool.picks.clone(), at) {
+                match crate::dim_view::begin_dimension(app, tool.picks.clone(), at, tool.dimension_orientation) {
                     Ok(()) => {
                         tool.picks.clear();
                         tool.point_picks.clear();
@@ -1213,6 +1219,10 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
             SketchPoint { id } if takes_points => Some(id.clone()),
+            // A line's middle is Coincident's point: the line it meets goes with `{midpoint}` (#26244).
+            SketchMidpoint { id } if tool.cmd == "sketch.constraint.coincident" && is_line_curve(sketch, id) => {
+                Some(json!({"midpoint": id}).to_string())
+            }
             Edge { body, point, .. } if takes_external => Some(json!({"edge": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchCurve { sketch: s, id }
                 if takes_external && curve_compatible_with_constraint(tool.cmd, state.sketch(*s).map(|ss| &ss.sketch), id) =>
@@ -1351,7 +1361,7 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         if !tool.picks.contains(&id) && crate::dim_view::live() != Some(true) {
             tool.picks.push(id);
             if tool.picks.len() == 2 {
-                match crate::dim_view::begin_live(app, tool.picks.clone(), None) {
+                match crate::dim_view::begin_live(app, tool.picks.clone(), None, tool.dimension_orientation) {
                     Ok(true) => {}
                     Ok(false) => crate::dim_view::cancel(),
                     Err(error) => app.set_status(error, true),
@@ -1413,7 +1423,16 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
-    let v = app.run("sketch.project", json!({"refs": [r]})).ok()?;
+    let v = match app.run("sketch.project", json!({"refs": [r]})) {
+        Ok(v) => v,
+        Err(error) => {
+            // A pick may refuse, but it must not silently do nothing: the reference is
+            // already projected, or its source cannot be projected. The dialog paths say
+            // why too (`already_linked`).
+            app.set_status(error, true);
+            return None;
+        }
+    };
     let link = v["links"].get(0)?;
     let first = |k: &str| link[k].get(0).and_then(Value::as_str).map(str::to_string);
     // A vertex projects to a point, and so does an edge seen end-on.
@@ -1516,7 +1535,7 @@ pub fn finish(app: &mut SolveApp) {
 /// Rubber-band preview of the shape being drawn.
 pub(crate) fn paint_preview_curve(
     mut sketch: solidcraft_engine::sketch::Sketch,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
@@ -1537,7 +1556,7 @@ pub(crate) fn paint_preview_curve(
 
 /// `phase` is where a dashed path's pattern stands at its first point (see
 /// [`crate::viewport::sketch_segments`]).
-pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     if mode == 0 {
         let screen: Vec<_> = points.iter().filter_map(|point| proj.to_screen(*point)).collect();
         if screen.len() >= 2 {
@@ -1556,7 +1575,7 @@ pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, pha
 pub(crate) fn paint_curve(
     sketch: &solidcraft_engine::sketch::Sketch,
     index: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
@@ -1571,12 +1590,12 @@ pub(crate) fn paint_curve(
 pub(crate) fn paint_curve_placed(
     sketch: &solidcraft_engine::sketch::Sketch,
     index: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
     budget: &mut solidcraft_engine::render::SamplingBudget,
-    placed: Option<&dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>,
+    placed: Option<&dyn Fn(cad_values::Seg2) -> cad_values::Seg2>,
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
         let (mode, phase) = crate::sketch_display::stroke_pattern(sketch, index, plane, &part);
@@ -1801,7 +1820,7 @@ pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
 pub(crate) fn highlight_curve(
     sk: &solidcraft_engine::sketch::Sketch,
     ci: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     budget: &mut solidcraft_engine::render::SamplingBudget,
@@ -1822,7 +1841,7 @@ pub(crate) fn highlight_point(painter: &egui::Painter, sp: Pos2) {
 fn external_pick_screen_pos(app: &SolveApp, v: &Value, proj: &Proj) -> Option<Pos2> {
     if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array) {
         let (x, y, z) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?, pt.get(2)?.as_f64()?);
-        return proj.to_screen(solidcraft_kernel::api::record::Vec3::new(x, y, z));
+        return proj.to_screen(cad_values::Vec3::new(x, y, z));
     }
     let sid = v.get("sketch").and_then(Value::as_u64)?;
     let pid = v.get("point").and_then(Value::as_str)?;
@@ -1860,7 +1879,7 @@ pub(crate) fn axis_guide_ends(anchor: Vec2, horizontal: bool, to: impl Fn(Vec2) 
 }
 
 /// The thin dashed guide the Horizontal and Vertical tools show along their direction.
-fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &solidcore_record::Plane, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &cad_values::Plane, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     let Some(ends) = axis_guide_ends(anchor, horizontal, |p| proj.to_screen(plane.to_world(p)), proj.rect) else { return };
     painter.extend(crate::ui_kit::dashed_line(&ends, painter.clip_rect(), stroke, 6.0, 4.0));
     // Where it crosses the view, for checks: flat for a horizontal guide in a top view.
@@ -1889,7 +1908,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         && let Some(sp) = to(*hp)
     {
         if !is_constraint_pick_tool(t) && pointer_ring_shown(t, sp) {
-            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, stroke);
+            let cursor_stroke = if crate::sketch_tools::reference_snap_at(*hp) { Stroke::new(stroke.width, tk.sketch_projected) } else { stroke };
+            painter.circle_stroke(sp, if snap.is_some() { 6.0 } else { 3.0 }, cursor_stroke);
         }
         if snap.as_deref() == Some("Midpoint") && t.kind == Kind::HorizontalVertical {
             painter.circle_stroke(sp, 8.0, Stroke::new(2.0, tk.accent));
@@ -1920,9 +1940,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             } else if let Ok(v) = serde_json::from_str::<Value>(id) {
                 if let Some(axis) = v.get("axis").and_then(Value::as_str) {
                     let dir = match axis {
-                        "X" => Some(solidcore_record::Vec3::X),
-                        "Y" => Some(solidcore_record::Vec3::Y),
-                        "Z" => Some(solidcore_record::Vec3::Z),
+                        "X" => Some(cad_values::Vec3::X),
+                        "Y" => Some(cad_values::Vec3::Y),
+                        "Z" => Some(cad_values::Vec3::Z),
                         _ => None,
                     };
                     if let Some(dir) = dir {
@@ -2086,7 +2106,7 @@ pub(crate) fn rounded_outline(a: Vec2, b: Vec2, r: f64) -> Vec<Vec2> {
 mod constraint_cursor_tests {
     use super::*;
     use crate::scenario::Harness;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn constraint_cursor_icon_follows_tool_and_dynamic_hv() {

@@ -18,7 +18,7 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
         ids.push(StatusId::Isolate);
     }
     if app.preferences.viewport_analysis_status {
-        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity]);
+        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
     }
     if app.preferences.viewport_section_status {
         ids.push(StatusId::Section);
@@ -141,13 +141,20 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
         StatusSetting::Zebra { stripes } => tr!("ui.viewport_status_stripes", count = &stripes.to_string()),
-        StatusSetting::Draft { pull, angle_deg } => format!("{} · {angle_deg}°", direction(pull)),
+        StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
+            format!("{} · {angle_deg}°", direction(pull))
+        }
         StatusSetting::Environment => String::new(),
         StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
         StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
+        StatusSetting::Thickness { min_mm, max_mm } => match max_mm {
+            Some(max) => format!("{} … {}", crate::prefs::show_mm(app, min_mm, 1), crate::prefs::show_mm(app, max, 1)),
+            None => format!("≥ {}", crate::prefs::show_mm(app, min_mm, 1)),
+        },
         StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
         StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
         StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
+        StatusSetting::ControlNet { face_count } => tr!("ui.viewport_status_faces", count = &face_count.to_string()),
     };
     Some(StatusItem {
         id: identity(effect),

@@ -244,7 +244,7 @@ fn item_json(index: u64, item: &Item) -> Value {
         Item::Changes { steps, summary, features, undone, .. } => {
             json!({"index": index, "kind": "changes", "steps": steps, "summary": summary, "features": features, "undone": undone})
         }
-        Item::Notice { text, error } => json!({"index": index, "kind": "notice", "text": clip(text, MAX_TEXT), "error": error}),
+        Item::Notice { text, error, .. } => json!({"index": index, "kind": "notice", "text": clip(text, MAX_TEXT), "error": error}),
     }
 }
 
@@ -286,7 +286,7 @@ fn failure_json(index: u64, item: &Item, document_id: &str, revision: u64) -> Op
                 "revision": revision,
             }))
         }
-        Item::Notice { text, error: true } => Some(json!({
+        Item::Notice { text, error: true, .. } => Some(json!({
             "index": index,
             "source": "notice",
             "command": Value::Null,
@@ -517,7 +517,7 @@ fn retract_if_failed(chat: &mut AgentChat, at: Option<usize>) -> Result<(), Stri
         .iter()
         .rev()
         .find_map(|i| match i {
-            Item::Notice { text, error: true } => Some(clip(text, 300)),
+            Item::Notice { text, error: true, .. } => Some(clip(text, 300)),
             _ => None,
         })
         .unwrap_or_default();

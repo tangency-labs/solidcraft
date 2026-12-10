@@ -18,7 +18,7 @@ use solidcraft_engine::doc::{Document, TimelineGroup};
 
 use crate::SolveApp;
 use crate::timeline_fold::{Folder, History, Strip};
-use crate::ui_kit::HistoryGroupChip;
+use crate::ui_kit::{HistoryGroupChip, Status};
 
 /// The key that remembers a folder was opened or folded in its design (the History beside the
 /// browser uses it too; `history_folds`).
@@ -191,6 +191,28 @@ fn build(
     out
 }
 
+/// The joints in `folder` and in the folders inside it, at any depth: the ones whose marks a
+/// folded folder carries (#27039).
+pub(crate) fn joints_within(doc: &Document, folder: u64) -> Vec<u64> {
+    let mut folders = vec![folder];
+    let mut out = Vec::new();
+    // A folder is visited once, so a parent cycle in a damaged design cannot loop.
+    let mut seen = HashSet::new();
+    while let Some(id) = folders.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for group in &doc.timeline_groups {
+            if group.id == id {
+                out.extend(group.joints.iter().copied());
+            } else if group.parent == Some(id) {
+                folders.push(group.id);
+            }
+        }
+    }
+    out
+}
+
 /// Each folder's own joints, in the design's joint order; ids no joint has any more are left out.
 fn folder_joints(doc: &Document) -> HashMap<u64, Vec<u64>> {
     let folder_of: HashMap<u64, u64> = doc.timeline_groups.iter().flat_map(|g| g.joints.iter().map(move |j| (*j, g.id))).collect();
@@ -255,6 +277,8 @@ pub(crate) fn folder_chip(
     };
     let joints = count.saturating_sub(folder.end - folder.start);
     let state = history.inside(folder.start, folder.end, folder.open);
+    // A joint inside in error marks it as a feature inside does (#27039).
+    let (joint_status, joint_tip) = crate::dialogs_assembly::worst_joint_status(app, &joints_within(&app.session.doc, folder.id));
     let picked = app.tree.picked_timeline_groups.contains(&folder.id)
         || (!folder.open && history.folders.joints.get(&folder.id).is_some_and(|j| j.iter().any(|j| app.tree.picked_joints.contains(j))));
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
@@ -266,12 +290,15 @@ pub(crate) fn folder_chip(
         selected: state.selected || picked,
         hovered: state.hovered,
         dim: history.view.index(folder.start) >= strip.marker && folder.start < folder.end,
-        error: state.error,
-        warning: state.warning,
+        error: state.error || joint_status == Some(Status::Error),
+        warning: state.warning || joint_status == Some(Status::Warning),
         accent: strip.accent,
     };
     let rect = egui::Rect::from_min_size(at, chip.size(p));
     let response = ui.interact(rect, ui.scope_id().with(("feature_folder", folder.id)), egui::Sense::click());
+    if let Some(status) = joint_status {
+        crate::scenario::publish_handle(&format!("timeline-folder-joint-status:{}:{name}", status.icon()), rect.center());
+    }
     crate::scenario::publish_target(&format!("timeline-folder-chip:{name}"), rect);
     chip.paint(p, rect, response.hover_pos());
     let features = folder.end - folder.start;
@@ -280,7 +307,17 @@ pub(crate) fn folder_chip(
         _ => format!("{} and {}", counted(features, "feature"), counted(joints, "joint")),
     };
     let tip = if folder.open { "click to fold them" } else { "click to show each one" };
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(format!("{name}: {what}, {tip}"));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A failed feature inside outranks a joint's warning: the tip then names no joint.
+    let joint_tip = joint_tip.filter(|_| !(state.error && joint_status == Some(Status::Warning)));
+    let response = match joint_tip {
+        // The joint in error first, then what the folder holds.
+        Some(mut why) => {
+            why.tail = format!("{name}: {what}, {tip}");
+            response.backing_on_hover_status(&why)
+        }
+        None => response.backing_on_hover_text(format!("{name}: {what}, {tip}")),
+    };
     if response.clicked() {
         set_open(app, folder.id, !folder.open);
     }

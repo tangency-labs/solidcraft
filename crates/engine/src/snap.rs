@@ -13,10 +13,10 @@
 
 use serde::Serialize;
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
+use solidcraft_kernel::services::brep::eval::CurveEval;
 use solidcraft_kernel::{Body, EdgeCircle};
 
 use crate::cmd::Shape;

@@ -1712,7 +1712,9 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
         let content = r["result"]["content"].as_array().unwrap();
         let first = content[0]["text"].as_str().unwrap().to_string();
         assert!(
-            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            first.starts_with(
+                "features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall may be too thick: no room for a cavity"
+            ),
             "{first}"
         );
         let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
@@ -3012,7 +3014,54 @@ fn a_bridged_request_carries_the_agents_folders() {
     assert_eq!(got["allow_paths"], json!([dir.to_string_lossy()]), "{got}");
     assert_eq!(got["command"], "file.new");
     assert_eq!(got["sent_token"], "0123456789abcdef0123456789abcdef");
+    assert!(got.get("allow_open_design").is_none(), "PathScope::new confines active design: {got}");
     echo.join().unwrap();
+}
+
+/// #26031: only a bridged server started without any explicit `--allow-path` sets
+/// `allow_open_design: true`; passing `--allow-path` (even one that doesn't exist) keeps the
+/// session confined to its own folders on the app side.
+#[test]
+fn bridged_open_design_flag_follows_explicit_allow_paths() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use solidcraft_engine::io::vfs::scoped;
+    let base = std::env::temp_dir().join(format!("solidcraft-mcp-open-flag-{}", std::process::id()));
+    let existing = base.join("allowed");
+    std::fs::create_dir_all(&existing).unwrap();
+    let missing = base.join("does-not-exist");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let echo = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for _ in 0..3 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            writeln!(&stream, "{}", json!({"id": req["id"], "ok": true, "result": req["params"]})).unwrap();
+        }
+    });
+    let mut b = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let call = |b: &mut crate::Remote, scope| {
+        scoped(Some(scope), || crate::Backend::call(b, "engine.execute", json!({"command": "parameters.list"}))).unwrap()
+    };
+
+    let without_flag = crate::agent_scope_with(None, []);
+    assert!(without_flag.follows_open_design());
+    assert_eq!(call(&mut b, without_flag)["allow_open_design"], json!(true));
+
+    let with_existing = crate::agent_scope_with(None, [existing.clone()]);
+    assert!(!with_existing.follows_open_design());
+    assert!(call(&mut b, with_existing).get("allow_open_design").is_none());
+
+    let with_missing = crate::agent_scope_with(None, [missing]);
+    assert!(!with_missing.follows_open_design());
+    assert!(call(&mut b, with_missing).get("allow_open_design").is_none());
+
+    echo.join().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A server started before its first tool call keeps no connection waiting (the app closes one
@@ -5168,8 +5217,9 @@ fn describe_command_and_strict_parameter_checking() {
 
 /// Bridged to an app (#9072), the server checks each call against its command's contract before
 /// sending it, as a headless session does: the app's own session checks nothing. `strict` sends
-/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, and a command
-/// this server has no contract for goes to the app unchecked.
+/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, `off` still
+/// refuses a batch that breaks one, and a command this server has no contract for goes to the app
+/// unchecked.
 #[test]
 fn a_bridged_server_checks_calls_at_its_param_check_level() {
     use solidcraft_engine::schema::ParamCheck;
@@ -5224,6 +5274,11 @@ fn a_bridged_server_checks_calls_at_its_param_check_level() {
     assert_eq!(sent("engine.batch"), 1);
 
     let mut s = bridged(ParamCheck::Off);
+    // At `off` a batch is still checked here, as `call_command` checks a call, and nothing is sent.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [good, misspelt]}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(text(&r).contains(warning), "{r}");
+    assert_eq!(sent("engine.batch"), 1, "refused unsent: only warn's batch went");
     let r = tool(&mut s, "execute", misspelt);
     assert_eq!(r.get("param_warnings"), None, "{r}");
 }
@@ -6875,6 +6930,8 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     for (step, expected_cmd) in [
         (json!({"command": "save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
         (json!({"command": "file.save", "params": {"path": sc_path.to_string_lossy()}}), "file.save"),
+        (json!({"command": "file.save_all", "params": {}}), "file.save_all"),
+        (json!({"command": "file.future_unknown_save", "params": {}}), "file.future_unknown_save"),
         (json!({"command": "file.save_as", "params": {"path": sc_path.to_string_lossy()}}), "file.save_as"),
         (json!({"command": "export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
         (json!({"command": "file.export", "params": {"path": step_path.to_string_lossy()}}), "file.export"),
@@ -7544,6 +7601,61 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
 }
 
+/// Connected external desktop clients get the six `assistant_*` tools alongside `CORE_TOOLS`,
+/// while headless sessions and the in-app Assistant keep only `CORE_TOOLS`.
+#[test]
+fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
+    struct DesktopCoreBackend {
+        headless: Headless,
+        in_app_assistant: bool,
+        fail_app_options: bool,
+    }
+    impl crate::Backend for DesktopCoreBackend {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            crate::Backend::call(&mut self.headless, method, params)
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "desktop mock".into()
+        }
+        fn app_options(&mut self) -> Result<Option<Value>, String> {
+            if self.fail_app_options {
+                return Err("busy".into());
+            }
+            Ok(Some(json!({"compact": false, "in_app_assistant": self.in_app_assistant})))
+        }
+    }
+
+    let list_names = |s: &mut Server| -> Vec<String> {
+        let listed = call(s, 1, "tools/list", json!({}));
+        listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let mut external = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let external_names = list_names(&mut external);
+    for name in crate::CORE_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing core tool `{name}`: {external_names:?}");
+    }
+    for name in crate::ASSISTANT_TOOLS {
+        assert!(external_names.iter().any(|n| n == name), "missing assistant tool `{name}`: {external_names:?}");
+    }
+    assert_eq!(external_names.len(), crate::CORE_TOOLS.len() + crate::ASSISTANT_TOOLS.len());
+
+    let mut in_app = Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: true, fail_app_options: false }))
+        .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let in_app_names = list_names(&mut in_app);
+    assert_eq!(in_app_names, crate::CORE_TOOLS);
+
+    let mut unavailable =
+        Server::new(Box::new(DesktopCoreBackend { headless: Headless::default(), in_app_assistant: false, fail_app_options: true }))
+            .with_options(crate::Options { core_tools: true, ..Default::default() });
+    let unavailable_names = list_names(&mut unavailable);
+    assert_eq!(unavailable_names, crate::CORE_TOOLS);
+}
+
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.
 #[test]
 fn core_instructions_name_only_listed_tools() {
@@ -7595,6 +7707,43 @@ fn call_command_checks_params_then_runs() {
     assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
     let refused = raw_tool(&mut s, "batch", json!({"commands": [{"command": "find_commands", "params": {"query": "box"}}]}));
     assert!(refused.to_string().contains("call it on its own"), "{refused}");
+}
+
+/// At the default `--param-check off`, a `batch` step is checked against its command's schema
+/// before anything runs, as `call_command` checks a call: a key the command doesn't take would
+/// otherwise be dropped. A `solid.box` cut given `centred: true` and `corner` (the keys a box
+/// placed by its centre has in the timeline) was built from its corner, and the batch said
+/// nothing.
+#[test]
+fn a_batch_step_is_checked_against_its_schema_as_call_command_is() {
+    let mut s = server();
+    let size = json!({"length": 10, "width": 10, "height": 10});
+    let mut stored = size.clone();
+    stored["centred"] = json!(true);
+    stored["corner"] = json!([0, 0, 5]);
+    let why = "unknown key `centred`; did you mean `center`?";
+    let called = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": stored}));
+    assert!(called["result"]["content"][0]["text"].as_str().unwrap_or_default().contains(why), "{called}");
+    for step in
+        [json!({"command": "solid.box", "params": stored}), json!({"command": "call_command", "params": {"id": "solid.box", "params": stored}})]
+    {
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": size}, step]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{r}");
+        let reply: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap_or_default()).unwrap();
+        assert_eq!((&reply["failed"]["index"], &reply["completed"], &reply["not_run"]), (&json!(1), &json!(0), &json!([0, 1])), "{reply}");
+        assert!(reply["failed"]["error"].as_str().unwrap_or_default().contains(why), "{reply}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "the refused batches ran nothing");
+
+    // The command's own key centres the box.
+    let mut centred = size.clone();
+    centred["center"] = json!([0, 0, 5]);
+    tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": centred}]}));
+    let bbox = tool(&mut s, "measure", json!({}))["bodies"][0]["bbox"].clone();
+    let at = |corner: &str| -> Vec<f64> { bbox[corner].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    for (got, want) in at("min").iter().chain(&at("max")).zip([-5.0, -5.0, 0.0, 5.0, 5.0, 10.0]) {
+        assert!((got - want).abs() < 1e-9, "{bbox}");
+    }
 }
 
 #[test]
@@ -7962,4 +8111,227 @@ fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
 
     drop(to_server);
     server_thread.join().unwrap();
+}
+
+/// Pure read-only inspection calls (`measure`, `execute { command: "joint.list" }`, and
+/// `execute { command: "component.links" }`) are served concurrently via `side_call` while a slow
+/// `component.link_mode` call is blocked in flight on `scripted_app`, never stalling behind it.
+#[test]
+fn side_call_serves_measure_joint_list_and_component_links_concurrently_while_link_mode_is_in_flight() {
+    use std::collections::HashMap;
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_link = Arc::new(AtomicBool::new(false));
+    let link_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_link);
+    let started = Arc::clone(&link_started);
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("component.link_mode")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"component": "Arm", "mode": "linked"}})
+        }
+        (Some("engine.execute"), Some("inspect.measure")) => {
+            json!({"ok": true, "result": {"body_count": 1, "bodies": [{"name": "Body1", "volume_mm3": 125.0}], "total": {"volume_mm3": 125.0}}})
+        }
+        (Some("engine.execute"), Some("joint.list")) => {
+            json!({"ok": true, "result": {"joints": [{"name": "Rev1", "type": "revolute"}]}})
+        }
+        (Some("engine.execute"), Some("component.links")) => {
+            json!({"ok": true, "result": {"links": [{"component": "Arm", "mode": "embedded"}]}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(
+        to_server,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "component.link_mode", "params": {"component": "Arm", "mode": "linked"}}}})
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !link_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link_started.load(Ordering::SeqCst));
+
+    // Send measure, joint.list, and component.links while component.link_mode is still blocked.
+    for (id, name, arguments) in [
+        (2, "measure", json!({})),
+        (3, "execute", json!({"command": "joint.list", "params": {}})),
+        (4, "execute", json!({"command": "component.links", "params": {}})),
+    ] {
+        writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+            .unwrap();
+    }
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut by_id = HashMap::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let id = reply["id"].as_i64().unwrap_or_else(|| panic!("expected numeric id: {reply}"));
+        assert_ne!(id, 1, "read-only side calls must answer before blocked component.link_mode returns: {reply}");
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        by_id.insert(id, reply);
+    }
+
+    assert!(by_id[&2]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("125.0"), "{:?}", by_id[&2]);
+    assert!(by_id[&3]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("Rev1"), "{:?}", by_id[&3]);
+    assert!(by_id[&4]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("embedded"), "{:?}", by_id[&4]);
+
+    // Now release the blocked `component.link_mode` and verify it completes cleanly too.
+    release_link.store(true, Ordering::SeqCst);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let link_reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(link_reply["id"], 1, "{link_reply}");
+    assert_ne!(link_reply["result"]["isError"], true, "{link_reply}");
+    assert!(link_reply["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"linked\""), "{link_reply}");
+
+    let seen_log = seen.lock().unwrap();
+    assert!(seen_log.0 >= 2, "side calls must use separate connections: {:?}", seen_log);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute component.link_mode"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute inspect.measure"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute joint.list"), "{:?}", seen_log.1);
+    assert!(seen_log.1.iter().any(|m| m == "engine.execute component.links"), "{:?}", seen_log.1);
+    drop(seen_log);
+
+    drop(to_server);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn side_call_and_remote_read_only_classification_stay_aligned() {
+    let read_only_commands = [
+        "document.list",
+        "document.revision",
+        "document.selection",
+        "document.inspect",
+        "doc.info",
+        "engine.commands",
+        "engine.describe",
+        "body.list",
+        "body.topology",
+        "component.list",
+        "component.links",
+        "feature.list",
+        "timeline.list",
+        "parameter.list",
+        "material.list",
+        "joint.list",
+        "joint.inspect",
+        "configuration.list",
+        "view.list",
+        "inspect.measure",
+        "model.edges",
+        "model.faces",
+        "sketch.inspect",
+    ];
+    let same_conn_read_only_commands = ["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+    for cmd in read_only_commands {
+        let exec_line =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": cmd}}}).to_string();
+        assert!(crate::server::side_call(&exec_line).is_some(), "execute {cmd} must be allowed as side_call");
+
+        let upper_line =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": format!(" {} ", cmd.to_ascii_uppercase())}}})
+                .to_string();
+        assert!(crate::server::side_call(&upper_line).is_some(), "execute {cmd} uppercase/whitespace must be allowed as side_call");
+
+        let call_cmd_line =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "call_command", "arguments": {"id": cmd}}}).to_string();
+        assert!(crate::server::side_call(&call_cmd_line).is_some(), "call_command {cmd} must be allowed as side_call");
+
+        let expect_same_conn = same_conn_read_only_commands.contains(&cmd);
+        assert_eq!(
+            crate::backend::remote::is_read_only_query("engine.execute", &json!({"command": cmd})),
+            expect_same_conn,
+            "remote engine.execute {cmd} same-connection read_only mismatch"
+        );
+        assert_eq!(
+            crate::backend::remote::is_read_only_query("command", &json!({"id": cmd})),
+            expect_same_conn,
+            "remote command {cmd} same-connection read_only mismatch"
+        );
+    }
+
+    for tool in ["measure", "inspect_design", "body_topology", "find_commands", "list_commands", "describe_command"] {
+        let line = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}}).to_string();
+        assert!(crate::server::side_call(&line).is_some(), "tool {tool} must be allowed as side_call");
+    }
+
+    for mutating in ["component.link_mode", "solid.box", "doc.open", "parameters.change", "edit.checkpoint", "plugin.run"] {
+        let line =
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": mutating}}}).to_string();
+        assert!(crate::server::side_call(&line).is_none(), "mutating {mutating} must NOT be allowed as side_call");
+        assert!(
+            !crate::backend::remote::is_read_only_query("engine.execute", &json!({"command": mutating})),
+            "mutating {mutating} must NOT be read_only"
+        );
+    }
+
+    for method in ["document.revision", "document.selection", "mcp.options"] {
+        assert!(crate::backend::remote::is_read_only_query(method, &json!({})), "{method} must be read_only");
+    }
+    // Design-content inspection waits behind an outstanding request on the same connection
+    // (matching SolidCraft::is_read_only on the control server); concurrent MCP calls use side_call.
+    assert!(!crate::backend::remote::is_read_only_query("document.inspect", &json!({})));
+    assert!(crate::backend::remote::is_read_only_query("ui.documents", &json!({})));
+    assert!(!crate::backend::remote::is_read_only_query("ui.documents", &json!({"action": "close"})));
+}
+
+#[test]
+fn document_argument_targets_remote_calls_and_guards_headless() {
+    for compact in [false, true] {
+        let defs = crate::tool_definitions_with(crate::Options { compact, ..Default::default() });
+        for name in ["execute", "batch", "inspect_design", "measure", "screenshot"] {
+            let def = defs.iter().find(|d| d["name"] == name).unwrap();
+            assert!(def["inputSchema"]["properties"].get("document").is_some(), "{name} missing document (compact={compact})");
+        }
+    }
+
+    let (addr, seen) = scripted_app(|req| match req["method"].as_str() {
+        Some("document.inspect") => json!({"ok": true, "result": {"document_id": "bg-1", "bodies": [], "sketches": [], "timeline": []}}),
+        Some("engine.execute") => json!({"ok": true, "result": {"feature": 1}}),
+        Some("document.selection") => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::new(&addr, None);
+    let r =
+        crate::tools::call_tool(&mut remote, "inspect_design", &json!({"document": "bg-1", "measure": false, "sketches": false, "joints": false}));
+    assert_ne!(r["isError"], true, "{r}");
+    let r = crate::tools::call_tool(
+        &mut remote,
+        "execute",
+        &json!({"document": "bg-1", "command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}),
+    );
+    assert_ne!(r["isError"], true, "{r}");
+    let _log = seen.lock().unwrap();
+
+    let mut headless = Server::new(Box::new(crate::Headless::default()));
+    let bad = raw_tool(&mut headless, "inspect_design", json!({"document": "other-tab", "measure": false}));
+    assert_eq!(bad["result"]["isError"], true, "{bad}");
+    let matching_id = {
+        let rev = raw_tool(&mut headless, "execute", json!({"command": "document.revision"}));
+        let parsed: Value = serde_json::from_str(rev["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        parsed["document_id"].as_str().unwrap().to_string()
+    };
+    let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
 }

@@ -27,6 +27,21 @@ fn named(names: &[&str]) -> Vec<Named> {
 }
 
 #[test]
+fn sphere_pieces_keep_their_bounds_without_renaming_their_neighbours() {
+    let mut faces = named(&["F1:top", "F1:top", "F2:side", "F2:side", "F1:bottom", "F3:side"]);
+    for sphere in &mut faces[2..4] {
+        sphere.synonyms.push("F2:sphere".into());
+    }
+    // One top piece touches the sphere, the other a cylinder, also named "side".
+    let names = qualify(faces, &[(0, 2), (1, 5), (3, 4)]);
+    assert_eq!(names.faces[0], "F1:top");
+    assert_eq!(names.faces[1], "F1:top#[F3:side]");
+    assert_eq!(names.faces[2], "F2:side#[F1:top]");
+    assert_eq!(names.faces[3], "F2:side#[F1:bottom]");
+    assert!(names.verified(2) && names.verified(3));
+}
+
+#[test]
 fn pieces_are_told_apart_by_the_faces_only_they_touch() {
     // A top face cut in two by a slot: each piece touches the front and back walls (common),
     // its own end wall and its own slot wall.
@@ -431,9 +446,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     assert_eq!(tops.len(), 1, "one top face");
     let names = crate::naming::names(&body);
     assert!(names.verified(tops[0]), "the top face's name follows exact history: {:?}", names.faces);
-    let target = doc
-        .lineage_face_target(&body, tops[0], solidcraft_kernel::api::record::Vec3::new(10.0, 0.0, 25.0))
-        .expect("a sketch can attach to the top face");
+    let target = doc.lineage_face_target(&body, tops[0], cad_values::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
 
     // A taller part: the attachment finds the top face at its new height.
     let taller = doc_of(35.0);

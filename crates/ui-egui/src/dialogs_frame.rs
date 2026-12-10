@@ -8,8 +8,8 @@
 
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
 use crate::tool_form::Field;
+use cad_values::Vec2;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
@@ -240,8 +240,8 @@ pub struct Centreline {
     pub id: String,
     pub pair: Option<usize>,
     pub sketch: Option<u64>,
-    pub a: solidcore_record::Vec3,
-    pub b: solidcore_record::Vec3,
+    pub a: cad_values::Vec3,
+    pub b: cad_values::Vec3,
 }
 
 /// How near the pointer a centreline lights up and takes a click, in points.
@@ -1795,7 +1795,7 @@ fn no_gap(s: &Session, g: &str) -> bool {
 /// Where a point picked into the path is in the world, as the view shows it: a sketch point picked across sketches
 /// (`<sketch>:<point>`) where its sketch puts it, a construction point where it is built, any other pick as
 /// [`crate::primitive_placement::world_point`] finds it.
-fn path_point(s: &Session, sel: &Sel) -> Option<solidcore_record::Vec3> {
+fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
     match sel {
         Sel::SketchPoint { id } if id.contains(':') => {
             let (sketch, point) = id.split_once(':')?;
@@ -2028,7 +2028,7 @@ pub fn trim_rows(host: &mut impl ToolBody, t: &mut Trim) -> bool {
 }
 
 /// The body a pick names, when it is a member's: the member, a face of it, or an edge or corner
-/// of it (a click near its edge, or a window over it, still butts the member).
+/// of it (a click near its edge, or a window over it, still names the member to trim).
 fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     let body = match pick {
         Sel::Body { name } => name,
@@ -2036,6 +2036,37 @@ fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
         _ => return None,
     };
     app.session.model.state().frame_member(body).is_some().then(|| body.clone())
+}
+
+/// Whether `body` is a frame member nothing has changed since it was made, so its line and
+/// profile still describe it and a pick on it can butt it.
+fn unchanged_member(s: &Session, body: &str) -> bool {
+    let st = s.model.state();
+    st.frame_member(body).zip(st.body(body)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+}
+
+/// A window in Trim/Extend's To: the edges it takes of an unchanged member, when there are
+/// several, are that member (a window means "these members"); a lone edge stays its line.
+pub(crate) fn trim_window(s: &Session, sels: Vec<Sel>) -> Vec<Sel> {
+    let mut edges: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for x in &sels {
+        if let Sel::Edge { body, .. } = x {
+            *edges.entry(body.as_str()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<Sel> = Vec::new();
+    for x in &sels {
+        let pick = match x {
+            Sel::Edge { body, .. } if edges.get(body.as_str()).is_some_and(|n| *n > 1) && unchanged_member(s, body) => {
+                Sel::Body { name: body.clone() }
+            }
+            _ => x.clone(),
+        };
+        if !out.contains(&pick) {
+            out.push(pick);
+        }
+    }
+    out
 }
 
 /// The command Trim/Extend's OK runs (`extra`: parameters kept from the feature being edited).
@@ -2052,14 +2083,17 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
     }
     let mut to: Vec<Value> = Vec::new();
     for pick in crate::selection::items(inputs, 1) {
-        let member = member_body(app, pick).filter(|name| {
+        // A member's body or a face of it butts the member; a straight edge of it is that edge's
+        // line and a corner that point, as on any other body. A curved edge has no line: it
+        // butts the member. (A window's edges of one member arrive as its body: `trim_window`.)
+        let member = member_body(app, pick).filter(|name| match pick {
+            // Picking the whole body of a changed member still gives the refusal.
+            Sel::Body { .. } => true,
             // A face picked on a changed member follows that actual face, rather than using
-            // a stale sketch/profile side. Picking the whole body still gives the refusal.
-            if !matches!(pick, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
-                return true;
-            }
-            let st = app.session.model.state();
-            st.frame_member(name).zip(st.body(name)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+            // a stale sketch/profile side.
+            Sel::Face { .. } => unchanged_member(&app.session, name),
+            Sel::Edge { .. } => !crate::dialogs::is_straight_edge(&app.session, pick) && unchanged_member(&app.session, name),
+            _ => false,
         });
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.

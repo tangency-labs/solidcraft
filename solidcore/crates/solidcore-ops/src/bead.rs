@@ -12,15 +12,24 @@
 //! indices; [`inside_corners`] and [`pair_angle`] read the corners an edge has and the angle of
 //! one.
 
-use solidcore::blend::weld_bead::{bead_body, span_lengths as span_lengths_on, BeadEnd};
+use solidcore::blend::foot_blend::{foot_end, FootBlend};
+/// How two beads round an outside corner meet ([`beads_with`]): the kernel's.
+pub use solidcore::blend::weld_bead::OutsideCorner;
+use solidcore::blend::weld_bead::{
+    bead_body, bead_body_with, beads_among, joints_found_between, span_lengths as span_lengths_on,
+    BeadEnd, BeadJoint,
+};
+use solidcore::curve::curve::Curve;
+use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::bead::{equal_legs_for_throat, BeadSpan};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
-use solidcore::{Brep, Kernel, SolidError};
+use solidcore::topology::FaceId;
+use solidcore::{Brep, Kernel, Point3, SolidError};
 
 use crate::blend::{sized_on, MAX_SIZE};
 use crate::body::{finish_under, Body, Contract, Expect};
-use crate::session::{measure_body, with_body};
+use crate::session::{measure_body, run_on, with_body};
 use crate::{Error, FitKind, Order, Result};
 
 /// A joint a bead is laid along, on one of the bodies of a [`beads`] call.
@@ -70,6 +79,20 @@ pub enum Joint {
 /// not in an inside corner between its two faces and another face standing in their corner;
 /// the kernel's other errors.
 pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Body>> {
+    beads_with(bodies, joints, sagitta, OutsideCorner::default())
+}
+
+/// [`beads`] with two beads round an outside corner meeting as `corner` asks: wrapped round it
+/// (the default) or mitred to a sharp point ([`OutsideCorner`]).
+///
+/// # Errors
+/// Those of [`beads`].
+pub fn beads_with(
+    bodies: &[&Body],
+    joints: &[Joint],
+    sagitta: f64,
+    corner: OutsideCorner,
+) -> Result<Vec<Body>> {
     let leg_ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
     let distinct = bodies
         .iter()
@@ -97,7 +120,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
         if on.is_empty() {
             continue;
         }
-        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta))? {
+        match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta, corner))? {
             Ok(bead) => made.push(bead),
             Err(e) => {
                 let Error::TooLarge {
@@ -147,6 +170,7 @@ fn on_body(
     b: &mut Brep,
     on: &[(usize, Joint)],
     sagitta: f64,
+    corner: OutsideCorner,
 ) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for &(
@@ -170,7 +194,7 @@ fn on_body(
         });
     }
     let square = [BeadEnd::Square; 2];
-    let bead = match bead_body(k, b, &edges, &sizes, sagitta, &pairs, &[], square) {
+    let bead = match bead_body_with(k, b, &edges, &sizes, sagitta, &pairs, &[], square, corner) {
         Ok(bead) => bead,
         Err(e) => return refused(k, b, e).map(Err),
     };
@@ -287,18 +311,573 @@ pub fn weld_body(
                 Err(_) => return Ok(Err(Error::Argument)),
             }
         }
-        let end = |e: End| match e {
-            End::Square => BeadEnd::Square,
-            End::Taper => BeadEnd::Taper,
-            End::Round => BeadEnd::Round,
-        };
-        let bead = match bead_body(k, b, &edges, &sizes, sagitta, &pairs, &along, ends.map(end)) {
+        let bead = match bead_body(
+            k,
+            b,
+            &edges,
+            &sizes,
+            sagitta,
+            &pairs,
+            &along,
+            ends.map(bead_end),
+        ) {
             Ok(bead) => bead,
             Err(e) => return refused(k, b, e).map(Err),
         };
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
             .map(|(bead, proof)| Body::held(bead, proof)))
     })?
+}
+
+/// One joint of a [`weld_among`] call, its parts named by their places in the call's `parts`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Placed {
+    /// An edge of one part, as [`weld_body`]'s runs.
+    Run {
+        /// The part's place in `parts`.
+        part: usize,
+        /// The edge, its faces and its size, by the part's record indices.
+        run: Run,
+    },
+    /// Two faces of two parts along the line where they meet.
+    Between(Between),
+    /// Two faces of two parts along every edge of one that lies on the other ([`Meet`]).
+    Meet(Meet),
+}
+
+/// A joint between two parts found from the parts: face `faces[0]` of `parts[0]` and face
+/// `faces[1]` of `parts[1]` (record indices) along each edge of one of the faces that lies on the
+/// other in an inside corner, straight or curved (a rod or a tube standing on a plate: its foot's
+/// circle). An edge that lies on the other face over part of its length only (a web longer than
+/// the plate it stands on) is welded where it does, and stops where that part ends
+/// ([`meet_read`] says which were cut short). The kernel's `joints_found_between`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Meet {
+    /// The two parts' places in `parts`, the first leg's part first.
+    pub parts: [usize; 2],
+    /// The two faces, each by its part's record index, the first leg's first.
+    pub faces: [usize; 2],
+    /// The bead's size on each of the joints.
+    pub size: Size,
+}
+
+/// A joint between two parts: face `faces[0]` of `parts[0]` and face `faces[1]` of `parts[1]`
+/// (record indices), along the straight line `line` (its two ends) where the two faces meet. A
+/// joint found from the parts, curved ones included, is a [`Meet`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Between {
+    /// The two parts' places in `parts`, the first leg's part first.
+    pub parts: [usize; 2],
+    /// The two faces, each by its part's record index, the first leg's first.
+    pub faces: [usize; 2],
+    /// The joint's two ends.
+    pub line: [[f64; 3]; 2],
+    /// The bead's size on this joint.
+    pub size: Size,
+}
+
+/// One weld's beads along `joints` among the separate parts `parts` (each with its record order),
+/// as one body: edges of one part ([`Placed::Run`]) and joints between two parts
+/// ([`Placed::Between`]), joined where their ends meet, with the profile `sagitta`, the spans and
+/// the ends of [`weld_body`] (the kernel's `beads_among`). It is built on copies, so every part is
+/// left as it was, built or refused.
+///
+/// # Errors
+/// [`Error::Argument`] for no joints, a part listed twice, a part, edge or face index past its
+/// list, and the numbers [`weld_body`] refuses; the kernel's refusals as [`weld_body`] gives them
+/// (a joint whose line does not lie on both its faces, or whose faces do not meet in an inside
+/// corner along it, among them).
+pub fn weld_among(
+    parts: &[(&Body, &Order)],
+    joints: &[Placed],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    ends: [End; 2],
+) -> Result<Body> {
+    let ok = |l: f64| l.is_finite() && l > 0.0 && l <= MAX_SIZE;
+    let sized = |s: Size| match s {
+        Size::Legs(legs) => legs.into_iter().all(ok),
+        Size::Throat(a) => ok(a),
+    };
+    let distinct = parts
+        .iter()
+        .enumerate()
+        .all(|(i, (a, _))| !parts.iter().skip(i + 1).any(|(b, _)| std::ptr::eq(*a, *b)));
+    let valid = |j: &Placed| match *j {
+        Placed::Run { part, run } => part < parts.len() && sized(run.size),
+        Placed::Between(b) => {
+            b.parts.iter().all(|&p| p < parts.len())
+                && sized(b.size)
+                && b.line.iter().flatten().all(|v| v.is_finite())
+        }
+        Placed::Meet(m) => m.parts.iter().all(|&p| p < parts.len()) && sized(m.size),
+    };
+    if joints.is_empty()
+        || !distinct
+        || !sagitta.is_finite()
+        || !joints.iter().all(valid)
+        || !spans.iter().flatten().all(|v| v.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    // the orders' ids name the faces and edges of the copies they map to
+    let mut copies = Vec::with_capacity(parts.len());
+    for &(body, order) in parts {
+        copies.push(body.copy_with_order(order)?);
+    }
+    let inputs: Vec<(&'static str, &Body)> = copies.iter().map(|(c, _)| ("part", c)).collect();
+    run_on("weld_among", &inputs, |k| {
+        let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
+        let mut refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
+        let mut placed = Vec::with_capacity(joints.len());
+        let mut sizes = Vec::with_capacity(joints.len());
+        for joint in joints {
+            if let Placed::Meet(meet) = *joint {
+                let found = match meet_joints(k, &copies, &refs, &meet) {
+                    Ok(found) => found,
+                    Err(e) => return first_refused(k, &refs, e),
+                };
+                let Some((first, _)) = found.first() else {
+                    return first_refused(k, &refs, no_meeting());
+                };
+                let legs = match meet.size {
+                    Size::Legs(legs) => legs,
+                    Size::Throat(a) => match angle_of(k, &refs, first) {
+                        Ok(angle) => [equal_legs_for_throat(a, angle, sagitta); 2],
+                        Err(e) => return first_refused(k, &refs, e),
+                    },
+                };
+                if !legs.into_iter().all(ok) {
+                    return Ok(Err(Error::Argument));
+                }
+                sizes.extend(found.iter().map(|_| ChamferSize::Distances(legs)));
+                placed.extend(found.into_iter().map(|(joint, _)| joint));
+                continue;
+            }
+            let (bead_joint, size) = match *joint {
+                Placed::Run { part, run } => {
+                    let (Some((_, mapped)), Some(b)) = (copies.get(part), refs.get(part)) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let Some(&e) = mapped.edges.get(run.edge) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let pair = match run.faces {
+                        Some([f, g]) => match (mapped.faces.get(f), mapped.faces.get(g)) {
+                            (Some(&f), Some(&g)) => Some([f, g]),
+                            _ => return Ok(Err(Error::Argument)),
+                        },
+                        None => None,
+                    };
+                    let size = match run.size {
+                        Size::Legs(legs) => Size::Legs(legs),
+                        Size::Throat(a) => {
+                            match solidcore::blend::weld_bead::pair_angle(k, b, e, pair) {
+                                Ok(angle) => {
+                                    Size::Legs([equal_legs_for_throat(a, angle, sagitta); 2])
+                                }
+                                Err(e) => return refused(k, b, e).map(Err),
+                            }
+                        }
+                    };
+                    (
+                        BeadJoint::Edge {
+                            body: part,
+                            edge: e,
+                            pair,
+                        },
+                        size,
+                    )
+                }
+                Placed::Between(between) => {
+                    let joint = match between_joint(&copies, &between) {
+                        Ok(j) => j,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let size = match between.size {
+                        Size::Legs(legs) => Size::Legs(legs),
+                        Size::Throat(a) => match angle_of(k, &refs, &joint) {
+                            Ok(angle) => Size::Legs([equal_legs_for_throat(a, angle, sagitta); 2]),
+                            Err(e) => return first_refused(k, &refs, e),
+                        },
+                    };
+                    (joint, size)
+                }
+                Placed::Meet(_) => continue,
+            };
+            let Size::Legs(legs) = size else {
+                return Ok(Err(Error::Argument));
+            };
+            if !legs.into_iter().all(ok) {
+                return Ok(Err(Error::Argument));
+            }
+            placed.push(bead_joint);
+            sizes.push(ChamferSize::Distances(legs));
+        }
+        let mut along = Vec::new();
+        for &[from, to] in spans {
+            match BeadSpan::new(from, to) {
+                Ok(span) => along.push(span),
+                Err(_) => return Ok(Err(Error::Argument)),
+            }
+        }
+        let bead = match beads_among(
+            k,
+            &mut refs,
+            &placed,
+            &sizes,
+            sagitta,
+            &along,
+            ends.map(bead_end),
+        ) {
+            Ok(bead) => bead,
+            Err(e) => return first_refused(k, &refs, e),
+        };
+        Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
+            .map(|(bead, proof)| Body::held(bead, proof)))
+    })?
+}
+
+/// The angle (radians) between the two faces of `between` (record indices of `parts`), at the
+/// middle of its line: the angle a throat's legs are read at, and a fillet face's width.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past its list or a line not finite; the kernel's refusal of a
+/// line that does not lie on both faces or of faces that do not meet in an inside corner along it.
+pub fn between_angle(parts: &[(&Body, &Order)], between: &Between) -> Result<f64> {
+    if !between.line.iter().flatten().all(|v| v.is_finite()) {
+        return Err(Error::Argument);
+    }
+    let mut copies = Vec::with_capacity(parts.len());
+    for &(body, order) in parts {
+        copies.push(body.copy_with_order(order)?);
+    }
+    let inputs: Vec<(&'static str, &Body)> = copies.iter().map(|(c, _)| ("part", c)).collect();
+    run_on("between_angle", &inputs, |k| {
+        let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
+        let refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
+        let joint = match between_joint(&copies, between) {
+            Ok(j) => j,
+            Err(e) => return Ok(Err(e)),
+        };
+        match angle_of(k, &refs, &joint) {
+            Ok(angle) => Ok(Ok(angle)),
+            Err(e) => first_refused(k, &refs, e),
+        }
+    })?
+}
+
+/// The angle (radians) between the two faces of `meet` at the middle of the first joint found
+/// between them ([`Meet`]), or `None` where they meet along no edge of either.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past its list; the kernel's other errors.
+pub fn meet_angle(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<f64>> {
+    Ok(meet_read(parts, meet)?.map(|read| read.angle))
+}
+
+/// A joint of a [`Meet`] shorter than the edge it lies along: the other part ends first, and the
+/// bead stops there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutShort {
+    /// The joint's length, where the edge lies on both faces.
+    pub length: f64,
+    /// The length of the whole edge.
+    pub edge_length: f64,
+    /// Whether the joint's start and its end are where a part ends (the bead stops there); an
+    /// end that is the edge's own end is not. Spans are fractions of the joint from its start.
+    pub ends: [bool; 2],
+}
+
+/// What [`meet_read`] reads of a [`Meet`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeetRead {
+    /// The angle (radians) between the two faces at the middle of the first joint found.
+    pub angle: f64,
+    /// The joints found that are cut short where a part ends, in the joints' order.
+    pub cut_short: Vec<CutShort>,
+    /// The first joint's start and end, in the order its spans count from.
+    pub ends: [[f64; 3]; 2],
+    /// The first joint's length along its own curve, between [`MeetRead::ends`]: where a part
+    /// ends first, only the stretch the faces meet along.
+    pub length: f64,
+    /// How many joints the faces meet along: more than one where an edge meets the other face
+    /// along several stretches (an opening in a plate under a web), or along several edges.
+    pub joints: usize,
+}
+
+/// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
+/// `None` where the faces meet along no edge of either.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past its list; the kernel's other errors.
+pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRead>> {
+    if !meet.parts.iter().all(|&p| p < parts.len()) {
+        return Err(Error::Argument);
+    }
+    let mut copies = Vec::with_capacity(parts.len());
+    for &(body, order) in parts {
+        copies.push(body.copy_with_order(order)?);
+    }
+    let inputs: Vec<(&'static str, &Body)> = copies.iter().map(|(c, _)| ("part", c)).collect();
+    run_on("meet_read", &inputs, |k| {
+        let mut guards: Vec<_> = copies.iter().map(|(c, _)| c.lock()).collect();
+        let refs: Vec<&mut Brep> = guards.iter_mut().map(|g| &mut **g).collect();
+        let found = match meet_joints(k, &copies, &refs, meet) {
+            Ok(found) => found,
+            Err(e) => return first_refused(k, &refs, e),
+        };
+        let Some((first, _)) = found.first() else {
+            return Ok(Ok(None));
+        };
+        let cut_short = found.iter().filter_map(|(_, cut)| *cut).collect();
+        let read = angle_of(k, &refs, first)
+            .and_then(|angle| joint_ends(k, first).map(|(ends, length)| (angle, ends, length)));
+        match read {
+            Ok((angle, ends, length)) => Ok(Ok(Some(MeetRead {
+                angle,
+                cut_short,
+                ends,
+                length,
+                joints: found.len(),
+            }))),
+            Err(e) => first_refused(k, &refs, e),
+        }
+    })?
+}
+
+/// How closely [`meet_read`] reads a joint's length, as the kernel's joints are measured.
+const JOINT_LENGTH_ACCURACY: f64 = 1e-12;
+
+/// The start and the end of the kernel's joint `joint` (a [`BeadJoint::Faces`]) over its own
+/// interval, and its length between them along its curve.
+fn joint_ends(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<([[f64; 3]; 2], f64)> {
+    let BeadJoint::Faces { joint, .. } = joint else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let interval = joint.natural_interval();
+    let a = joint.evaluate_point(k, interval.min())?;
+    let b = joint.evaluate_point(k, interval.max())?;
+    let length = joint.length(k, &interval, JOINT_LENGTH_ACCURACY)?;
+    Ok(([[a.x, a.y, a.z], [b.x, b.y, b.z]], length))
+}
+
+/// How far the T check's probe points stand off the joint's faces at least (mm): well inside any
+/// plate a joint joins, and ten times the bodies' tolerance where that is more ([`is_tee`]).
+pub const TEE_PROBE: f64 = 0.01;
+
+/// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` (record
+/// indices; the parts with their record orders, one part twice for a joint of one body) meet at
+/// `at`, a point of both, as a T joint: one body's foot ends inside the other body's face, either
+/// way round. Past the first body's far side, just under the other face, lies the other body's
+/// material; at a corner joint that body ends there. Read on the bodies' exact faces and
+/// material, no mesh: each face's point at `at` (within `reach`) and its outward normal there, a
+/// probe point in the foot [`TEE_PROBE`] off both faces, the ray from it across the foot to the
+/// far face, and the point just past that face's foot. A point on neither face, faces that meet
+/// flat, or a read with no answer (no material at the probe, no far face) is no T.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past its list or a reach that is not finite and positive;
+/// the kernel's other errors.
+pub fn is_tee(
+    parts: &[(&Body, &Order)],
+    bodies: [usize; 2],
+    faces: [usize; 2],
+    at: [f64; 3],
+    reach: f64,
+) -> Result<bool> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(Error::Argument);
+    }
+    let [ia, ib] = bodies;
+    let [f, g] = faces;
+    let (Some(&(a, oa)), Some(&(b, ob))) = (parts.get(ia), parts.get(ib)) else {
+        return Err(Error::Argument);
+    };
+    let (Some(on_f), Some(on_g)) = (
+        a.point_on_face(oa, f, at, reach)?,
+        b.point_on_face(ob, g, at, reach)?,
+    ) else {
+        return Ok(false);
+    };
+    let (Some(nf), Some(ng)) = (
+        a.face_normal_at_point(oa, f, on_f)?,
+        b.face_normal_at_point(ob, g, on_g)?,
+    ) else {
+        return Ok(false);
+    };
+    let probe = foot_end::probe_distance([a.tolerance()?, b.tolerance()?], TEE_PROBE);
+    Ok(
+        other_past_foot((a, oa), nf.value, b, ng.value, on_g, probe)?
+            || other_past_foot((b, ob), ng.value, a, nf.value, on_g, probe)?,
+    )
+}
+
+/// Whether `other`'s material lies past the far side of `foot`'s body, `probe` under `other`'s
+/// face ([`is_tee`]), `nf` and `no` the faces' outward normals at `p`: the kernel places a point
+/// in the foot `probe` off both faces and the way across it
+/// ([`solidcore::blend::foot_blend::foot_end`]); the ray from it finds the foot's far face, and
+/// the kernel places the point `probe` past that face's foot, under `other`'s face.
+fn other_past_foot(
+    foot: (&Body, &Order),
+    nf: [f64; 3],
+    other: &Body,
+    no: [f64; 3],
+    p: [f64; 3],
+    probe: f64,
+) -> Result<bool> {
+    let (body, order) = foot;
+    let no = vector(no);
+    let Some(across) = foot_end::foot_probe(vector(nf), no, vector(p), probe) else {
+        return Ok(false);
+    };
+    let inside = array_of(across.inside);
+    if !material_at(body, inside)? {
+        return Ok(false);
+    }
+    let Some(hit) = body.face_hit_by_ray(order, inside, array_of(across.away))? else {
+        return Ok(false);
+    };
+    let Some(n) = body.face_normal_at_point(order, hit.face, hit.point)? else {
+        return Ok(false);
+    };
+    let Some(past) = foot_end::past_far_side(across, vector(hit.point), vector(n.value), no, probe)
+    else {
+        return Ok(false);
+    };
+    material_at(other, array_of(past))
+}
+
+/// Whether `p` lies in `body`'s material, off its boundary.
+fn material_at(body: &Body, p: [f64; 3]) -> Result<bool> {
+    let mut class = body.classify_points(&[p])?;
+    Ok(matches!(class.pop(), Some(Ok(crate::PointClass::Inside))))
+}
+
+fn vector([x, y, z]: [f64; 3]) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+fn array_of(p: Point3) -> [f64; 3] {
+    [p.x, p.y, p.z]
+}
+
+/// The kernel's joints for `meet` on `parts` (the copies `copies`, with their orders), each with
+/// how it was cut short where a part ends.
+fn meet_joints(
+    k: &Kernel,
+    copies: &[(Body, Order)],
+    parts: &[&mut Brep],
+    meet: &Meet,
+) -> solidcore::Result<Vec<(BeadJoint, Option<CutShort>)>> {
+    let face = |i: usize| -> Option<(usize, FaceId)> {
+        let part = *meet.parts.get(i)?;
+        let face = *meet.faces.get(i)?;
+        Some((part, *copies.get(part)?.1.faces.get(face)?))
+    };
+    let (Some((i, f)), Some((j, g))) = (face(0), face(1)) else {
+        return Err(SolidError::invalid_input(
+            "weld_among",
+            "a face index past its record",
+        ));
+    };
+    let (Some(a), Some(b)) = (parts.get(i), parts.get(j)) else {
+        return Err(SolidError::invalid_input(
+            "weld_among",
+            "a joint names a part that is not given",
+        ));
+    };
+    Ok(joints_found_between(k, a, f, b, g)?
+        .into_iter()
+        .map(|found| {
+            let cut = found.cut_short.map(|c| CutShort {
+                length: c.length,
+                edge_length: c.edge_length,
+                ends: c.ends,
+            });
+            let joint = BeadJoint::Faces {
+                bodies: meet.parts,
+                faces: [f, g],
+                joint: Box::new(found.curve),
+            };
+            (joint, cut)
+        })
+        .collect())
+}
+
+/// The refusal of two faces of two parts that meet along no edge of either.
+fn no_meeting() -> SolidError {
+    SolidError::invalid_input(
+        "weld_among",
+        "two faces of two parts that meet along no edge of either in an inside corner",
+    )
+}
+
+/// `between` as the kernel's joint on the copies `copies` (each with the order of its ids).
+fn between_joint(copies: &[(Body, Order)], between: &Between) -> Result<BeadJoint> {
+    let face = |i: usize| -> Option<FaceId> {
+        let part = *between.parts.get(i)?;
+        let face = *between.faces.get(i)?;
+        copies.get(part)?.1.faces.get(face).copied()
+    };
+    let (Some(f), Some(g)) = (face(0), face(1)) else {
+        return Err(Error::Argument);
+    };
+    let [a, b] = between.line.map(|[x, y, z]| Point3::new(x, y, z));
+    let line = Line::create_line_segment(3, a, b, None).map_err(|_| Error::Argument)?;
+    Ok(BeadJoint::Faces {
+        bodies: between.parts,
+        faces: [f, g],
+        joint: Box::new(Curve::from(line)),
+    })
+}
+
+/// The angle between the two faces of the kernel's joint `joint` (a [`BeadJoint::Faces`]) at the
+/// middle of its line, on `parts`.
+fn angle_of(k: &Kernel, parts: &[&mut Brep], joint: &BeadJoint) -> solidcore::Result<f64> {
+    let BeadJoint::Faces {
+        bodies: [i, j],
+        faces: [f, g],
+        joint,
+    } = joint
+    else {
+        return Err(SolidError::invalid_input(
+            "between_angle",
+            "a joint between two parts",
+        ));
+    };
+    let (Some(a), Some(b)) = (parts.get(*i), parts.get(*j)) else {
+        return Err(SolidError::invalid_input(
+            "between_angle",
+            "a joint names a part that is not given",
+        ));
+    };
+    FootBlend::of_faces(k, a, *f, b, *g, joint)?.middle_angle(k)
+}
+
+/// The kernel's refusal `e` of a weld among parts, as [`refused`] gives it on the first part
+/// (where it names an edge, an edge of a joint's part).
+fn first_refused<T>(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    e: SolidError,
+) -> solidcore::Result<Result<T>> {
+    match parts.first() {
+        Some(b) => refused(k, b, e).map(Err),
+        None => Ok(Err(Error::Argument)),
+    }
+}
+
+fn bead_end(e: End) -> BeadEnd {
+    match e {
+        End::Square => BeadEnd::Square,
+        End::Taper => BeadEnd::Taper,
+        End::Round => BeadEnd::Round,
+    }
 }
 
 /// The inside corners a bead can lie in at record edge `edge` of `body` (record order `order`):
@@ -386,6 +965,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
                 at: None,
                 face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
                 why: None,
+                builds: false,
             };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }

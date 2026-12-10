@@ -1,0 +1,336 @@
+//! The kernel asked first ([`active`]) and the count of operations that fell back to the kernel
+//! we ship ([`fell_back`]): the one piece of state the router and the adapters share
+//! (`docs/design/kernel-layer.md` §12, step 10).
+//!
+//! The router (`crates/kernel`'s `held_kernel`) chooses and registers the kernel; an adapter asks
+//! it from inside its own operations (a body another kernel holds, met mid-operation), and an
+//! adapter cannot depend on the router, which depends on it. So the slot lives here, beside the
+//! interface both name, and holds nothing but the choice and the counts.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use crate::HeldKernel;
+use crate::route::Route;
+
+static REGISTERED: RwLock<Vec<Arc<dyn HeldKernel>>> = RwLock::new(Vec::new());
+
+/// Which registered kernel each operation is asked of first ([`crate::route::Route`]).
+static ROUTE: RwLock<Route> = RwLock::new(Route { first: None, ops: BTreeMap::new() });
+
+static FALLBACKS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
+    static BYPASSED: Cell<bool> = const { Cell::new(false) };
+    static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
+}
+
+/// Registers `kernel` for the whole program and asks it first for every operation it takes
+/// (the route `SOLIDCRAFT_KERNEL=<it>`). The composition root calls this, or [`install`], once,
+/// at start, through the router.
+pub fn register(kernel: Arc<dyn HeldKernel>) {
+    let route = Route::first(Some(kernel.backend().0));
+    install(vec![kernel], route);
+}
+
+/// Registers `kernels` for the whole program and asks each operation of the one `route` names
+/// for it ([`Route::kernel_for`]). A kernel the route names that is not among `kernels` is
+/// never asked: its operations run on solidcore (the router logs that when it builds the route).
+pub fn install(kernels: Vec<Arc<dyn HeldKernel>>, route: Route) {
+    *REGISTERED.write().unwrap_or_else(PoisonError::into_inner) = kernels;
+    *ROUTE.write().unwrap_or_else(PoisonError::into_inner) = route;
+}
+
+/// The route the program runs ([`install`]): all solidcore unless the composition root set one.
+pub fn route() -> Route {
+    ROUTE.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// `f` run with `kernel` asked first on this thread only, whatever is registered: for a test, or
+/// work that compares kernels side by side. The thread's earlier choice comes back after, even
+/// when `f` panics.
+pub fn with<R>(kernel: Arc<dyn HeldKernel>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<dyn HeldKernel>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SCOPED.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(SCOPED.with(|s| s.borrow_mut().replace(kernel)));
+    f()
+}
+
+/// `f` run with no kernel asked first on this thread, whatever is registered or [`with`] set:
+/// for a kernel built on the shipped kernel's own operations (the loopback) to run one without
+/// being asked for it again. The thread's earlier state comes back after, even when `f` panics.
+pub fn bypassed<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            BYPASSED.with(|b| b.set(before));
+        }
+    }
+    let _restore = Restore(BYPASSED.with(|b| b.replace(true)));
+    f()
+}
+
+/// The kernel asked first on this thread for an operation the route names no kernel for: none
+/// while [`bypassed`], else the one [`with`] set, else the route's first ([`active_for`]).
+pub fn active() -> Option<Arc<dyn HeldKernel>> {
+    active_for("")
+}
+
+/// The kernel asked first on this thread for operation `op` (as [`crate::OpKind::name`] spells
+/// it, or the router's own name for an operation with none): none while [`bypassed`], else the
+/// one [`with`] set, else the registered kernel the route names for `op`.
+pub fn active_for(op: &str) -> Option<Arc<dyn HeldKernel>> {
+    if BYPASSED.with(Cell::get) {
+        return None;
+    }
+    if let Some(scoped) = SCOPED.with(|s| s.borrow().clone()) {
+        return Some(scoped);
+    }
+    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
+    let name = route.kernel_for(op)?;
+    REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().find(|k| k.backend().0 == name).cloned()
+}
+
+/// Whether a kernel named `backend` is asked first on this thread for any operation: the one
+/// [`with`] set, or a registered kernel the route names (never while [`bypassed`]). A body that
+/// kernel holds may be operated on by it; which operations, [`active_for`] says.
+pub fn asks(backend: crate::BackendId) -> bool {
+    if BYPASSED.with(Cell::get) {
+        return false;
+    }
+    if let Some(scoped) = SCOPED.with(|s| s.borrow().clone()) {
+        return scoped.backend() == backend;
+    }
+    ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0)
+        && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
+}
+
+/// The kernel registered for the whole program and asked first ([`register`], [`install`]: the
+/// route's first, else the first kernel it routes any operation to), whatever a thread set with
+/// [`with`]: what a report records.
+pub fn registered() -> Option<Arc<dyn HeldKernel>> {
+    let all = REGISTERED.read().unwrap_or_else(PoisonError::into_inner);
+    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
+    route.first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
+}
+
+/// Counts one fallback to the kernel we ship, by what it was: an operation the active kernel did
+/// not take, or the shipped kernel's own operation reading the record of a body another kernel
+/// holds. True for the first of its kind, which the caller logs; [`fallbacks`] reports all.
+pub fn fell_back(what: &str) -> bool {
+    let mut all = FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = all.entry(what.to_owned()).or_insert(0);
+    *count += 1;
+    *count == 1
+}
+
+/// What happens to an operation the route sends to a kernel that does not make it: it declines
+/// it, fails, or does not hold its operands ([`set_fallback`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fallback {
+    /// Solidcore runs it and the user gets solidcore's answer, counted ([`fell_back`]): what
+    /// every build does unless a measurement asks otherwise.
+    #[default]
+    Solidcore,
+    /// The operation is refused, naming the kernel and why, instead of answered by solidcore:
+    /// a measurement of what the kernel itself makes (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`).
+    Refuse,
+}
+
+static REFUSE: AtomicBool = AtomicBool::new(false);
+
+/// Sets what happens to an operation the routed kernel does not make, for the whole program
+/// ([`Fallback`]). The composition root calls this once, at start, with the route.
+pub fn set_fallback(fallback: Fallback) {
+    REFUSE.store(fallback == Fallback::Refuse, Ordering::Relaxed);
+}
+
+/// What happens to an operation the routed kernel does not make on this thread: what
+/// [`with_fallback`] set, else the program's ([`set_fallback`]).
+pub fn fallback() -> Fallback {
+    if let Some(scoped) = SCOPED_FALLBACK.with(Cell::get) {
+        return scoped;
+    }
+    if REFUSE.load(Ordering::Relaxed) { Fallback::Refuse } else { Fallback::Solidcore }
+}
+
+/// `f` run with `fallback` on this thread only, whatever the program's: for a test, or a
+/// measurement beside other work. The thread's earlier policy comes back after, even when `f`
+/// panics.
+pub fn with_fallback<R>(fallback: Fallback, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Fallback>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SCOPED_FALLBACK.with(|s| s.set(before));
+        }
+    }
+    let _restore = Restore(SCOPED_FALLBACK.with(|s| s.replace(Some(fallback))));
+    f()
+}
+
+/// What a kernel the route asked did with an operation ([`counted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It made the result.
+    Made,
+    /// It does not take the operation (or these operands): solidcore ran it.
+    Declined,
+    /// It failed or panicked: solidcore ran it.
+    Failed,
+    /// It was not asked: an operand is not its body (solidcore's, or another kernel's), so
+    /// solidcore ran it.
+    NotHeld,
+}
+
+/// Per operation and kernel, how often it was asked and what came of it ([`counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub made: u64,
+    pub declined: u64,
+    pub failed: u64,
+    /// Routed to the kernel, but an operand was not its body.
+    pub not_held: u64,
+}
+
+static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::new());
+
+/// Counts one ask of `kernel` for operation `op` and its outcome.
+pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+    match outcome {
+        Outcome::Made => c.made += 1,
+        Outcome::Declined => c.declined += 1,
+        Outcome::Failed => c.failed += 1,
+        Outcome::NotHeld => c.not_held += 1,
+    }
+}
+
+/// Every ask since the program started, by (operation, kernel): what a run on a route reports,
+/// so the comparison table reads how much of each operation the kernel took.
+pub fn counts() -> Vec<((String, String), Counts)> {
+    COUNTS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, c)| (k.clone(), *c)).collect()
+}
+
+/// Every fallback since the program started ([`fell_back`]), by kind, with how many times: what
+/// a run with another kernel registered reports, so no operation falls back unseen.
+pub fn fallbacks() -> Vec<(String, u64)> {
+    FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, &n)| (k.clone(), n)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BackendId;
+
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl HeldKernel for Named {
+        fn backend(&self) -> BackendId {
+            BackendId(self.0)
+        }
+    }
+
+    fn active_name() -> Option<&'static str> {
+        active().map(|k| k.backend().0)
+    }
+
+    /// Held by every test that reads or installs the program's route: it is the process's.
+    fn routing() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,
+    /// both restoring the earlier state after.
+    #[test]
+    fn scoped_and_bypassed_restore_the_earlier_choice() {
+        let _routing = routing();
+        assert_eq!(active_name(), None);
+        with(Arc::new(Named("probe")), || {
+            assert_eq!(active_name(), Some("probe"));
+            bypassed(|| assert_eq!(active_name(), None));
+            assert_eq!(active_name(), Some("probe"));
+            with(Arc::new(Named("inner")), || assert_eq!(active_name(), Some("inner")));
+            assert_eq!(active_name(), Some("probe"));
+        });
+        assert_eq!(active_name(), None);
+    }
+
+    /// The first fallback of a kind says so (the caller logs it once); all are counted.
+    #[test]
+    fn fallbacks_count_every_one_and_flag_the_first() {
+        let what = "asked::tests: an operation the probe does not take";
+        assert!(fell_back(what));
+        assert!(!fell_back(what));
+        assert_eq!(fallbacks().into_iter().find(|(k, _)| k == what).map(|(_, n)| n), Some(2));
+    }
+
+    /// Each operation is asked of the registered kernel the route names for it, the rest of the
+    /// one asked first; a kernel the route names that is not registered is never asked, and a
+    /// scoped kernel wins over the route on its thread.
+    #[test]
+    fn each_operation_is_asked_of_the_kernel_its_route_names() {
+        let _routing = routing();
+        let (want, ignored) = Route::parse("fillet=probe,boolean=solidcore,extrude=missing,*=alt");
+        assert!(ignored.is_empty());
+        install(vec![Arc::new(Named("alt")), Arc::new(Named("probe"))], want.clone());
+        let asked = |op: &str| active_for(op).map(|k| k.backend().0);
+        assert_eq!(route(), want);
+        assert_eq!(
+            [asked("fillet"), asked("boolean"), asked("extrude"), asked("shell"), active_name()],
+            [Some("probe"), None, None, Some("alt"), Some("alt")]
+        );
+        assert!(asks(BackendId("probe")) && asks(BackendId("alt")) && !asks(BackendId("missing")) && !asks(BackendId("inner")));
+        with(Arc::new(Named("inner")), || assert!(asked("boolean") == Some("inner") && asks(BackendId("inner")) && !asks(BackendId("alt"))));
+        bypassed(|| assert_eq!(asked("fillet"), None));
+        register(Arc::new(Named("probe")));
+        assert_eq!([asked("fillet"), asked("boolean")], [Some("probe"), Some("probe")], "registering one kernel asks it first for all");
+        install(Vec::new(), Route::default());
+        assert_eq!(asked("fillet"), None);
+    }
+
+    /// Each ask is counted by operation and kernel with its outcome.
+    #[test]
+    fn each_ask_is_counted_by_operation_and_kernel() {
+        let op = "asked::tests::op";
+        counted(op, "probe", Outcome::Made);
+        counted(op, "probe", Outcome::Made);
+        counted(op, "probe", Outcome::Declined);
+        counted(op, "alt", Outcome::Failed);
+        counted(op, "alt", Outcome::NotHeld);
+        let got: Vec<_> = counts().into_iter().filter(|((o, _), _)| o == op).collect();
+        assert_eq!(
+            got,
+            [
+                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, not_held: 1 }),
+                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, not_held: 0 })
+            ]
+        );
+    }
+
+    /// Solidcore answers what the routed kernel does not make unless the program refuses it.
+    #[test]
+    fn the_fallback_is_solidcore_unless_set_to_refuse() {
+        let _routing = routing();
+        assert_eq!(fallback(), Fallback::Solidcore);
+        set_fallback(Fallback::Refuse);
+        assert_eq!(fallback(), Fallback::Refuse);
+        with_fallback(Fallback::Solidcore, || assert_eq!(fallback(), Fallback::Solidcore));
+        set_fallback(Fallback::Solidcore);
+        assert_eq!(fallback(), Fallback::Solidcore);
+        with_fallback(Fallback::Refuse, || assert_eq!(fallback(), Fallback::Refuse));
+        assert_eq!(fallback(), Fallback::Solidcore, "the thread's policy comes back");
+    }
+}

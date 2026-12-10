@@ -8,7 +8,9 @@
 //! material-removing blend crossing a sharp convex boundary of a planar end face is cut
 //! the same way: the
 //! end face's plane bounds the removal region, and the body clips that region at the
-//! face beyond. A tangent continuation keeps the corner's global merge.
+//! face beyond. Not the fork's: an end face that is a cylinder, cone, sphere or torus (a
+//! rim chamfer's cone) bounds it by its surface continued as itself, judged where the rail
+//! crosses that surface. A tangent continuation keeps the corner's global merge.
 //!
 //! Deviations: the fork's `sm_SrfSrfIntersection` takes two `SmFilletVertex` objects
 //! holding the crossings; [`srf_srf_intersection`] takes the points. The section, a curve
@@ -41,6 +43,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
 use crate::nurbs::knots::Side;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::p1::Plane;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -49,6 +52,7 @@ use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, Ver
 
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use crate::blend::band_room::plane_normal;
+use crate::blend::fillet_cliff_overflow::continued_surface;
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
@@ -74,28 +78,28 @@ fn smos_max(a: f64, b: f64) -> f64 {
 enum SectionOperand {
     /// The rail's curve, with its natural interval.
     Rail(Extent1d),
-    /// The section plane, with its natural domain.
-    Plane(Extent2d),
+    /// The end face's plane or surface continued, with its natural domain.
+    Surface(Extent2d),
 }
 
 impl SolutionObject for SectionOperand {
     fn kind(&self) -> ObjectKind {
         match self {
             Self::Rail(_) => ObjectKind::Curve,
-            Self::Plane(_) => ObjectKind::Surface,
+            Self::Surface(_) => ObjectKind::Surface,
         }
     }
 
     fn natural_interval(&self) -> Option<Extent1d> {
         match self {
             Self::Rail(ivl) => Some(*ivl),
-            Self::Plane(_) => None,
+            Self::Surface(_) => None,
         }
     }
 
     fn natural_uv_domain(&self) -> Option<Extent2d> {
         match self {
-            Self::Plane(domain) => Some(*domain),
+            Self::Surface(domain) => Some(*domain),
             Self::Rail(_) => None,
         }
     }
@@ -132,7 +136,7 @@ fn rail_at_end_plane(
     let domain = plane.natural_uv_domain_with_nurb(k)?;
     let solutions = plane.global_curve_intersect(
         k,
-        [SectionOperand::Rail(ivl), SectionOperand::Plane(domain)],
+        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
         &domain,
         curve,
         &ivl,
@@ -154,6 +158,67 @@ fn rail_at_end_plane(
     }
     Ok(nearest.map(|(_, p)| p))
 }
+
+/// Where rail `curve` meets the surface of end face `g` continued exactly as itself (a
+/// cylinder, cone, sphere or torus, [`continued_surface`]), as [`rail_at_end_plane`] does for
+/// a planar end face: the crossing nearest `v_point`. The surface is continued far enough to
+/// hold the feet of the rail's points. `None` where the rail does not reach it, or the end
+/// face's surface does not continue exactly (any other kind, which is not judged).
+///
+/// # Errors
+/// Those of the continuation, the samples and the intersection.
+fn rail_at_end_surface(
+    k: &Kernel,
+    target: &Brep,
+    g: FaceId,
+    curve: &Curve,
+    v_point: Point3,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    if !cuts_as_continued(k, target, g)? {
+        return Ok(None);
+    }
+    let ivl = curve.natural_interval();
+    let mut points = Vec::with_capacity(RAIL_SAMPLES + 1);
+    for i in 0..=RAIL_SAMPLES {
+        #[allow(clippy::cast_precision_loss)] // a small count
+        let t = ivl.evaluate(i as f64 / RAIL_SAMPLES as f64);
+        points.push(curve.evaluate_point(k, t)?);
+    }
+    let continued = continued_surface(k, target, g, &points, tol)?;
+    if !continued.exact {
+        return Ok(None);
+    }
+    let surface = continued.surface;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let solutions = surface.global_curve_intersect(
+        k,
+        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
+        &domain,
+        curve,
+        &ivl,
+        tol,
+    )?;
+    let mut nearest: Option<(f64, Point3)> = None;
+    for sol in solutions.as_slice() {
+        let mut ts = vec![sol.start.param(0)?];
+        if sol.solution_type == SolutionType::RangeOfValues {
+            ts.push(sol.end.param(0)?);
+        }
+        for t in ts {
+            let p = curve.evaluate_point(k, t)?;
+            let d = p.distance(v_point);
+            if nearest.is_none_or(|(n, _)| d < n) {
+                nearest = Some((d, p));
+            }
+        }
+    }
+    Ok(nearest.map(|(_, p)| p))
+}
+
+/// The points along a rail whose feet [`rail_at_end_surface`]'s end surface is continued to
+/// hold (the rail's ends among them).
+const RAIL_SAMPLES: usize = 8;
 
 /// Whether `crossing`, a rail's crossing of its end face's plane, lies past the far end `far`
 /// of the side edge from `v_point`: its projection on the side edge's line runs beyond `far`
@@ -211,8 +276,8 @@ fn side_run(target: &Brep, side: EdgeId, v: VertexId) -> Result<Vec<(EdgeId, Ver
 }
 
 /// Whether crossing an end face's boundary needs the overflow's cut: under material at
-/// a concave edge, or into the open at a sharp convex edge of a planar end face for a
-/// material-removing blend. The overflow's open-end cut requires that plane.
+/// a concave edge, or into the open at a sharp convex edge of an end face the open-end cut
+/// can continue ([`cuts_as_continued`]) for a material-removing blend.
 /// `convex_off_face` means the material-removing section is known to leave the face.
 /// Tangent continuations belong to the corner's global merge, not this cut.
 fn boundary_requires_cut(
@@ -226,8 +291,22 @@ fn boundary_requires_cut(
     Ok(is_concave_edge(k, target, e)?
         || (convex_off_face
             && edge_bounds_material(target, e)?
-            && plane_normal(k, target, end_face)?.is_some()
+            && cuts_as_continued(k, target, end_face)?
             && !test_manifold_tangent_rollover(k, target, e, tangency_tol)?.0))
+}
+
+/// Whether the overflow's open-end cut can cut a blend off at end face `f` by its surface
+/// continued: a planar face by its plane, a cylinder, cone, sphere or torus by itself
+/// continued exactly (`cut_fillet_at_open_end`). Any other surface does not continue exactly.
+///
+/// # Errors
+/// Those of the plane test and the face lookup.
+fn cuts_as_continued(k: &Kernel, target: &Brep, f: FaceId) -> Result<bool> {
+    if plane_normal(k, target, f)?.is_some() {
+        return Ok(true);
+    }
+    Ok(crate::topology::face::p2::surface(target, f)?
+        .is_some_and(OffsetSurface::continues_as_itself))
 }
 
 /// Whether face `g` has a boundary requiring a cut, other than one of the side's `run`,
@@ -464,7 +543,10 @@ fn fold_factors_beyond(
 impl FilletSolver {
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` (tangency-labs/smlib
     /// `a307480`): whether the fillet's end section at each Nx1 end lies on the end
-    /// face (`false` when it runs off it).
+    /// face (`false` when it runs off it). Where a convex blend's section leaves a
+    /// planar end face past a side run's far vertex that has a corner, and the
+    /// boundary there needs the cut, it also returns that vertex and the rail's face:
+    /// the first such end only, the other end's is not reported.
     ///
     /// At a vertex of three edges where only this edge is filleted (an Nx1 corner) the
     /// fillet ends on the third face E, the end face: its end section is where the
@@ -492,8 +574,9 @@ impl FilletSolver {
         target: &mut Brep,
         fillets: &mut FilletBrep,
         context: &mut impl RailClassificationContext,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<(VertexId, FaceId)>)> {
         let mut fit = true;
+        let mut past_corner = None;
         let fil_eu = solver.solver().edgeuse(0)?.ok_or_else(|| {
             SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
         })?;
@@ -509,7 +592,7 @@ impl FilletSolver {
         // the fillet as it does any other (not the fork's, whose `IsConcaveEdge` fails there,
         // and the fillet with it).
         if !edge_bounds_material(target, fil_edge)? {
-            return Ok(true);
+            return Ok((true, None));
         }
         let concave = is_concave_edge(k, target, fil_edge)?;
         let approx_tol = solver.solver().this_approx_tol_3d();
@@ -679,18 +762,32 @@ impl FilletSolver {
                         // split, and the run's next edge there is the side, not something
                         // standing on the end face (#16654).
                         if let Some(g) = end_face {
-                            // an end face that is not planar is not cut by a plane: not
-                            // judged, as the fork
-                            let crossing = match plane_normal(k, target, g)? {
+                            // a planar end face cuts by its plane; one that continues
+                            // exactly as itself (a cylinder, cone, sphere or torus) by its
+                            // surface continued (not the fork's, which judges no end face
+                            // that is not planar); any other is not judged
+                            let end_normal = plane_normal(k, target, g)?;
+                            let crossing = match end_normal {
                                 Some(normal) => {
                                     rail_at_end_plane(k, &curve, v_point, normal, approx_tol)?
                                 }
-                                None => None,
+                                None => {
+                                    rail_at_end_surface(k, target, g, &curve, v_point, approx_tol)?
+                                }
                             };
                             // the ball over the rail's face: its surface and the solver's
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;
                             for &(_, far) in &run {
+                                // a curved end face's run end where another blend of this
+                                // session ends (a corner's vertex) is where the two blends'
+                                // bands meet past their free ends: theirs to build in turns
+                                // (#22798, a sphere-trimmed block's top), not an open end the
+                                // end face's surface cuts (#26203)
+                                if end_normal.is_none() && context.corner_of_vertex(far)?.is_some()
+                                {
+                                    continue;
+                                }
                                 // #15767: a rail that leaves its face across a smooth edge
                                 // ending at P rolls on over that edge onto the face beyond
                                 // (`RailsFitTheirFaces`' rollover, `ProcessRollOver`): its
@@ -740,6 +837,13 @@ impl FilletSolver {
                                         tangency_tol,
                                     )? {
                                         fit = false;
+                                        if past_corner.is_none()
+                                            && end_normal.is_some()
+                                            && convex_off_face
+                                            && context.corner_of_vertex(far)?.is_some()
+                                        {
+                                            past_corner = Some((far, face));
+                                        }
                                         break;
                                     }
                                 }
@@ -864,6 +968,6 @@ impl FilletSolver {
                 }
             }
         }
-        Ok(fit)
+        Ok((fit, past_corner))
     }
 }

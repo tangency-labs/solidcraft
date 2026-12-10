@@ -15,7 +15,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "stamp"]);
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
     assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
     assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
@@ -56,6 +56,7 @@ fn schemas_and_the_key_check_agree() {
             "quality",
             "render_setup",
             "solids",
+            "stamp",
             "static",
             "velocity",
             "writer",
@@ -88,6 +89,7 @@ fn schemas_and_the_key_check_agree() {
             "silkscreen",
             "split_folder",
             "split_to_files",
+            "structure",
             "svg_placement",
             "tab",
             "thickness",
@@ -226,6 +228,7 @@ fn replies_match_the_output_schema() {
         link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
+        drawing_file: None,
     };
     matches(output_schema_for::<OpenResult>(), "doc.open", &serde_json::to_value(OpenResult::Design(busy)).unwrap_or_default());
     // A design a newer SolidCraft saved: the notice and what wasn't read.
@@ -247,6 +250,7 @@ fn replies_match_the_output_schema() {
         link_warning: None,
         param_warnings: Vec::new(),
         signature: None,
+        drawing_file: None,
     };
     matches(output_schema_for::<OpenResult>(), "doc.open", &serde_json::to_value(OpenResult::Design(newer)).unwrap_or_default());
     let warned = run(&mut s, "doc.open", json!({"path": at("part.sc"), "pathh": 1}));

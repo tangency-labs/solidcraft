@@ -118,7 +118,9 @@ pub enum FaceProof {
 
 impl crate::session::Answer for Vec<(usize, FaceProof)> {}
 
-/// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off.
+/// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off;
+/// or a weld bead's face in a shaped end's zone, whose bound is stated, never proved
+/// ([`is_unproved_bead`]).
 fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
@@ -127,13 +129,22 @@ fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<b
         ) || s
             .offset_definition()
             .is_some_and(solidcore::surface::offset_definition::OffsetDefinition::is_uncertified)
+            || is_unproved_bead(s)
     }))
+}
+
+/// Whether `s` is a weld bead's face in a shaped end's zone: its net sampled, its bound stated
+/// ([`solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified`]).
+fn is_unproved_bead(s: &solidcore::surface::surface::Surface) -> bool {
+    s.procedural_blend()
+        .and_then(|b| b.foot_blend())
+        .is_some_and(solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified)
 }
 
 impl crate::body::Body {
     /// The body's faces (indices in its face order, which a record's import keeps) that are
-    /// blends or offset sheets built with "Certify geometry" off: their bounds sampled, not
-    /// proved.
+    /// blends or offset sheets built with "Certify geometry" off, and weld beads' faces in
+    /// shaped ends' zones: their bounds sampled, not proved.
     ///
     /// # Errors
     ///
@@ -153,7 +164,8 @@ impl crate::body::Body {
     /// Proves the body's blends built with "Certify geometry" off, `faces` of them (indices in
     /// the body's face order) or every one, certified whatever the calling thread's setting:
     /// each within its stated bound, or failing that within a looser bound it then carries; a
-    /// face neither proves keeps its bound and its mark. The geometry is not changed, and
+    /// face neither proves keeps its bound and its mark. A weld bead's face in a shaped end's
+    /// zone has no proof: it is [`FaceProof::NotProved`]. The geometry is not changed, and
     /// nothing is refused (docs/definitions-and-certificates.md §4.7). Gives each face looked at,
     /// in order, with what its proof gave.
     ///
@@ -170,6 +182,11 @@ impl crate::body::Body {
                 let Some(surface) = b.face_mut(f)?.surface.as_mut() else {
                     continue;
                 };
+                // a bead's shaped end: no proof of its net is made
+                if is_unproved_bead(surface) {
+                    out.push((i, FaceProof::NotProved));
+                    continue;
+                }
                 // an offset sheet built with the setting off is proved against its definition
                 let sheet = surface.prove_offset_in_place(k)?;
                 let proof = if let Some(proof) = sheet {

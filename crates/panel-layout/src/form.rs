@@ -15,6 +15,9 @@ pub struct Field<'a> {
     pub help: Option<&'a str>,
     pub enabled: bool,
     pub target: Option<&'a str>,
+    /// The geometry picks this control shows, by their labels (Extent Type shows To Object). The
+    /// host presents each one right under the control, not among the tool's other picks.
+    pub reveals: &'a [&'a str],
 }
 
 /// The dimension of a bound expression. Hosts use the same label, value and unit semantics.
@@ -108,7 +111,12 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Content(value))
     }
     fn new(id: &'a str, element: Element<'a>) -> Self {
-        Self { id, element, enabled: true, help: None, target: None }
+        Self { id, element, enabled: true, help: None, target: None, reveals: &[] }
+    }
+    /// The geometry picks this control shows (see [`Field::reveals`]).
+    pub fn reveals(mut self, picks: &'a [&'a str]) -> Self {
+        self.reveals = picks;
+        self
     }
     pub fn with_help(mut self, help: &'a str) -> Self {
         self.help = Some(help);
@@ -284,9 +292,13 @@ pub struct GeometryPick<'a> {
 pub struct PickList<'a> {
     pub count: usize,
     pub label: &'a dyn Fn(usize) -> String,
+    /// The first `missing` rows are saved picks that no longer find their geometry: drawn as errors.
+    pub missing: usize,
 }
 #[derive(Default)]
 pub struct PickOutcome {
+    /// The host presented the pick (a collapsed group presents none of its fields).
+    pub shown: bool,
     pub activate: bool,
     pub chip_hovered: bool,
     pub clear: bool,
@@ -772,6 +784,18 @@ impl<'a> Field<'a> {
                 Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
             ) => children,
             _ => &[],
+        }
+    }
+
+    /// The child fields, to change.
+    pub fn children_mut(&mut self) -> Option<&mut Vec<Self>> {
+        match &mut self.element {
+            Element::Section { children, .. }
+            | Element::ReferenceCard { children, .. }
+            | Element::Accessory(
+                Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
+            ) => Some(children),
+            _ => None,
         }
     }
 }

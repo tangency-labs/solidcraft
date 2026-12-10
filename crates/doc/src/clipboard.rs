@@ -466,6 +466,11 @@ impl crate::Feature {
                     checked_plane(&end.plane, 0)?;
                 }
             }
+            K::FrameEndPlate { ends, .. } => {
+                for end in ends {
+                    checked_plane(&end.plane, 0)?;
+                }
+            }
             K::FrameTrim { to, .. } => {
                 for target in to {
                     match target {
@@ -585,6 +590,11 @@ impl crate::Feature {
                 }
             }
             K::FrameEndCap { ends, .. } => {
+                for end in ends {
+                    remap_plane(&mut end.plane, ids, bodies, 0, placements)?;
+                }
+            }
+            K::FrameEndPlate { ends, .. } => {
                 for end in ends {
                     remap_plane(&mut end.plane, ids, bodies, 0, placements)?;
                 }
@@ -813,7 +823,7 @@ mod clone_tests {
             body: "Box".into(),
             path: vec![2],
             author_path: vec![1],
-            at: solidcore_record::Vec3::ZERO,
+            at: cad_values::Vec3::ZERO,
             name: "e".into(),
         };
         let original = edge.clone();

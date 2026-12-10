@@ -12,7 +12,7 @@ use solidcraft_geom::subdivision::{
     hierarchy::{Hierarchy, Layout, LevelSharpness},
     matching::{self, Config, Domain, Report, Tolerances},
 };
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(message: impl Into<String>) -> DocError {

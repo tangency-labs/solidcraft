@@ -10,6 +10,7 @@
 //!
 //! | Rust                                  | Status difftest compares |
 //! |---------------------------------------|--------------------------|
+//! | [`SweepFailure::AxisSideUndecided`]  | `SM_ERR`                 |
 //! | [`SweepFailure::BrepWithoutInfiniteRegion`] | `SM_ERR_NULL_POINTER` |
 //! | [`SweepFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`SweepFailure::EdgeSweptOntoBody`]   | `SM_ERR`                 |
@@ -91,6 +92,14 @@ pub enum ProfileCurveStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum SweepFailure {
+    /// Which side of a revolution or screw axis a profile reaches was still undecided when
+    /// the exact search had looked at its bound of `pieces` Bézier pieces: an undecided
+    /// piece is no proof either way, so the sweep refuses rather than guess (#25645).
+    /// [`ErrorKind::Unsupported`].
+    AxisSideUndecided {
+        /// The most Bézier pieces the search looks at.
+        pieces: usize,
+    },
     /// A base edge to make in a face has a curve whose two ends are within tolerance of one
     /// face vertex. [`ErrorKind::InvalidInput`].
     BaseCurveEndsCoincide,
@@ -306,6 +315,15 @@ pub enum SweepFailure {
         /// Whether the last section's leave is not the default.
         last: bool,
     },
+    /// Loft sections whose walls, paired as matched, would fold through themselves between
+    /// section `section` and the next: the angle between the walls' normals at the two sections
+    /// reaches half a turn, where the two outlines run opposite ways at paired points, and no
+    /// start of a smooth section pairs them without it
+    /// ([`crate::sweep::loft_sections`]). [`ErrorKind::InvalidInput`].
+    LoftWallsFold {
+        /// The first of the two sections (from 0, in loft order).
+        section: usize,
+    },
     /// A loft end with an angle whose sections have holes: the angle turns about one loop's
     /// tangent, outward, which a hole's loop does not define the same way.
     /// [`ErrorKind::InvalidInput`].
@@ -477,7 +495,8 @@ impl SweepFailure {
     /// a null or missing input, `SM_ERR` otherwise.
     pub(crate) const fn comparison_status(&self) -> i32 {
         match self {
-            Self::BaseCurveEndsCoincide
+            Self::AxisSideUndecided { .. }
+            | Self::BaseCurveEndsCoincide
             | Self::BaseGeometryBuildsNothing
             | Self::CurveTangentToSweep
             | Self::CurveWithoutBSplineForm { .. }
@@ -502,6 +521,7 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
             | Self::LoftMatchTooLarge { .. }
@@ -569,11 +589,13 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
-            Self::BaseGeometryBuildsNothing
+            Self::AxisSideUndecided { .. }
+            | Self::BaseGeometryBuildsNothing
             | Self::CurveWithoutBSplineForm { .. }
             | Self::LoftConnectorsTooLarge { .. }
             | Self::LoftMatchTooLarge { .. }
@@ -605,6 +627,7 @@ impl SweepFailure {
         !matches!(
             self,
             Self::RailPastStationCap { .. }
+                | Self::AxisSideUndecided { .. }
                 | Self::LoftSectionsTooLarge { .. }
                 | Self::LoftConnectorOffSection { .. }
                 | Self::LoftRailOffSection { .. }
@@ -618,6 +641,7 @@ impl SweepFailure {
                 | Self::LoftEndAngleOffPlane { .. }
                 | Self::LoftEndTurnedFlat { .. }
                 | Self::LoftEndFolds { .. }
+                | Self::LoftWallsFold { .. }
                 | Self::LoftEndAngleWithHoles { .. }
                 | Self::LoftEndDegree { .. }
                 | Self::LoftMatchTooLarge { .. }
@@ -904,6 +928,11 @@ impl core::fmt::Display for SweepFailure {
                     "the loft's walls are not proved free of folds with the angle and strength at {ends}: lower the strength or the angle"
                 )
             }
+            Self::LoftWallsFold { section } => write!(
+                f,
+                "loft walls fold through themselves between sections {section} and {}: the outlines run opposite ways at paired points",
+                section + 1
+            ),
             Self::LoftEndAngleWithHoles { first, last } => {
                 let ends = match (first, last) {
                     (true, true) => "both end sections",
@@ -919,6 +948,10 @@ impl core::fmt::Display for SweepFailure {
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
+            ),
+            Self::AxisSideUndecided { pieces } => write!(
+                f,
+                "which side of the axis the profile reaches was not decided within the search's {pieces} Bézier pieces, so the sweep is refused rather than guessed"
             ),
         }
     }
@@ -1239,6 +1272,23 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "sweep::op: face 0 is swept into its own body, 5e0 against its outward normal (more than 1e-6), not into the infinite region"
+        );
+    }
+
+    /// An axis-side search that ran out of pieces (#25645) is a refusal of solidcore's own:
+    /// status `SM_ERR`, class `unsupported`, no upstream status, and it names its bound.
+    #[test]
+    fn an_undecided_axis_side_is_solidcores_own_refusal() {
+        let undecided = SweepFailure::AxisSideUndecided { pieces: 4096 };
+        let e = SolidError::sweep("sweep::op", undecided);
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.upstream_status(), None);
+        assert!(!undecided.replaces_upstream_status());
+        assert_eq!(e.sweep_failure(), Some(&undecided));
+        assert_eq!(
+            e.to_string(),
+            "sweep::op: which side of the axis the profile reaches was not decided within the search's 4096 Bézier pieces, so the sweep is refused rather than guessed"
         );
     }
 

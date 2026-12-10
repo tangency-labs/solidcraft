@@ -272,7 +272,12 @@ fn move_uses(s: &mut Session, from: &str, to: &str) {
             d.materials.insert(b, to.to_string());
         }
     }
+    // Rows another snapshot shares are copied only when one of their cells names `from`.
     for row in &mut d.configs.rows {
+        if !row.cells.iter().zip(&columns).any(|(cell, material)| *material && cell.trim().eq_ignore_ascii_case(from)) {
+            continue;
+        }
+        let row = std::sync::Arc::make_mut(row);
         for (cell, material) in row.cells.iter_mut().zip(&columns) {
             if *material && cell.trim().eq_ignore_ascii_case(from) {
                 *cell = to.to_string();

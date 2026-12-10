@@ -394,7 +394,7 @@ pub(crate) fn edited(app: &mut SolveApp, command: &str, params: &Value, reply: &
 }
 
 fn product_centre(app: &SolveApp) -> [f64; 3] {
-    let bounds = solidcraft_engine::view::bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
+    let bounds = solidcraft_engine::view::product_bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     let point = if bounds.is_empty() { app.cam.target } else { bounds.center() };
     [point.x, point.y, point.z]
 }
@@ -542,9 +542,9 @@ pub(super) fn preview(app: &SolveApp) -> Result<Vec<[f32; 16]>, String> {
                 emitted_axis, inner_half_angle_radians, outer_half_angle_radians, reference_distance_mm, minimum_distance_mm, ..
             } => (emitted_axis, inner_half_angle_radians.cos(), outer_half_angle_radians.cos(), reference_distance_mm.powi(2), minimum_distance_mm),
             Geometry::Area { edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz], .. } => {
-                let normal = solidcore_record::Vec3::new(ux, uy, uz).cross(solidcore_record::Vec3::new(vx, vy, vz));
+                let normal = cad_values::Vec3::new(ux, uy, uz).cross(cad_values::Vec3::new(vx, vy, vz));
                 let area = normal.len();
-                let n = solidcraft_viewport::surface::unit_direction(normal).unwrap_or(-solidcore_record::Vec3::Z);
+                let n = solidcraft_viewport::surface::unit_direction(normal).unwrap_or(-cad_values::Vec3::Z);
                 ([n.x, n.y, n.z], 0.0, 0.0, area, 0.001)
             }
             _ => ([0.0; 3], 0.0, 0.0, 1.0, 0.001),
@@ -604,39 +604,43 @@ pub(super) fn lighting(app: &mut SolveApp, ui: &mut egui::Ui) {
             let labels = [tr!(app, "render.lighting_preset").to_string(), tr!(app, "render.lighting_custom").to_string()];
             let reason = tr!(app, "render.lighting_preset_cpu").to_string();
             let disabled = [(!cpu).then_some(reason.as_str()), None];
-            ui.add_enabled_ui(!raster, |ui| {
-                let label = tr!(app, "render.lighting_source").to_string();
-                ui_kit::row(ui, &label, |ui| {
-                    if ui_kit::segmented(
-                        ui,
-                        &mut chosen,
-                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-                        ui_kit::Segments {
-                            compact: true,
-                            disabled: &disabled,
-                            targets: &["render:lighting:preset", "render:lighting:custom"],
-                            ..Default::default()
-                        },
-                    ) && chosen != usize::from(custom)
-                    {
-                        if chosen == 1 {
-                            let result = (|| {
-                                let mut snapshot = setups::snapshot(app)?;
-                                solidcraft_engine::render_lights::write(&mut snapshot, &lights)?;
-                                save_lighting(app, snapshot)
-                            })();
-                            if let Err(error) = result {
-                                app.set_status(error, true);
+            let tip = tr!(app, "render.lighting_custom_help").to_string();
+            let shown = ui.scope(|ui| {
+                ui.add_enabled_ui(!raster, |ui| {
+                    let label = tr!(app, "render.lighting_source").to_string();
+                    ui_kit::row(ui, &label, |ui| {
+                        if ui_kit::segmented(
+                            ui,
+                            &mut chosen,
+                            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                            ui_kit::Segments {
+                                compact: true,
+                                disabled: &disabled,
+                                targets: &["render:lighting:preset", "render:lighting:custom"],
+                                ..Default::default()
+                            },
+                        ) && chosen != usize::from(custom)
+                        {
+                            if chosen == 1 {
+                                let result = (|| {
+                                    let mut snapshot = setups::snapshot(app)?;
+                                    solidcraft_engine::render_lights::write(&mut snapshot, &lights)?;
+                                    save_lighting(app, snapshot)
+                                })();
+                                if let Err(error) = result {
+                                    app.set_status(error, true);
+                                }
+                            } else {
+                                review_preset(
+                                    app,
+                                    app.render_workspace.view.raytrace.preset.unwrap_or(solidcraft_engine::render::job::LightingPreset::Neutral),
+                                );
                             }
-                        } else {
-                            review_preset(
-                                app,
-                                app.render_workspace.view.raytrace.preset.unwrap_or(solidcraft_engine::render::job::LightingPreset::Neutral),
-                            );
                         }
-                    }
-                });
+                    });
+                })
             });
+            shown.response.backing_on_hover_text(tip);
             let presets = [
                 (solidcraft_engine::render::job::LightingPreset::Neutral, "render.cpu_neutral"),
                 (solidcraft_engine::render::job::LightingPreset::KeyRim, "render.cpu_key_rim"),
@@ -658,7 +662,6 @@ pub(super) fn lighting(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 });
             });
-            note(app, ui, "render.lighting_custom_help");
             if !cpu {
                 note(app, ui, "render.lighting_preset_cpu");
             }
@@ -701,43 +704,46 @@ pub(super) fn lighting(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         let title = tr!(app, "render.lighting_budget").to_string();
         ui_kit::section(ui, "render:lighting:budget", &title, true, |ui| {
-            for (kind, key, limit) in
-                [("directional", "render.tree_directional", 8), ("area", "render.light_type_area", 4), ("point", "render.light_type_point", 8)]
-            {
-                let count = lights
-                    .iter()
-                    .filter(|l| if kind == "point" { matches!(l.geometry.kind(), "point" | "spot") } else { l.geometry.kind() == kind })
-                    .count();
-                let unsupported = raster;
-                let label = app.tr_by_id(key).to_string();
-                ui.add_enabled_ui(!unsupported, |ui| {
-                    ui_kit::row(ui, &label, |ui| {
-                        ui.columns(2, |columns| {
-                            for (index, column) in columns.iter_mut().enumerate() {
-                                if index == 0 {
-                                    let mut used = count.min(limit) as u32;
-                                    column.add_enabled_ui(false, |ui| {
-                                        ui_kit::slider(
-                                            ui,
-                                            &mut used,
-                                            0..=limit as u32,
-                                            ui_kit::Slider { integer: true, show_value: false, ..Default::default() },
-                                        );
-                                    });
-                                } else {
-                                    let readout = if unsupported {
-                                        tr!(app, "render.lighting_unsupported").to_string()
+            let tip = tr!(app, "render.lighting_budget_help").to_string();
+            let shown = ui.scope(|ui| {
+                for (kind, key, limit) in
+                    [("directional", "render.tree_directional", 8), ("area", "render.light_type_area", 4), ("point", "render.light_type_point", 8)]
+                {
+                    let count = lights
+                        .iter()
+                        .filter(|l| if kind == "point" { matches!(l.geometry.kind(), "point" | "spot") } else { l.geometry.kind() == kind })
+                        .count();
+                    let unsupported = raster;
+                    let label = app.tr_by_id(key).to_string();
+                    ui.add_enabled_ui(!unsupported, |ui| {
+                        ui_kit::row(ui, &label, |ui| {
+                            ui.columns(2, |columns| {
+                                for (index, column) in columns.iter_mut().enumerate() {
+                                    if index == 0 {
+                                        let mut used = count.min(limit) as u32;
+                                        column.add_enabled_ui(false, |ui| {
+                                            ui_kit::slider(
+                                                ui,
+                                                &mut used,
+                                                0..=limit as u32,
+                                                ui_kit::Slider { integer: true, show_value: false, ..Default::default() },
+                                            );
+                                        });
                                     } else {
-                                        tr!("render.lighting_used", used = &count.to_string(), limit = &limit.to_string())
-                                    };
-                                    column.add_enabled_ui(!unsupported, |ui| ui_kit::text(ui, &readout, ui_kit::Text::Inline));
+                                        let readout = if unsupported {
+                                            tr!(app, "render.lighting_unsupported").to_string()
+                                        } else {
+                                            tr!("render.lighting_used", used = &count.to_string(), limit = &limit.to_string())
+                                        };
+                                        column.add_enabled_ui(!unsupported, |ui| ui_kit::text(ui, &readout, ui_kit::Text::Inline));
+                                    }
                                 }
-                            }
-                        });
-                    })
-                });
-            }
-            note(app, ui, "render.lighting_budget_help");
+                            });
+                        })
+                    });
+                }
+            });
+            shown.response.backing_on_hover_text(tip);
             add_menu(app, ui);
         });
     });
@@ -1056,7 +1062,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                             .tr_by_id(if aim == product_centre(app) { "render.light_product_centre" } else { "render.lighting_point" })
                             .to_string();
                         ui_kit::dropdown_menu(ui, "render:light:aim", &label, |ui| {
-                            let bounds = solidcraft_engine::view::bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
+                            let bounds = solidcraft_engine::view::product_bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
                             let mut targets = vec![
                                 (tr!(app, "render.light_product_centre").to_string(), product_centre(app)),
                                 (tr!(app, "render.light_world_origin").to_string(), [0.0; 3]),
@@ -1083,8 +1089,10 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
                 response.backing_on_hover_text(tr!(app, "render.light_place_pending"));
                 note(app, ui, "render.light_place_pending");
                 if sun {
-                    note(app, ui, "render.lighting_direction_help");
-                    vector_field(app, ui, id, "render.lighting_direction", "direction", &mut draft.direction, -1e6..=1e6, "");
+                    let tip = tr!(app, "render.lighting_direction_help").to_string();
+                    with_help(ui, tip, |ui| {
+                        vector_field(app, ui, id, "render.lighting_direction", "direction", &mut draft.direction, -1e6..=1e6, "");
+                    });
                 } else {
                     vector_field(
                         app,
@@ -1142,31 +1150,33 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
             if matches!(kind, "point" | "spot") {
                 let title = tr!(app, "render.lighting_falloff").to_string();
                 ui_kit::section(ui, "render:light:falloff", &title, true, |ui| {
-                    field(
-                        app,
-                        ui,
-                        id,
-                        "render.lighting_reference",
-                        "reference_distance_mm",
-                        &mut draft.reference,
-                        draft.minimum..=1e6,
-                        1.0,
-                        " mm",
-                        true,
-                    );
-                    field(
-                        app,
-                        ui,
-                        id,
-                        "render.lighting_minimum",
-                        "minimum_distance_mm",
-                        &mut draft.minimum,
-                        0.001..=draft.reference,
-                        1.0,
-                        " mm",
-                        true,
-                    );
-                    note(app, ui, "render.lighting_falloff_help");
+                    let tip = tr!(app, "render.lighting_falloff_help").to_string();
+                    with_help(ui, tip, |ui| {
+                        field(
+                            app,
+                            ui,
+                            id,
+                            "render.lighting_reference",
+                            "reference_distance_mm",
+                            &mut draft.reference,
+                            draft.minimum..=1e6,
+                            1.0,
+                            " mm",
+                            true,
+                        );
+                        field(
+                            app,
+                            ui,
+                            id,
+                            "render.lighting_minimum",
+                            "minimum_distance_mm",
+                            &mut draft.minimum,
+                            0.001..=draft.reference,
+                            1.0,
+                            " mm",
+                            true,
+                        );
+                    });
                 });
             }
         });
@@ -1215,8 +1225,17 @@ fn length([x, y, z]: [f64; 3]) -> f64 {
     x.hypot(y).hypot(z)
 }
 fn subject_size(app: &SolveApp) -> f64 {
-    bounded(solidcraft_engine::view::bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY).diagonal(), 1.0, 1e6)
+    bounded(solidcraft_engine::view::product_bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY).diagonal(), 1.0, 1e6)
 }
+/// What a control does, shown while the pointer is over it instead of as a line of its own
+/// (#19269). A line that reports the current state (a setting that is ignored with this
+/// method) stays a [`note`].
+fn with_help<R>(ui: &mut egui::Ui, tip: String, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let shown = ui.scope(add);
+    shown.response.backing_on_hover_text(tip);
+    shown.inner
+}
+
 fn note(app: &SolveApp, ui: &mut egui::Ui, key: &'static str) {
     ui_kit::text(ui, app.tr_by_id(key), ui_kit::Text::Note(key));
 }

@@ -119,6 +119,31 @@ fn refuse_voronoi_params(p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// A voronoi parameter the edit itself gives for cells that are not voronoi is refused, as the
+/// command refuses it. One the grid already held is dropped when the edit changes its shape.
+pub(super) fn check_edit(old: &FeatureKind, new: &mut FeatureKind, set: &Value) -> Result<()> {
+    let (
+        FeatureKind::CellGrid { shape: was, cell_sketch: had_sketch, .. },
+        FeatureKind::CellGrid { shape, cell_sketch, seed, irregularity, corner_radius, .. },
+    ) = (old, new)
+    else {
+        return Ok(());
+    };
+    if cell_sketch.is_none() && *shape == solidcraft_feature_cell_grid::data::CellShape::Voronoi {
+        return Ok(());
+    }
+    let reshaped = shape != was || cell_sketch != had_sketch;
+    for (key, value) in [("seed", seed), ("irregularity", irregularity), ("corner_radius", corner_radius)] {
+        if value.is_some() && set.get(key).is_some() {
+            return Err(bad("timeline.edit", format!("`{key}` is for `shape: voronoi`; this grid's shape is another one")));
+        }
+        if reshaped {
+            *value = None;
+        }
+    }
+    Ok(())
+}
+
 /// The sketched cell of a `shape: sketch` grid: its sketch (exactly one closed profile, checked on
 /// the solved sketch) and its layout, every number checked finite and in range.
 fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {

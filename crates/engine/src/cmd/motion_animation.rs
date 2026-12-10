@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Map, Value};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 
 use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, view_index};

@@ -35,7 +35,8 @@ impl crate::Ahead {
     /// fails.
     ///
     /// Material that touches no body can't be fused to one: that is found from the material alone
-    /// and a contact test, without the Join (a boolean that takes seconds on a large body).
+    /// and a contact test, without waiting for the Join (a boolean that takes seconds on a large
+    /// body), which runs beside them and is stopped then.
     pub fn addition(self, cmds: &[(String, Value)], inside: bool) -> (Option<Addition>, Option<crate::Evaluated>) {
         let s = self.0;
         let before = s.model.state();
@@ -43,7 +44,16 @@ impl crate::Ahead {
             return (None, None);
         }
         let (Some(alone), Some(joined)) = (with_operation(cmds, "new"), with_operation(cmds, "join")) else { return (None, None) };
-        let Ok(tools) = s.preview(&alone) else { return (None, None) };
+        // The Join starts now, beside the material alone and its contact test (T-4536): both
+        // build the tool, and the Join waited for the other's build and test before its own.
+        // When the material turns out to touch nothing, the Join is asked to stop.
+        let material = s.scratch();
+        let join = Joining::start(s, joined.clone());
+        let s = material;
+        let Ok(tools) = s.preview(&alone) else {
+            join.stop();
+            return (None, None);
+        };
         let tools: Vec<&solidcraft_doc::ModelBody> = tools.after.bodies.iter().filter(|b| tools.before.body(&b.name).is_none()).collect();
         // Every body the Join could take part in (its scope is narrower): none touched, none joined.
         let named: Vec<String> = joined
@@ -60,9 +70,10 @@ impl crate::Ahead {
             .filter(|b| !b.body.is_mesh())
             .collect();
         if !tools.is_empty() && !tools.iter().any(|t| candidates.iter().any(|b| t.body.meets(&b.body).unwrap_or(true))) {
+            join.stop();
             return (Some(Addition::Apart), None);
         }
-        let Ok((after, _)) = s.preview_in_place(&joined, None) else { return (None, None) };
+        let Some(after) = join.finish() else { return (None, None) };
         let state = after.model.state();
         // A Join with nothing to join makes a new body.
         if state.bodies.iter().any(|b| before.body(&b.name).is_none()) || !solidcraft_doc::join_pieces_added(&before, &state).is_empty() {
@@ -75,6 +86,69 @@ impl crate::Ahead {
             world.warm_display();
         }
         (Some(Addition::Joins), Some(crate::Evaluated(after.model)))
+    }
+}
+
+/// The Join of [`crate::Ahead::addition`], evaluated on its own thread beside the material alone
+/// (one after the other where there are no threads).
+struct Joining {
+    #[cfg(not(target_arch = "wasm32"))]
+    running: Option<(std::sync::mpsc::Receiver<Option<crate::Session>>, std::sync::Arc<solidcraft_doc::progress::Progress>)>,
+    #[cfg(target_arch = "wasm32")]
+    waiting: Option<(crate::Session, Vec<(String, Value)>)>,
+}
+
+impl Joining {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(s: crate::Session, joined: Vec<(String, Value)>) -> Joining {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let watching = progress.clone();
+        let spawned = std::thread::Builder::new().name("join ahead".into()).spawn(move || {
+            let stop = s.stop.clone();
+            let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stop.within(|| solidcraft_doc::progress::watch(watching, || s.preview_in_place(&joined, None).ok().map(|(after, _)| after)))
+            }))
+            .ok()
+            .flatten();
+            let _ = tx.send(after);
+        });
+        Joining { running: spawned.ok().map(|_| (rx, progress)) }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start(s: crate::Session, joined: Vec<(String, Value)>) -> Joining {
+        Joining { waiting: Some((s, joined)) }
+    }
+
+    /// The material touches nothing (or has none): the Join is not wanted.
+    fn stop(self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((_, progress)) = &self.running {
+            progress.cancel();
+        }
+    }
+
+    /// The session after the Join; None when it failed, or its watcher stopped it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish(self) -> Option<crate::Session> {
+        let (rx, progress) = self.running?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(after) => return after.filter(|_| !progress.is_cancelled()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                // The check this runs in was stopped (its window closed, or its inputs changed):
+                // the Join stops with it.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if solidcraft_doc::progress::cancelled() => progress.cancel(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn finish(self) -> Option<crate::Session> {
+        let (s, joined) = self.waiting?;
+        s.preview_in_place(&joined, None).ok().map(|(after, _)| after)
     }
 }
 

@@ -32,18 +32,19 @@
 //!
 //! Input is hostile: orders are capped at [`MAX_CONTINUITY`], and every evaluation is checked.
 
-use crate::brep::eval::SurfaceEval;
 #[cfg(test)]
 use crate::prelude::*;
-use solidcore_record::Vec3;
-pub use solidcraft_kernel_services::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
+pub use cad_nurbs::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
+use cad_values::Vec3;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
-/// Read the exact source partials; the kernel constructs its directed height jet.
+/// Read the exact source partials; cad-nurbs constructs the directed height jet.
 pub fn surface_jet(s: &SurfaceEval, uv: [f64; 2], normal: Vec3, leave: Vec3, order: usize) -> Option<Jet> {
     if !(2..=MAX_CONTINUITY).contains(&order) {
         return None;
     }
-    solidcraft_kernel_services::form_fill::linkage::from_partials(&s.partials(uv[0], uv[1])?, normal, leave, order)
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
+    cad_nurbs::form_fill::linkage::from_partials(&s.partials(uv[0], uv[1])?.map(|row| row.map(xyz)), xyz(normal), xyz(leave), order)
 }
 
 #[cfg(test)]

@@ -10,8 +10,8 @@
 //! - The kept side is a region of the parent's plane ([`CuttingLine::kept`]), the shape a cutting
 //!   tool is extruded from.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
@@ -162,7 +162,7 @@ impl CuttingLine {
     }
 
     /// The first segment's direction, and the arrows' direction square to it, in the parent's plane.
-    fn first_way(&self) -> (Vec2, Vec2) {
+    pub fn first_way(&self) -> (Vec2, Vec2) {
         let (a, b) = match self.points.as_slice() {
             [a, b, ..] => (*a, *b),
             _ => (Vec2::ZERO, Vec2::X),

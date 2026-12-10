@@ -10,7 +10,7 @@ When a kernel operation fails for a user, three things must reach whoever fixes 
 
 | Piece | Where | What it gives |
 |---|---|---|
-| `ErrorKind` | `crates/solidcore-kernel/src/error.rs` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 to 133 the blend classes, 200 and up offset. Codes never change meaning once released. |
+| `ErrorKind` | `crates/solidcore-failure/src/kind.rs`, re-exported as `solidcore::error::ErrorKind` | A stable numeric code per kind of failure: 1 to 9 general, 90 and up solidcore's own, 100 and up the blend classes, 200 and up offset. Codes never change meaning once released; every code has its row in the registry `crates/solidcore-failure/kinds.txt`, and `ErrorKind::response()` says how a caller responds to each. |
 | `SolidError::operation()` | same | The `&'static str` path of the routine that failed (`"blend::fillet_executive::…"`). |
 | `SolidError::site()` | same, `Site` | The edge, face or vertex of the caller's body the failure is about, and the point, where the error names one. |
 | ops `Error` | `crates/solidcore-ops/src/error.rs` | What applications see. `status()` maps every `SolidError` to it. |

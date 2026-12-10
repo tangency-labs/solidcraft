@@ -51,12 +51,11 @@ pub(super) fn extrude(k: &mut Kernel, frame: &Frame, regions: &[Region2], height
     Ok(Some(body))
 }
 
-/// A bounded plane covering the supplied boundary in the recovered orthonormal frame.
-pub(super) fn plane_surface(frame: &Frame, points: &[Vec3]) -> Result<Surface> {
-    let (origin, x, y, _) = axes(frame);
+/// Tight UV bounds of the supplied boundary in the recovered orthonormal frame.
+pub(super) fn plane_bounds(frame: &Frame, points: impl Iterator<Item = Vec3>) -> Result<Extent2d> {
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &p in points {
+    for p in points {
         let p = to_local(frame, p);
         lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
         hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
@@ -64,7 +63,12 @@ pub(super) fn plane_surface(frame: &Frame, points: &[Vec3]) -> Result<Surface> {
     if !(lo.x < hi.x && lo.y < hi.y) {
         return Err(invalid("a reconstructed plane has no area"));
     }
-    Ok(Surface::from(Plane::new(origin, x, y, Vec2::new(1., 1.), &Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y))))
+    Ok(Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y))
+}
+
+pub(super) fn plane_surface(frame: &Frame, bounds: &Extent2d) -> Surface {
+    let (origin, x, y, _) = axes(frame);
+    Surface::from(Plane::new(origin, x, y, Vec2::new(1., 1.), bounds))
 }
 
 fn line(a: Vec3, b: Vec3) -> Result<Side> {
@@ -98,9 +102,8 @@ fn extrude_one(k: &mut Kernel, frame: &Frame, region: &Region2, height: f64) -> 
             loops.push(wire);
         }
         let cap_frame = Frame { origin: (Vec3::from_array(frame.origin) + normal * level).to_array(), ..frame.clone() };
-        let points: Vec<_> = extent.iter().map(|p| *p + normal * level).collect();
-        let surface = plane_surface(&cap_frame, &points)?;
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let domain = plane_bounds(&cap_frame, extent.iter().map(|p| *p + normal * level))?;
+        let surface = plane_surface(&cap_frame, &domain);
         faces.push(Face { loops, surface, domain, forward });
     }
     for seg in region.loops().flat_map(|lp| &lp.segs) {

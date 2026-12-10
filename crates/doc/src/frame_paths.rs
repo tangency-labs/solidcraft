@@ -5,7 +5,7 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_frames::frame_data::{PieceData, Segment};
 use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
 use solidcraft_kernel as kernel;
@@ -125,7 +125,7 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let path_sketch = path_sketch.ok_or_else(|| DocError::Invalid("curved or continuous members need a path sketch".into()))?;
-    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+    let ps = crate::eval::require_sketch(doc, st, path_sketch.0, "sketch")?;
     let mapped =
         if ps.sketch.wires.is_empty() { Cow::Owned(sketch_in_feature_frame(doc, ps, f.component)?) } else { path_in_frame(doc, ps, f.component)? };
     let mut paths = member_paths(mapped.as_ref(), lines, *continuous)?;
@@ -373,7 +373,9 @@ pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>
         && let [a, b] = w.fit.as_slice()
     {
         solidcraft_feature_frames::frames_route::stock_line(*a, *b)
-    } else if let [solidcraft_sketch::WireCurve { curve: solidcore_record::brep::Curve::Line { start, end }, interval }] = w.exact.as_slice() {
+    } else if let [solidcraft_sketch::WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Line { start, end }, interval }] =
+        w.exact.as_slice()
+    {
         solidcraft_feature_frames::frames_route::stock_retained_line(Vec3::from(*start), Vec3::from(*end), *interval)
     } else {
         return Ok(None);

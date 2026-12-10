@@ -1,0 +1,34 @@
+//! Placement maths shared by kernels and the applications on them: affine maps, points and
+//! directions on plain numbers (`[f64; 3]`, the row-vector `[[f64; 4]; 4]` map), with no kernel's
+//! types. It belongs to no kernel. solidcore's math (`Transform`, `Vec3`) calls it and re-exports
+//! nothing of its own for these, so the kernel and an application that places things without a
+//! kernel (the stub build, `docs/design/kernel-layer.md` §3) run one implementation.
+//!
+//! Every function keeps the arithmetic of the kernel code it came from, operation for operation
+//! and in the same order, so its results are bit-identical; solidcore's tests pin that.
+#![forbid(unsafe_code)]
+
+pub mod affine;
+pub mod constraint;
+pub mod det;
+pub mod eigen;
+pub mod exact;
+pub mod frame;
+pub mod interval;
+pub mod mass;
+pub mod planar;
+pub mod ray_frame;
+pub mod vector;
+
+/// A computation refused for its input (numbers that are not finite, a map that cannot be
+/// formed). Its words are the kernel's for the same refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid argument")
+    }
+}
+
+impl std::error::Error for Refused {}

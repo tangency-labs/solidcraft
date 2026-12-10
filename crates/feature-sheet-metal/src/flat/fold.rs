@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 
 use super::chart::Flatten;
 use super::{Anchor, Bend, Development, JointKind, JointRefusal, Mismatch, Refusal, Rigid2, Rigid3, Sheet, Surface};
-use cad_values::{Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcraft_kernel::{affine, points};
 use solidcraft_math::prelude::*;
 
 /// How far apart (mm) two points of a zone may lie along the joint and still be straight across
@@ -153,6 +154,21 @@ impl Bent {
     }
 }
 
+/// The point `radius` from the axis `(on, way)` (`way` a unit vector) on the half plane from the
+/// axis through `p`: where a point of a bend's round surface lies on another of its round faces,
+/// such as the inside one. None when `p` lies on the axis.
+pub fn round_axis(p: Vec3, axis: (Vec3, Vec3), radius: f64) -> Option<Vec3> {
+    let (on, way) = axis;
+    let foot = on + way * (p - on).dot(way);
+    (p - foot).normalized().map(|out| foot + out * radius)
+}
+
+/// Whether two axes, each a point and a unit direction, are one line: parallel (either way) and
+/// within `tol` of each other.
+pub fn same_axis(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
+    a.1.cross(b.1).len() <= 1e-6 && (b.0 - a.0).cross(a.1).len() <= tol
+}
+
 impl Fold {
     /// Where a point of panel `i`'s flat material goes, `depth` into the material.
     pub fn panel_point(&self, i: usize, p: Vec2, depth: f64) -> Option<Vec3> {
@@ -193,6 +209,42 @@ impl Fold {
     /// The surface panel `i` lies on.
     pub fn surface(&self, i: usize) -> Option<&Surface> {
         self.surfaces.get(i)
+    }
+
+    /// Whether a surviving bend edge lies along the tangent line on a planar panel.
+    #[must_use]
+    pub fn panel_bend_tangent_contains(&self, panel: usize, tangent: [Vec2; 2], edge: [Vec2; 2], tolerance: f64) -> bool {
+        let [a, b] = tangent;
+        let tangent = Seg2::Line { a, b };
+        matches!(self.surface(panel), Some(Surface::Plane))
+            && edge.into_iter().all(|p| affine::segment_distance(&tangent, p).is_some_and(|distance| distance < tolerance))
+    }
+
+    /// Parameters where a planar panel edge should split to expose its seam with a bend.
+    /// The bend edge must have a mate on the panel at both material surfaces.
+    #[must_use]
+    pub fn panel_bend_seam_splits(
+        &self,
+        (panel, panel_edge): (usize, [Vec2; 2]),
+        (joint, bend_edge): (usize, [Vec2; 2]),
+        existing: &[f64],
+        thickness: f64,
+        tolerance: f64,
+    ) -> Option<[Option<f64>; 2]> {
+        let bend = self.bends.get(joint)?.as_ref()?;
+        let (feet, cuts) = affine::opposed_segment_splits(panel_edge, bend_edge, existing, tolerance)?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        bend_edge
+            .into_iter()
+            .zip(feet)
+            .all(|(corner, foot)| {
+                [0.0, thickness].into_iter().all(|depth| {
+                    self.panel_point(panel, foot, depth).is_some_and(|panel| {
+                        points::point_distance(xyz(panel), xyz(bend.point(corner, depth))).is_ok_and(|distance| distance.value < tolerance)
+                    })
+                })
+            })
+            .then_some(cuts)
     }
 
     /// A roll's axis: a point of it and its direction, round which the roll's angle turns

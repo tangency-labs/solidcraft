@@ -5,8 +5,8 @@
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_kernel::offset::Surf;
+use solidcraft_kernel::services::brep::eval::CurveEval;
 use solidcraft_math::prelude::*;
 
 use super::angle;

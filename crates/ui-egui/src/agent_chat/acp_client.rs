@@ -473,6 +473,25 @@ impl ChatBackend for AcpBackend {
             proc.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let restart = self.restart.take();
+        let mut proc = self.proc.take();
+        if let Some(p) = &mut proc {
+            p.close_stdin();
+        }
+        if restart.is_none() && proc.is_none() {
+            return None;
+        }
+        Some(std::thread::spawn(move || {
+            if let Some(restart) = restart {
+                restart.stop(true);
+            }
+            if let Some(mut p) = proc {
+                p.shutdown(true);
+            }
+        }))
+    }
 }
 
 impl Drop for AcpBackend {

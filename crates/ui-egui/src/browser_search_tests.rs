@@ -232,7 +232,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -1167,7 +1167,7 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
         assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
     }
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0]));
     click(&mut h, "browser:search:kinds");
 
     // Combining text with the Canvases filter narrows further.
@@ -1216,4 +1216,76 @@ fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
     crate::browser::toggle(&mut h.app, &key, false);
     h.frames(2);
     assert_eq!((total(&h), count("Shape C")), (6, 6));
+}
+
+/// #26338: ticking another kind keeps the rows closed in the filtered tree; new text opens them.
+#[test]
+fn another_kind_keeps_the_rows_closed_in_the_filtered_tree() {
+    let mut h = assembly();
+    h.app.tree.search.show();
+    h.app.tree.search.kinds = [Kind::Body].into();
+    h.frames(2);
+    h.app.tree.search.toggle_closed("row");
+    h.app.tree.search.kinds = [Kind::Body, Kind::Sketch].into();
+    h.frames(2);
+    assert!(h.app.tree.search.closed("row"), "still closed with another kind ticked");
+    h.app.tree.search.text = "bolt".into();
+    h.frames(2);
+    assert!(!h.app.tree.search.closed("row"), "another text opens it again");
+}
+
+/// #26235: Search the Browser matches group names, exposes Groups in the kind filter, and lets
+/// Select all / Hide others act on the matched group's bodies.
+#[test]
+fn searching_finds_groups_filters_by_group_kind_and_acts_on_group_bodies() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1300}));
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Bolt1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Nut1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Frame"})).unwrap();
+    let fasteners =
+        h.app.run("browser.group", json!({"folder": "bodies", "name": "Fasteners", "items": ["Bolt1"]})).unwrap()["group"].as_u64().unwrap();
+    let _hardware = h.app.run("browser.group", json!({"folder": "bodies", "name": "Nuts", "parent": fasteners, "items": ["Nut1"]})).unwrap()["group"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+
+    // Searching "Fasteners" shows the group under Bodies while hiding unrelated bodies.
+    search(&mut h, "fasteners");
+    assert_eq!(total(&h), 1);
+    assert_eq!((count("Bodies"), count("Fasteners"), count("Frame")), (1, 1, 0));
+
+    // Select all selects the bodies inside the matched group (including nested subgroups).
+    click(&mut h, "browser:search:select-all");
+    let mut selected: Vec<String> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Body { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    selected.sort();
+    assert_eq!(selected, ["Bolt1", "Nut1"]);
+
+    // Hide others isolates the matched group's bodies, hiding Frame.
+    click(&mut h, "browser:search:hide-others");
+    assert_eq!(hidden_world(&h), ["Frame"]);
+
+    // Searching a nested subgroup keeps its parent group visible as ancestor.
+    search(&mut h, "nuts");
+    assert_eq!(total(&h), 1);
+    assert_eq!((count("Bodies"), count("Fasteners"), count("Nuts")), (1, 1, 1));
+
+    // Kind filter includes Groups and lists both groups when ticked with no text.
+    search(&mut h, "");
+    open(&mut h);
+    click(&mut h, "browser:search:kinds");
+    assert!(handle_at("browser:search:kind:group").is_some(), "Groups appears in the kind filter");
+    click(&mut h, "browser:search:kind:group");
+    assert_eq!(kinds(&h), [Kind::Group]);
+    assert_eq!((total(&h), count("Fasteners"), count("Nuts"), count("Frame")), (2, 1, 1, 0));
 }

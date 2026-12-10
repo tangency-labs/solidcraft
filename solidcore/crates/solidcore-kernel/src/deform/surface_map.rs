@@ -14,7 +14,7 @@ use crate::blend::fillet_section::certificate::nurbs_partials_over_box;
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
-use crate::deform::{Box3, Jacobian3, JetEnclosure, SpaceMap};
+use crate::deform::{Box3, Jacobian3, JetEnclosure, SecondJetEnclosure, SpaceMap};
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -146,6 +146,22 @@ struct BaseUvEnclosure {
     gv: V3<Ivl>,
     rho_u: Ivl,
     rho_v: Ivl,
+}
+
+/// 3×3 interval matrix.
+type M3 = [[Ivl; 3]; 3];
+
+/// Base-domain UV projection `g(P) = (u, v)` over a 3D box `X` where it is affine (a
+/// planar base, nothing clamped): constant gradients, zero second partials.
+struct AffineBaseUv {
+    u: Ivl,
+    v: Ivl,
+    /// `∇u` (constant).
+    gu: V3<Ivl>,
+    /// `∇v` (constant).
+    gv: V3<Ivl>,
+    /// The base surface's jet up to order 2 over `(u, v)`.
+    jet: SurfaceJetIvl,
 }
 
 /// Enclosed surface evaluation up to second partial derivatives.
@@ -293,7 +309,12 @@ impl<'a> SurfaceToSurfaceMap<'a> {
                     self.options.map_mode == MapMode::Translate
                         || unit_normal_jet_ivl(&j, self.options.base_forward, false).is_some()
                 }),
-                Some(_) => self.enclose_box(k, body_box)?.is_some(),
+                // Along a direction only Translate is the identity on one surface: NormalToNormal
+                // turns the height along the direction onto the normal (`P + (n - d) h`).
+                Some(_) => {
+                    self.options.map_mode == MapMode::Translate
+                        && self.enclose_box(k, body_box)?.is_some()
+                }
             };
             if valid_identity {
                 return Ok(Some(identity));
@@ -954,6 +975,56 @@ impl<'a> SurfaceToSurfaceMap<'a> {
     }
 }
 
+impl SurfaceToSurfaceMap<'_> {
+    /// The projection onto a planar base over `x` where it is affine: every raw parameter
+    /// inside `base_domain`, so nothing is clamped and its second partials are zero. It is
+    /// the projection [`SpaceMap::map_point`] evaluates (`project_plane`). `None` for a
+    /// curved base: there the projection can pick a different root inside one box (a tie
+    /// between grid seeds in `project_direction`), which no enclosure here rules out.
+    fn enclose_affine_base_uv(&self, k: &Kernel, x: [Ivl; 3]) -> Result<Option<AffineBaseUv>> {
+        let SurfaceKind::Plane(pl) = self.base.kind() else {
+            return Ok(None);
+        };
+        let Some((u, v, gu, gv)) = self.plane_raw_projection(pl, x) else {
+            return Ok(None);
+        };
+        let d = &self.base_domain;
+        if !(u.lo >= d.u_min() && u.hi <= d.u_max() && v.lo >= d.v_min() && v.hi <= d.v_max()) {
+            return Ok(None);
+        }
+        let Some(jet) = self.base_jet(k, u, v, 2)? else {
+            return Ok(None);
+        };
+        Ok(Some(AffineBaseUv { u, v, gu, gv, jet }))
+    }
+
+    /// The exact projection of `p` onto a planar base: the raw affine parameters (the
+    /// formula [`SpaceMap::enclose_box`] and the jets enclose), clamped to
+    /// `base_domain`. Along a direction, a clamped hit must still lie within
+    /// `options.tolerance` of the line through `p`, as in `project_direction`.
+    fn project_plane(&self, k: &Kernel, pl: &Plane, p: Point3) -> Result<Point2> {
+        let x = [Ivl::from(p.x), Ivl::from(p.y), Ivl::from(p.z)];
+        let Some((u, v, _, _)) = self.plane_raw_projection(pl, x) else {
+            return Err(SolidError::invalid_input(
+                OP_MAP,
+                "projection onto the base plane is singular",
+            ));
+        };
+        let uv = clamp_uv(Point2::new(u.mid(), v.mid()), &self.base_domain);
+        if let Some((e1, e2, _)) = self.dir_frame {
+            let r = self.base.evaluate_point(k, uv)? - p;
+            let residual = det::hypot(r.dot(e1), r.dot(e2));
+            if !residual.is_finite() || residual > self.options.tolerance {
+                return Err(SolidError::invalid_input(
+                    OP_MAP,
+                    "directional projection missed the base surface",
+                ));
+            }
+        }
+        Ok(uv)
+    }
+}
+
 impl SpaceMap for SurfaceToSurfaceMap<'_> {
     fn map_point(&self, k: &Kernel, p: Point3) -> Result<Point3> {
         if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
@@ -966,9 +1037,10 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
             return Ok(p);
         }
 
-        let uv_b = match self.dir_frame {
-            None => self.project_normal(k, p)?,
-            Some((e1, e2, _)) => self.project_direction(k, p, e1, e2)?,
+        let uv_b = match (self.base.kind(), self.dir_frame) {
+            (SurfaceKind::Plane(pl), _) => self.project_plane(k, pl, p)?,
+            (_, None) => self.project_normal(k, p)?,
+            (_, Some((e1, e2, _))) => self.project_direction(k, p, e1, e2)?,
         };
         let uv_c = self.map_uv(uv_b);
 
@@ -1208,6 +1280,122 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
         }
         Ok(Some((jac_out, slack_out)))
     }
+
+    /// For [`MapMode::Translate`], `Φ(P) = P + s ψ(g(P))` with `ψ(g) = C(c(g)) - B(g)`, `c`
+    /// the affine base-to-control UV map `A`: `J = I + s Σ_a ψ_a ⊗ ∇g_a` and
+    /// `H_r = s Σ_ab ψ_ab,r ∇g_a ⊗ ∇g_b`, where the base projection `g` is affine (a planar
+    /// base, `enclose_affine_base_uv`). `None` for a curved base and for
+    /// [`MapMode::NormalToNormal`] (its second partials need the control's third derivatives).
+    /// The control's second partials are enclosed piece by piece across its knot lines, where
+    /// it must be C1 (see the trait's contract).
+    fn enclose_second_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<SecondJetEnclosure>> {
+        let x = p_box.map(|(lo, hi)| Ivl::new(lo, hi));
+        if !x.iter().all(|i| i.is_finite()) {
+            return Ok(None);
+        }
+        let one = Ivl::from(1.0);
+        let eye = [[one, IZ, IZ], [IZ, one, IZ], [IZ, IZ, one]];
+        if self.options.scale == 0.0 {
+            return Ok(second_jet_pairs(eye, &[[[IZ; 3]; 3]; 3]));
+        }
+        if self.options.map_mode != MapMode::Translate {
+            return Ok(None);
+        }
+        let Some(proj) = self.enclose_affine_base_uv(k, x)? else {
+            return Ok(None);
+        };
+        let Some((uc, vc, a)) = self.map_uv_ivl(proj.u, proj.v) else {
+            return Ok(None);
+        };
+        let Some(jc) = self.control_jet(k, uc, vc, 2)? else {
+            return Ok(None);
+        };
+        let jb = &proj.jet;
+        let s = Ivl::from(self.options.scale);
+        let two = Ivl::from(2.0);
+        let (a00, a01, a10, a11) = (a[0][0], a[0][1], a[1][0], a[1][1]);
+
+        // ψ's partials in the base parameters (u, v).
+        let pu = v3_sub(v3_add(v3_scale(jc.su, a00), v3_scale(jc.sv, a10)), jb.su);
+        let pv = v3_sub(v3_add(v3_scale(jc.su, a01), v3_scale(jc.sv, a11)), jb.sv);
+        let second = |p: Ivl, q: Ivl, r: Ivl, base: V3<Ivl>| {
+            v3_sub(
+                v3_add(
+                    v3_add(v3_scale(jc.suu, p), v3_scale(jc.suv, q)),
+                    v3_scale(jc.svv, r),
+                ),
+                base,
+            )
+        };
+        let puu = second(a00 * a00, two * a00 * a10, a10 * a10, jb.suu);
+        let puv = second(a00 * a01, a00 * a11 + a10 * a01, a10 * a11, jb.suv);
+        let pvv = second(a01 * a01, two * a01 * a11, a11 * a11, jb.svv);
+
+        let (gu, gv) = (proj.gu, proj.gv);
+        let jac_row = |e: [Ivl; 3], cu: Ivl, cv: Ivl| {
+            [
+                e[0] + s * (cu * gu.x + cv * gv.x),
+                e[1] + s * (cu * gu.y + cv * gv.y),
+                e[2] + s * (cu * gu.z + cv * gv.z),
+            ]
+        };
+        let jac = [
+            jac_row(eye[0], pu.x, pv.x),
+            jac_row(eye[1], pu.y, pv.y),
+            jac_row(eye[2], pu.z, pv.z),
+        ];
+
+        let uu = m3_outer(gu, gu);
+        let uv = m3_add(m3_outer(gu, gv), m3_outer(gv, gu));
+        let vv = m3_outer(gv, gv);
+        let hess_row = |cuu: Ivl, cuv: Ivl, cvv: Ivl| {
+            let quad = m3_add(
+                m3_add(m3_scale(uu, cuu), m3_scale(uv, cuv)),
+                m3_scale(vv, cvv),
+            );
+            m3_scale(quad, s)
+        };
+        let hess = [
+            hess_row(puu.x, puv.x, pvv.x),
+            hess_row(puu.y, puv.y, pvv.y),
+            hess_row(puu.z, puv.z, pvv.z),
+        ];
+        Ok(second_jet_pairs(jac, &hess))
+    }
+}
+
+/// `a ⊗ b` (`[j][k] = a_j b_k`).
+fn m3_outer(a: V3<Ivl>, b: V3<Ivl>) -> M3 {
+    [a.x, a.y, a.z].map(|ai| [b.x, b.y, b.z].map(|bk| ai * bk))
+}
+
+fn m3_add(mut a: M3, b: M3) -> M3 {
+    for (row_a, row_b) in a.iter_mut().zip(b.iter()) {
+        for (x, &y) in row_a.iter_mut().zip(row_b.iter()) {
+            *x = *x + y;
+        }
+    }
+    a
+}
+
+fn m3_scale(a: M3, s: Ivl) -> M3 {
+    a.map(|row| row.map(|x| x * s))
+}
+
+/// `(J, H)` as `(lo, hi)` pairs, `None` unless every entry is finite.
+fn second_jet_pairs(jac: M3, hess: &[M3; 3]) -> Option<SecondJetEnclosure> {
+    let finite = jac
+        .iter()
+        .flatten()
+        .chain(hess.iter().flatten().flatten())
+        .all(|i| i.is_finite());
+    let pair = |i: Ivl| (i.lo, i.hi);
+    finite.then(|| {
+        (
+            jac.map(|r| r.map(pair)),
+            hess.map(|m| m.map(|r| r.map(pair))),
+        )
+    })
 }
 
 fn same_surface(a: &Surface, b: &Surface) -> bool {
@@ -1476,6 +1664,11 @@ fn unit_normal_jet_ivl(
 }
 
 fn clamp_linear_ivl(raw: Ivl, g: V3<Ivl>, lo: f64, hi: f64) -> (Ivl, V3<Ivl>, Ivl) {
+    // Inside the domain nothing is clamped: no slack (`round_up(0.0)` would make a tiny
+    // non-zero one, and a non-zero slack sends Direction projections to their miss check).
+    if raw.lo >= lo && raw.hi <= hi {
+        return (raw, g, IZ);
+    }
     if raw.hi <= lo {
         return (Ivl::from(lo), VZ, IZ);
     }

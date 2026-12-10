@@ -37,7 +37,7 @@
 pub mod body;
 pub(crate) mod curve;
 mod silhouette;
-mod spline;
+pub(crate) mod spline;
 pub(crate) mod surface;
 mod trim;
 pub(crate) mod vec;
@@ -198,6 +198,42 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// An estimate of the heap the prepared body holds: what keeping it costs. It counts each
+    /// face's trim (its boundaries, sampled per face whatever the face's size, usually the most)
+    /// and surface (a spline patch's net and sample grid), and each edge's curve (a spline's
+    /// control points and pieces).
+    pub fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let faces = self
+            .faces
+            .iter()
+            .map(|f| {
+                size_of::<FaceData>()
+                    + f.trim.heap_bytes()
+                    + f.surface.heap_bytes()
+                    + f.group.capacity() * size_of::<usize>()
+            })
+            .fold(0usize, usize::saturating_add);
+        let edges = self
+            .edges
+            .iter()
+            .map(|e| {
+                size_of::<EdgeData>()
+                    + e.curve.heap_bytes()
+                    + e.faces.capacity() * size_of::<usize>()
+                    + e.ranges
+                        .as_ref()
+                        .map_or(0, |r| r.capacity() * size_of::<[f64; 2]>())
+            })
+            .fold(0usize, usize::saturating_add);
+        let clips = self
+            .silhouette_clips
+            .iter()
+            .map(SilhouetteClip::heap_bytes)
+            .fold(0usize, usize::saturating_add);
+        faces.saturating_add(edges).saturating_add(clips)
+    }
+
     /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
     /// other lines. An omitted edge does not cover any coincident line.
     pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
@@ -720,10 +756,11 @@ pub struct Options {
     pub max_tracks: usize,
     /// Most visibility rays in the whole call, counted over all worker threads.
     pub max_rays: usize,
-    /// Worker threads the [`Workers`] given to [`hidden_lines_on`] may run: 0 uses one per core
-    /// (small views stay on the calling thread), 1 runs on the calling thread, a larger number
-    /// caps the workers (at most [`MAX_THREADS`]). [`hidden_lines`] and [`silhouettes`] start
-    /// no threads and run on the calling thread. The drawing is the same either way.
+    /// Worker threads the [`Workers`] given to [`hidden_lines_on`] and [`silhouettes_on`] may
+    /// run: 0 uses one per core (small views stay on the calling thread), 1 runs on the calling
+    /// thread, a larger number caps the workers (at most [`MAX_THREADS`]). [`hidden_lines`] and
+    /// [`silhouettes`] start no threads and run on the calling thread. The drawing is the same
+    /// either way.
     pub threads: usize,
 }
 
@@ -853,7 +890,8 @@ pub struct Stats {
     pub tracks: usize,
     /// Silhouette curves traced.
     pub silhouettes: usize,
-    /// Crossings of projected curves found.
+    /// Crossings of projected curves found. Where curves that lie on each other from end to end
+    /// close or stop is not among them.
     pub crossings: usize,
     /// Pairs of chords of projected curves tested for a crossing, to find them.
     pub crossing_tests: usize,
@@ -1216,6 +1254,7 @@ pub fn hidden_lines_on(
     // The curves each tracing adds, once per placement sharing it, are counted as they are
     // found, so the budget holds while the workers trace.
     let curves = AtomicUsize::new(edge_tracks);
+    let parallel_sets = uses.len() < 2;
     let traced = ctx.map(&uses, 1, |&((body, x, y, z), placements)| {
         let Some(def) = defs.get(body) else {
             return Ok(None);
@@ -1225,6 +1264,7 @@ pub fn hidden_lines_on(
             Vec3::new(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)),
             opts,
             &ctx,
+            parallel_sets,
         )?;
         let n = sets
             .iter()
@@ -1445,7 +1485,8 @@ pub struct Silhouette {
 /// trimmed to its faces: the curves [`hidden_lines`] traces and draws, without asking which
 /// parts are hidden, and not split where other curves cross them. Faces left out of the
 /// supported subset ([`PrepareReport::freeform_faces`] unless [`Options::freeform`],
-/// [`PrepareReport::unsupported_trims`]) have none.
+/// [`PrepareReport::unsupported_trims`]) have none. It runs on the calling thread
+/// ([`silhouettes_on`] with [`Serial`]).
 ///
 /// # Errors
 /// An invalid placement or view, or a budget of `opts` exceeded.
@@ -1454,6 +1495,21 @@ pub fn silhouettes(
     p: &Placement,
     view: &View,
     opts: &Options,
+) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_on(def, p, view, opts, &Serial)
+}
+
+/// [`silhouettes`] with its work spread over the threads `workers` runs, up to
+/// [`Options::threads`]. The silhouettes are the same on any number of threads.
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn silhouettes_on(
+    def: &Prepared,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
 ) -> Result<Vec<Silhouette>, HlrError> {
     // A view is an orthonormal frame, as View::new makes it.
     let unit = |v: Vec3| v.is_finite() && (v.len() - 1.).abs() < 1e-9;
@@ -1477,19 +1533,19 @@ pub fn silhouettes(
     }];
     let shift = view.screen(origin);
     let never = || false;
-    let ctx = context(defs, &local, view, opts, &never, &Serial)?;
+    let ctx = context(defs, &local, view, opts, &never, workers)?;
     let Some(placed) = local.first() else {
         return Ok(Vec::new());
     };
-    let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx)?;
-    let mut out = Vec::new();
+    let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx, true)?;
+    let mut tracks = Vec::new();
     for (face, _, bound, sils) in &sets {
         for s in sils {
             for r in &s.ranges {
-                if out.len() >= opts.max_tracks {
+                if tracks.len() >= opts.max_tracks {
                     return Err(HlrError::Budget("curve"));
                 }
-                let mut track = Track {
+                tracks.push(Track {
                     placement: 0,
                     curve: &s.curve,
                     range: *r,
@@ -1501,35 +1557,41 @@ pub fn silhouettes(
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
-                };
-                let (samples, sags) = screen_samples(&track, &ctx)?;
-                track.samples = samples;
-                track.sags = sags;
-                let points: Vec<[f64; 2]> = track.samples.iter().map(|(_, q)| *q).collect();
-                let sag = track.sags.iter().copied().fold(0., f64::max);
-                let piece = Piece {
-                    t: *r,
-                    visibility: Visibility::Visible,
-                    covered: false,
-                    geometry: Vec::new(),
-                    accuracy: s.acc,
-                    points,
-                    sag,
-                };
-                let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
-                let accuracy = widened(accuracy, track.bound);
-                out.push(Silhouette {
-                    face: *face,
-                    geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
-                    accuracy,
-                    points: piece
-                        .points
-                        .iter()
-                        .map(|q| [q[0] + shift[0], q[1] + shift[1]])
-                        .collect(),
                 });
             }
         }
+    }
+    let sampled = ctx.map(&tracks, 16, |t| screen_samples(t, &ctx))?;
+    let mut out = Vec::new();
+    for (mut track, (samples, sags)) in tracks.into_iter().zip(sampled) {
+        let Source::Silhouette { face } = track.source else {
+            continue;
+        };
+        track.samples = samples;
+        track.sags = sags;
+        let points: Vec<[f64; 2]> = track.samples.iter().map(|(_, q)| *q).collect();
+        let sag = track.sags.iter().copied().fold(0., f64::max);
+        let piece = Piece {
+            t: track.range,
+            visibility: Visibility::Visible,
+            covered: false,
+            geometry: Vec::new(),
+            accuracy: track.acc,
+            points,
+            sag,
+        };
+        let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
+        let accuracy = widened(accuracy, track.bound);
+        out.push(Silhouette {
+            face,
+            geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
+            accuracy,
+            points: piece
+                .points
+                .iter()
+                .map(|q| [q[0] + shift[0], q[1] + shift[1]])
+                .collect(),
+        });
     }
     Ok(out)
 }
@@ -1544,6 +1606,7 @@ fn body_silhouettes(
     dl: Vec3,
     opts: &Options,
     ctx: &Ctx,
+    parallel: bool,
 ) -> Result<Vec<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
     let supported: Vec<bool> = def
         .faces
@@ -1579,12 +1642,11 @@ fn body_silhouettes(
             .or_default()
             .push(fi);
     }
-    let mut out = Vec::new();
-    for (fi, members) in sets {
-        if ctx.cancelled() {
-            return Err(HlrError::Cancelled);
-        }
-        let Some(f) = def.faces.get(fi) else { continue };
+    let sets: Vec<(usize, Vec<usize>)> = sets.into_iter().collect();
+    let trace_set = |(fi, members): &(usize, Vec<usize>)| -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
+        let Some(f) = def.faces.get(*fi) else {
+            return Ok(None);
+        };
         let parts: Vec<(&S3, &Trim)> = members
             .iter()
             .filter_map(|j| def.faces.get(*j))
@@ -1625,9 +1687,21 @@ fn body_silhouettes(
         if stopped.get() {
             return Err(HlrError::Cancelled);
         }
-        out.push((fi, size, bound, sils));
-    }
-    Ok(out)
+        Ok(Some((*fi, size, bound, sils)))
+    };
+    let traced = if parallel {
+        ctx.map(&sets, 4, trace_set)?
+    } else {
+        sets.iter()
+            .map(|s| {
+                if ctx.cancelled() {
+                    return Err(HlrError::Cancelled);
+                }
+                trace_set(s)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(traced.into_iter().flatten().collect())
 }
 
 /// A track's screen samples and, per chord between them, the distance of the exact projected
@@ -1934,6 +2008,7 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
         }
         pieces = merged;
     }
+    let mut pieces = split_folded(pieces, c, p, view, &tiny, ctx)?;
     for piece in &mut pieces {
         let mut pts = vec![view.screen(p.apply(c.at(piece.t[0])))];
         pts.extend(
@@ -1956,6 +2031,98 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
             .fold(0., f64::max);
     }
     Ok(pieces)
+}
+
+/// Cuts the hidden pieces of an arc seen edge-on where it turns back on screen and where the
+/// other run has an end. Two parts of the line it folds onto are then either the same place or
+/// apart, so `cover` can drop the second of a pair. Other pieces are returned as they are, and
+/// a cut that would leave a part too small to see (`tiny`) is not made. The cuts are sorted
+/// once and each piece takes its range of them; cancellation is polled every 4096 pieces.
+fn split_folded(
+    pieces: Vec<Piece>,
+    c: &C3,
+    p: &Placement,
+    view: &View,
+    tiny: &dyn Fn([f64; 2]) -> bool,
+    ctx: &Ctx,
+) -> Result<Vec<Piece>, HlrError> {
+    let C3::Arc { x, y, r, .. } = c else {
+        return Ok(pieces);
+    };
+    // On screen: centre + U cos t + V sin t, a straight line when U and V are parallel.
+    // The rotation alone: a far translation would round the directions.
+    let [rx, ry, rz] = p.rotation;
+    let lin = |w: Vec3| view.screen(rx * w.x + ry * w.y + rz * w.z);
+    let (u, v) = (lin(*x * r[0]), lin(*y * r[1]));
+    let long = if det::hypot(u[0], u[1]) >= det::hypot(v[0], v[1]) {
+        u
+    } else {
+        v
+    };
+    let len = det::hypot(long[0], long[1]);
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    if !(len > 0. && cross <= 1e-12 * len * len) {
+        return Ok(pieces);
+    }
+    // The turns are at base + k pi, and t and 2 base - t are one place.
+    let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
+    let base = det::atan2(along(v), along(u));
+    let (pi, tau) = (std::f64::consts::PI, std::f64::consts::TAU);
+    let hidden = |piece: &Piece| piece.visibility == Visibility::Hidden;
+    let mut marks = vec![(base, pi)];
+    for piece in pieces.iter().filter(|piece| hidden(piece)) {
+        marks.extend(piece.t.map(|t| (2. * base - t, tau)));
+    }
+    // Every cut of every hidden piece, from the start of the first: an arc is at most one turn,
+    // so three periods of any mark hold it.
+    let lo = pieces
+        .iter()
+        .filter(|piece| hidden(piece))
+        .map(|piece| piece.t[0])
+        .fold(f64::INFINITY, f64::min);
+    let mut all = Vec::new();
+    for (at, period) in &marks {
+        let first = ((lo - at) / period).ceil();
+        all.extend((0..3).map(|k| at + (first + f64::from(k)) * period));
+    }
+    all.retain(|t| t.is_finite());
+    all.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i % 4096 == 4095 && ctx.cancelled() {
+            return Err(HlrError::Cancelled);
+        }
+        if !hidden(&piece) {
+            out.push(piece);
+            continue;
+        }
+        let [start, end] = piece.t;
+        let (a, b) = (
+            all.partition_point(|t| *t <= start),
+            all.partition_point(|t| *t < end),
+        );
+        let mut from = start;
+        for cut in all.get(a..b).unwrap_or_default().iter().copied() {
+            if tiny([from, cut]) || tiny([cut, end]) {
+                continue;
+            }
+            out.push(Piece {
+                t: [from, cut],
+                visibility: piece.visibility,
+                covered: false,
+                geometry: Vec::new(),
+                accuracy: piece.accuracy,
+                points: Vec::new(),
+                sag: 0.,
+            });
+            from = cut;
+        }
+        out.push(Piece {
+            t: [from, end],
+            ..piece
+        });
+    }
+    Ok(out)
 }
 
 /// The centre of the placed bodies' boxes, after checking the placements.
@@ -2506,16 +2673,18 @@ const CROWD_ENTRIES: usize = 16;
 /// Finds where projected tracks cross or touch and records the split parameters on both.
 /// Says how many crossings it found, and how many pairs of chords it tested for one.
 fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<(usize, usize), HlrError> {
-    crossings_past(tracks, ctx, CROWDED)
+    crossings_past(tracks, ctx, CROWDED, true)
 }
 
 /// [`crossings`], a cell holding more than `crowded` chords finding its pairs through a finer
-/// grid of its own: the same crossings whatever `crowded` is, which the tests check against
-/// testing every pair of every cell.
+/// grid of its own, and with `together` no chord tested against a chord of another curve that
+/// lies on its own from end to end: the same splits whatever the two are, but for those at a
+/// curve's own ends, which the tests check against testing every pair of every cell.
 fn crossings_past(
     tracks: &mut [Track],
     ctx: &Ctx,
     crowded: usize,
+    together: bool,
 ) -> Result<(usize, usize), HlrError> {
     struct Seg {
         track: usize,
@@ -2567,6 +2736,17 @@ fn crossings_past(
             }
             if !single && out.len() > 1 {
                 out.sort_unstable();
+            }
+        }
+
+        /// Whether chords `k` and `l` of the cell are tested against each other: one reaches
+        /// into another cell, or their boxes share a finer cell.
+        fn meets(&self, k: usize, l: usize) -> bool {
+            match (self.fine.get(k), self.fine.get(l)) {
+                (Some(Some(a)), Some(Some(b))) => {
+                    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+                }
+                _ => true,
             }
         }
 
@@ -2733,47 +2913,237 @@ fn crossings_past(
         }
         Some(crowd)
     };
+    // Curves that lie on each other from end to end, chord for chord: one part placed several
+    // times behind itself, a plate's top and bottom outlines seen from above, aligned holes
+    // seen along their axis. Two such curves cross nowhere in particular. Their chords either
+    // lie on each other, which is no crossing, or touch where both curves go on together,
+    // which is none either; what is left is where the curves end, and a curve is cut at its
+    // own ends anyway. So the chords of one such group are never tested against each other,
+    // only against the other curves, each for itself: K curves on each other cost K times
+    // one curve's tests, not K times K. Each track is told by the first track of its group.
+    // A group's curves have the same number of chords, each within half the tolerance of the
+    // first curve's chord end for end (so within the tolerance of any other's), and are
+    // curves with a sag or single straight lines: chords of a polyline that touch are
+    // crossings today, and stay so.
+    let near = 0.5e-9 * ctx.scale;
+    let chords_of = |ti: usize| -> &[Seg] {
+        let from = first_seg.get(ti).copied().unwrap_or(segs.len());
+        let to = first_seg.get(ti + 1).copied().unwrap_or(segs.len());
+        segs.get(from..to).unwrap_or_default()
+    };
+    let lies_on = |a: &[Seg], b: &[Seg]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(s, t)| {
+                det::hypot(s.a[0] - t.a[0], s.a[1] - t.a[1]) <= near
+                    && det::hypot(s.b[0] - t.b[0], s.b[1] - t.b[1]) <= near
+            })
+    };
+    let mut group_of: Vec<usize> = (0..tracks.len()).collect();
+    if together {
+        let quantum = 1e-6 * ctx.scale.max(1e-300);
+        let cell_of = |p: [f64; 2]| {
+            [
+                (p[0] / quantum).round() as i64,
+                (p[1] / quantum).round() as i64,
+            ]
+        };
+        let mut firsts: std::collections::BTreeMap<(usize, [[i64; 2]; 3]), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (ti, t) in tracks.iter().enumerate() {
+            if ti % 256 == 0 && ctx.cancelled() {
+                return Err(HlrError::Cancelled);
+            }
+            let chords = chords_of(ti);
+            let line = chords.len() == 1 && matches!(t.c3(), C3::Line { .. });
+            if !(line || (!chords.is_empty() && chords.iter().all(|c| c.sag > 0.))) {
+                continue;
+            }
+            let (Some(first), Some(mid), Some(last)) =
+                (chords.first(), chords.get(chords.len() / 2), chords.last())
+            else {
+                continue;
+            };
+            // Curves on each other fall in one bucket but for the few astride a bucket's
+            // edge, which are then tested as before.
+            let list = firsts
+                .entry((
+                    chords.len(),
+                    [cell_of(first.a), cell_of(mid.a), cell_of(last.b)],
+                ))
+                .or_default();
+            match list.iter().find(|r| lies_on(chords_of(**r), chords)) {
+                Some(r) => {
+                    if let Some(slot) = group_of.get_mut(ti) {
+                        *slot = *r;
+                    }
+                }
+                None => list.push(ti),
+            }
+        }
+    }
+    let mut grouped = vec![false; tracks.len()];
+    for (ti, g) in group_of.iter().enumerate().filter(|(ti, g)| ti != *g) {
+        for i in [ti, *g] {
+            if let Some(slot) = grouped.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let any_grouped = grouped.contains(&true);
+    // Per chord, by its index in `segs`: its curve's group, and whether that curve is grouped
+    // with another. Read for every pair, so looked up once here.
+    let (seg_group, seg_grouped): (Vec<usize>, Vec<bool>) = if any_grouped {
+        segs.iter()
+            .map(|s| {
+                (
+                    group_of.get(s.track).copied().unwrap_or(s.track),
+                    grouped.get(s.track) == Some(&true),
+                )
+            })
+            .unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let track_of =
+        |cellv: &[usize], l: usize| cellv.get(l).and_then(|i| segs.get(*i)).map(|s| s.track);
+    let group_at =
+        |cellv: &[usize], l: usize| cellv.get(l).and_then(|i| seg_group.get(*i)).copied();
+    // The group with the most chords in a cell, when two or more of its curves are there, and
+    // the places in the cell's list of the chords outside it.
+    let lying_of = |cellv: &[usize]| -> Option<(usize, Vec<usize>)> {
+        if !any_grouped || !cellv.iter().any(|i| seg_grouped.get(*i) == Some(&true)) {
+            return None;
+        }
+        // Per group: its last track seen, how many of its tracks, how many of its chords.
+        let mut sizes: std::collections::BTreeMap<usize, (usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+        for s in cellv.iter().filter_map(|i| segs.get(*i)) {
+            let Some(g) = group_of.get(s.track).copied() else {
+                continue;
+            };
+            let e = sizes.entry(g).or_insert((s.track, 1, 0));
+            if e.0 != s.track {
+                *e = (s.track, e.1 + 1, e.2);
+            }
+            e.2 += 1;
+        }
+        let (g, _) = sizes
+            .iter()
+            .filter(|(_, v)| v.1 > 1)
+            .max_by_key(|(g, v)| (v.2, std::cmp::Reverse(**g)))?;
+        let outside = cellv
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| segs.get(**i).and_then(|s| group_of.get(s.track)) != Some(g))
+            .map(|(k, _)| k)
+            .collect();
+        Some((*g, outside))
+    };
+    // For chord `k` of the cell's group that lies on others ([`lying_of`]): the places after
+    // `k` of its own curve's later chords, which follow it in the list, then of the later
+    // chords outside its group, ascending, into `out`. Says how many it listed before the
+    // crowded cell's finer grid left any out: the work the search does for it.
+    let lying_partners = |crowd: Option<&Crowd>,
+                          outside: &[usize],
+                          cellv: &[usize],
+                          k: usize,
+                          out: &mut Vec<usize>|
+     -> usize {
+        out.clear();
+        let track = track_of(cellv, k);
+        let mut l = k + 1;
+        while track.is_some() && track_of(cellv, l) == track {
+            out.push(l);
+            l += 1;
+        }
+        let from = outside.partition_point(|p| *p <= k);
+        out.extend(outside.get(from..).unwrap_or_default());
+        let listed = out.len();
+        if let Some(crowd) = crowd {
+            out.retain(|l| crowd.meets(k, *l));
+        }
+        listed
+    };
     // A pair of segments is visited once per cell they share, so the number of visits is
     // known before the search starts: counted by rows, as the search runs them. Crowded cells'
-    // finer grids are kept per row so the search pass reuses them without rebuilding.
+    // finer grids are kept per row so the search pass reuses them without rebuilding. What is
+    // counted is the places each chord lists, those it then leaves out (another curve of its
+    // own group) too: the work the search does. The rows share the count, so it stops once
+    // the budget is past whichever rows got there.
     let rows: Vec<usize> = (0..n).collect();
-    let row_counts = ctx.map(&rows, 4, |&y| {
-        let mut visits = 0usize;
+    let listed = AtomicUsize::new(0);
+    // A row adds its count to the shared one in blocks of this many, and stops once the sum is
+    // past the budget.
+    const FLUSH: usize = 1 << 20;
+    let past = |pending: &mut usize| {
+        let add = std::mem::take(pending);
+        listed.fetch_add(add, Ordering::Relaxed).saturating_add(add) > 500_000_000
+    };
+    type RowCounts = (
+        usize,
+        Vec<(usize, Crowd)>,
+        Vec<(usize, (usize, Vec<usize>))>,
+    );
+    let row_counts = ctx.map(&rows, 4, |&y| -> Result<RowCounts, HlrError> {
+        let (mut visits, mut pending) = (0usize, 0usize);
+        let mut scratch = Vec::new();
         let mut row_crowds: Vec<(usize, Crowd)> = Vec::new();
+        let mut row_lying: Vec<(usize, (usize, Vec<usize>))> = Vec::new();
         for x in 0..n {
             let Some(cellv) = grid.get(y * n + x) else {
                 continue;
             };
-            match crowd_of(x, y, cellv) {
-                Some(crowd) => {
-                    for k in 0..cellv.len() {
-                        if k % 1024 == 0 && ctx.cancelled() {
-                            return Err(HlrError::Cancelled);
-                        }
-                        visits = visits.saturating_add(crowd.count(k, cellv.len()));
-                        // Past the budget the sum is refused whatever the rest adds.
-                        if visits > 500_000_000 {
-                            return Ok((visits, Vec::new()));
-                        }
+            let crowd = crowd_of(x, y, cellv);
+            let lying = lying_of(cellv);
+            if crowd.is_some() || lying.is_some() {
+                for k in 0..cellv.len() {
+                    if k % 1024 == 0 && ctx.cancelled() {
+                        return Err(HlrError::Cancelled);
                     }
-                    row_crowds.push((x, crowd));
+                    let work = match &lying {
+                        Some((g, outside)) if group_at(cellv, k) == Some(*g) => {
+                            lying_partners(crowd.as_ref(), outside, cellv, k, &mut scratch)
+                        }
+                        _ => match &crowd {
+                            Some(crowd) => crowd.count(k, cellv.len()),
+                            None => cellv.len().saturating_sub(k + 1),
+                        },
+                    };
+                    visits = visits.saturating_add(work);
+                    pending = pending.saturating_add(work);
+                    // Past the budget the sum is refused whatever the rest adds.
+                    if pending >= FLUSH && past(&mut pending) {
+                        return Ok((visits, Vec::new(), Vec::new()));
+                    }
                 }
-                None => {
-                    visits = visits.saturating_add(
-                        cellv.len().saturating_mul(cellv.len().saturating_sub(1)) / 2,
-                    );
-                }
+            } else {
+                let work = cellv.len().saturating_mul(cellv.len().saturating_sub(1)) / 2;
+                visits = visits.saturating_add(work);
+                pending = pending.saturating_add(work);
+            }
+            if pending >= FLUSH && past(&mut pending) {
+                return Ok((visits, Vec::new(), Vec::new()));
+            }
+            if let Some(crowd) = crowd {
+                row_crowds.push((x, crowd));
+            }
+            if let Some(lying) = lying {
+                row_lying.push((x, lying));
             }
         }
-        Ok((visits, row_crowds))
+        let _ = past(&mut pending);
+        Ok((visits, row_crowds, row_lying))
     })?;
     let pairs = row_counts
         .iter()
-        .fold(0usize, |acc, (v, _)| acc.saturating_add(*v));
-    if pairs > 500_000_000 {
+        .fold(0usize, |acc, (v, _, _)| acc.saturating_add(*v));
+    if pairs > 500_000_000 || listed.load(Ordering::Relaxed) > 500_000_000 {
         return Err(HlrError::Budget("crossing pair"));
     }
-    let row_crowds: Vec<Vec<(usize, Crowd)>> = row_counts.into_iter().map(|(_, c)| c).collect();
+    let (row_crowds, row_lying): (
+        Vec<Vec<(usize, Crowd)>>,
+        Vec<Vec<(usize, (usize, Vec<usize>))>>,
+    ) = row_counts.into_iter().map(|(_, c, l)| (c, l)).unzip();
     let tol = 1e-9 * ctx.scale;
     let tracks_ro: &[Track] = tracks;
     // Two chords that lie on each other end to end, to rounding.
@@ -2848,10 +3218,13 @@ fn crossings_past(
         let mut found = Vec::new();
         let (mut visits, mut tests) = (0usize, 0usize);
         let mut fine_buf = Vec::new();
+        let mut lying_buf = Vec::new();
         let mut sub_cache: std::collections::HashMap<(usize, usize), Vec<[f64; 2]>> =
             std::collections::HashMap::new();
         let crowds = row_crowds.get(y).map(Vec::as_slice).unwrap_or(&[]);
         let mut crowd_cursor = 0usize;
+        let lyings = row_lying.get(y).map(Vec::as_slice).unwrap_or(&[]);
+        let mut lying_cursor = 0usize;
         for x in 0..n {
             let Some(cellv) = grid.get(y * n + x) else {
                 continue;
@@ -2970,8 +3343,34 @@ fn crossings_past(
                 Ok(())
             };
             // The pairs come in the order of the cell's list, a crowded cell's too, so the
-            // crossings come out in the order they always did.
+            // crossings come out in the order they always did, but for those left out.
+            let lying = match lyings.get(lying_cursor) {
+                Some((lx, l)) if *lx == x => {
+                    lying_cursor += 1;
+                    Some(l)
+                }
+                _ => None,
+            };
             for (k, &i) in cellv.iter().enumerate() {
+                let own_group = seg_group.get(i).copied();
+                if let Some((g, outside)) = lying {
+                    if own_group == Some(*g) {
+                        let _ = lying_partners(crowd, outside, cellv, k, &mut lying_buf);
+                        for &l in &lying_buf {
+                            if let Some(&j) = cellv.get(l) {
+                                test_pair(i, j)?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // Another curve of its own group is left out, when its curve has a group.
+                let own_track = segs.get(i).map(|s| s.track);
+                let filter = seg_grouped.get(i) == Some(&true);
+                let apart = |j: usize| {
+                    seg_group.get(j).copied() != own_group
+                        || segs.get(j).map(|s| s.track) == own_track
+                };
                 match crowd.and_then(|c| c.fine.get(k).copied().flatten().map(|own| (c, own))) {
                     Some((c, own)) => {
                         c.fine_partners(k, own, &mut fine_buf);
@@ -2999,13 +3398,22 @@ fn crossings_past(
                                 (None, None) => break,
                             };
                             if let Some(&j) = cellv.get(l) {
-                                test_pair(i, j)?;
+                                if !filter || apart(j) {
+                                    test_pair(i, j)?;
+                                }
                             }
+                        }
+                    }
+                    None if !filter => {
+                        for &j in cellv.get(k + 1..).unwrap_or(&[]) {
+                            test_pair(i, j)?;
                         }
                     }
                     None => {
                         for &j in cellv.get(k + 1..).unwrap_or(&[]) {
-                            test_pair(i, j)?;
+                            if apart(j) {
+                                test_pair(i, j)?;
+                            }
                         }
                     }
                 }
@@ -3207,13 +3615,14 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
         }
     }
     // Which coincident pieces hide a piece: visible ones hide hidden and uncertain pieces;
-    // a duplicate of a visible or hidden piece on an earlier line is dropped.
+    // a duplicate of a visible or hidden piece on an earlier line is dropped, and so is one of
+    // an earlier hidden piece of the same line (the way back of a circle seen edge-on).
     let hides = |key: (usize, usize), own: Visibility, other: (usize, usize), state: Visibility| {
         other != key
             && match (own, state) {
                 (Visibility::Hidden | Visibility::Uncertain, Visibility::Visible) => true,
-                (Visibility::Visible, Visibility::Visible)
-                | (Visibility::Hidden, Visibility::Hidden) => other.0 < key.0,
+                (Visibility::Visible, Visibility::Visible) => other.0 < key.0,
+                (Visibility::Hidden, Visibility::Hidden) => other < key,
                 _ => false,
             }
     };

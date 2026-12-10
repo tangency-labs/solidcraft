@@ -42,12 +42,15 @@ pub enum Answer {
     Cancel,
 }
 
-/// The servers `component.links` reported as not allowed (each once).
-pub(crate) fn blocked_hosts<'a>(links: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+/// The servers named by a design's links that are not allowed yet (each once, in link order),
+/// judged from the stored paths alone without touching the disk or the network.
+pub(crate) fn blocked_hosts<'a>(paths: impl IntoIterator<Item = &'a str>, design: Option<&str>) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
-    for host in links.into_iter().filter(|l| l["found"].is_null()).filter_map(|l| l["host"].as_str()) {
-        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-            hosts.push(host.to_string());
+    for path in paths.into_iter().filter(|p| !p.is_empty()) {
+        if let Some(Remote::Network(host)) = design_path_refusal(path, design)
+            && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
+        {
+            hosts.push(host);
         }
     }
     hosts
@@ -55,10 +58,8 @@ pub(crate) fn blocked_hosts<'a>(links: impl IntoIterator<Item = &'a Value>) -> V
 
 /// Update Links from the toolbar: ask first when a link is on a server not allowed yet.
 pub(crate) fn update_links(app: &mut SolveApp) {
-    let hosts = match app.session.execute("component.links", &serde_json::json!({})) {
-        Ok(links) => blocked_hosts(links["links"].as_array().into_iter().flatten()),
-        Err(_) => Vec::new(),
-    };
+    let design = app.session.path.as_deref();
+    let hosts = blocked_hosts(app.session.doc.links.values().map(|l| l.path.as_str()), design);
     if hosts.is_empty() {
         run(app, Vec::new(), Then::UpdateLinks);
     } else {
@@ -163,5 +164,89 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if let Some(a) = chosen {
         answer(app, a);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use solidcraft_engine::Session;
+    use solidcraft_engine::doc::DesignLink;
+    use solidcraft_engine::io::vfs::{allowing_hosts, file_calls};
+
+    #[test]
+    fn blocked_hosts_matches_component_links_without_disk_io() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-net-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let mut src = Session::default();
+        src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        src.execute("file.save", &json!({"path": &part})).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let c1 = app.run("component.insert_design", json!({"path": &part, "name": "Local"})).unwrap()["component"].as_u64().unwrap();
+        let c2 = app.run("component.insert_design", json!({"path": &part, "name": "NetA1", "translate": [20, 0, 0]})).unwrap()["component"]
+            .as_u64()
+            .unwrap();
+        let c3 = app.run("component.insert_design", json!({"path": &part, "name": "NetA2", "translate": [40, 0, 0]})).unwrap()["component"]
+            .as_u64()
+            .unwrap();
+        let c4 = app.run("component.insert_design", json!({"path": &part, "name": "Dev", "translate": [60, 0, 0]})).unwrap()["component"]
+            .as_u64()
+            .unwrap();
+        let c5 = app.run("component.insert_design", json!({"path": &part, "name": "NetB", "translate": [80, 0, 0]})).unwrap()["component"]
+            .as_u64()
+            .unwrap();
+        let c6 = app.run("component.insert_design", json!({"path": &part, "name": "Empty", "translate": [100, 0, 0]})).unwrap()["component"]
+            .as_u64()
+            .unwrap();
+
+        let set_link = |app: &mut SolveApp, comp: u64, path: &str| {
+            let feature = app.session.doc.links[&comp].feature;
+            app.session.doc_mut().links.insert(comp, DesignLink { path: path.into(), feature, ..Default::default() });
+        };
+        assert!(app.session.doc.links.contains_key(&c1));
+        set_link(&mut app, c2, r"\\Alpha.Example\share\p1.sc");
+        set_link(&mut app, c3, r"//alpha.example/share/p2.sc");
+        set_link(&mut app, c4, r"\\.\pipe\not_a_host");
+        set_link(&mut app, c5, r"\\?\UNC\Beta.Example\share\p3.sc");
+        set_link(&mut app, c6, "");
+
+        let listed = app.session.execute("component.links", &json!({})).unwrap();
+        let mut from_command: Vec<String> = Vec::new();
+        for host in listed["links"].as_array().into_iter().flatten().filter(|l| l["found"].is_null()).filter_map(|l| l["host"].as_str()) {
+            if !from_command.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                from_command.push(host.to_string());
+            }
+        }
+        assert_eq!(from_command, vec!["Alpha.Example".to_string(), "Beta.Example".to_string()]);
+
+        let link_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&link_queries);
+        app.session.set_command_check(Some(std::sync::Arc::new(move |id, _, _| {
+            if id == "component.links" {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        })));
+        let calls_before = file_calls();
+        update_links(&mut app);
+        assert_eq!(link_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "update_links must not execute component.links");
+        assert_eq!(file_calls(), calls_before, "update_links must make zero VFS calls");
+        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks }));
+
+        // Allowing one host removes only that host, case-insensitively, and a design opened from
+        // a host allows links on its own host without prompting.
+        allowing_hosts(&["alpha.example".to_string()], || {
+            let hosts = blocked_hosts(app.session.doc.links.values().map(|l| l.path.as_str()), app.session.path.as_deref());
+            assert_eq!(hosts, vec!["Beta.Example".to_string()]);
+        });
+        let same_host = blocked_hosts(app.session.doc.links.values().map(|l| l.path.as_str()), Some(r"\\ALPHA.EXAMPLE\share\asm.sc"));
+        assert_eq!(same_host, vec!["Beta.Example".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

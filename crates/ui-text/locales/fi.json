@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Pikavalikko · pidä painettuna rengasvalikkoa varten",
   "prefs.cpu": "CPU (ohjelmisto)",
   "prefs.curved_surfaces": "Kaarevat pinnat",
-  "prefs.cut_preview_tint_help": "Esikatselu täyttää piirteen poistaman materiaalin ja sen korvaaman muodon punaisella läpikuultavalla haamukuvalla. Pois päältä täytöt ovat täysin läpinäkyviä ja vain niiden ääriviivat piirretään.",
   "prefs.dark_parts_shading_help": "Varjosta näkymä lineaarisessa valossa pehmeällä taivastäytöllä, jotta tummat pinnat säilyttävät liukuvärin eivätkä muutu mustiksi",
   "prefs.design_reopen_views": "Avaa mallin näkymät uudelleen, kun se avataan seuraavan kerran",
   "prefs.design_reopen_views_note": "Malli avautuu niillä näkymillä, jotka sillä oli suljettaessa. Pois: se avautuu vain Malli-näkymällään.",

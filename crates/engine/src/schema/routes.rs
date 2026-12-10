@@ -1,0 +1,201 @@
+//! The I/O schemas of the saved-route commands: `route.create`, `route.list`, `route.edit`
+//! and `route.delete` (part of #3719). Their anchors are `route.check`'s form.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::motion::require;
+use super::route_check::{RouteAnchorParam, route_key, route_schema};
+use super::types::present;
+
+/// Make a saved cable route from anchors in `route.check`'s form. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteCreateParams {
+    /// The route's anchors, in order along it: 2 to 64, as `route.check` takes them. Each is
+    /// resolved to the part as shown and kept in that part's local coordinates. A shorthand
+    /// occurrence with multiple placements requires its full occurrence path.
+    pub anchors: Vec<RouteAnchorParam>,
+    /// The route's name. Default: "Route" and the first number no route's name has.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The cable's outside diameter, in mm (above 0). Default: none.
+    #[serde(default)]
+    pub od: Option<f64>,
+    /// The cable's length on each span, in mm: one a span, each at least its anchors'
+    /// distance. With it, `route.check` solves the shape the cable takes. Give this or
+    /// `cut_length`, not both. Default: none (the route is a path).
+    #[serde(default)]
+    pub lengths: Option<Vec<f64>>,
+    /// The length the cable is cut to, in mm: shared out over the spans as laid at the pose
+    /// shown (each its anchors' distance, and the spare in proportion to those distances), and
+    /// saved as `lengths`. Give this or `lengths`, not both.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
+}
+
+/// Change a saved route: its name, its outside diameter, or its whole list of anchors. One
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteEditParams {
+    // Optional in the type and required in the schema (`route_required`), as Motion Trace's
+    // point: left out, the handler refuses it with its own message.
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    /// The route's new anchors, replacing them all, in `route.check`'s form. Default: keep them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<Vec<RouteAnchorParam>>,
+    /// The route's new name; blank text keeps the name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The route's new outside diameter, in mm (above 0). `null` clears it; omit to keep it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub od: Option<Option<f64>>,
+    /// The cable's new length on each span, in mm, as `route.create` takes it. `null` clears
+    /// the lengths (the route becomes a path); omit to keep them.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<f64>>")]
+    pub lengths: Option<Option<Vec<f64>>>,
+    /// A new cut length, shared out over the spans as laid at the pose shown, as
+    /// `route.create` takes it. Not with `lengths`.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
+}
+
+/// List the saved routes. Takes an empty object.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteListParams {}
+
+/// Delete a saved route. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_required)]
+pub struct RouteDeleteParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+}
+
+fn route_required(schema: &mut schemars::Schema) {
+    require(schema, "route");
+}
+
+/// What `route.create` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteCreated {
+    /// The new route's id.
+    pub route: u64,
+    /// The new route's name.
+    pub name: String,
+    /// How many anchors the route lists.
+    pub anchors: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `route.edit` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteEdited {
+    /// The route's id, unchanged by the edit.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `route.delete` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDeleted {
+    /// The deleted route's id.
+    pub route: u64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One anchor of a listed route: where it sits now, or why it cannot be read.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RouteAnchorShown {
+    /// The anchor resolves: the occurrence it sits on, by name, and its world point.
+    At {
+        /// The anchor's place in the route's list (0 first).
+        anchor: usize,
+        /// The occurrence the anchor sits on, by name ("root" for the root).
+        occurrence: String,
+        /// The exact occurrence path from the root (empty for the root itself). Pass this as
+        /// `occurrence` when creating or editing a route from these anchors.
+        path: Vec<u64>,
+        /// The anchor's world point, in mm, at the shown placement. Pass this as `point`.
+        at: [f64; 3],
+        /// The anchor's own bend radius in mm, or `null` if none was given.
+        radius: Option<f64>,
+        /// Whether the cable may round past this corner instead of passing through it.
+        round: bool,
+        /// The cable's direction at the anchor, as a world direction at the shown placement,
+        /// or `null`: none was given. Pass this as `direction`.
+        direction: Option<[f64; 3]>,
+        /// Whether the cable slides through the anchor instead of being tied there.
+        slides: bool,
+    },
+    /// The anchor is broken: its part was deleted, suppressed, reparented or replaced, or the
+    /// linked source under it was re-read. The route keeps it until it is re-attached.
+    Broken {
+        /// The anchor's place in the route's list (0 first).
+        anchor: usize,
+        reason: RouteAnchorBroken,
+    },
+}
+
+/// Why a saved route's anchor is broken.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAnchorBroken {
+    /// The occurrence path no longer resolves: an instance on it is gone, suppressed, or no
+    /// longer under the one before it.
+    Path,
+    /// The anchor does not have a finite world point.
+    Point,
+    /// The path now places a different component than the anchor was made on: the part was
+    /// replaced.
+    Component,
+    /// The linked source under the anchor changed: the part was re-sourced. Re-attach the
+    /// anchor to accept the new source.
+    Source,
+}
+
+/// One listed route.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteShown {
+    /// The route's id.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// The route's outside diameter, in mm, or `null`: none was given.
+    pub od: Option<f64>,
+    /// The route's anchors, in order, each with where it sits or why it cannot be read.
+    pub anchors: Vec<RouteAnchorShown>,
+    /// The cable's length on each span, in mm, or `null`: the route is a path.
+    pub lengths: Option<Vec<f64>>,
+}
+
+/// What `route.list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteListed {
+    /// The design's routes.
+    pub routes: Vec<RouteShown>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[cfg(test)]
+#[path = "routes_tests.rs"]
+mod tests;

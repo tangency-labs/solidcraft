@@ -224,11 +224,41 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
         let bare = ctx.viewport(|v| v.hits.click.is_some_and(|w| w.id == resp.id));
         ctx.data_mut(|d| d.insert_temp(resp.id, bare));
     }
-    if resp.double_clicked() {
+    #[cfg(not(target_os = "macos"))]
+    let double_click = resp.double_clicked();
+    #[cfg(target_os = "macos")]
+    let double_click = mac_title_bar_double_click(&resp);
+    if double_click {
         toggle_maximize(ctx);
     } else if resp.drag_started_by(PointerButton::Primary) && ctx.data(|d| d.get_temp(resp.id).unwrap_or(false)) {
         hand_press_to_os(ctx, ViewportCommand::StartDrag);
     }
+}
+
+/// egui can count a click from before this window lost focus toward a double or triple click.
+#[cfg(target_os = "macos")]
+fn mac_title_bar_double_click(resp: &egui::Response) -> bool {
+    let ctx = &resp.ctx;
+    let (now, lost_focus, clicked) = ctx.input(|i| (i.time, i.raw.events.contains(&egui::Event::WindowFocused(false)), i.pointer.any_click()));
+    let key = bar_key(ctx).with("clicks-after-focus-loss");
+    if lost_focus {
+        ctx.data_mut(|d| d.insert_temp(key, (now, false)));
+    }
+    if !clicked {
+        return false;
+    }
+    let Some((since, saw_first_click)) = ctx.data_mut(|d| d.remove_temp::<(f64, bool)>(key)) else {
+        return resp.double_clicked();
+    };
+    if now - since >= ctx.options(|o| o.input_options.max_double_click_delay) {
+        return resp.double_clicked();
+    }
+    if !saw_first_click {
+        ctx.data_mut(|d| d.insert_temp(key, (now, true)));
+        return false;
+    }
+    // This is the second click since focus returned, even if egui also counted an older click.
+    resp.double_clicked() || resp.triple_clicked()
 }
 
 /// Where the press handed to the OS by a window move or resize was, until the next frame.
@@ -880,17 +910,20 @@ mod tests {
                 v.native_window = Some(main_window);
             }
             let (mut main, mut other) = (false, false);
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
                 let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
                 let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
                 child.viewports.insert(pop_out, info);
-                let _ = ui.ctx().run_ui(child, |ui| {
-                    drag_area(ui, bar);
-                    other = ui.input(|i| i.pointer.any_pressed());
-                });
-            });
+                ui.ctx()
+                    .run_ui(child, |ui| {
+                        drag_area(ui, bar);
+                        other = ui.input(|i| i.pointer.any_pressed());
+                    })
+                    .drop_without_applying_deltas();
+            })
+            .drop_without_applying_deltas();
             (main, other)
         };
         assert_eq!(frame(), (false, false));
@@ -1132,18 +1165,21 @@ mod tests {
             input
         };
         let (mut main, mut other) = (None, None);
-        let _ = ctx.run_ui(main_input(), |ui| {
+        ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
             let mut child =
                 RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
             let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
             child.viewports.insert(pop_out, info);
-            let _ = ui.ctx().run_ui(child, |ui| {
-                drag_area(ui, pop_out_bar);
-                other = bar_this_pass(ui.ctx());
-            });
+            ui.ctx()
+                .run_ui(child, |ui| {
+                    drag_area(ui, pop_out_bar);
+                    other = bar_this_pass(ui.ctx());
+                })
+                .drop_without_applying_deltas();
             main = bar_this_pass(ui.ctx());
-        });
+        })
+        .drop_without_applying_deltas();
         assert_eq!(other, Some(pop_out_bar), "the pop-out's own bar");
         assert_eq!(main, Some(bar), "the main window's bar, not the pop-out's laid out after it");
         let ppp = ctx.pixels_per_point();
@@ -1154,7 +1190,7 @@ mod tests {
         // A window that lays out no bar this pass has none: last pass's bar is not this pass's.
         // The pop-out, not drawn in this frame, keeps the bar of its own last pass.
         let mut stale = Some(bar);
-        let _ = ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx()));
+        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx())).drop_without_applying_deltas();
         assert_eq!(stale, None);
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside);
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
@@ -1280,7 +1316,7 @@ mod tests {
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(window);
             }
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
                 let layer = |order, name: &'static str| LayerId::new(order, Id::unique(name));
@@ -1290,7 +1326,8 @@ mod tests {
                     let front = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Foreground, "menu over the bar")).max_rect(ui.max_rect()));
                     front.interact(Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)), Id::unique("menu row"), Sense::click());
                 }
-            });
+            })
+            .drop_without_applying_deltas();
         };
         let ppp = ctx.pixels_per_point();
         let hit = |x: f32| caption::hit(window, (x * ppp) as i32, (BAR / 2.0 * ppp) as i32);
@@ -1312,7 +1349,7 @@ mod tests {
                 if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                     v.native_window = Some(window);
                 }
-                let _ = ctx.run_ui(input, resize_zones);
+                ctx.run_ui(input, resize_zones).drop_without_applying_deltas();
             }
             ctx.read_response(Id::unique(("titlebar-resize", 0usize))).is_some()
         };

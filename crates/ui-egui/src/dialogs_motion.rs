@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
@@ -212,13 +213,59 @@ pub struct StudyPreview {
     base_model: Option<Arc<ModelState>>,
     base_token: Option<u64>,
     states: BTreeMap<ModelStateKey, (Arc<Document>, Model)>,
-    shown_doc: Option<Arc<Document>>,
-    shown_world: Option<Arc<ModelState>>,
+    shown: Option<StudyFrame>,
+    /// Steps shown as frames of a drag ([`began_on`]): the design and world the first was shown
+    /// over, with the moves not captured then.
+    frames: Option<StudyFrames>,
+    /// The scratch copy steps are played on, the study made on it ([`study_pose`]).
+    copy: Option<StudyCopy>,
+}
+
+/// A scratch copy of the design with the study made on it, for the study's parameters of one
+/// generation ([`study_params_now`]): making the study on a copy pins names, checks patterns
+/// and refreshes the design, a sixth of each frame while a large assembly's study played, so
+/// each step plays on a copy of this one instead.
+#[derive(Clone)]
+struct StudyCopy {
+    design: Arc<Document>,
+    model: Arc<ModelState>,
+    pending: BTreeMap<u64, Mat>,
+    generation: u64,
+    session: Arc<Session>,
+    study: Value,
+}
+
+impl std::fmt::Debug for StudyCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StudyCopy").field("generation", &self.generation).field("study", &self.study).finish_non_exhaustive()
+    }
+}
+
+/// The design and world a study's steps are shown over as frames of a drag (`Session::drag_preview`):
+/// the viewport keeps drawing that world and moves the parts a step moves on the GPU
+/// (`viewport_joint_motions.rs`), so a step places, builds and uploads no body.
+#[derive(Clone, Debug)]
+struct StudyFrames {
+    design: Arc<Document>,
+    world: Arc<ModelState>,
+    pending: BTreeMap<u64, Mat>,
+}
+
+#[derive(Clone, Debug)]
+struct StudyFrame {
+    doc: Arc<Document>,
+    world: Arc<ModelState>,
+    routes: Vec<(String, Vec<Vec3>)>,
+}
+
+fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {
+    let Kind::Motion(Mo::MotionStudy { preview, .. }) = &app.dialog.as_ref()?.kind else { return None };
+    preview.shown.as_ref()
 }
 
 impl StudyPreview {
     fn clear_shown(&mut self) -> bool {
-        self.shown_doc.take().is_some() | self.shown_world.take().is_some()
+        self.shown.take().is_some()
     }
 
     fn clear(&mut self) -> bool {
@@ -226,6 +273,7 @@ impl StudyPreview {
         self.base_model = None;
         self.base_token = None;
         self.states.clear();
+        self.copy = None;
         self.clear_shown()
     }
 }
@@ -233,18 +281,66 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    shown_study_frame(app).map(|frame| frame.world.clone())
+}
+
+/// The design, world and uncaptured moves the open study's steps are shown over as frames of a
+/// drag, while they are (see [`StudyFrames`]).
+pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
         return None;
     };
-    preview.shown_world.clone()
+    preview.frames.as_ref().map(|f| (&f.design, &f.world, &f.pending))
+}
+
+/// Stop showing steps as frames of a drag: the frame shown goes with them.
+fn end_frames(app: &mut SolveApp, preview: &mut StudyPreview) {
+    if let Some(f) = preview.frames.take() {
+        if app.session.drag_preview.as_ref().is_some_and(|p| Arc::ptr_eq(&p.design, &f.design)) {
+            app.session.drag_preview = None;
+        }
+        app.session.revision += 1;
+    }
+}
+
+/// Show a step's occurrence moves `m` (over the moves shown before the dialog) as a frame of a
+/// drag over the world shown before it, when that world can be placed. False: show them as
+/// uncaptured moves instead.
+fn show_as_frame(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, preview: &mut StudyPreview, m: &BTreeMap<u64, Mat>) -> bool {
+    if app.viewport.gpu.is_none() {
+        return false;
+    }
+    // Back to the moves from before the dialog showed anything: the frames are over them.
+    restore(app, saved);
+    let current = preview.frames.as_ref().is_some_and(|f| Arc::ptr_eq(&f.design, &app.session.doc) && f.pending == app.session.pending_moves);
+    if !current {
+        end_frames(app, preview);
+        if app.session.drag_preview.is_some() {
+            return false;
+        }
+        let Ok(world) = app.session.world_state() else { return false };
+        preview.frames = Some(StudyFrames { design: app.session.doc.clone(), world, pending: app.session.pending_moves.clone() });
+    }
+    let base = &app.session.pending_moves;
+    let moves = m.iter().filter(|(o, t)| base.get(o) != Some(t)).map(|(o, t)| (*o, *t)).collect();
+    app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: app.session.doc.clone(), moves });
+    true
+}
+
+/// The open Motion Study dialog is playing its study: nothing under the pointer lights up then,
+/// as during a joint drag, so each step picks nothing from the moved parts.
+pub(crate) fn playing(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Motion(Mo::MotionStudy { playing: true, .. })))
 }
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
-    let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
-        return None;
-    };
-    preview.shown_doc.clone()
+    shown_study_frame(app).map(|frame| frame.doc.clone())
+}
+
+/// The routes of this same frame, including an empty set when an anchor cannot resolve.
+pub(crate) fn preview_routes(app: &SolveApp) -> Option<&[(String, Vec<Vec3>)]> {
+    shown_study_frame(app).map(|frame| frame.routes.as_slice())
 }
 
 impl Mo {
@@ -414,6 +510,69 @@ pub fn preset(s: &Session, k: &mut Mo, p: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// What the study command's parameters were last made from: the dialog's inputs and the design.
+#[derive(PartialEq)]
+struct StudyInputs {
+    design: (craft_plugin::DesignToken, usize),
+    name: String,
+    study: Option<String>,
+    steps: String,
+    tracks: Vec<(u64, usize, Vec<(u32, String)>, Vec<solidcraft_engine::doc::motion::StudyEasing>, Vec<Option<String>>)>,
+    configs: Vec<solidcraft_engine::doc::motion::StudyConfigKey>,
+    model_params: Vec<solidcraft_engine::doc::motion::StudyParamKey>,
+}
+
+thread_local! {
+    /// The last parameters [`study_params_now`] made, with what they were made from and their generation.
+    static STUDY_PARAMS: std::cell::RefCell<Option<(StudyInputs, Result<Value, String>, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`study_params`] for the open dialog, made again only when its inputs or the design change.
+/// The dialog asks at every frame, twice, and freezing the units of every key point costs a
+/// lexer pass each: on a study with many keys that took a quarter of a frame while it played.
+/// Also returns a generation that changes whenever the parameters may have.
+fn study_params_now(
+    s: &Session,
+    name: &str,
+    study: Option<&str>,
+    steps: &str,
+    tracks: &[Track],
+    configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
+    model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
+) -> (Result<Value, String>, u64) {
+    let design = (s.design_token(), Arc::as_ptr(&s.doc) as usize);
+    let same = |m: &StudyInputs, design: &(craft_plugin::DesignToken, usize)| {
+        m.design == *design
+            && m.name == name
+            && m.study.as_deref() == study
+            && m.steps == steps
+            && m.tracks.len() == tracks.len()
+            && m.tracks.iter().zip(tracks).all(|((j, i, p, e, c), t)| (*j, *i, p, e, c) == (t.joint, t.index, &t.points, &t.easings, &t.curves))
+            && m.configs == configs
+            && m.model_params == model_params
+    };
+    STUDY_PARAMS.with_borrow_mut(|memo| {
+        if let Some((inputs, out, generation)) = memo.as_ref()
+            && same(inputs, &design)
+        {
+            return (out.clone(), *generation);
+        }
+        let out = study_params(s, name, study, steps, tracks, configs, model_params);
+        let generation = memo.as_ref().map_or(0, |(_, _, g)| g + 1);
+        let inputs = StudyInputs {
+            design,
+            name: name.to_owned(),
+            study: study.map(str::to_owned),
+            steps: steps.to_owned(),
+            tracks: tracks.iter().map(|t| (t.joint, t.index, t.points.clone(), t.easings.clone(), t.curves.clone())).collect(),
+            configs: configs.to_vec(),
+            model_params: model_params.to_vec(),
+        };
+        *memo = Some((inputs, out.clone(), generation));
+        (out, generation)
+    })
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -550,6 +709,7 @@ pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
         Mo::MotionStudy { saved, preview, .. } => {
+            end_frames(app, preview);
             if preview.clear() {
                 app.session.revision += 1;
             }
@@ -583,10 +743,30 @@ type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
 /// ([`moved`]), and the poses the copy ends with for the parts of flexible occurrences of linked
 /// subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose can.
 /// No poses when they are the design's own, as in every design without a flexible occurrence.
-fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Mat>) -> Result<StudyPose, String> {
-    let mut sc = app.session.scratch();
-    let id = scratch_study(&mut sc, params)?;
-    sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
+fn study_pose(
+    app: &SolveApp,
+    params: &Value,
+    generation: u64,
+    step: u32,
+    base: &BTreeMap<u64, Mat>,
+    copy: &mut Option<StudyCopy>,
+) -> Result<StudyPose, String> {
+    let s = &app.session;
+    let model = s.model.state();
+    let kept = copy
+        .as_ref()
+        .filter(|c| c.generation == generation && Arc::ptr_eq(&c.design, &s.doc) && Arc::ptr_eq(&c.model, &model) && c.pending == s.pending_moves);
+    let made = match kept {
+        Some(c) => c,
+        None => {
+            *copy = None;
+            let mut sc = s.scratch();
+            let study = scratch_study(&mut sc, params)?;
+            copy.insert(StudyCopy { design: s.doc.clone(), model, pending: s.pending_moves.clone(), generation, session: Arc::new(sc), study })
+        }
+    };
+    let mut sc = made.session.scratch();
+    sc.execute("motion.play", &json!({"study": made.study, "step": step})).map_err(|e| e.to_string())?;
     let shown = &sc.doc.assembly.poses;
     let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
     Ok((moved(base, &app.session, &sc), poses))
@@ -611,7 +791,7 @@ fn study_model_preview(
     model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
     step: u32,
     preview: &mut StudyPreview,
-) -> Result<(Arc<Document>, Arc<ModelState>), String> {
+) -> Result<StudyFrame, String> {
     let live_model = app.session.model.state();
     let live_token = design_token_hash(app);
     if !preview.base_doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &app.session.doc))
@@ -680,7 +860,7 @@ fn study_model_preview(
         sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
     }
     let world = sc.world_state().map_err(|e| e.to_string())?;
-    Ok((sc.doc.clone(), world))
+    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes() })
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
@@ -997,7 +1177,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         host.request_frame_after(std::time::Duration::ZERO);
     }
     // The chart and the collision check, by the timeline.
-    let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    let (study_now, _) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     plot::rows(app, host, analysis, &study_now, step, playing, total, inputs);
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
@@ -1080,7 +1260,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         });
     }
     // Show the pose at this step (again when the step, the keys, or the design change).
-    let params = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    let (params, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     if export {
         match &params {
             Ok(p) => export_animation(app, p.clone(), name),
@@ -1091,19 +1271,19 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         use std::hash::{Hash, Hasher};
         let token = app.session.design_token();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{params:?}").hash(&mut h);
+        generation.hash(&mut h);
         token.document_id.hash(&mut h);
         token.revision.hash(&mut h);
         h.finish()
     };
     if *shown != Some((u64::from(now), key)) {
         if !configs.is_empty() || !model_params.is_empty() {
+            end_frames(app, preview);
             match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
-                Ok((doc, world)) => {
+                Ok(frame) => {
                     restore(app, saved);
                     app.session.pending_poses = None;
-                    preview.shown_doc = Some(doc);
-                    preview.shown_world = Some(world);
+                    preview.shown = Some(frame);
                     app.session.revision += 1;
                     *error = None;
                 }
@@ -1115,8 +1295,13 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
             // The moves from before the dialog showed anything (it keeps them in `saved`).
             let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-            match params.and_then(|p| study_pose(app, &p, now, base)) {
+            match params.and_then(|p| study_pose(app, &p, generation, now, base, &mut preview.copy)) {
+                // Without poses of their own (no flexible subassembly): a frame of a drag.
+                Ok((m, None)) if app.session.pending_poses.is_none() && show_as_frame(app, saved, preview, &m) => {
+                    *error = None;
+                }
                 Ok((m, poses)) => {
+                    end_frames(app, preview);
                     display(app, saved, m);
                     // With the moves, under the one view revision `display` counts.
                     app.session.pending_poses = poses;
@@ -1887,6 +2072,43 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_makes_the_study_parameters_again_only_when_they_may_change() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("component.create", &json!({ "name": name })).unwrap();
+            s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+        let mut tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: s.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (30, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        let now = |s: &Session, tracks: &[Track]| study_params_now(s, "Study1", None, "60", tracks, &[], &[]);
+        let (first, g) = now(&s, &tracks);
+        assert_eq!(first, study_params(&s, "Study1", None, "60", &tracks, &[], &[]));
+        assert_eq!(now(&s, &tracks), (first.clone(), g), "the same inputs and design");
+
+        tracks[0].points[1].1 = "45 deg".into();
+        let (moved, g2) = now(&s, &tracks);
+        assert_ne!(g2, g, "a key changed");
+        assert_eq!(moved.unwrap()["keys"][0]["points"][1][1], "45 deg");
+
+        s.execute("parameters.add", &json!({"name": "turn", "expression": "30 deg"})).unwrap();
+        let (_, g3) = now(&s, &tracks);
+        assert_ne!(g3, g2, "the design changed");
+    }
+
+    #[test]
     fn deleting_earlier_joints_keeps_active_and_parked_study_keys_on_their_joint() {
         let mut h = crate::scenario::Harness::new();
         for (pair, kind) in [("First", "revolute"), ("Rail", "slider"), ("Hinge", "revolute")] {
@@ -2137,6 +2359,8 @@ mod tests {
 
     #[test]
     fn motion_study_preview_swaps_config_geometry_and_restores_on_close() {
+        use solidcraft_engine::geom::Vec3Geom;
+
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", json!({"name": "span", "expression": "50 mm"})).unwrap();
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -2187,6 +2411,16 @@ mod tests {
             let max_x = w.bodies.iter().filter_map(|b| b.body.exact_bounds().ok()).map(|b3| b3.max.x).fold(f64::NEG_INFINITY, f64::max);
             (w.bodies.len(), max_x)
         };
+        h.app
+            .run(
+                "route.create",
+                json!({"anchors": [
+                    {"occurrence": "Frame:1", "point": [28, 2, 25]},
+                    {"occurrence": "Arm:1", "point": [10, 5, 25]}
+                ]}),
+            )
+            .unwrap();
+        let original_route = h.app.session.shown_routes();
         let (live_count, live_max_x) = world_bounds(&h.app);
         assert_eq!(live_count, 3);
         assert!((live_max_x - 50.0).abs() < 1e-6, "live doc should be Large (50 mm), got {live_max_x}");
@@ -2217,6 +2451,11 @@ mod tests {
         let (large_count, large_max_x) = world_bounds(&h.app);
         assert_eq!(large_count, 3, "Large config unsuppresses Extra body");
         assert!((large_max_x - 50.0).abs() < 1e-6, "expected 50 mm Large preview, got {large_max_x}");
+
+        let posed_route = preview_routes(&h.app).unwrap();
+        assert_eq!(posed_route.len(), 1);
+        assert!(posed_route[0].1[0].dist(original_route[0].1[0]) < 1e-6, "the grounded anchor stays put");
+        assert!(posed_route[0].1[1].dist(original_route[0].1[1]) > 1.0, "the arm anchor follows the keyed pose");
 
         // Scrubbing back to step 0 hits the Small cache cleanly.
         {

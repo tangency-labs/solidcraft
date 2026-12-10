@@ -17,6 +17,28 @@ fn group_menu() -> Vec<Item> {
 
 /// The fake host: a Bodies folder holding A, B and C (and `extra` more), a group G, and a
 /// settings row that is no item.
+/// #27402: Right on an open row goes to its first item and Left on an item goes back to the row
+/// holding it; on a row that can fold they still open and close it first.
+#[test]
+fn right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item() {
+    use egui::Key::{ArrowLeft, ArrowRight};
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.host.borrow_mut().g_child = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:G"));
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Select { id: 9, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: false }]);
+    // A closed row at the top has nowhere to go.
+    rig.frame(Vec::new());
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+    assert_eq!(rig.key(ArrowRight, Modifiers::NONE), vec![Event::Fold { id: GROUP, open: true }]);
+    // A body's folder can't be selected, so Left stays on the body.
+    rig.click(rig.at("row:A"));
+    assert_eq!(rig.key(ArrowLeft, Modifiers::NONE), Vec::new());
+}
+
 struct Host {
     selected: Vec<NodeId>,
     hidden: Vec<NodeId>,
@@ -30,6 +52,8 @@ struct Host {
     g_takes: Option<Zone>,
     /// B is laid out by the host itself, out of view: passed, not drawn.
     pass_b: bool,
+    /// G holds one item while open.
+    g_child: bool,
     /// Each row's response this frame.
     outs: RefCell<Vec<(NodeId, RowOut)>>,
 }
@@ -45,6 +69,7 @@ impl Default for Host {
             hidden_in_drag: None,
             g_takes: None,
             pass_b: false,
+            g_child: false,
             outs: RefCell::new(Vec::new()),
         }
     }
@@ -126,6 +151,10 @@ impl Host {
                 ..Default::default()
             },
         );
+        if self.g_child && self.folds.is_open("g", true) {
+            let row = Row { depth: 1, icon: "body", label: "In G", ..Default::default() };
+            self.emit(rows, Node { id: 9, key: "in_g", row, select: Selectable::Yes(0), ..Default::default() });
+        }
         self.emit(
             rows,
             Node {

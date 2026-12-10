@@ -648,7 +648,7 @@ fn the_move_window_moves_from_one_picked_point_to_another() {
     let corner = {
         let st = h.app.session.model.state();
         let sk = &st.sketch(sid).unwrap().sketch;
-        let p = sk.points.iter().position(|p| (p.pos - solidcore_record::Vec2::new(10.0, 10.0)).len2() < 1e-18).unwrap();
+        let p = sk.points.iter().position(|p| (p.pos - cad_values::Vec2::new(10.0, 10.0)).len2() < 1e-18).unwrap();
         sk.points[p].id.clone()
     };
     h.step(&json!({"start": "sketch.move"})).unwrap();
@@ -671,12 +671,9 @@ fn the_move_window_moves_from_one_picked_point_to_another() {
     assert!(h.app.dialog.is_none(), "Enter applies and closes the window: {:?}", h.app.status);
     let st = h.app.session.model.state();
     let sk = &st.sketch(sid).unwrap().sketch;
-    let at: Vec<solidcore_record::Vec2> = sk.points.iter().map(|p| p.pos).collect();
-    assert!(
-        at.iter().filter(|p| (**p - solidcore_record::Vec2::new(50.0, 40.0)).len2() < 1e-12).count() >= 2,
-        "the corner lands on the To point: {at:?}"
-    );
-    assert!(at.iter().any(|p| (*p - solidcore_record::Vec2::new(70.0, 50.0)).len2() < 1e-12), "the far corner moved with it: {at:?}");
+    let at: Vec<cad_values::Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    assert!(at.iter().filter(|p| (**p - cad_values::Vec2::new(50.0, 40.0)).len2() < 1e-12).count() >= 2, "the corner lands on the To point: {at:?}");
+    assert!(at.iter().any(|p| (*p - cad_values::Vec2::new(70.0, 50.0)).len2() < 1e-12), "the far corner moved with it: {at:?}");
 }
 
 /// #19523: the Move/Copy window showed nothing until OK, so a user could not see where the
@@ -897,7 +894,7 @@ fn offset_takes_no_curve_on_a_corner_of_a_closed_shape_until_a_pick_opens_it() {
         .to_owned();
     h.settle();
     let sketch = h.app.session.active_sketch.unwrap();
-    let line = |h: &Harness, at: fn(solidcore_record::Vec2) -> bool| {
+    let line = |h: &Harness, at: fn(cad_values::Vec2) -> bool| {
         let st = h.app.session.model.state();
         let sk = &st.sketch(sketch).unwrap().sketch;
         let found = sk
@@ -911,7 +908,7 @@ fn offset_takes_no_curve_on_a_corner_of_a_closed_shape_until_a_pick_opens_it() {
     let right = line(&h, |p| (p.x - 10.0).abs() < 1e-6);
     h.step(&json!({"start": "sketch.offset"})).unwrap();
     let offered = |h: &Harness, id: &str| {
-        let hit = Hit::SketchCurve { sketch, id: id.to_owned(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+        let hit = Hit::SketchCurve { sketch, id: id.to_owned(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
         candidate(h.app.dialog.as_ref().unwrap(), &h.app.session, &hit).is_some()
     };
     let click =
@@ -965,6 +962,51 @@ fn offset_takes_two_separate_rectangles_and_a_circle_into_one_offset() {
     assert_eq!(chains, [(4, true), (4, true), (1, true)], "each shape is one closed chain");
 }
 
+/// Exercise the real viewport picker on closed curved boundaries, both before opening
+/// Offset and while its Curves input is active. Slot caps must be curves, just like circles.
+#[test]
+fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
+    for slot in [false, true] {
+        for preselect in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.look_at_anim = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            let (command, params, at, count) = if slot {
+                ("sketch.slot.center_to_center", json!({"p0": [-40, 0], "p1": [-20, 0], "width": 10}), [-45, 0], 4)
+            } else {
+                ("sketch.circle.center", json!({"center": [-30, 0], "radius": 5}), [-35, 0], 1)
+            };
+            h.app.run(command, params).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.camera", json!({"target": [-40, 0, 0], "distance": 150}));
+            h.settle();
+            if preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+                assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }]));
+            }
+            h.step(&json!({"start": "sketch.offset"})).unwrap();
+            if !preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+            }
+            if let Kind::SketchModify(Mod::Offset { distance, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+                *distance = "1 mm".into();
+            }
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].items.len(), 1, "slot={slot}, preselect={preselect}");
+            assert!(apply_commands(&h.app, d).is_ok(), "a curved pick enables Offset");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(h.app.dialog.is_none(), "slot={slot}, preselect={preselect}: {:?}", h.app.status);
+            let state = h.app.session.model.state();
+            let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sk.offsets.len(), 1);
+            assert_eq!(sk.offsets[0].sources.len(), count, "Chain includes the whole closed boundary");
+            assert!(sk.offsets[0].closed);
+        }
+    }
+}
+
 /// A circle closes a shape of its own with no corner, so it keeps nothing out of the Offset.
 #[test]
 fn offset_takes_other_curves_after_a_circle_or_with_chain_off() {
@@ -981,7 +1023,7 @@ fn offset_takes_other_curves_after_a_circle_or_with_chain_off() {
     h.step(&json!({"start": "sketch.offset"})).unwrap();
     let refused = |h: &Harness| -> Vec<String> {
         let d = h.app.dialog.as_ref().unwrap();
-        let hit = |id: &String| Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None };
+        let hit = |id: &String| Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
         all.iter().filter(|id| candidate(d, &h.app.session, &hit(id)).is_none()).cloned().collect()
     };
     let pick = |h: &mut Harness, ids: &[String]| {
@@ -1170,11 +1212,11 @@ fn the_spacing_gets_a_canvas_arrow_along_the_pattern_direction() {
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
-    assert_eq!(dir, Some(solidcore_record::Vec3::X));
+    assert_eq!(dir, Some(cad_values::Vec3::X));
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
     let d = h.app.dialog.clone().unwrap();
     let (_, dir) = crate::canvas::anchor(&h.app, &d).expect("an anchor on the picked curve");
-    assert_eq!(dir, Some(solidcore_record::Vec3::Y));
+    assert_eq!(dir, Some(cad_values::Vec3::Y));
 }
 
 /// #23878: the sketch Rectangular Pattern window has the solid pattern's Distance Type for each
@@ -1407,6 +1449,54 @@ fn circ(h: &mut crate::scenario::Harness, count: &str, angle: &str) {
         *a = angle.into();
     } else {
         panic!("not the circular pattern window: {:?}", d.kind);
+    }
+}
+
+#[test]
+fn an_empty_pen_or_finger_tap_places_a_circular_pattern_centre() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    for source in [Source::Pen, Source::Touch] {
+        let (mut h, _) = open_circ();
+        let sid = h.app.session.active_sketch.unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[1].items.clear();
+            d.active = 1;
+        }
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.cam.distance = 120.0;
+        h.app.cam_anim = None;
+        h.frames(3);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 25.0]}))["result"].clone();
+        let at = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+        let tap = |h: &mut Harness, at| {
+            for phase in [Phase::Down, Phase::Up] {
+                let pressed = phase == Phase::Down;
+                let mut event = PointerEvent::new(source, 9, phase, at, if pressed { 0.0 } else { 0.1 });
+                event.button = Some(0);
+                event.buttons = u16::from(pressed);
+                let events = vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+                ];
+                h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            }
+        };
+        tap(&mut h, at);
+        let d = h.app.dialog.as_ref().expect("placing a centre leaves the pattern window open");
+        assert!(
+            matches!(d.inputs[1].items.as_slice(), [Sel::Vertex { point, .. }] if point.dist(solidcraft_engine::kernel::api::Vec3::new(10.0, 25.0, 0.0)) < 1e-4),
+            "an empty tap places the circular pattern centre"
+        );
+        assert!(!d.confirm);
+        h.app.dialog.as_mut().unwrap().active = 0;
+        h.frames(30);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 35.0]}))["result"].clone();
+        tap(&mut h, Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32));
+        h.settle();
+        assert!(h.app.dialog.is_none(), "an empty tap still finishes the completed pattern");
+        assert_eq!(h.app.session.model.state().sketch(sid).unwrap().sketch.patterns.len(), 1);
     }
 }
 
@@ -2140,4 +2230,38 @@ fn rectangular_pattern_direction_picks_never_fall_into_entities() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![entity], "origin point on line must not be added to Entities");
     assert_eq!(d.inputs[2].items, vec![Sel::SketchCurve { id: bottom_line, sketch: None }]);
+}
+
+/// #27166: at high zoom the offset arrow's tip leaves the viewport. The field used to hang from
+/// the tip and get clamped to a viewport edge, under the floating controls and out of reach; it
+/// now stays at the arrow's base, over the geometry being offset.
+#[test]
+fn offset_field_stays_by_its_base_when_the_tip_leaves_the_view() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-0.185],"p1":[5,0.185]})).unwrap();
+    h.settle();
+    // Zoom in hard: the default 2 mm offset then reaches far past the viewport.
+    h.call("ui.camera", json!({"target":[0,0,0],"distance":1.0}));
+    h.settle();
+    h.step(&json!({"start":"sketch.offset"})).unwrap();
+    h.step(&json!({"click":{"sketch":[0,-0.185]}})).unwrap();
+    h.settle();
+
+    // The repro's shape: at this zoom a 2 mm arrow leaves the viewport on either side, while
+    // the base stays on-screen.
+    let view = h.app.viewport.rect.expect("viewport rect");
+    let proj = crate::viewport::projection(&h.app, view);
+    let v3 = |x: f64, y: f64, z: f64| solidcraft_engine::kernel::api::Vec3::new(x, y, z);
+    let base = proj.to_screen(v3(0.0, -0.185, 0.0)).expect("base projects");
+    assert!(view.contains(base), "the repro needs the arrow base on-screen, got {base:?} in {view:?}");
+    for side in [-2.0, 2.0] {
+        let tip = proj.to_screen(v3(0.0, -0.185 + side, 0.0)).expect("tip projects");
+        assert!(!view.contains(tip), "the repro needs a 2 mm arrow to leave the viewport, got {tip:?} in {view:?}");
+    }
+
+    // The field stays inside the view, by the base it offsets from.
+    let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the distance field");
+    assert!(view.contains_rect(field), "the field must stay inside the viewport: {field:?} in {view:?}");
+    assert!(field.expand(150.0).contains(base), "the field must stay by the arrow's base, not at a clamped viewport edge: {field:?}, base {base:?}");
 }

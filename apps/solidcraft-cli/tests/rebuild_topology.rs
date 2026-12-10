@@ -204,3 +204,71 @@ fn pi_case_sides_stay_whole_at_both_heights() {
         assert_eq!(x, y, "after feature {}: (b) differs from (c)", k + 2);
     }
 }
+
+/// A cross-shaped blank with two adjacent flared walls. The drafted bend lines are rounded by
+/// 0.14 nm, below the 1 nm resolution used to weld the relief's corner.
+#[test]
+fn exact_relief_between_adjacent_leaning_folds() {
+    let run = |s: &mut Session, id: &str, params: Value| s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let relief = 35.811_799_086_355_61;
+    let tip = 62.811_799_086_355_61;
+    let outline = json!([
+        [-32.0, -32.0],
+        [-32.0, -relief],
+        [-32.7, -relief],
+        [-36.0, -tip],
+        [36.0, -tip],
+        [32.7, -relief],
+        [32.0, -relief],
+        [32.0, -32.0],
+        [relief, -32.0],
+        [relief, -32.7],
+        [tip, -36.0],
+        [tip, 36.0],
+        [relief, 32.7],
+        [relief, 32.0],
+        [32.0, 32.0],
+        [32.0, relief],
+        [32.7, relief],
+        [36.0, tip],
+        [-36.0, tip],
+        [-32.7, relief],
+        [-32.0, relief],
+        [-32.0, 32.0],
+        [-relief, 32.0],
+        [-relief, 32.7],
+        [-tip, 36.0],
+        [-tip, -36.0],
+        [-relief, -32.7],
+        [-relief, -32.0]
+    ]);
+    // Floor, two flat walls, two folded wall trapezoids, and two annular bend sectors.
+    let expected = 25_052.542_601_221_72;
+    for bend_line in [33.905_899_543_177_81, 33.905_899_683_177_81] {
+        let folds = [
+            json!({"points": [[-32.0, -bend_line, 0], [32.0, -bend_line, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+            json!({"points": [[bend_line, -32.0, 0], [bend_line, 32.0, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "Steel 2", "thickness": 2.0, "bend_radius": 2.0, "k_factor": 0.4, "active": true}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+            for i in order {
+                run(&mut s, "sheet.fold", folds[i].clone());
+            }
+
+            let doc = solidcraft_engine::doc::Document::from_json(&s.doc.to_json()).unwrap();
+            let mut reopened = Session::new(doc);
+            let state = reopened.world_state().unwrap();
+            assert_eq!(state.bodies.len(), 1);
+            let body = &state.bodies[0].body;
+            assert!(body.validity().is_empty() && body.shell_count() == 1);
+            assert_eq!(run(&mut reopened, "sheet.flat_pattern", json!({}))["bends"].as_array().unwrap().len(), 2);
+            let volume = run(&mut reopened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - expected).abs() < 1e-3, "expected {expected}, got {volume}");
+        }
+    }
+}

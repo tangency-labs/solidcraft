@@ -92,8 +92,10 @@ can still open with its last linked bodies when the source file is unavailable.
 
 These commands select a row for a direct linked component or occurrence. They do not override
 an inner linked component separately inside each occurrence of a repeated subassembly.
-Edit in Place refuses a link with a selected configuration. Edit that configuration in the
-source design, save it, then update the assembly's links.
+Edit in Place opens a configured link's source design on the link's selected configuration row,
+and shows that configuration in the Browser banner. On Finish Edit, if Edit in Place switched
+away from another saved row, it restores that original row before saving so links following the
+saved state keep that row selected while still picking up shared edits.
 
 ## Component and face appearances
 
@@ -214,3 +216,10 @@ analytic offset boundary identities and qualified adaptive whole-profile referen
 holes. Older designs upgrade on opening without
 changing their existing configuration values. Older SolidCraft versions must be updated to
 open newly saved designs.
+
+A successful `config.row` returns the whole table, as `config.table` does. A
+script that adds many rows can pass `"reply": "short"` to get a compact
+acknowledgment instead, whose size does not grow with the table: `id`, `name`,
+zero-based `index` (null after deletion), `deleted`, `row_count`, and `active`.
+The table supports at most 2,000 rows, including the initial Default row; a
+row past that is refused before anything changes.

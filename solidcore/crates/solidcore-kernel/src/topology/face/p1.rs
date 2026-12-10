@@ -349,7 +349,15 @@ fn normalized_evaluate_uv(
     t: f64,
 ) -> Result<Point3> {
     Ok(match b {
-        QueryTopology::Mutable(b) => eu3::normalized_evaluate(k, b, eu, t, true, false, true)?,
+        // an existing trim is read: `normalized_evaluate` writes only to make a missing one
+        QueryTopology::Mutable(b)
+            if matches!(eu3::existing_uv_trim_curve(b, eu, true), Ok(Some(_))) =>
+        {
+            eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
+        }
+        QueryTopology::Mutable(b) => {
+            eu3::normalized_evaluate(k, b.edit()?, eu, t, true, false, true)?
+        }
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
         }
@@ -368,9 +376,11 @@ fn fetch_uv_trim_curve(
     eu: EdgeuseId,
 ) -> Result<(std::result::Result<(), SolidError>, Option<Curve>)> {
     let fetch = match b {
-        QueryTopology::Mutable(b) => {
-            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?
-        }
+        // an existing trim is read: the fetch writes only to make a missing one
+        QueryTopology::Mutable(b) => match eu3::existing_uv_trim_curve(b, eu, false) {
+            Ok(Some(fetch)) => fetch,
+            _ => eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?,
+        },
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::existing_uv_trim_curve(b, eu, false)?
                 .ok_or(SolidError::PreparationRequired { operation: OP })?
@@ -383,7 +393,7 @@ fn fetch_uv_trim_curve(
 /// `SER(pEU->GetOrCreateUVTrimCurve(rpUVCurve))`: the UV trim curve; a failing status
 /// returns, and a missing curve is the null dereference that follows upstream.
 fn get_or_create_uv_trim_curve(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Curve> {
-    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b), eu)
+    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b.into()), eu)
 }
 
 /// [`get_or_create_uv_trim_curve`] through `b`: read only ([`QueryTopology::Prepared`]),
@@ -822,7 +832,7 @@ pub fn create_oriented_trim_boundary(
 ) -> Result<OrientedTrimBoundary> {
     oriented_trim_boundary_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         parameter_space,
         fill_singularities,
@@ -862,7 +872,7 @@ pub(crate) fn oriented_trim_boundary_in(
     // Create trimCurves for all Face->Edgeuses
     if !have_trimming_curves {
         match b {
-            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b, f)?,
+            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b.edit()?, f)?,
             QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                 return Err(SolidError::PreparationRequired { operation: OP });
             }

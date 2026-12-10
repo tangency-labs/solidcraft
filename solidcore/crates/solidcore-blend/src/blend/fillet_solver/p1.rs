@@ -152,7 +152,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
-use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::offset_surface::{closed_turn, SS_UNKNOWN};
 use crate::surface::sphere::Sphere;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::drop_vectors;
@@ -203,7 +203,7 @@ fn as_sm_err(e: SolidError, op: &'static str) -> SolidError {
 /// processing status of a solver and of fillet geometries, vertices and edges.
 pub use crate::blend::fillet_geom::p1::FilStatus;
 
-/// `SmFilletSurfaceGeneratorType`; discriminants are the upstream values.
+/// `SmFilletSurfaceGeneratorType`; the original kinds keep their upstream values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FilletSurfaceGeneratorType {
     /// `SM_FSG_UNKNOWN`.
@@ -214,6 +214,8 @@ pub enum FilletSurfaceGeneratorType {
     Circular = 2,
     /// `SM_FSG_BLEND_CURVE`.
     BlendCurve = 3,
+    /// A tangent conic between two independently offset rails.
+    Conic = 4,
 }
 
 /// A fillet surface generator (`SmFilletSurfaceGenerator` and its derived classes):
@@ -225,6 +227,8 @@ pub enum FilletSurfaceGenerator {
     /// `SmLinearCrossSectionFSG`: a ruled surface (the generator has no members:
     /// [`LinearCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Linear,
+    /// A tangent conic between two independently offset rails.
+    Conic,
     /// `SmCircularCrossSectionFSG` (its members and `CreateSurfaceFromCurves`:
     /// [`CircularCrossSectionFsg`] of `blend.fillet_standard_solver_p1`).
     Circular(CircularCrossSectionFsg),
@@ -271,7 +275,7 @@ impl FilletSurfaceGenerator {
     pub const fn meets_its_faces_tangentially(&self) -> bool {
         match self {
             Self::Circular(g) => !g.mirror,
-            Self::GnSection(_) => true,
+            Self::GnSection(_) | Self::Conic => true,
             Self::Base | Self::Linear | Self::EiffelTower => false,
         }
     }
@@ -282,6 +286,7 @@ impl FilletSurfaceGenerator {
         match self {
             Self::Base | Self::EiffelTower => FilletSurfaceGeneratorType::Unknown,
             Self::Linear => FilletSurfaceGeneratorType::Linear,
+            Self::Conic => FilletSurfaceGeneratorType::Conic,
             Self::Circular(_) => FilletSurfaceGeneratorType::Circular,
             Self::GnSection(_) => FilletSurfaceGeneratorType::BlendCurve,
         }
@@ -343,6 +348,10 @@ impl FilletSurfaceGenerator {
                 crate::blend::fillet_custom_solver::EiffelTowerCrossSectionFsg::new()
                     .create_surface(k, approx_tol_3d, rail1, rail2, points)
             }
+            Self::Conic => Err(SolidError::Unsupported {
+                operation: "two-distance fillet",
+                reason: "the selected edge does not admit an exact conic blend",
+            }),
             // the ruled surface between the rails (SER)
             Self::Linear => LinearCrossSectionFsg.create_surface(rail1, rail2),
             Self::Circular(g) => g.create_surface(
@@ -1463,9 +1472,23 @@ impl FilletSolver {
             size.y *= linear_extension_factor;
         }
 
+        // For a rolled edge support (`OffsetSurface(-r, pipe)`), the inner offset collapses
+        // the pipe onto the edge spine so the offset itself reports a singularity along the
+        // fan parameter across the whole domain; check the underlying pipe's singularity so
+        // extension along the spine is not suppressed.
+        let sing_surface = if self.rolled_edges.iter().any(Option::is_some) {
+            match surface.kind() {
+                SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                _ => surface,
+            }
+        } else {
+            surface
+        };
+
         // process the min domain boundaries
         let min = domain.min;
-        let sing = singularity_status(surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let mut at_pole = sing.singular;
         if !sing.singular {
             // when surface is not singular - extend the min domain boundary
             domain.add_point(Point2::new(min.x - size.x, min.y - size.y));
@@ -1483,7 +1506,8 @@ impl FilletSolver {
 
         // process the max domain boundaries
         let max = domain.max;
-        let sing = singularity_status(surface.is_singularity(k, max, EFF_ZERO, false))?;
+        let sing = singularity_status(sing_surface.is_singularity(k, max, EFF_ZERO, false))?;
+        at_pole |= sing.singular;
         if !sing.singular {
             domain.add_point(Point2::new(max.x + size.x, max.y + size.y));
         } else if sing.direction == SurfParamType::U {
@@ -1494,6 +1518,33 @@ impl FilletSolver {
             let mut new_max = domain.max;
             new_max.y += size.y;
             domain.add_point(new_max);
+        }
+
+        // Not the fork's (#7859): at a pole every meridian is within the trace's reach of it,
+        // and the section square to an edge ending there holds the meridian a quarter turn
+        // round from the edge's, which on a narrow face is far past its parameters (a
+        // 30-degree slice of a sphere: 60 degrees past). Round the axis a surface whose offset
+        // continues as itself is taken to its closed turn (`closed_turn`), each meridian once.
+        if at_pole {
+            if let Some(dirs) = closed_turn(k, surface)? {
+                for (dir, closed) in dirs.into_iter().enumerate() {
+                    if let Some((turn, true)) = closed {
+                        let (lo, hi) = if dir == 0 {
+                            (
+                                Point2::new(turn.min(), domain.min.y),
+                                Point2::new(turn.max(), domain.max.y),
+                            )
+                        } else {
+                            (
+                                Point2::new(domain.min.x, turn.min()),
+                                Point2::new(domain.max.x, turn.max()),
+                            )
+                        };
+                        domain.add_point(lo);
+                        domain.add_point(hi);
+                    }
+                }
+            }
         }
         Ok(())
     }

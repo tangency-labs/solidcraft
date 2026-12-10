@@ -6,8 +6,8 @@
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
 //! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::AxisRef;
 use solidcraft_doc::{IDENTITY, Mat, mat_inverse, mat_mul};
 use solidcraft_feature_mesh_fit::ops::scan_align::{DEFAULT_TOL, DirectionInput, Frame3D, PlaneInput, compose_column_major, solve_alignment};
@@ -239,31 +239,51 @@ fn matrix_rows_4x4(m: &Mat) -> Vec<f64> {
 /// occurrence id of another target path (for example `[A]` and `[B, c]` where `A` and `B` share a
 /// component defining child `c`). Updating both `A` and `c` would double-transform `A`'s copy of `c`.
 fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec<u64>], cmd: &str) -> Result<()> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     let terminals: Vec<u64> = paths.iter().filter_map(|p| p.last().copied()).collect();
-    for (i, &root_occ_id) in terminals.iter().enumerate() {
-        let Some(root_occ) = doc.occurrences.iter().find(|o| o.id == root_occ_id) else { continue };
-        let mut stack = vec![root_occ.component];
-        let mut visited_comps = HashSet::new();
-        let mut descendant_occs = HashSet::new();
-        while let Some(comp_id) = stack.pop() {
-            if !visited_comps.insert(comp_id) {
-                continue;
-            }
-            for o in &doc.occurrences {
-                if o.parent == comp_id {
-                    descendant_occs.insert(o.id);
-                    stack.push(o.component);
+    // An overlap needs two terminals; skip the index for a single target.
+    if terminals.len() < 2 {
+        return Ok(());
+    }
+    // First occurrence per id (as a linear `find` would pick), children per parent component, terminal multiplicities.
+    let mut occ_comp: HashMap<u64, u64> = HashMap::new();
+    let mut comp_children: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for o in &doc.occurrences {
+        occ_comp.entry(o.id).or_insert(o.component);
+        comp_children.entry(o.parent).or_default().push((o.id, o.component));
+    }
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for &t in &terminals {
+        *counts.entry(t).or_insert(0) += 1;
+    }
+    // Per root component: (terminals inside its descendant set, with multiplicity, and the set itself).
+    let mut memo: HashMap<u64, (usize, HashSet<u64>)> = HashMap::new();
+    for &root_occ_id in &terminals {
+        let Some(&root_comp) = occ_comp.get(&root_occ_id) else { continue };
+        let (hits, descendant_occs) = memo.entry(root_comp).or_insert_with(|| {
+            let mut stack = vec![root_comp];
+            let mut visited_comps = HashSet::new();
+            let mut descendant_occs = HashSet::new();
+            while let Some(comp_id) = stack.pop() {
+                if !visited_comps.insert(comp_id) {
+                    continue;
+                }
+                for &(id, component) in comp_children.get(&comp_id).into_iter().flatten() {
+                    #[cfg(test)]
+                    OVERLAP_VISITS.with(|c| c.set(c.get() + 1));
+                    descendant_occs.insert(id);
+                    stack.push(component);
                 }
             }
-        }
-        for (j, &other_occ_id) in terminals.iter().enumerate() {
-            if i != j && descendant_occs.contains(&other_occ_id) {
-                return Err(bad(
-                    cmd,
-                    "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
-                ));
-            }
+            let hits: usize = descendant_occs.iter().map(|id| counts.get(id).copied().unwrap_or(0)).sum();
+            (hits, descendant_occs)
+        });
+        // Any other terminal (different index) inside the descendants; the terminal itself counts once if it is inside.
+        if *hits > usize::from(descendant_occs.contains(&root_occ_id)) {
+            return Err(bad(
+                cmd,
+                "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
+            ));
         }
     }
     Ok(())
@@ -473,10 +493,20 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+// Test counter: occurrence records examined by the overlap check (the index pass is counted by the tests).
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "scan_align_overlap_tests.rs"]
+mod overlap_tests;
+
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec3;
     use serde_json::{Value, json};
-    use solidcore_record::Vec3;
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
     use solidcraft_geom::prelude::*;
 

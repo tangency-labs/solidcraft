@@ -108,6 +108,10 @@ pub struct ExportStepParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
+    /// `file.verify_export`. Default: false, the header as before.
+    #[serde(default)]
+    pub stamp: Option<bool>,
 }
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
@@ -541,6 +545,11 @@ pub struct ExportParams {
     /// (every joint at its zero, moved into its limits). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
+    /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
+    /// for the other formats.
+    #[serde(default)]
+    pub stamp: Option<bool>,
 }
 
 /// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
@@ -562,6 +571,18 @@ fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<boo
 
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
+}
+
+/// `stamp` as `file.export` reads it: STEP with SolidCraft's own writer only.
+pub(crate) fn step_stamp(value: Option<&Value>, format: Format, writer: Option<ExportWriter>) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(false)),
+        Some(Value::Bool(true)) if format == Format::Step && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
+        Some(Value::Bool(true)) if format == Format::Step => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
+        Some(Value::Bool(true)) => Err("`stamp` is for STEP here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
+        Some(_) => Err("`stamp` must be true or false".into()),
+    }
 }
 
 /// The handler's own message for a key, whole.
@@ -683,6 +704,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             kinematics: None,
             expand_linked: None,
             pose: None,
+            stamp: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -741,6 +763,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
+        out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
         if format == Format::Mjcf {
             // MJCF reads the robot keys alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -848,6 +871,9 @@ pub struct ExportResult {
     /// as it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// STEP with `stamp: true`: the provenance stamp its header carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<super::export_stamp::StampReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1139,7 +1165,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             ],
             "description": "KiCad board only: the board substrate's colour, \"#rrggbb\" or [r, g, b] with values 0-255",
         },
-        "representation": {"type": "string", "description": "KiCad board only: mesh (the board as a mesh body). A B-rep board is not supported yet and is refused"},
+        "representation": {"type": "string", "description": "KiCad board only: brep (the default: the board as a solid whose faces and edges can be picked) or mesh (the board as a mesh body)"},
     }) else {
         return Map::new();
     };
@@ -1255,8 +1281,14 @@ pub struct OpenParams {
     /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: keep each linked assembly's components (`structure: true`, the
+    /// default when splitting). False: each linked assembly is one component holding all its
+    /// bodies. Refused without `split_to_files`.
+    #[serde(default)]
+    pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
-    /// saved-model cache. Default: true.
+    /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
+    /// it without reading or writing the model this build kept for it. Default: true.
     #[serde(default)]
     pub reuse_import: Option<bool>,
     /// For a design: verify its signature (if it has one) and report it. Default: false: the
@@ -1382,6 +1414,9 @@ pub struct OpenedDesign {
     /// With `verify: true`, when the file carries a signature: what verification found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReport>,
+    /// Only when a drawing file (`.scdwg`) was opened: the drawing, now open on the design it draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_file: Option<crate::schema::drawing_file::OpenFileResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1583,10 +1618,15 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
+    /// absent when its solids came in alone as one Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// A FreeCAD file only, with `history`: the ids of the features the rebuild added (with
+    /// `sketches`, the sketches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_added: Option<Vec<u64>>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,

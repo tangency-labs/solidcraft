@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_feature_fabrication::dogbone_body as db;
 use solidcraft_kernel as kernel;
 
@@ -189,7 +189,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         let all: Vec<usize> = (0..edges.len()).collect();
         let placed = crate::eval::bodies_placed_before(doc, f, &mb);
         let sole_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
-        let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid)?;
+        let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid, false)?;
         notes.extend(res.warning);
         if res.suppressed_count > 0 {
             let list = res.suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");

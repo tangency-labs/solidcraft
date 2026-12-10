@@ -19,7 +19,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use super::{R, Unsupported};
 
@@ -61,8 +61,8 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         };
         let Some((mut surface, mut range)) = found else { continue };
         // The angle about the axis starts at 0: the frame turns to the face's first angle (SMLib
-        // refuses an analytic range past 360°). A torus's tube angle can't turn so: it starts
-        // within the first turn, where SMLib's degree domains are at home.
+        // refuses an analytic range past 360°). A torus's tube angle can't turn so: it is moved by
+        // whole turns to lie within one turn either way ([`first_turn`]).
         if !matches!(surface, b::Surface::Plane { .. }) {
             turn_frame(&mut surface, range[0][0]);
             range[0] = [0.0, range[0][1] - range[0][0]];
@@ -314,9 +314,16 @@ fn turn_frame(s: &mut b::Surface, angle: f64) {
     }
 }
 
-/// An angle range moved by whole turns to start in [0, 2π).
+/// An angle range moved by whole turns to start in [0, 2π), or a turn lower where it would then
+/// end past one turn: SMLib takes angles within [-360°, 360°], each snapped to ±360° within 1e-9°
+/// (`snap_angular_boundary_deg`), so a range of at most one turn always fits. A tube from the
+/// outer equator up starts a rounding error below 0 and one across it starts below 0: moved to
+/// start in [0, 2π), both ended past 360° (tangency-labs/solidcore#3507).
 fn first_turn([a, z]: [f64; 2]) -> [f64; 2] {
-    let shift = (a / TAU).floor() * TAU;
+    let mut shift = (a / TAU).floor() * TAU;
+    if (z - shift).to_degrees() > 360.0 + 1e-9 {
+        shift += TAU;
+    }
     [a - shift, z - shift]
 }
 

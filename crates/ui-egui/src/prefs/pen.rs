@@ -8,9 +8,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
-        reports(app, ui);
-        touch(app, ui);
+        ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| touch(app, ui));
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
+        reports(app, ui);
     });
 }
 
@@ -18,6 +18,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// what to do to see them. Pencil mode, the pen's main switch, sits under it.
 fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
+    app.pen_detector.poll();
+    if let Some(crate::pen_detection::Reply::Found(caps)) = app.pen_detector.reply {
+        app.pointers.note_pen_descriptor(caps);
+    }
     let caps = app.pointers.pen_caps();
     ui_kit::settings_section(ui, "pen_device", tr!(app, "prefs.navigation.device"), |ui| {
         let card = ui_kit::settings_card(ui, |ui| {
@@ -28,7 +32,8 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                 |ui| {
                     if caps.pen {
                         ui_kit::text(ui, tr!(app, "ui.pen"), ui_kit::Text::Inline);
-                        ui_kit::settings_state_badge(ui, tr!(app, "ui.pen_in_use"), ui_kit::SettingsBadgeTone::Success);
+                        let state = if app.pointers.pen_reading().is_some() { tr!(app, "ui.pen_in_use") } else { tr!(app, "ui.pen_detected") };
+                        ui_kit::settings_state_badge(ui, state, ui_kit::SettingsBadgeTone::Success);
                         for (has, name) in [
                             (caps.eraser, "ui.pen_eraser"),
                             (caps.barrel, "ui.pen_barrel_button"),
@@ -39,6 +44,13 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
+                        if let Some(crate::pen_detection::Reply::Found(descriptor)) = app.pen_detector.reply {
+                            for (has, name) in [(descriptor.pressure, "ui.pen_report_pressure"), (descriptor.in_range, "ui.pen_proximity")] {
+                                if has {
+                                    ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
+                                }
+                            }
+                        }
                     } else {
                         // Only the web app reads pens yet (docs/input-sources.md): elsewhere the prompt could never complete.
                         let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_not_read_here") };
@@ -47,17 +59,44 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 },
             );
+            if app.pen_detector.request.is_some() {
+                ui_kit::settings_form(ui, 0.0, |ui| detection(app, ui));
+            }
         });
         crate::scenario::publish_rect("prefs:pen_device_card", card.response.rect);
-        // Some pens' second button turns the tip into an eraser, and the platform says so only on
-        // contact: until then nothing tells it from a pen without one.
-        if caps.pen && !caps.eraser {
-            hint_under_controls(ui, tr!(app, "ui.pen_eraser_hint"), "pen_eraser_hint");
+        if cfg!(target_arch = "wasm32") || caps.pen {
+            ui_kit::text(ui, tr!(app, "ui.pen_discovery_hint"), ui_kit::Text::Hint("pen_discovery_hint"));
         }
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
-        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
     });
+}
+
+/// The platform supplies this only where descriptor detection is available.
+fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use crate::pen_detection::Reply;
+    if app.pen_detector.request.is_none() {
+        return;
+    }
+    ui_kit::row(ui, "", |ui| {
+        ui.add_enabled_ui(!app.pen_detector.pending(), |ui| {
+            let response = ui_kit::button(ui, tr!(app, "ui.pen_detect"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:pen_detect", response.rect);
+            if response.clicked() {
+                app.pen_detector.start();
+            }
+        });
+    });
+    let text = match app.pen_detector.reply {
+        Some(Reply::Found(_)) => Some(tr!(app, "ui.pen_detect_found")),
+        Some(Reply::Cancelled) => Some(tr!(app, "ui.pen_detect_cancelled")),
+        Some(Reply::Unavailable) => Some(tr!(app, "ui.pen_detect_unavailable")),
+        None => None,
+    };
+    if let Some(text) = text {
+        ui_kit::text(ui, text, ui_kit::Text::Hint("pen_detect_result"));
+    }
 }
 
 /// Finger settings: moved here from Navigation with their stored keys and defaults unchanged.
@@ -65,6 +104,42 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        let twist = setting::touch_twist_turns(app, ui);
+        crate::scenario::publish_target("prefs:touch_twist_turns", twist.rect);
+        if app.preferences.touch_twist_turns {
+            ui_kit::row(ui, tr!(app, "prefs.touch_twist_snap"), |ui| {
+                ui_kit::settings_search::note_choices(
+                    ui,
+                    &[
+                        tr!(app, "prefs.touch_twist_snap_off"),
+                        tr!(app, "prefs.touch_twist_snap_15"),
+                        tr!(app, "prefs.touch_twist_snap_45"),
+                        tr!(app, "prefs.touch_twist_snap_90"),
+                    ],
+                );
+                let selected = app.tr_by_id(app.preferences.touch_twist_snap.label()).to_string();
+                let response = ui_kit::settings_control_width(ui, Tokens::get().space_24 * 10.0, |ui| {
+                    ui_kit::dropdown_menu(ui, "touch_twist_snap", &selected, |ui| {
+                        for (key, choice) in [
+                            ("off", TouchTwistSnap::Off),
+                            ("15", TouchTwistSnap::Fifteen),
+                            ("45", TouchTwistSnap::FortyFive),
+                            ("90", TouchTwistSnap::Ninety),
+                        ] {
+                            let label = app.tr_by_id(choice.label());
+                            let response = ui_kit::list_picker(ui, key, label, app.preferences.touch_twist_snap == choice);
+                            crate::scenario::publish_target(&format!("prefs:touch_twist_snap:{key}"), response.rect);
+                            if response.clicked() {
+                                app.preferences.touch_twist_snap = choice;
+                            }
+                        }
+                    })
+                })
+                .backing_on_hover_text(tr!(app, "prefs.touch_twist_snap_tip"));
+                crate::scenario::publish_target("prefs:touch_twist_snap", response.rect);
+                response
+            });
+        }
     });
 }
 
@@ -80,7 +155,8 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let shown: Vec<PenButton> = PenButton::ALL.into_iter().filter(|&b| has(b) || app.preferences.pen_buttons.contains_key(&b)).collect();
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
-        hint_under_controls(ui, tr!(app, "ui.pen_buttons_hint"), "pen_buttons");
+        let hint = if shown.is_empty() { tr!(app, "prefs.pen.buttons_empty") } else { tr!(app, "ui.pen_buttons_hint") };
+        hint_under_controls(ui, hint, "pen_buttons");
     });
     if shown.is_empty() {
         return;
@@ -171,7 +247,7 @@ fn pen_job_picker(
 ) -> Option<Option<crate::pen_buttons::PenJob>> {
     // A pen's only side button is a right-click until another job is set: "as reported" would be
     // the same choice under another name, so it isn't offered.
-    let has_default = crate::pen_buttons::only_side_button(app.pointers.pen_caps()) == Some(button);
+    let has_default = crate::pen_buttons::only_side_button(app.pointers.observed_pen_caps()) == Some(button);
     let (jobs, entries) = pen_job_entries(app, has_default);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_pen_button_filter", button));
@@ -215,7 +291,7 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
         || none.clone(),
         |r| match r.phase {
             Phase::Leave | Phase::Cancel => tr!(app, "ui.pen_report_away").to_string(),
-            _ if r.buttons & (1 | 32) != 0 => tr!(app, "ui.pen_report_touching").to_string(),
+            _ if r.touching() => tr!(app, "ui.pen_report_touching").to_string(),
             _ => tr!(app, "ui.pen_report_hovering").to_string(),
         },
     );
@@ -227,7 +303,7 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
         (tr!(app, "ui.twist"), twist.unwrap_or_else(|| none.clone())),
         (tr!(app, "ui.pen_report_contact"), contact),
     ];
-    ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.reports"), |ui| {
+    ui_kit::settings_section(ui, "pen_reports", tr!(app, "prefs.pen.input_readings"), |ui| {
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
             hint_under_controls(ui, tr!(app, "prefs.pen.reports_hint"), "pen_reports");
             ui_kit::row(ui, tr!(app, "ui.pen_report_pointer"), |ui| {
@@ -280,7 +356,8 @@ mod tests {
         app.pointers.begin_frame(frame, &[]);
 
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        let mut output = ctx.run_ui(Default::default(), |ui| super::reports(&mut app, ui));
+        output.textures_delta.clear();
         let texts: Vec<_> = output
             .shapes
             .iter()
@@ -296,6 +373,77 @@ mod tests {
         for text in ["Buttons", "3 = 1 + 2", "Pressure", "0.75", "Contact", "Touching"] {
             assert!(index("Last pen sample") < index(text), "{text} belongs to the retained pen sample");
         }
+    }
+
+    #[test]
+    fn hovering_eraser_is_shown_without_claiming_tip_contact() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        let mut event = PointerEvent::new(Source::Eraser, 3, Phase::Down, egui::pos2(10.0, 10.0), 0.0);
+        event.buttons = 32;
+        event.sample.pressure = Some(0.0);
+        let mut frame = PointerFrame::default();
+        frame.push(event);
+        app.pointers.begin_frame(frame, &[]);
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            super::device(&mut app, ui);
+            super::reports(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for text in ["Hover", "32", "0.00", "Hovering"] {
+            assert!(texts.iter().any(|t| t == text), "{text} missing from {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "Touching"));
+    }
+
+    #[test]
+    fn descriptor_prefills_card_without_a_pointer_sample_or_fake_hover() {
+        use crate::pen_detection::{Capabilities, Reply};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.pen_detector.request = Some(Box::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Reply::Found(Capabilities {
+                barrel: true,
+                secondary_barrel: true,
+                invert: true,
+                in_range: true,
+                pressure: true,
+                ..Default::default()
+            }))
+            .unwrap();
+            rx
+        }));
+        assert_eq!(app.pen_detector.reply, None, "nothing requested on startup");
+        app.pen_detector.start();
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(Default::default(), |ui| super::device(&mut app, ui));
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for text in ["Detected", "Barrel button", "Side button", "Pressure", "Proximity reporting"] {
+            assert!(texts.iter().any(|t| t == text), "{text} missing from {texts:?}");
+        }
+        let caps = app.pointers.pen_caps();
+        assert!(caps.pen && caps.barrel && caps.side && caps.eraser);
+        assert!(!caps.hover, "in-range support is not proof of hover");
+        assert_eq!(app.pointers.pen_reading(), None);
+        assert!(!crate::pen_offer::offerable(&app), "descriptor discovery does not count as the first pen input");
+        assert!(!app.pen_detector.pending());
     }
 
     #[test]

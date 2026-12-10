@@ -687,7 +687,7 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
             }
             let rect = egui::Rect::from_center_size(pos, vec2(GRIP, GRIP));
             d.loft_shape.grips.push(rect);
-            let r = ui.interact(rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
+            let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
             let dragging = r.dragged_by(egui::PointerButton::Primary);
             let tip = if conn.stored.is_some() { tr!("ui.loft_connector_stored_tip") } else { tr!("ui.loft_connector_default_tip") };
             let r = if dragging { r } else { r.backing_on_hover_text(tip) };
@@ -831,7 +831,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             // Strength: dragged along its own line.
             let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
             d.loft_shape.grips.push(srect);
-            let sr = ui.interact(srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
+            let sr = crate::motion::handle(ui, srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
             let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
             s_hot = sr.hovered() || s_dragging;
             let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
@@ -873,7 +873,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         if angle_ok {
             let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
             d.loft_shape.grips.push(arect);
-            let ar = ui.interact(arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
+            let ar = crate::motion::handle(ui, arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
             let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
             let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
             if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {

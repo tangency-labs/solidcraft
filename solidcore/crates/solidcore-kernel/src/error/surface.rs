@@ -2487,4 +2487,43 @@ mod tests {
         ];
         assert_pinned("surface phrase-cause sites", &crate_sites(&PHRASES), PINNED);
     }
+
+    /// The surface routines decide on what an error is, not on its status number: their
+    /// library code calls none of `sm_status`, `upstream_status` and `is_status_answer`
+    /// (RFC 0024 step 2d) but in the files pinned here, whose counts only fall. The read
+    /// left in `surface/p4.rs` takes `SM_ERR` from the evaluator of every curve kind, whose
+    /// causes are not listed yet.
+    #[test]
+    fn the_surface_routines_read_no_status_but_the_pinned_ones() {
+        use super::super::bare_scan::{is_ident, library_code, library_files};
+        #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
+        const PINNED: &[(&str, usize)] = &[
+            ("surface/surface/p4.rs", 1),
+        ];
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for (rel, text) in library_files("surface", 20) {
+            let code = library_code(&text);
+            let reads = ["sm_status", "upstream_status", "is_status_answer"]
+                .iter()
+                .map(|name| {
+                    code.match_indices(name)
+                        .filter(|(at, _)| {
+                            let before = code.as_bytes().get(at.wrapping_sub(1)).copied();
+                            let after = code.as_bytes().get(at + name.len()).copied();
+                            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                        })
+                        .count()
+                })
+                .sum::<usize>();
+            if reads > 0 {
+                found.push((rel, reads));
+            }
+        }
+        let pinned: Vec<(String, usize)> =
+            PINNED.iter().map(|(f, n)| ((*f).to_owned(), *n)).collect();
+        assert_eq!(
+            found, pinned,
+            "status reads in the surface routines, by file"
+        );
+    }
 }

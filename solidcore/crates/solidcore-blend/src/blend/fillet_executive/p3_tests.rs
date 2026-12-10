@@ -195,6 +195,7 @@ impl ExecutiveAccess<Handle> for Access {
             return_across: Vec::new(),
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
+            concave_overflow_trim: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
@@ -812,8 +813,11 @@ fn state() -> FilletExecutive<Handle> {
         overflow_first: false,
         classify_only: false,
         roll_over_pass: false,
+        concave_overflow_trim: true,
+        took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
+        overflow_end_pairs: Vec::new(),
         fan_split_points: Vec::new(),
         earlier_pass_faces: Vec::new(),
         fit_radius: -1.0,
@@ -1392,7 +1396,18 @@ fn stage_errors() -> [SolidError; 5] {
 /// `e` is the executive's failure as it was before its cause was kept (the same operation,
 /// phrase, status and kind), now keeping `cause`, whose class it takes.
 fn assert_failure_keeps(e: &SolidError, cause: &SolidError) {
-    let bare = failure();
+    assert_failure_keeps_as(e, cause, &failure());
+}
+
+/// The executive's failure of a corner whose edges it could not compute
+/// ([`BlendFailure::CornerEdgesNotComputed`]): the generic failure of that
+/// step, with its own kind.
+fn corner_edges_failure() -> SolidError {
+    SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed)
+}
+
+/// [`assert_failure_keeps`] of the executive's failure `bare`.
+fn assert_failure_keeps_as(e: &SolidError, cause: &SolidError, bare: &SolidError) {
     assert_eq!(e.operation(), OP, "{e:?}");
     assert_eq!(e.blend_failure(), bare.blend_failure(), "{e:?}");
     assert_eq!(e.sm_status(), Some(SM_ERR), "{e:?}");
@@ -1472,7 +1487,14 @@ fn a_failed_stage_keeps_its_error_as_the_executives_cause() {
         for cause in stage_errors() {
             let (executive, result) = failing_at(stage, cause.clone());
             let e = result.unwrap_err();
-            assert_failure_keeps(&e, &cause);
+            // the corner's edges fail as that step, with its kind; every other stage as the
+            // executive's generic failure
+            let bare = if stage == "edges" {
+                corner_edges_failure()
+            } else {
+                failure()
+            };
+            assert_failure_keeps_as(&e, &cause, &bare);
             assert_eq!(executive.error.code, code, "{stage}");
             assert_eq!(executive.error.status, status, "{stage}");
             assert_eq!(executive.error.comment, comment, "{stage}");
@@ -1533,7 +1555,7 @@ fn a_stage_passes_on_only_what_it_passed_on_before() {
     assert_eq!(result, Err(refusal.clone()));
     assert_eq!(executive.error.code, 0);
     let (executive, result) = failing_at("edges", refusal.clone());
-    assert_failure_keeps(&result.unwrap_err(), &refusal);
+    assert_failure_keeps_as(&result.unwrap_err(), &refusal, &corner_edges_failure());
     assert_eq!(executive.error.code, 3);
 }
 

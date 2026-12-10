@@ -1,8 +1,8 @@
 //! Dragging sketch geometry in the viewport: live frames re-solve the sketch only, letting go
 //! brings the model up to date in the drag's one undo step, and the grab stays on the geometry.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 

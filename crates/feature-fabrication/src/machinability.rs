@@ -625,46 +625,249 @@ fn collect_slabs(record: &Brep, forward: &[Option<bool>], bounds: &[Vec<Vec3>]) 
     slabs
 }
 
+/// The budgets of the thin-wall pass: pairs of planar faces compared, points tested against faces.
+#[derive(Clone, Copy)]
+struct Limits {
+    max_pairs: usize,
+    max_checks: usize,
+}
+
+/// Width (per component of a unit normal) of the cells the thin-wall pass buckets normals in.
+/// Two normals that pass the opposite-normals test differ (one against the other negated) by
+/// under 7e-5 per component, so the negated normal's cell and its 26 neighbours hold every
+/// partner.
+const NORMAL_CELL: f64 = 1e-3;
+
 /// The opposite parallel planar faces closer than `min_wall` with material between them.
 ///
 /// The walls, and whether the pass ran to the end: past its budgets (pairs compared, points
 /// tested against faces) it gives up and says no walls were checked.
 fn thin_walls(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], min_wall: f64) -> (Vec<ThinWall>, bool) {
+    thin_walls_with(query, slabs, bounds, min_wall, Limits { max_pairs: MAX_PAIRS, max_checks: MAX_CHECKS })
+}
+
+/// [`thin_walls`] under the budgets `limits`.
+///
+/// The answer is that of comparing every pair of slabs `(i, j)`, `i < j`, in that order (see
+/// [`thin_walls_scan`]): the same walls in the same order, and the same give-up at the same
+/// point. [`PlaneIndex`] only picks which pairs [`wall_between`] is asked about; it never decides
+/// one. The pair budget counts the pairs of the full scan, so a body with more planar faces than
+/// it allows gives up whether or not the index could have read it.
+fn thin_walls_with(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], min_wall: f64, limits: Limits) -> (Vec<ThinWall>, bool) {
+    // The full scan gives up at pair `max_pairs + 1`, or earlier on the point budget, and both
+    // give up with the same answer: so it gives up for sure when it has that many pairs.
+    let all_pairs = slabs.len().saturating_mul(slabs.len().saturating_sub(1)) / 2;
+    if all_pairs > limits.max_pairs {
+        return (Vec::new(), false);
+    }
+    match PlaneIndex::new(slabs, min_wall) {
+        Some(index) => {
+            #[cfg(test)]
+            probe::indexed();
+            thin_walls_indexed(query, slabs, bounds, min_wall, limits, &index)
+        }
+        None => thin_walls_scan(query, slabs, bounds, min_wall, limits),
+    }
+}
+
+/// Every pair of slabs, in order: the pass as it was before the index, kept for slabs the index
+/// cannot bucket (a normal or point that is not finite, a normal that is not a unit vector).
+fn thin_walls_scan(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], min_wall: f64, limits: Limits) -> (Vec<ThinWall>, bool) {
     let mut out = Vec::new();
     let (mut pairs, mut checks) = (0usize, 0usize);
     for (i, a) in slabs.iter().enumerate() {
         for b in slabs.iter().skip(i + 1) {
             pairs += 1;
-            if pairs > MAX_PAIRS {
+            if pairs > limits.max_pairs {
                 return (Vec::new(), false);
             }
-            if a.normal.dot(b.normal) > -PARALLEL {
-                continue;
-            }
-            // Facing away from each other with b behind a: the material lies between.
-            let thickness = a.normal.dot(a.point) - a.normal.dot(b.point);
-            if !(thickness > LEVEL && thickness < min_wall) {
-                continue;
-            }
-            let (Some((u, v)), Some(pa), Some(pb)) = (across(a.normal), bounds.get(a.face), bounds.get(b.face)) else {
-                continue;
-            };
-            let (ea, eb) = (extent(pa, u, v), extent(pb, u, v));
-            let lo = [ea[0][0].max(eb[0][0]), ea[1][0].max(eb[1][0])];
-            let hi = [ea[0][1].min(eb[0][1]), ea[1][1].min(eb[1][1])];
-            if !(hi[0] - lo[0] > LEVEL && hi[1] - lo[1] > LEVEL) {
-                continue;
-            }
-            let grid = Grid { axes: [u, v], lo, hi, thickness };
-            let Ok(found) = overlap(query, a, b, &grid, &mut checks) else {
-                return (Vec::new(), false);
-            };
-            if let Some(at) = found {
-                out.push(ThinWall { faces: [a.face, b.face], thickness, at });
+            match wall_between(query, bounds, a, b, min_wall, &mut checks, limits.max_checks) {
+                Ok(Some(wall)) => out.push(wall),
+                Ok(None) => {}
+                Err(()) => return (Vec::new(), false),
             }
         }
     }
     (out, true)
+}
+
+/// The pass over the pairs the index lists for each slab, in the order of the full scan.
+fn thin_walls_indexed(
+    query: &Query,
+    slabs: &[Slab],
+    bounds: &[Vec<Vec3>],
+    min_wall: f64,
+    limits: Limits,
+    index: &PlaneIndex,
+) -> (Vec<ThinWall>, bool) {
+    let mut out = Vec::new();
+    let mut checks = 0usize;
+    let mut partners: Vec<usize> = Vec::new();
+    for (i, (a, d_a)) in slabs.iter().zip(&index.offsets).enumerate() {
+        index.partners(i, a.normal, *d_a, min_wall, &mut partners);
+        for j in &partners {
+            let Some(b) = slabs.get(*j) else {
+                continue;
+            };
+            match wall_between(query, bounds, a, b, min_wall, &mut checks, limits.max_checks) {
+                Ok(Some(wall)) => out.push(wall),
+                Ok(None) => {}
+                Err(()) => return (Vec::new(), false),
+            }
+        }
+    }
+    (out, true)
+}
+
+/// Whether slabs `a` (the earlier) and `b` are a thin wall: the test of one pair, the only place
+/// a wall is decided. `Err` when the point budget is spent.
+fn wall_between(
+    query: &Query,
+    bounds: &[Vec<Vec3>],
+    a: &Slab,
+    b: &Slab,
+    min_wall: f64,
+    checks: &mut usize,
+    max_checks: usize,
+) -> std::result::Result<Option<ThinWall>, ()> {
+    #[cfg(test)]
+    probe::pair();
+    if a.normal.dot(b.normal) > -PARALLEL {
+        return Ok(None);
+    }
+    // Facing away from each other with b behind a: the material lies between.
+    let thickness = a.normal.dot(a.point) - a.normal.dot(b.point);
+    if !(thickness > LEVEL && thickness < min_wall) {
+        return Ok(None);
+    }
+    let (Some((u, v)), Some(pa), Some(pb)) = (across(a.normal), bounds.get(a.face), bounds.get(b.face)) else {
+        return Ok(None);
+    };
+    let (ea, eb) = (extent(pa, u, v), extent(pb, u, v));
+    let lo = [ea[0][0].max(eb[0][0]), ea[1][0].max(eb[1][0])];
+    let hi = [ea[0][1].min(eb[0][1]), ea[1][1].min(eb[1][1])];
+    if !(hi[0] - lo[0] > LEVEL && hi[1] - lo[1] > LEVEL) {
+        return Ok(None);
+    }
+    let grid = Grid { axes: [u, v], lo, hi, thickness };
+    let found = overlap(query, a, b, &grid, checks, max_checks)?;
+    Ok(found.map(|at| ThinWall { faces: [a.face, b.face], thickness, at }))
+}
+
+/// Slabs bucketed by their normal's cell, each bucket sorted by offset along the normal: a
+/// pre-filter for [`wall_between`], which still decides every pair it is asked about.
+///
+/// Two slabs pass the opposite-normals test only when their unit normals are within 7e-5 of
+/// each other negated, so a partner's normal lies in the cell of the negated normal or one of
+/// its neighbours. Its thickness `a.n·a.p − a.n·b.p` is then within `slack` of the sum of the two
+/// offsets `n·p` along each own normal, so a partner's offset lies in a window.
+struct PlaneIndex {
+    cells: std::collections::BTreeMap<[i64; 3], Vec<(f64, usize)>>,
+    /// Each slab's offset `normal·point` along its own normal, in slab order.
+    offsets: Vec<f64>,
+    /// How far the sum of two offsets can be from the thickness (plus rounding), mm.
+    slack: f64,
+}
+
+impl PlaneIndex {
+    /// The index of `slabs`, or `None` (read every pair) when a normal or point is not finite, a
+    /// normal is not a unit vector, or the wall limit is not finite.
+    fn new(slabs: &[Slab], min_wall: f64) -> Option<PlaneIndex> {
+        if !min_wall.is_finite() {
+            return None;
+        }
+        let mut cells: std::collections::BTreeMap<[i64; 3], Vec<(f64, usize)>> = std::collections::BTreeMap::new();
+        let mut offsets = Vec::new();
+        let mut reach = 0.0f64;
+        for (i, s) in slabs.iter().enumerate() {
+            if !(s.normal.is_finite() && s.point.is_finite() && (s.normal.dot(s.normal) - 1.0).abs() <= 1e-9) {
+                return None;
+            }
+            let d = s.normal.dot(s.point);
+            if !d.is_finite() {
+                return None;
+            }
+            reach = reach.max(s.point.x.abs()).max(s.point.y.abs()).max(s.point.z.abs());
+            cells.entry(cell_of(s.normal)).or_default().push((d, i));
+            offsets.push(d);
+        }
+        for list in cells.values_mut() {
+            list.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        }
+        // |a.n + b.n| < 1e-4 for a pair that passes, |p| <= 2·reach, so the offsets' sum is off by
+        // under 2e-4·reach; the rest is far more than the rounding of the dot products.
+        let slack = 2e-4 * reach + 1e-6;
+        slack.is_finite().then_some(PlaneIndex { cells, offsets, slack })
+    }
+
+    /// The slabs after slab `i` (normal `n`, offset `d`) that may be a thin wall with it, in slab
+    /// order, put in `out`.
+    fn partners(&self, i: usize, n: Vec3, d: f64, min_wall: f64, out: &mut Vec<usize>) {
+        out.clear();
+        let lo = LEVEL - self.slack - d;
+        let hi = min_wall + self.slack - d;
+        let base = cell_of(-n);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(list) = self.cells.get(&[base[0] + dx, base[1] + dy, base[2] + dz]) else {
+                        continue;
+                    };
+                    let first = list.partition_point(|e| e.0 < lo);
+                    for (offset, j) in list.iter().skip(first) {
+                        if *offset > hi {
+                            break;
+                        }
+                        if *j > i {
+                            out.push(*j);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+/// The cell of a unit normal.
+fn cell_of(n: Vec3) -> [i64; 3] {
+    [(n.x / NORMAL_CELL).floor() as i64, (n.y / NORMAL_CELL).floor() as i64, (n.z / NORMAL_CELL).floor() as i64]
+}
+
+/// Counts of the thin-wall pass's work, for tests: the pairs [`wall_between`] was asked about,
+/// and whether the index (not the full scan) ran.
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PAIRS: Cell<usize> = const { Cell::new(0) };
+        static INDEXED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn pair() {
+        PAIRS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn indexed() {
+        INDEXED.with(|c| c.set(true));
+    }
+
+    /// Zero the counters.
+    pub(super) fn reset() {
+        PAIRS.with(|c| c.set(0));
+        INDEXED.with(|c| c.set(false));
+    }
+
+    /// The pairs tested since [`reset`].
+    pub(super) fn pairs() -> usize {
+        PAIRS.with(Cell::get)
+    }
+
+    /// Whether the index ran since [`reset`].
+    pub(super) fn used_index() -> bool {
+        INDEXED.with(Cell::get)
+    }
 }
 
 /// The opposite parallel planar walls facing toward each other along a reachable setup, with clear
@@ -785,13 +988,14 @@ struct Grid {
 }
 
 /// A point in the middle of the wall between slabs `a` and `b`, where a grid over the overlap
-/// has a point lying on both faces. `checks` counts the points tried over the whole call.
-fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize) -> std::result::Result<Option<Vec3>, ()> {
+/// has a point lying on both faces. `checks` counts the points tried over the whole call, and
+/// `Err` is returned once it passes `max_checks`.
+fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize, max_checks: usize) -> std::result::Result<Option<Vec3>, ()> {
     let [u, v] = grid.axes;
     for i in 0..GRID {
         for j in 0..GRID {
             *checks += 1;
-            if *checks > MAX_CHECKS {
+            if *checks > max_checks {
                 return Err(());
             }
             let s = grid.lo[0] + (grid.hi[0] - grid.lo[0]) * ((i as f64 + 0.5) / GRID as f64);

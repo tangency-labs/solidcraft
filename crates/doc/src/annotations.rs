@@ -1,0 +1,437 @@
+//! Model annotations (RFC 0025, model-based definition): datum features, feature control frames
+//! and toleranced dimensions on the 3D model, read on **annotation planes**.
+//!
+//! - **Where they live:** each plane belongs to a component (0 is the design's root), as that
+//!   component's features and bodies do. Planes are Browser items, never timeline features: an
+//!   annotation never changes geometry, so it never costs a rebuild step. They are evaluated after
+//!   the timeline, and only when something reads them (a list, a check, the view).
+//! - **What a plane is** ([`PlaneSource`]): a plane the design already has (an origin plane, a
+//!   construction plane, a fixed plane for a view), or a planar face by persistent name, which the
+//!   plane follows.
+//! - **Dimensions are sketch dimensions.** A plane holds the same [`Sketch`] every sketch uses; its
+//!   dimensions are driven (reference) constraints carrying the shared
+//!   [`solidcraft_sketch::DimensionTolerance`].
+//! - **Frames and datums are the GD&T records.** [`ModelFrame`] and [`ModelDatum`] keep the
+//!   drawing's content fields (`characteristic`, `zone`, `datums`; `letters`) with the same types
+//!   and rules ([`solidcraft_geom::gdt`]); only the host differs: what they control is a model face
+//!   or edge by persistent name ([`ModelControls`]), and their place is on their plane.
+//! - **Lost references are kept.** A face or edge that is gone marks its annotation lost
+//!   ([`Status::Lost`]); nothing is deleted or moved to other geometry. The findings a drawing's GD&T
+//!   gives (a letter no datum has, a grammar the standard refuses, a repeated letter) are the same
+//!   here, per component ([`Attention`]).
+//!
+//! The rules, beside the records': ids are unique among planes, frames and datums; a plane's
+//! component and name (1 to [`MAX_NAME_BYTES`] bytes, no control characters); references keep a
+//! drawing dimension's reference rules; places and offsets are finite and at most [`MAX_REAL`] each
+//! way; a leader's place along an edge is from 0 to 1; a datum's letters are one or two capitals
+//! without I, O and Q; a frame names at most three datums; at most [`MAX_PLANES`] planes, and at
+//! most [`MAX_PER_PLANE`] frames and as many datums on each.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cad_values::{Plane, Vec3};
+use serde::{Deserialize, Serialize};
+use solidcraft_geom::PlaneGeom;
+use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
+use solidcraft_sketch::Sketch;
+
+use crate::drawing::dimension::{check_edge, check_face};
+use crate::drawing::gdt::{Attention, check_letters, next_letter};
+use crate::format::MAX_REAL;
+use crate::model_ref::{ModelEdge, ModelFace, Reference, Status};
+use crate::{DocError, Document, Model, PlaneRef, Result};
+
+/// The most annotation planes a design may have.
+pub const MAX_PLANES: usize = 1_000;
+/// The most frames, and the most datums, one plane may hold.
+pub const MAX_PER_PLANE: usize = 1_000;
+/// The longest plane name, in bytes.
+pub const MAX_NAME_BYTES: usize = 256;
+
+/// A design's annotations (`Document::annotations`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Annotations {
+    /// ISO or ASME for each component that has chosen one (0 = root), as a drawing has one
+    /// (`Drawing::gdt_standard`). Unset: [`Annotations::standard_in_use`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub standards: BTreeMap<u64, Standard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<AnnotationPlane>,
+}
+
+/// What an annotation plane lies on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlaneSource {
+    /// A plane the design has: an origin plane (XY, XZ, YZ), a construction plane, a plane offset
+    /// from one, or a fixed plane in the component's frame (one made for a view).
+    Plane { plane: PlaneRef },
+    /// A planar face by persistent name, moved `offset_mm` along its normal. `plane` is the face's
+    /// plane when it was last found: where a lost plane stays.
+    Face {
+        face: ModelFace,
+        plane: Plane,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset_mm: f64,
+    },
+}
+
+/// A plane that plane-bound annotations are read on (ISO 16792 and ASME Y14.41 use the same idea).
+/// Its sketch's +Y is the reading direction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotationPlane {
+    pub id: u64,
+    /// The component it belongs to (0 = the design's root).
+    #[serde(default)]
+    pub component: u64,
+    /// "Front", "Top", "Bore section"...
+    pub name: String,
+    pub on: PlaneSource,
+    /// The same sketch type every sketch uses: links to projected model geometry and driven
+    /// dimensions on them, nothing drawn by hand.
+    #[serde(default = "Sketch::new", skip_serializing_if = "sketch_is_empty")]
+    pub sketch: Sketch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<ModelFrame>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datums: Vec<ModelDatum>,
+    /// Kept but not drawn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+/// What a frame controls, or what a datum feature is, on the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelControls {
+    /// A surface: the leader ends on the face at `at`, a point of it in the design's frame when it
+    /// was picked.
+    Face { face: ModelFace, at: Vec3 },
+    /// An edge (or a face seen edge-on): the leader ends `along` it, as a part of its length from
+    /// its start; none, its middle.
+    Edge {
+        edge: ModelEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<f64>,
+    },
+    /// A size dimension on the same plane: its feature of size. No leader of its own.
+    Dimension { constraint: String },
+}
+
+impl ModelControls {
+    /// The model reference it keeps, if it keeps one.
+    pub fn reference(&self) -> Option<Reference<'_>> {
+        match self {
+            ModelControls::Face { face, .. } => Some(Reference::Face(face)),
+            ModelControls::Edge { edge, .. } => Some(Reference::Edge(edge)),
+            ModelControls::Dimension { .. } => None,
+        }
+    }
+
+    /// What its grammar treats it as: a surface, or a size dimension's derived feature of size.
+    pub fn feature(&self) -> Feature {
+        match self {
+            ModelControls::Dimension { .. } => Feature::DerivedFeatureOfSize,
+            ModelControls::Face { .. } | ModelControls::Edge { .. } => Feature::Surface,
+        }
+    }
+}
+
+/// A feature control frame on the model: the drawing frame's content, hosted on a plane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelFrame {
+    pub id: u64,
+    pub controls: ModelControls,
+    /// Its lower-left corner, in millimetres on its plane (the plane's sketch coordinates).
+    pub at: [f64; 2],
+    pub characteristic: Characteristic,
+    pub zone: Zone,
+    /// Primary, secondary and tertiary, as many as it has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datums: Vec<DatumReference>,
+}
+
+impl ModelFrame {
+    /// The frame as [`gdt`] reads it, in `standard`.
+    pub fn frame(&self, standard: Standard) -> gdt::Frame {
+        gdt::Frame {
+            standard,
+            characteristic: self.characteristic,
+            feature: self.controls.feature(),
+            zone: self.zone.clone(),
+            datums: self.datums.clone(),
+        }
+    }
+}
+
+/// A datum feature on the model: the drawing datum's content, hosted on a plane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDatum {
+    pub id: u64,
+    pub controls: ModelControls,
+    /// The middle of its box's lower side, in millimetres on its plane.
+    pub at: [f64; 2],
+    pub letters: String,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn sketch_is_empty(sketch: &Sketch) -> bool {
+    *sketch == Sketch::new()
+}
+
+impl Annotations {
+    pub fn is_empty(&self) -> bool {
+        self.standards.is_empty() && self.planes.is_empty()
+    }
+
+    /// The standard component `component`'s annotations read in: the one chosen, else ASME for a
+    /// design in inches or feet and ISO for any other, as a drawing reads its paper size.
+    pub fn standard_in_use(&self, component: u64, units: &str) -> Standard {
+        self.standards.get(&component).copied().unwrap_or(if matches!(units, "in" | "ft") {
+            Standard::AsmeY14_5_2018
+        } else {
+            Standard::Iso1101_2017Iso5459_2024
+        })
+    }
+
+    /// Every id the annotations use: planes, frames and datums.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.planes.iter().flat_map(|p| std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)))
+    }
+
+    pub fn plane(&self, id: u64) -> Option<&AnnotationPlane> {
+        self.planes.iter().find(|p| p.id == id)
+    }
+
+    pub fn plane_mut(&mut self, id: u64) -> Option<&mut AnnotationPlane> {
+        self.planes.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Frame `id` and the plane it is on.
+    pub fn frame(&self, id: u64) -> Option<(&AnnotationPlane, &ModelFrame)> {
+        self.planes.iter().find_map(|p| p.frames.iter().find(|f| f.id == id).map(|f| (p, f)))
+    }
+
+    /// Datum `id` and the plane it is on.
+    pub fn datum(&self, id: u64) -> Option<(&AnnotationPlane, &ModelDatum)> {
+        self.planes.iter().find_map(|p| p.datums.iter().find(|d| d.id == id).map(|d| (p, d)))
+    }
+
+    /// The datums of component `component`, on all its planes, in plane order.
+    pub fn datums_of(&self, component: u64) -> impl Iterator<Item = &ModelDatum> + '_ {
+        self.planes.iter().filter(move |p| p.component == component).flat_map(|p| p.datums.iter())
+    }
+
+    /// The frames of component `component`, on all its planes, in plane order.
+    pub fn frames_of(&self, component: u64) -> impl Iterator<Item = &ModelFrame> + '_ {
+        self.planes.iter().filter(move |p| p.component == component).flat_map(|p| p.frames.iter())
+    }
+
+    /// The first datum of component `component` lettered `letters`.
+    pub fn datum_lettered(&self, component: u64, letters: &str) -> Option<&ModelDatum> {
+        self.datums_of(component).find(|d| d.letters == letters)
+    }
+
+    /// The next free datum letter in component `component`.
+    pub fn next_datum_letter(&self, component: u64) -> Option<String> {
+        next_letter(self.datums_of(component).map(|d| d.letters.as_str()))
+    }
+
+    /// The frames in component `component` that name datum `letters`.
+    pub fn frames_naming(&self, component: u64, letters: &str) -> Vec<u64> {
+        self.frames_of(component).filter(|f| f.datums.iter().any(|d| d.identifier == letters)).map(|f| f.id).collect()
+    }
+
+    /// What needs attention apart from lost references, in plane then id order: frames naming a
+    /// letter no datum of their component has, frames whose grammar the standard or pick refuses,
+    /// and datums repeating a letter in their component. The same findings a drawing's GD&T gives.
+    pub fn findings(&self, units: &str) -> Vec<Attention> {
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(u64, &str)> = BTreeSet::new();
+        for plane in &self.planes {
+            let standard = self.standard_in_use(plane.component, units);
+            for frame in &plane.frames {
+                if let Err(why) = frame.frame(standard).validate() {
+                    out.push(Attention::InvalidFrame { frame: frame.id, why: why.0.into() });
+                }
+                for datum in &frame.datums {
+                    if self.datum_lettered(plane.component, &datum.identifier).is_none() {
+                        out.push(Attention::MissingDatum { frame: frame.id, letters: datum.identifier.clone() });
+                    }
+                }
+            }
+            for datum in &plane.datums {
+                if !seen.insert((plane.component, datum.letters.as_str())) {
+                    out.push(Attention::DuplicateDatum { datum: datum.id, letters: datum.letters.clone() });
+                }
+            }
+        }
+        out
+    }
+
+    /// The records' own rules (the module's list): what a design's annotations must keep to be
+    /// read and saved.
+    pub fn validate(&self) -> Result<()> {
+        require(self.planes.len() <= MAX_PLANES, || format!("a design has at most {MAX_PLANES} annotation planes"))?;
+        let mut ids = BTreeSet::new();
+        for plane in &self.planes {
+            require(plane.id != 0 && ids.insert(plane.id), || format!("annotation plane {} repeats an id", plane.id))?;
+            check_name(&plane.name)?;
+            match &plane.on {
+                PlaneSource::Plane { .. } => {}
+                PlaneSource::Face { face, plane: at, offset_mm } => {
+                    check_face(face)?;
+                    check_point(at.origin)?;
+                    check_point(at.x)?;
+                    check_point(at.y)?;
+                    require(offset_mm.is_finite() && offset_mm.abs() <= MAX_REAL, || format!("a plane's offset is at most {MAX_REAL} mm"))?;
+                }
+            }
+            require(plane.frames.len() <= MAX_PER_PLANE && plane.datums.len() <= MAX_PER_PLANE, || {
+                format!("a plane holds at most {MAX_PER_PLANE} frames and {MAX_PER_PLANE} datums")
+            })?;
+            for frame in &plane.frames {
+                require(frame.id != 0 && ids.insert(frame.id), || format!("frame {} repeats an id", frame.id))?;
+                check_controls(plane, &frame.controls)?;
+                check_at(frame.at)?;
+                require(frame.datums.len() <= 3, || "a frame names at most three datums".into())?;
+                for datum in &frame.datums {
+                    check_letters(&datum.identifier)?;
+                }
+                require(frame.zone.value_mm.is_finite() && frame.zone.projected_height_mm.is_none_or(f64::is_finite), || {
+                    "its tolerance is a finite number".into()
+                })?;
+            }
+            for datum in &plane.datums {
+                require(datum.id != 0 && ids.insert(datum.id), || format!("datum {} repeats an id", datum.id))?;
+                check_controls(plane, &datum.controls)?;
+                check_at(datum.at)?;
+                check_letters(&datum.letters)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads a design's annotations and keeps their rules: a file that breaks them is refused, as a
+/// drawing that breaks its records' rules is.
+pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Annotations, D::Error> {
+    let annotations = Annotations::deserialize(d)?;
+    annotations.validate().map_err(serde::de::Error::custom)?;
+    Ok(annotations)
+}
+
+fn require(ok: bool, why: impl FnOnce() -> String) -> Result<()> {
+    if ok { Ok(()) } else { Err(DocError::Invalid(why())) }
+}
+
+/// A plane's name: 1 to [`MAX_NAME_BYTES`] bytes, without control characters.
+pub fn check_name(name: &str) -> Result<()> {
+    require(!name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control), || {
+        format!("a plane's name is 1 to {MAX_NAME_BYTES} bytes, without control characters")
+    })
+}
+
+fn check_point(p: Vec3) -> Result<()> {
+    require([p.x, p.y, p.z].iter().all(|c| c.is_finite() && c.abs() <= MAX_REAL), || format!("a point is at most {MAX_REAL} mm each way"))
+}
+
+fn check_at([x, y]: [f64; 2]) -> Result<()> {
+    require(x.is_finite() && y.is_finite() && x.abs() <= MAX_REAL && y.abs() <= MAX_REAL, || format!("its place is at most {MAX_REAL} mm each way"))
+}
+
+/// Whether constraint `id` of `sketch` is a dimension that measures a size: a feature of size a
+/// frame can control, as a drawing's size dimension. Angles do not.
+pub fn is_size_dimension(sketch: &Sketch, id: &str) -> bool {
+    sketch.constraints.iter().any(|c| c.id == id && c.kind.is_dimension() && !c.kind.is_angle())
+}
+
+/// What `controls` names keeps a reference's rules, and a dimension it controls is a size
+/// dimension on the same plane.
+pub fn check_controls(plane: &AnnotationPlane, controls: &ModelControls) -> Result<()> {
+    match controls {
+        ModelControls::Face { face, at } => {
+            check_face(face)?;
+            check_point(*at)
+        }
+        ModelControls::Edge { edge, along } => {
+            check_edge(edge)?;
+            require(along.is_none_or(|t| (0.0..=1.0).contains(&t)), || "where its leader ends along its edge is a part of it from 0 to 1".into())
+        }
+        ModelControls::Dimension { constraint } => require(is_size_dimension(&plane.sketch, constraint), || {
+            format!("it controls dimension `{constraint}`, which isn't a size dimension on its plane")
+        }),
+    }
+}
+
+impl Document {
+    /// Where annotation plane `plane` stands with the model now: a face it lies on that is no
+    /// longer found as one face, or a plane that no longer resolves, is lost (the plane stays where
+    /// it was last found, with its annotations).
+    pub fn annotation_plane_status(&self, model: &Model, plane: &AnnotationPlane) -> Status {
+        // A plane whose component was deleted is kept for recovery, and reads lost.
+        if plane.component != 0 && !self.components.iter().any(|c| c.id == plane.component) {
+            return Status::lost(format!("component {} is gone", plane.component));
+        }
+        match &plane.on {
+            PlaneSource::Face { face, .. } => {
+                if self.finds_one(model, Reference::Face(face)) {
+                    Status::Ok
+                } else {
+                    Status::lost(format!("face `{}` is not found as one face", face.name))
+                }
+            }
+            PlaneSource::Plane { plane: at } => {
+                let st = model.state();
+                match self.resolve_plane_in(&self.param_values().0, at, 0, plane.component, Some(&st)) {
+                    Ok(_) => Status::Ok,
+                    Err(e) => Status::lost(e.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Annotation plane `plane`'s plane now, in the design's frame: what it lies on, resolved
+    /// against `st` (the model after the timeline), and a face plane at its last found place
+    /// moved `offset_mm` along its normal.
+    pub fn annotation_plane_frame(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        match &plane.on {
+            PlaneSource::Plane { plane: at } => self.resolve_plane_in(vals, at, 0, plane.component, Some(st)),
+            PlaneSource::Face { plane: at, offset_mm, .. } => Ok(at.offset(*offset_mm)),
+        }
+    }
+
+    /// Where what `controls` names on `plane` stands with the model now, and the model point its
+    /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
+    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
+        match controls {
+            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
+            ModelControls::Face { face, at } => {
+                if self.finds_one(model, Reference::Face(face)) {
+                    (Status::Ok, Some(*at))
+                } else {
+                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(*at))
+                }
+            }
+            ModelControls::Dimension { constraint } => {
+                if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
+                    (Status::Ok, None)
+                } else {
+                    (Status::lost(format!("dimension `{constraint}` is gone")), None)
+                }
+            }
+        }
+    }
+}

@@ -146,6 +146,11 @@ pub struct PointAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether an edge path brings the edges that continue it tangentially, so `t` runs along
+    /// the whole chain (the edges Fillet's Tangent chain takes). A sketch curve path ignores it.
+    /// Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
@@ -255,8 +260,32 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether an edge path brings the edges that continue it tangentially, so `t` runs along
+    /// the whole chain (the edges Fillet's Tangent chain takes). A sketch curve path ignores it.
+    /// Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
+    /// Which way the plane stands: `across` the path, square to it (the default), or `along`
+    /// it, holding the path's tangent (its x axis) and square to the path's own plane, facing out
+    /// of the way the path turns. On a body's edge beside an upright wall (a face within 60° of
+    /// the plane's normal) it touches the wall and faces out of the material as the wall does, on
+    /// a hole's rim too. A straight path has no plane of its own, so `along` needs a curved path
+    /// or a chain of edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<PathPlaneOrientation>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
+}
+
+/// Which way a plane along a path stands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathPlaneOrientation {
+    /// Square to the path.
+    Across,
+    /// Holding the path's tangent, square to the path's own plane: against an upright wall
+    /// beside a body's edge, facing out of the material.
+    Along,
 }
 
 /// Add a construction plane that holds a line and is square to a plane.

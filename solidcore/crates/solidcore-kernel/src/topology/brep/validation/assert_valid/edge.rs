@@ -252,7 +252,7 @@ pub(super) struct EdgeSets {
 /// # Errors
 ///
 /// The arena lookups'.
-pub(super) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
+pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
     let interval = b.edge(e)?.interval;
     Ok(EdgeEnds {
         interval,

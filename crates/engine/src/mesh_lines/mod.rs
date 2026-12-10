@@ -17,6 +17,7 @@ mod scene;
 pub(crate) use coincide::sketch_off_lines;
 pub(crate) use meshes::Ask;
 pub(crate) use meshes::EdgeClip;
+pub(crate) use meshes::KeptMeshes;
 pub(crate) use meshes::Placed;
 pub(crate) use meshes::Scene;
 pub(crate) use meshes::WORKERS;
@@ -24,6 +25,7 @@ pub(crate) use meshes::drawn_edges;
 pub(crate) use meshes::placed;
 pub(crate) use meshes::prepare;
 pub(crate) use meshes::prepare_placed;
+pub(crate) use meshes::prepare_placed_kept;
 pub(crate) use progress::Stage;
 pub(crate) use projection::Origin;
 pub(crate) use projection::Owner;
@@ -34,16 +36,21 @@ pub(crate) use projection::clip;
 pub(crate) use scene::Index;
 pub(crate) use scene::drawing;
 pub(crate) use scene::drawing_from;
+#[cfg(test)]
 pub(crate) use scene::index;
+pub(crate) use scene::index_kept;
 
 /// Why a view's lines weren't made, as what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refused {
     #[error("cancelled")]
     Cancelled,
-    /// The occlusion work, or the lines and segments it makes, past their limits.
+    /// The occlusion work, or the segments it projects or the spans it covers, past their limits.
     #[error("the lines take more work than the limit allows")]
     Work,
+    /// The lines cut into more pieces than `most`, `hidden` of them hidden when the limit was met.
+    #[error("the lines are cut into more than {most} pieces, {hidden} of them hidden")]
+    Pieces { most: usize, hidden: usize },
     #[error("the mesh buffers exceed the {0} MiB limit")]
     MeshBuffers(usize),
     #[error("the meshes contain more than {0} triangles before placement")]

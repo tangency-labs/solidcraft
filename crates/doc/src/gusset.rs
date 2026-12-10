@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
+use cad_values::Plane;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Plane;
 use solidcraft_feature_frames::frame_data::{self as geometry, SupportData};
 use solidcraft_feature_frames::frames_api::GussetFailure;
 use solidcraft_kernel::KernelError;
@@ -87,7 +87,7 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
         let mut nets = solidcraft_kernel::projection::NET_WORK;
         for l in &face.loops {
             // A vertex loop (a pole) bounds no area.
-            let solidcore_record::brep::Loop::Edges { edges } = l else { continue };
+            let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = l else { continue };
             let ids: Vec<usize> = edges.iter().map(|e| e.edge as usize).collect();
             let mut segs = Vec::new();
             for pieces in body.body.planar_edges_within(&face_plane, &ids, &mut nets) {

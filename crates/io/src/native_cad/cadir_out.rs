@@ -80,7 +80,7 @@ fn export_body(
             .and_then(|g| solidcraft_kernel::shared_brep_record(g).map_err(|e| e.to_string())),
         mesh: geometry.filter(|g| needs.meshes == Meshes::Every || g.is_mesh()).map(|g| mesh_of(g, quality)),
         offset,
-        source_transform: b.source_transform,
+        source_transform: *b.source_transform,
         look: doc.model_body_look(b),
         colour: doc.body_color(b),
         opacity: doc.model_body_opacity(b),

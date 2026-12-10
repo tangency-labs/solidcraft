@@ -3,10 +3,10 @@
 //! edge becomes uses of its pieces with the use's pcurve cut at the same parameters
 //! ([`crate::bspline::segment`]: the same points at the same parameters). What a sheet needs so
 //! that another sheet's vertex on one of its edges is a vertex of both (no T-junction).
-use super::eval::CurveEval;
 use crate::bspline::{HPoint, segment};
 use solidcore_record::brep::part::Part;
 use solidcore_record::brep::{Brep, Curve2, Edge, Invalid, Loop, OrientedEdge, Result, Shell, Vertex};
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 /// The record with edge `e` split at each `t` of `at` (`(e, t)`, `t` strictly inside the edge's
 /// interval), in canonical order. The part's `edges` name, for each edge, the source edge it is

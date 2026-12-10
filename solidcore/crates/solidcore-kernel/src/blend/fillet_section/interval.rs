@@ -104,8 +104,8 @@ fn product(a: f64, b: f64) -> f64 {
     let (ea, eb) = ((ba >> 52) & 0x7ff, (bb >> 52) & 0x7ff);
     // |a b| < 2^(ea + eb - 2044): under 2^-1075 (rounds to 0, no assist) for ea + eb <= 969;
     // at least 2^-1022 (normal) for ea + eb >= 1024; subnormal inputs (e = 0) and
-    // infinities or NaNs (e = 0x7ff) take the floating product
-    if ea == 0 || eb == 0 || ea == 0x7ff || eb == 0x7ff || ea + eb <= 969 || ea + eb >= 1024 {
+    // infinities or NaNs (e = 0x7ff, so ea + eb >= 2047) take the floating product.
+    if (ea + eb).wrapping_sub(970) >= 54 || ea == 0 || eb == 0 {
         return a * b;
     }
     product_subnormal(a, b).unwrap_or(a * b)
@@ -113,6 +113,8 @@ fn product(a: f64, b: f64) -> f64 {
 
 /// [`product`] in integers, for normal `a`, `b` with `969 < ea + eb < 1024`; `None` where
 /// the product is not under the normal range after all.
+#[cold]
+#[inline(never)]
 fn product_subnormal(a: f64, b: f64) -> Option<f64> {
     let (ma, ea) = significand_exponent(a.abs());
     let (mb, eb) = significand_exponent(b.abs());
@@ -144,6 +146,8 @@ fn shift_rounded(q: u128, sh: u64, odd: impl Fn(u128) -> bool) -> u128 {
 
 /// [`widening`] for a positive finite `a` under [`WIDEN_TINY`], in integers; `None` where the
 /// exponents leave the cases worked out (never for these constants).
+#[cold]
+#[inline(never)]
 fn widening_tiny(a: f64) -> Option<f64> {
     let (ma, ea) = significand_exponent(a);
     let (mc, ec) = significand_exponent(WIDEN_REL);
@@ -210,6 +214,22 @@ impl Ivl {
         } else {
             Self::new(round_down(a), round_up(b))
         }
+    }
+
+    /// `self * Ivl::from(s)`, returning exact `[0.0, 0.0]` when `s == 0.0` and `self` is
+    /// finite (avoids `1e-300` widening on exact zero factors).
+    #[must_use]
+    #[inline]
+    pub fn mul_f64(self, s: f64) -> Self {
+        if s == 0.0 && self.lo.is_finite() && self.hi.is_finite() {
+            return Self::new(0.0, 0.0);
+        }
+        let p0 = product(self.lo, s);
+        let p1 = product(self.hi, s);
+        if p0.is_nan() || p1.is_nan() {
+            return Self::whole();
+        }
+        Self::checked(cmin(p0, p1), cmax(p0, p1))
     }
 
     /// `sm_Positive(const sm_Ivl &)`: every number in it is positive.
@@ -413,6 +433,25 @@ impl Mul for Ivl {
                 return Self::whole();
             }
             return Self::checked(cmin(p0, p1), cmax(p0, p1));
+        }
+        // Sign-separated finite intervals determine their min and max from two products,
+        // matching the four-product ends bit for bit.
+        if self.lo <= self.hi && b.lo <= b.hi {
+            if self.lo > 0.0 && self.hi < f64::INFINITY {
+                if b.lo > 0.0 && b.hi < f64::INFINITY {
+                    return Self::checked(product(self.lo, b.lo), product(self.hi, b.hi));
+                }
+                if b.hi < 0.0 && b.lo > f64::NEG_INFINITY {
+                    return Self::checked(product(self.hi, b.lo), product(self.lo, b.hi));
+                }
+            } else if self.hi < 0.0 && self.lo > f64::NEG_INFINITY {
+                if b.hi < 0.0 && b.lo > f64::NEG_INFINITY {
+                    return Self::checked(product(self.hi, b.hi), product(self.lo, b.lo));
+                }
+                if b.lo > 0.0 && b.hi < f64::INFINITY {
+                    return Self::checked(product(self.lo, b.hi), product(self.hi, b.lo));
+                }
+            }
         }
         let p0 = product(self.lo, b.lo);
         let rest = [

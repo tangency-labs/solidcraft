@@ -1039,7 +1039,7 @@ fn net_bound_over(net: &BSplineSurface, box_uv: &Extent2d, implicit: &Implicit) 
 /// `None` where there is none, and for a net whose knots do not meet
 /// [`net_bound_over`]'s conditions (unclamped, non-monotone, non-finite, or an end
 /// multiplicity other than `d + 1`).
-fn net_cut(net: &BSplineSurface, box_uv: &Extent2d) -> Option<NurbSurface> {
+pub fn net_cut(net: &BSplineSurface, box_uv: &Extent2d) -> Option<NurbSurface> {
     let nurb = net.gw_nurb()?;
     let natural = net.natural_uv_domain();
     let (n_lo, n_hi) = (natural.min(), natural.max());

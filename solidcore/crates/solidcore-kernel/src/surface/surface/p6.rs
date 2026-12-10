@@ -119,6 +119,7 @@ use super::p4::{global_point_solve_starts, NoObject};
 use super::p5::DropPointOptions;
 use super::p7::SsGlobalSolver;
 use super::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p1::PolarMemo;
 
 const OP_CONT: &str = "surface::surface::p6::Surface::calculate_continuities";
 const OP_SAMPLE: &str = "surface::surface::p6::DerivSurfDefinition::sample_values";
@@ -161,9 +162,10 @@ pub(crate) struct SurfaceContinuities {
 /// exact copy (an evaluation copy, [`Surface::clone_exact_bounded`]) shares the memo, a
 /// [`Clone`] (the copy constructor, which may fix the knot vectors up) starts an empty
 /// one, and an edit through `&mut` replaces it with an empty one. A hit gives what a
-/// fresh computation gives, so no result depends on the memo or on who filled it.
+/// fresh computation gives, so no result depends on the memo or on who filled it. It also
+/// carries the surface's [`PolarMemo`], which follows the same rules.
 #[derive(Default)]
-pub(crate) struct ContinuityMemo(OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>);
+pub(crate) struct ContinuityMemo(OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>, PolarMemo);
 
 /// One memoised computation: its key and its arrays.
 #[derive(Debug)]
@@ -182,7 +184,7 @@ impl core::fmt::Debug for ContinuityMemo {
 impl ContinuityMemo {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self(OnceLock::new(), PolarMemo::new())
     }
 
     /// A memo shared with this one (for an exact copy of the surface).
@@ -190,7 +192,12 @@ impl ContinuityMemo {
         let slot = Arc::clone(self.0.get_or_init(Arc::default));
         let shared = OnceLock::new();
         let _ = shared.set(slot);
-        Self(shared)
+        Self(shared, self.1.share())
+    }
+
+    /// The surface's polar box memo, shared, started afresh and replaced with this one.
+    pub(crate) const fn polar(&self) -> &PolarMemo {
+        &self.1
     }
 
     fn get(&self, key: &CurveMemoKey) -> Option<Arc<SurfaceContinuities>> {

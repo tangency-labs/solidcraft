@@ -39,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
-     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
+     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took); note?: string (when `bodies` names one body and there is no `against`: no pair, nothing checked). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
 /// Most bodies one call takes.
@@ -190,7 +190,7 @@ impl PairCache {
 #[derive(Clone, Default)]
 struct PairResult {
     /// Shared volume, area, box and centre.
-    overlap: Option<(f64, f64, Aabb3, solidcore_record::Vec3)>,
+    overlap: Option<(f64, f64, Aabb3, cad_values::Vec3)>,
     distance: Option<BodyDistance>,
     unchecked: Option<String>,
 }
@@ -406,7 +406,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let chord = b.display_tol();
-        let g = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
+        let g = cad_values::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
         let mesh_box = if bx.is_empty() { bx } else { Aabb3 { min: bx.min - g, max: bx.max + g } };
         if bx.is_empty() || seen_faces.iter().any(|&seen| !seen) {
             let exact = b.body.exact_bounds().ok().unwrap_or_else(|| b.outline_bounds()).inflated(2.0 * b.body.tolerance());
@@ -436,7 +436,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Pairs whose boxes, grown by half the clearance each, meet.
-    let half = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
+    let half = cad_values::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
     let grown: Vec<Aabb3> = boxes.iter().map(|b| if b.is_empty() { *b } else { Aabb3 { min: b.min - half, max: b.max + half } }).collect();
     // With `pairs` the listed pairs are tested directly: sweeping every used body against the
     // others first would fill the cap with pairs nobody listed.
@@ -757,12 +757,17 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
-    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
+    let alone = pair_set.is_none() && against.is_none() && subjects.len() == 1 && !p.get("bodies").is_none_or(Value::is_null);
+    let note = alone.then(|| {
+        "one body in `bodies` and no `against` makes no pair, so nothing was checked for overlap or clearance: name a second body, or give the others in `against`".to_string()
+    });
     let reply = ClearanceReply {
         overlaps,
         near,
@@ -779,6 +784,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         truncated: truncated > 0,
         ms,
         elapsed_ms: ms,
+        note,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -1172,7 +1178,7 @@ pub(super) enum ReframedIntersect {
 const ROT_Z_180: [[f64; 4]; 4] = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 const CYCLIC_FWD: [[f64; 4]; 4] = [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 const CYCLIC_INV: [[f64; 4]; 4] = [[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-const SKEW_AXIS: solidcore_record::Vec3 = solidcore_record::Vec3::new(1.0, 2.0, 3.0);
+const SKEW_AXIS: cad_values::Vec3 = cad_values::Vec3::new(1.0, 2.0, 3.0);
 const SKEW_ANGLE_RAD: f64 = 0.73;
 
 /// Retries a failed intersection in rigid local frames around `at`:
@@ -1188,7 +1194,7 @@ const SKEW_ANGLE_RAD: f64 = 0.73;
 pub(super) fn retry_reframed_intersect(
     ka: &solidcraft_kernel::Body,
     kb: &solidcraft_kernel::Body,
-    at: solidcore_record::Vec3,
+    at: cad_values::Vec3,
     is_cancelled: &impl Fn() -> bool,
 ) -> ReframedIntersect {
     if is_cancelled() {
@@ -1198,12 +1204,12 @@ pub(super) fn retry_reframed_intersect(
         return ReframedIntersect::Failed;
     }
     let far = at.x.abs().max(at.y.abs()).max(at.z.abs()) > 1.0;
-    let shift = if far { at } else { solidcore_record::Vec3::ZERO };
+    let shift = if far { at } else { cad_values::Vec3::ZERO };
     let shifted_pair = if far {
-        let Ok(ta) = solidcraft_kernel::transform(ka, -shift, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0) else {
+        let Ok(ta) = solidcraft_kernel::transform(ka, -shift, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0) else {
             return ReframedIntersect::Failed;
         };
-        let Ok(tb) = solidcraft_kernel::transform(kb, -shift, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0) else {
+        let Ok(tb) = solidcraft_kernel::transform(kb, -shift, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0) else {
             return ReframedIntersect::Failed;
         };
         match run_local_pair(&ta, &tb, shift, Ok, is_cancelled) {
@@ -1235,8 +1241,8 @@ pub(super) fn retry_reframed_intersect(
         return ReframedIntersect::Cancelled;
     }
     let (Ok(ra), Ok(rb)) = (
-        solidcraft_kernel::transform(base_a, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
-        solidcraft_kernel::transform(base_b, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
+        solidcraft_kernel::transform(base_a, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
+        solidcraft_kernel::transform(base_b, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
     ) else {
         return ReframedIntersect::Failed;
     };
@@ -1244,7 +1250,7 @@ pub(super) fn retry_reframed_intersect(
         &ra,
         &rb,
         shift,
-        |o| solidcraft_kernel::transform(&o, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, -SKEW_ANGLE_RAD),
+        |o| solidcraft_kernel::transform(&o, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, -SKEW_ANGLE_RAD),
         is_cancelled,
     )
 }
@@ -1255,7 +1261,7 @@ pub(super) fn retry_reframed_intersect(
 fn run_local_pair(
     a: &solidcraft_kernel::Body,
     b: &solidcraft_kernel::Body,
-    shift: solidcore_record::Vec3,
+    shift: cad_values::Vec3,
     unrotate: impl Fn(solidcraft_kernel::Body) -> solidcraft_kernel::Result<solidcraft_kernel::Body>,
     is_cancelled: &impl Fn() -> bool,
 ) -> ReframedIntersect {
@@ -1293,14 +1299,14 @@ fn run_local_pair(
 fn intersect_shifted_overlap(
     ka: &solidcraft_kernel::Body,
     kb: &solidcraft_kernel::Body,
-    at: solidcore_record::Vec3,
+    at: cad_values::Vec3,
     swap: bool,
 ) -> Option<solidcraft_kernel::MassMeasure> {
     if !at.is_finite() {
         return None;
     }
-    let ta = solidcraft_kernel::transform(ka, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0).ok()?;
-    let tb = solidcraft_kernel::transform(kb, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0).ok()?;
+    let ta = solidcraft_kernel::transform(ka, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0).ok()?;
+    let tb = solidcraft_kernel::transform(kb, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0).ok()?;
     let (first, second) = if swap { (&tb, &ta) } else { (&ta, &tb) };
     let overlap = run_intersect(first, second).ok()??;
     let mut m = solidcraft_kernel::measure_mass(&overlap).ok()?;
@@ -1314,7 +1320,7 @@ fn intersect_shifted_overlap(
 
 /// Center of the shared region of `a` and `b`, falling back to their exact bounding boxes when a
 /// display mesh is empty or incomplete.
-fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::Body, kb: &solidcraft_kernel::Body) -> solidcore_record::Vec3 {
+fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::Body, kb: &solidcraft_kernel::Body) -> cad_values::Vec3 {
     let region = shared_region(a, b);
     if !region.is_empty() {
         return region.center();
@@ -1325,7 +1331,7 @@ fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::B
             return exact.center();
         }
     }
-    solidcore_record::Vec3::ZERO
+    cad_values::Vec3::ZERO
 }
 
 /// The box where two bodies may share volume: where their boxes meet, grown by a margin.
@@ -1337,14 +1343,14 @@ fn shared_region(a: &DistanceShape, b: &DistanceShape) -> Aabb3 {
         return Aabb3::EMPTY;
     }
     let grow = 1.0 + 0.05 * min.dist(max);
-    let g = solidcore_record::Vec3::new(grow, grow, grow);
+    let g = cad_values::Vec3::new(grow, grow, grow);
     Aabb3 { min: min - g, max: max + g }
 }
 
 /// [`solidcraft_kernel::measure_mass`] of `body` moved by `-at` and back: far from the origin, the
 /// centre of a thin part loses its precision (its moments are large numbers that nearly cancel).
-fn measure_near_origin(body: &solidcraft_kernel::Body, at: solidcore_record::Vec3) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
-    let moved = solidcraft_kernel::transform(body, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)?;
+fn measure_near_origin(body: &solidcraft_kernel::Body, at: cad_values::Vec3) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
+    let moved = solidcraft_kernel::transform(body, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)?;
     let mut m = solidcraft_kernel::measure_mass(&moved)?;
     m.centroid += at;
     m.bbox = Aabb3 { min: m.bbox.min + at, max: m.bbox.max + at };

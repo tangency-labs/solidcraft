@@ -59,12 +59,12 @@ fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
         let state = session.world_state().unwrap();
         let case = state.body("Case").unwrap().mesh();
         let lid = state.body("Lid").unwrap().mesh();
-        assert!(case.contains(solidcore_record::Vec3::new(-24.5, -21.5, 7.)));
-        assert!(!case.contains(solidcore_record::Vec3::new(-26.5, -21.5, 7.)));
-        assert!(!case.contains(solidcore_record::Vec3::new(-10., -35.25, 11.35)));
-        assert!(case.contains(solidcore_record::Vec3::new(-10., -35.25, 15.)));
+        assert!(case.contains(cad_values::Vec3::new(-24.5, -21.5, 7.)));
+        assert!(!case.contains(cad_values::Vec3::new(-26.5, -21.5, 7.)));
+        assert!(!case.contains(cad_values::Vec3::new(-10., -35.25, 11.35)));
+        assert!(case.contains(cad_values::Vec3::new(-10., -35.25, 15.)));
         assert!(
-            lid.contains(solidcore_record::Vec3::new(0., 32.2, 29.)),
+            lid.contains(cad_values::Vec3::new(0., 32.2, 29.)),
             "lid bounds {:?}; lip {:?}; probes {:?}",
             lid.bounds(),
             session
@@ -82,11 +82,11 @@ fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
                 .unwrap()
                 .sketch
                 .links,
-            (20..35).map(|y| (y, lid.contains(solidcore_record::Vec3::new(0., f64::from(y) + 0.2, 29.)))).collect::<Vec<_>>()
+            (20..35).map(|y| (y, lid.contains(cad_values::Vec3::new(0., f64::from(y) + 0.2, 29.)))).collect::<Vec<_>>()
         );
-        assert!(!lid.contains(solidcore_record::Vec3::new(0., 32.9, 29.)));
-        assert!(!lid.contains(solidcore_record::Vec3::new(-33.5, -28.5, 32.)));
-        assert!(lid.contains(solidcore_record::Vec3::new(-31.5, -28.5, 32.)));
+        assert!(!lid.contains(cad_values::Vec3::new(0., 32.9, 29.)));
+        assert!(!lid.contains(cad_values::Vec3::new(-33.5, -28.5, 32.)));
+        assert!(lid.contains(cad_values::Vec3::new(-31.5, -28.5, 32.)));
     };
     assert_material(&s);
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -96,7 +96,7 @@ fn enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs() {
 
 #[test]
 fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen() {
-    use solidcore_record::{Vec2, Vec3};
+    use cad_values::{Vec2, Vec3};
     use solidcraft_doc::FeatureKind;
     use solidcraft_sketch::CurveKind;
 
@@ -165,14 +165,14 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
             .segs
             .iter()
             .map(|segment| match segment {
-                solidcore_record::Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs(),
-                solidcore_record::Seg2::Line { .. } => 0.,
+                cad_values::Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs(),
+                cad_values::Seg2::Line { .. } => 0.,
                 other => panic!("unexpected ring boundary {other:?}"),
             })
             .sum::<f64>();
         assert!((arc_perimeter - std::f64::consts::TAU * 0.8).abs() < 1e-8);
         assert_eq!(regions[0].holes.len(), 1);
-        assert!(regions[0].holes[0].segs.iter().all(|segment| matches!(segment, solidcore_record::Seg2::Line { .. })));
+        assert!(regions[0].holes[0].segs.iter().all(|segment| matches!(segment, cad_values::Seg2::Line { .. })));
         // Body::tessellate floors the requested sag tolerance at size * 1e-6.
         // Only the outer arcs incur chord error: their tolerance-wide boundary
         // strip bounds the volume error without changing CAD or export tolerances.

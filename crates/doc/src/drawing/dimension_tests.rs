@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
 
@@ -18,15 +18,19 @@ const SEED: u64 = 4896;
 const BODY: &str = "Box";
 const FEATURE: u64 = 7;
 
-fn corner(edges: &[&str]) -> ModelPoint {
-    ModelPoint {
+fn body_corner(edges: &[&str]) -> BodyPoint {
+    BodyPoint {
         body: BODY.into(),
         origin_feature: FEATURE,
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
-        end_of_first: false,
+        end_of_first: None,
         path: Vec::new(),
     }
+}
+
+fn corner(edges: &[&str]) -> ModelPoint {
+    ModelPoint::Body(body_corner(edges))
 }
 
 fn edge(name: &str) -> ModelEdge {
@@ -78,6 +82,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             text,
             decimals: 2,
             override_text: None,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -301,6 +306,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -329,7 +335,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
     let hole = |n: u64| {
         let rim = format!("F{n}:hole|F1:front");
-        ModelPoint { centre: true, ..corner(&[rim.as_str()]) }
+        ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[rim.as_str()]) })
     };
     let points = vec![corner(&["F1:front|F1:bottom", "F1:front|F1:left"]), hole(3), hole(4), hole(5)];
     let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
@@ -341,6 +347,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -383,12 +390,22 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
     let hole = |n: u64| {
         let rim = format!("F{n}:hole|F1:front");
-        ModelPoint { centre: true, ..corner(&[rim.as_str()]) }
+        ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[rim.as_str()]) })
     };
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
     let kind = DimensionKind::Baseline { origin, targets: vec![hole(4), hole(3), hole(5), hole(3)], direction: LinearDirection::Horizontal };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -435,10 +452,20 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
     let (mut d, _) = measured();
     let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
     let origin = corner(&["F1:front|F1:bottom", "F1:front|F1:left"]);
-    let target = ModelPoint { centre: true, ..corner(&["F3:hole|F1:front"]) };
+    let target = ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&["F3:hole|F1:front"]) });
     let kind = DimensionKind::Ordinate { origin, targets: vec![target], direction: LinearDirection::Vertical };
-    let dimension =
-        Dimension { id, view, kind, offset_mm: 8.0, text: TextPlace::Centred, decimals: 1, override_text: None, last_good: None, from_model: None };
+    let dimension = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
     let set_id = ids::encode(id);
@@ -486,6 +513,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             text: TextPlace::Centred,
             decimals: 1,
             override_text: None,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);
@@ -521,6 +549,40 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
 }
 
+/// Fractional inches change a length only where the unit is the inch. The decimal format, and
+/// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
+#[test]
+fn fractional_inches_apply_to_inch_lengths_only() {
+    use crate::drawing::length_format::LengthFormat::{Decimal, FractionalInch};
+    let sixteenths = FractionalInch { denominator: 16 };
+    let inch_and_three_eighths = 34.925;
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
+    assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    // Everything else is the decimal it was.
+    for (kind, value, units, decimals) in [
+        (LabelKind::Length, inch_and_three_eighths, "mm", 2),
+        (LabelKind::Length, inch_and_three_eighths, "cm", 1),
+        (LabelKind::Length, inch_and_three_eighths, "ft", 4),
+        (LabelKind::Length, inch_and_three_eighths, "in", 3),
+        (LabelKind::Diameter, 20.0, "mm", 0),
+        (LabelKind::Angle, 0.5, "in", 2),
+    ] {
+        assert_eq!(reading_label_in(kind, value, units, decimals, Decimal), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        if units != "in" {
+            assert_eq!(reading_label_in(kind, value, units, decimals, sixteenths), reading_label(kind, value, units, decimals), "{kind:?} {units}");
+        }
+    }
+    assert_eq!(reading_label_in(LabelKind::Angle, 0.5, "in", 2, sixteenths), reading_label(LabelKind::Angle, 0.5, "in", 2), "an angle");
+    assert_eq!(
+        reading_label_in(LabelKind::Length, f64::NAN, "in", 2, sixteenths),
+        reading_label(LabelKind::Length, f64::NAN, "in", 2),
+        "not a number"
+    );
+}
+
 /// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
@@ -547,6 +609,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         text: TextPlace::Centred,
         decimals: 1,
         override_text: None,
+        tolerance: None,
         last_good: None,
         from_model: None,
     })]);
@@ -866,7 +929,7 @@ fn cone_solid(radius: f64, top: f64, height: f64) -> solidcraft_kernel::Body {
     if top > 0.0 {
         section.push(Vec2::new(0.0, height));
     }
-    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&section), holes: vec![] };
+    let region = cad_values::Region2 { outer: cad_values::Loop2::polygon(&section), holes: vec![] };
     let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
     solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, TAU).unwrap().pop().unwrap()
 }
@@ -1090,4 +1153,135 @@ fn a_free_edge_across_the_contour_is_refused_with_its_cause() {
     let got = contour_on(&b, &seen, &Sphere { center: Vec3::ZERO, radius: 6.0 }, &faces, &rim);
     let refused = |why: &str| why.contains("without exactly one face across it") && why.ends_with("give a radius another way");
     assert!(matches!(&got, Err(Status::Unmeasurable(why)) if refused(why)), "{got:?}");
+}
+
+/// A corner's `end_of_first` reads as `start` or `end`, and as the flag it was first saved as:
+/// `true` is the end the first edge runs to, `false` or nothing is no end. It is written back as
+/// the end it names, and not at all when there is none.
+#[test]
+fn a_corner_reads_its_saved_end_of_first_old_or_new() {
+    let corner = |end: Value| {
+        let mut saved = json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": []});
+        if !end.is_null() {
+            saved["end_of_first"] = end;
+        }
+        serde_json::from_value::<ModelPoint>(saved).unwrap()
+    };
+    for (saved, reads) in [
+        (json!("start"), Some(EdgeEnd::Start)),
+        (json!("end"), Some(EdgeEnd::End)),
+        (json!(true), Some(EdgeEnd::End)),
+        (json!(false), None),
+        (Value::Null, None),
+    ] {
+        let point = corner(saved.clone());
+        let ModelPoint::Body(body_point) = &point else { panic!("expected body point: {point:?}") };
+        assert_eq!(body_point.end_of_first, reads, "{saved}");
+        let written = serde_json::to_value(&point).unwrap();
+        assert_eq!(written.get("end_of_first"), reads.map(|end| serde_json::to_value(end).unwrap()).as_ref(), "{saved}");
+    }
+    assert!(
+        serde_json::from_value::<ModelPoint>(
+            json!({"body": BODY, "origin_feature": FEATURE, "edges": ["a", "b"], "centre": false, "path": [], "end_of_first": "middle"})
+        )
+        .is_err()
+    );
+}
+
+/// A dimension's tolerance or fit code saves only when set, roundtrips across save/reopen,
+/// leaves older drawings without `tolerance` unchanged, and enforces its validation rules.
+#[test]
+fn a_dimension_tolerance_saves_validates_and_formats() {
+    let (mut d, [linear, length, angle]) = measured();
+    let linear_id = ids::encode(linear);
+    let length_id = ids::encode(length);
+    let angle_id = ids::encode(angle);
+    assert_eq!(dim(&mut file(&d), &linear_id).get("tolerance"), None, "none: not written");
+
+    let at = |d: &Drawing, id| d.dimension_index(id).unwrap();
+    let i = at(&d, linear);
+    Arc::make_mut(&mut d.dimensions[i]).tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 });
+    let j = at(&d, length);
+    Arc::make_mut(&mut d.dimensions[j]).tolerance = Some(DimensionTolerance::Limits { upper: 80.1, lower: 79.9 });
+    let k = at(&d, angle);
+    Arc::make_mut(&mut d.dimensions[k]).tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.5_f64.to_radians(), minus: 0.25_f64.to_radians() });
+
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &linear_id)["tolerance"], json!({"plus": 0.1, "minus": 0.1}));
+    assert_eq!(dim(&mut v, &length_id)["tolerance"], json!({"upper": 80.1, "lower": 79.9}));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(read, d);
+
+    // An older drawing lacking `tolerance` reads cleanly with `None`.
+    dim(&mut v, &linear_id).as_object_mut().unwrap().remove("tolerance");
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimension(linear).unwrap().tolerance, None);
+
+    // Invalid tolerances and unknown fields are refused.
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"plus": 0.1, "minus": -0.1})).contains("upper deviation"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"upper": 19.9, "lower": 20.1})).contains("upper limit"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"fit": "H99"})).contains("fit class"));
+    assert!(refused(&d, |v| dim(v, &angle_id)["tolerance"] = json!({"fit": "H7"})).contains("angle dimension cannot have an ISO fit"));
+    assert!(refused(&d, |v| dim(v, &linear_id)["tolerance"] = json!({"plus": 0.1, "minus": 0.1, "extra": 1})).starts_with("damaged drawing:"));
+
+    // A fit code is accepted on linear/radial dimensions.
+    let mut with_fit = d.clone();
+    Arc::make_mut(&mut with_fit.dimensions[i]).tolerance = Some(DimensionTolerance::Fit { fit: "H7".into() });
+    with_fit.validate().unwrap();
+    let fit_v = file(&with_fit);
+    assert_eq!(fit_v["dimensions"][i]["tolerance"], json!({"fit": "H7"}));
+}
+
+/// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
+/// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
+/// and enforces validation and unknown-field rules on both lines.
+#[test]
+fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 2)).unwrap());
+    let face_a = ModelFace { body: "Pipe1".into(), origin_feature: 2, name: "F2:side".into(), path: vec![10] };
+    let face_b = ModelFace { body: "Pipe2".into(), origin_feature: 3, name: "F3:side".into(), path: vec![11] };
+    let edge_c = ModelEdge { body: "Plate".into(), origin_feature: 4, name: "F4:top|F4:front".into(), path: vec![12] };
+    let p_a = ModelPoint::intersection(ModelLine::Axis(face_a.clone()), ModelLine::Axis(face_b.clone()));
+    let p_b = ModelPoint::intersection(ModelLine::Axis(face_b.clone()), ModelLine::Edge(edge_c.clone()));
+    let kind = DimensionKind::Linear { a: p_a, b: p_b, direction: LinearDirection::Aligned, reading: Reading::Projected };
+    assert_eq!(kind.paths(), vec![&[10][..], &[11][..], &[11][..], &[12][..]]);
+    assert_eq!(kind.references(), vec![Reference::Face(&face_a), Reference::Face(&face_b), Reference::Face(&face_b), Reference::Edge(&edge_c)]);
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 10.0,
+        text: TextPlace::Centred,
+        decimals: 2,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    })]);
+    d.validate().unwrap();
+    let dim_id = ids::encode(id);
+    let mut v = file(&d);
+    assert_eq!(
+        dim(&mut v, &dim_id)["kind"]["linear"]["a"],
+        json!({
+            "intersection": {
+                "a": {"axis": {"body": "Pipe1", "origin_feature": 2, "name": "F2:side", "path": [10]}},
+                "b": {"axis": {"body": "Pipe2", "origin_feature": 3, "name": "F3:side", "path": [11]}}
+            }
+        })
+    );
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+
+    // Invalid names, zero feature id, bad path, or unknown fields are refused.
+    assert!(refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["intersection"]["a"]["axis"]["origin_feature"] = json!(0)).contains("feature"));
+    assert!(refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["intersection"]["a"]["axis"]["path"] = json!([0])).contains("occurrence path"));
+    assert!(refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["intersection"]["a"]["axis"]["name"] = json!("")).contains("name in a reference"));
+    assert!(
+        refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["intersection"]["extra"] = json!(1)).starts_with("damaged drawing:"),
+        "unknown field inside intersection"
+    );
+    assert!(
+        refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
+        "unknown field beside intersection"
+    );
 }

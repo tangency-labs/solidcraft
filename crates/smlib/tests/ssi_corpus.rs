@@ -539,7 +539,7 @@ fn runner_output(
     ms: f64,
 ) -> Outcome {
     use solidcore_record::brep::Curve2;
-    use solidcraft_geom::brep::eval::CurveEval;
+    use solidcraft_kernel_services::brep::eval::CurveEval;
     use solidcraft_smlib::ssi::{CurveType, Surface};
     let r = match r {
         Ok(r) => r,

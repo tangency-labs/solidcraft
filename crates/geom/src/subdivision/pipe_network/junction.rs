@@ -1,6 +1,6 @@
 //! Attach a kernel junction to the existing branch cage.
 use super::{Cage, Result, bad};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 pub(super) use solidcraft_kernel_services::form_pipe::JunctionPort as Port;
 
