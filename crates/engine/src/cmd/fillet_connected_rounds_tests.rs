@@ -1092,3 +1092,46 @@ fn bench_fillet_edge_index_counts() {
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// #29970: the command-built bore rim coincides with the round's entire inner rail.
+/// The axial section integral removes 100.53881526421513 from 15278.4*pi.
+#[test]
+fn cone_rim_round_lands_on_bore_rim() {
+    for foot_order in [0, 1, 2] {
+        for diameter in [24.4, 20.0, 24.39, 24.3999, 24.4001, 24.41] {
+            if foot_order != 0 && ![24.39, 24.4, 24.41].contains(&diameter) {
+                continue;
+            }
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius":40.0,"height":8.0,"base":[0.0,0.0,0.0],"axis":[0,0,1],"operation":"new","body_name":"A"}));
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius":20.0,"top_radius":14.6,"height":24.0,"base":[0.0,0.0,8.0],"axis":[0,0,1],"operation":"join","targets":["A"]}),
+            );
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position":[0.0,0.0,32.0],"direction":[0.0,0.0,-1.0],"diameter":diameter,"targets":["A"],"type":"simple"}),
+            );
+            let foot = json!({"edges":[[12.0,16.0,8.0]],"radius":4.0,"body":"A"});
+            if foot_order == 1 {
+                run(&mut s, "solid.fillet", foot.clone());
+            }
+            run(&mut s, "solid.fillet", json!({"edges":[[8.76,11.68,32.0]],"radius":3.0,"body":"A"}));
+            if foot_order == 2 {
+                run(&mut s, "solid.fillet", foot);
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(measured["body_count"], 1);
+            assert_eq!(s.model.state().body("A").unwrap().body.record().shells.len(), 1);
+            let actual = valid_volume(&mut s, "A");
+            // The disjoint foot round adds the integral of
+            // pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²), t=-4..-36/41.
+            let foot_added = if foot_order == 0 { 0.0 } else { 258.666374826613 };
+            let expected = 47897.97038334205 + foot_added - std::f64::consts::PI * 32.0 * ((diameter / 2.0).det_powi(2) - 12.2_f64.det_powi(2));
+            eprintln!("diameter={diameter}, foot_order={foot_order}: volume={actual}");
+            assert!((actual - expected).abs() / expected < 1e-9, "{diameter}: {actual}");
+        }
+    }
+}

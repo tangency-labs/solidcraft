@@ -1875,7 +1875,18 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
 
         // ThisStartPoint drop to OtherEdge->Curve
-        let start_guess = if start_start_close {
+        // At a closed seam the same point has two parameters. Choose the
+        // representative from the direction into this arc, not endpoint order:
+        // reversed traversal starts at the other curve's upper end and ends at
+        // its lower end. Choosing the opposite representative trims the
+        // complementary arc even though both endpoints still agree.
+        let start_guess = if start_start_close && start_end_close {
+            Some(if this_start[1].dot(other_start[1]) <= 0.0 {
+                other_end_guess
+            } else {
+                other_start_guess
+            })
+        } else if start_start_close {
             Some(other_start_guess)
         } else if start_end_close {
             Some(other_end_guess)
@@ -1893,7 +1904,13 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         );
 
         // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_end_close {
+        let end_guess = if end_start_close && end_end_close {
+            Some(if this_end[1].dot(other_end[1]) <= 0.0 {
+                other_start_guess
+            } else {
+                other_end_guess
+            })
+        } else if end_end_close {
             Some(other_end_guess)
         } else if end_start_close {
             Some(other_start_guess)
