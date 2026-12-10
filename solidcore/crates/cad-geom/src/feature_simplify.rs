@@ -827,7 +827,7 @@ impl FaceChains {
             let before = self.loops(fcs, originals)?;
             self.rebuild_planar(old, &loops, &before, tol, fill)?
         } else {
-            self.rebuild_wall(f, old, &loops)?
+            self.rebuild_wall(f, old, &loops, tol)?
         };
         (!tris.is_empty() && boundary_is(&tris, &loops)).then_some(tris)
     }
@@ -967,7 +967,13 @@ impl FaceChains {
     }
 
     /// A wall of two rows of vertices (an engraving's side) again as a strip between its rows.
-    fn rebuild_wall(&self, f: u32, old: &[[u32; 3]], loops: &[Vec<u32>]) -> Option<Vec<[u32; 3]>> {
+    fn rebuild_wall(
+        &self,
+        f: u32,
+        old: &[[u32; 3]],
+        loops: &[Vec<u32>],
+        tol: f64,
+    ) -> Option<Vec<[u32; 3]>> {
         // The rows are the two sides of the strip's cross edges: colour the vertices so every
         // edge inside the face joins different colours. A vertex off the boundary, or an odd
         // cycle, is not a two-row wall.
@@ -986,7 +992,7 @@ impl FaceChains {
             .collect();
         let all: BTreeSet<u32> = old.iter().flatten().copied().collect();
         if all != on_boundary {
-            return None;
+            return self.rebuild_ruled_wall(old, loops, tol);
         }
         let mut row: HashMap<u32, bool> = HashMap::new();
         for start in &all {
@@ -1059,6 +1065,91 @@ impl FaceChains {
             }
             _ => None,
         }
+    }
+
+    /// An extruded closed rim may have interior lattice and refinement nodes. Certify
+    /// each old triangle against a convex strip panel, rather than requiring two rows.
+    /// Distance to a convex panel is convex, so checking the three vertices bounds
+    /// the entire triangle, including triangles with interior axial nodes.
+    fn rebuild_ruled_wall(
+        &self,
+        old: &[[u32; 3]],
+        loops: &[Vec<u32>],
+        tol: f64,
+    ) -> Option<Vec<[u32; 3]>> {
+        let [a, b] = loops else { return None };
+        if a.len() < 3 || a.len() != b.len() {
+            return None;
+        }
+        let anchor = self.point(*a.first()?)?;
+        let near = (0..b.len())
+            .filter_map(|j| Some((norm(sub(self.point(*b.get(j)?)?, anchor)), j)))
+            .min_by(|p, q| p.0.total_cmp(&q.0))?
+            .1;
+        let bottom: Vec<u32> = (0..b.len())
+            .filter_map(|i| b.get((near + b.len() - i) % b.len()).copied())
+            .collect();
+        let shift = sub(self.point(*bottom.first()?)?, anchor);
+        let tiny = self.size * WELD;
+        for (u, v) in a.iter().zip(&bottom) {
+            if norm(sub(sub(self.point(*v)?, self.point(*u)?), shift)) > tiny {
+                return None;
+            }
+        }
+        let mut panels = Vec::new();
+        let mut out = Vec::new();
+        for i in 0..a.len() {
+            let j = (i + 1) % a.len();
+            let (u, v, w, x) = (*a.get(i)?, *a.get(j)?, *bottom.get(j)?, *bottom.get(i)?);
+            let p = self.point(u)?;
+            let edge = sub(self.point(v)?, p);
+            let normal = cross(edge, shift);
+            let det = dot(normal, normal);
+            if det <= tiny * tiny * tiny * tiny {
+                return None;
+            }
+            panels.push((p, edge, normal, det));
+            out.extend([[u, v, x], [v, w, x]]);
+        }
+        for t in old {
+            let mut covered = false;
+            for (p, edge, normal, det) in &panels {
+                let [a, b, c] = *t;
+                let old_normal = cross(
+                    sub(self.point(b)?, self.point(a)?),
+                    sub(self.point(c)?, self.point(a)?),
+                );
+                if dot(old_normal, *normal) <= 0.0 {
+                    continue;
+                }
+                let mut fits = true;
+                for v in t {
+                    let d = sub(self.point(*v)?, *p);
+                    // Orthogonal projection onto the parallelogram in its own basis.
+                    let u = dot(cross(d, shift), *normal) / det;
+                    let v = dot(cross(*edge, d), *normal) / det;
+                    let q = add(
+                        *p,
+                        add(
+                            scale(*edge, u.clamp(0.0, 1.0)),
+                            scale(shift, v.clamp(0.0, 1.0)),
+                        ),
+                    );
+                    if norm(sub(add(*p, d), q)) > tol {
+                        fits = false;
+                        break;
+                    }
+                }
+                if fits {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     /// The thinned mesh: rebuilt faces in place of the old, the rest as they were, the unused
@@ -1161,4 +1252,93 @@ fn walk(
         chain.push(next);
     }
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cylindrical_wall_with_interior_nodes_is_rebuilt_and_keeps_volume() {
+        // The mesher evaluates interior UV seeds on the cylinder, including axial
+        // rows and angular stations absent from the rims retained by thinning.
+        let n = 32_u32;
+        let mut positions = Vec::new();
+        for z in [0.0, 4.0, 8.0] {
+            for i in 0..n {
+                let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                positions.push(Vec3::new(1.5 * angle.cos(), 1.5 * angle.sin(), z));
+            }
+        }
+        positions.extend([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 8.0)]);
+        let mut triangles = Vec::new();
+        let mut tri_face = Vec::new();
+        for row in 0..2 {
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let (a, b, c, d) = (
+                    row * n + i,
+                    row * n + j,
+                    (row + 1) * n + i,
+                    (row + 1) * n + j,
+                );
+                triangles.extend([[a, b, c], [b, d, c]]);
+                tri_face.extend([0, 0]);
+            }
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            triangles.extend([[96, j, i], [97, 64 + i, 64 + j]]);
+            tri_face.extend([1, 2]);
+        }
+        let chains = FaceChains::new(&FaceMesh {
+            positions: &positions,
+            triangles: &triangles,
+            tri_face: &tri_face,
+        })
+        .unwrap();
+        // Rebuild the unthinned rims first: axial nodes disappear with no volume
+        // change. Each strip panel is the same planar rectangle as before.
+        let old = chains.faces.get(&0).unwrap();
+        let loops = chains
+            .loops(
+                chains.by_face.get(&0).unwrap(),
+                &chains
+                    .chains
+                    .iter()
+                    .map(|c| c.seq.as_slice())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let wall = chains.rebuild_wall(0, old, &loops, 0.001).unwrap();
+        assert_eq!(wall.len(), 64);
+        let rebuilt = BTreeMap::from([(0, wall)]);
+        let result = chains.assemble(&rebuilt, 0.0, 0.001).unwrap();
+        let volume = |ps: &[Vec3], ts: &[[u32; 3]]| -> f64 {
+            ts.iter()
+                .map(|t| {
+                    let p = ps[t[0] as usize];
+                    let q = ps[t[1] as usize];
+                    let r = ps[t[2] as usize];
+                    dot([p.x, p.y, p.z], cross([q.x, q.y, q.z], [r.x, r.y, r.z])) / 6.0
+                })
+                .sum()
+        };
+        let expected =
+            f64::from(n) * 1.5_f64.powi(2) * (std::f64::consts::TAU / f64::from(n)).sin() * 8.0
+                / 2.0;
+        assert!((volume(&result.positions, &result.triangles) - expected).abs() < 1e-10);
+
+        // Removing alternate angular stations bounds the cylindrical sag by
+        // r(1-cos(pi/16)) < 0.03; interior nodes must fit those new panels too.
+        let thinned: Vec<Vec<u32>> = loops
+            .iter()
+            .map(|lp| lp.iter().step_by(2).copied().collect())
+            .collect();
+        assert_eq!(
+            chains.rebuild_wall(0, old, &thinned, 0.03).unwrap().len(),
+            32
+        );
+        assert!(chains.rebuild_wall(0, old, &thinned, 0.001).is_none());
+    }
 }
