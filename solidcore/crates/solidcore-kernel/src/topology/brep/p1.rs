@@ -2824,6 +2824,9 @@ pub(crate) fn make_vertex_split_uv_trim_curve_keeping(
     )
 }
 
+/// The points at which [`pieces_on_edge_within`] samples a piece's gap before it encloses it.
+const PIECE_SAMPLES: u32 = 16;
+
 /// Not upstream (#29335): whether each piece of the UV trim `uv` on `surface`, trimmed to its UV
 /// interval and remapped onto its part of the split edge, is proved within the split edge's
 /// tolerance of the curve of the edge whose interval is that part, at every parameter of the
@@ -2867,6 +2870,17 @@ fn pieces_on_edge_within(
         let mut piece = uv.copy(k)?;
         piece.trim(k, &mut uv_interval, TrimMode::Notify)?;
         piece.edit_parameterization(k, &interval)?;
+        // (a sampled gap is a lower bound of the gap: one past the tolerance settles it at once,
+        // where the enclosure would take milliseconds to say the same)
+        for i in 0..=PIECE_SAMPLES {
+            let t = interval.min()
+                + (interval.max() - interval.min()) * f64::from(i) / f64::from(PIECE_SAMPLES);
+            let w = piece.evaluate_point(k, t)?;
+            let image = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            if !(image.distance(curve.evaluate_point(k, t)?) <= tolerance) {
+                return Ok(false);
+            }
+        }
         let gap = crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
             k,
             surface,

@@ -1,1 +1,0 @@
-exchange: an edge split keeps the UV trim curve its split point lies on, so an imported mesh whose seams are completed keeps its trims and meshes differently (#29335)
