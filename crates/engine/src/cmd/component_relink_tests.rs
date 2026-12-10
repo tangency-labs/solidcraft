@@ -1935,6 +1935,15 @@ fn relink_names_when_the_body_count_changes() {
     assert_eq!(linked_names(&s, component), ["Body_B", "Extra"]);
 }
 
+/// A session on `source`'s design with its id counter set back to `next`, as in a file another
+/// program wrote. SolidCraft itself never gives an id twice (#28014), not even after an undo, so
+/// this is how a test makes a row id that names another row.
+fn with_counter_at(source: &Session, next: u64) -> Session {
+    let mut design = (*source.doc).clone();
+    design.next_id = next;
+    Session::new(design)
+}
+
 fn configured_part(path: &Path) -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "25 mm"}));
@@ -2090,11 +2099,12 @@ fn linked_configurations_follow_a_source_rebuilt_by_the_same_steps() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A row undone and made again under the same name lands on the same id and gets the same
-/// identity, as it does when the design is built again by the same steps (#24267): Update Links
-/// follows it and its values.
+/// A design never gives an id twice (#28014): a row undone and made again under the same name
+/// takes a new id. Update Links treats the undone row as deleted: it refuses the update, and the
+/// link keeps its row and values. (A design built again by the same steps in a new session still
+/// gives its rows the same ids and identities, #24267.)
 #[test]
-fn linked_configurations_follow_a_row_made_again_under_the_same_name_after_undo() {
+fn linked_configurations_do_not_follow_a_row_made_again_after_undo() {
     let dir = folder("configuration-undo-same-name");
     let file = dir.join("family.sc");
     let (mut source, _, _) = configured_part(&file);
@@ -2113,11 +2123,13 @@ fn linked_configurations_follow_a_row_made_again_under_the_same_name_after_undo(
     assert!(source.doc.configs.rows.iter().all(|r| r.name != "Extra"));
     run(&mut source, "config.row", json!({"name": "Extra", "values": {"L": "40 mm"}}));
     let again = source.doc.configs.rows.iter().find(|r| r.name == "Extra").unwrap().id;
-    assert_eq!(again, row, "the source counter rewound with undo");
-    assert_eq!(source.doc.configs.row_identity(row), identity);
+    assert_ne!(again, row, "a row made again after an undo takes a new id");
+    assert_eq!(source.doc.configs.row_identity(row), None);
     run(&mut source, "file.save", json!({"path": file}));
-    run(&mut s, "component.update_links", json!({"component": component}));
-    assert_variant_length(&mut s, occurrence, 40.0);
+    let before = s.doc.clone();
+    assert!(s.execute("component.update_links", &json!({"component": component})).is_err());
+    assert_eq!(s.doc, before, "the link keeps its row and values");
+    assert_variant_length(&mut s, occurrence, 35.0);
     assert_eq!(s.doc.links[&component].configuration_identity, identity);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2148,11 +2160,12 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         s = reopened;
 
         run(&mut source, "edit.undo", json!({}));
+        source = with_counter_at(&source, row);
         // The replacement deliberately has identical geometry: another link can warm the
         // shared read cache, but neither that cache nor reuse may bypass the identity check.
         run(&mut source, "config.row", json!({"name": "Replacement", "values": {"L": "35 mm"}}));
         let replacement = source.doc.configs.rows.iter().find(|r| r.name == "Replacement").unwrap().id;
-        assert_eq!(replacement, row, "the source counter rewound with undo");
+        assert_eq!(replacement, row, "the counter set back gives the row id again");
         assert_ne!(source.doc.configs.row_identity(row), identity);
         run(&mut source, "file.save", json!({"path": file}));
         let fresh = run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "reuse": true}));
@@ -2231,6 +2244,7 @@ fn insert_configuration_identity_refuses_a_recycled_row_before_new_or_reused_ins
             run(&mut s, "component.insert_design", json!({"path": file, "configuration": row, "configuration_identity": identity, "reuse": true}));
 
         run(&mut source, "edit.undo", json!({}));
+        source = with_counter_at(&source, row);
         run(&mut source, "config.row", json!({"name": "Replacement", "values": {"L": "35 mm"}}));
         assert_eq!(source.doc.configs.rows.iter().find(|r| r.name == "Replacement").unwrap().id, row);
         assert_ne!(source.doc.configs.row_identity(row), identity);
@@ -4497,6 +4511,128 @@ fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
         "deleted body's hidden entry is pruned: {:?}",
         rs.visibility.hidden_bodies
     );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #29003: multi-body `component.relink` (`names: "sync"`) batches renames in a single pass,
+/// preserves materials, appearances, and downstream feature references, and reports live/Remove
+/// collisions without stalling on partial failures.
+#[test]
+fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
+    let dir = folder("relink-sync-batch");
+    let v1 = dir.join("v1.sc");
+    let v2 = dir.join("v2.sc");
+    named_parts(&v1, &["Alpha", "Beta", "Gamma", "Delta"]);
+    // All four source names differ from v1 (so realign keeps old slots and sync_names renames
+    // by position): SyncA / SyncB succeed, ClashBody collides with a local body, KeptRemoved
+    // is refused by a local Remove feature.
+    named_parts(&v2, &["SyncA", "SyncB", "ClashBody", "KeptRemoved"]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [180, 0, 0], "body_name": "ClashBody"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "body_name": "KeptRemoved"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["KeptRemoved"]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool"}));
+
+    let component = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Aluminum"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    let comb_id = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let out = run(&mut s, "component.relink", json!({"component": component, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, component), ["SyncA", "SyncB", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("SyncA"), "Steel");
+    assert_eq!(s.doc.body_material("SyncB"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncB"));
+    assert!(!s.doc.appearances.bodies.contains_key("Beta"));
+    let comb = s.doc.feature(comb_id).unwrap();
+    assert!(
+        matches!(&comb.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "downstream combine target should follow batched rename: {:?}",
+        comb.kind
+    );
+    assert!(s.model.result(comb_id).is_some_and(|r| r.error.is_none()), "downstream combine should remain valid");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Gamma keeps its name instead of ClashBody") && w.contains("another body is called `ClashBody`"))),
+        "expected live collision warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("body Delta keeps its name instead of KeptRemoved") && w.contains("still used by Remove feature"))),
+        "expected Remove feature collision warning: {warnings:?}"
+    );
+
+    // Also verify chained batch renames (SyncA -> AlphaRenamed freeing "SyncA", then SyncB -> SyncA),
+    // verifying a Combine targeting the second body ("SyncB") lands on "SyncA" rather than
+    // double-renaming to "AlphaRenamed", plus sequential collision rejection (Gamma -> Delta).
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [32, 2, 6], "body_name": "CutToolB"}));
+    let comb_b_id = run(&mut s, "solid.combine", json!({"target": "SyncB", "tools": ["CutToolB"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let link_feat = s.doc.links.get(&component).unwrap().feature;
+    let mut chain_warnings = Vec::new();
+    super::sync_names(
+        &mut s,
+        component,
+        link_feat,
+        "v2",
+        &["AlphaRenamed".into(), "SyncA".into(), "Delta".into(), "KeptRemoved".into()],
+        &mut chain_warnings,
+    );
+    assert_eq!(linked_names(&s, component), ["AlphaRenamed", "SyncA", "Gamma", "Delta"]);
+    assert_eq!(s.doc.body_material("AlphaRenamed"), "Steel");
+    assert_eq!(s.doc.body_material("SyncA"), "Aluminum");
+    assert!(s.doc.appearances.bodies.contains_key("SyncA"));
+    let comb_b = s.doc.feature(comb_b_id).unwrap();
+    assert!(
+        matches!(&comb_b.kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "SyncA"),
+        "chained batch must not double-rename second body target to AlphaRenamed: {:?}",
+        comb_b.kind
+    );
+    assert!(s.model.result(comb_b_id).is_some_and(|r| r.error.is_none()), "chained Combine on second body should stay valid");
+    assert!(
+        chain_warnings.iter().any(|w| w.contains("body Gamma keeps its name instead of Delta")),
+        "expected chained collision warning: {chain_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #29003: batch `names: "sync"` computes placed-body `Combine` tool renames against the post-batch
+/// body set so freeing a colliding placement label (`X (K:2) -> Freed`, `B -> X`) resolves to
+/// `"X (K:2)"` instead of a stale `@occ[...]` fallback key.
+#[test]
+fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
+    let dir = folder("relink-sync-placed-combine");
+    let v1 = dir.join("K.sc");
+    let v2 = dir.join("K_v2.sc");
+    named_parts(&v1, &["X (K:2)", "B"]);
+    named_parts(&v2, &["Freed", "X"]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": v1}))["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]}));
+
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [35, 50, 0], "body_name": "HostBox"}));
+    let comb = run(&mut s, "solid.combine", json!({"target": "HostBox", "tools": ["B (K:2)"], "operation": "cut", "keep_tools": true}))["feature"]
+        .as_u64()
+        .unwrap();
+
+    run(&mut s, "component.relink", json!({"component": comp, "path": v2, "names": "sync"}));
+    assert_eq!(linked_names(&s, comp), ["Freed", "X"]);
+
+    let comb_feat = s.doc.feature(comb).unwrap();
+    let tools: Vec<&str> = match &comb_feat.kind {
+        solidcraft_doc::FeatureKind::Combine { tools, .. } => tools.iter().map(|t| t.0.as_str()).collect(),
+        other => panic!("expected Combine feature, got {other:?}"),
+    };
+    assert_eq!(tools, ["X (K:2)"], "placed Combine tool should follow post-batch world name `X (K:2)`");
+    let res = s.model.result(comb).unwrap();
+    assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
 
     let _ = std::fs::remove_dir_all(dir);
 }

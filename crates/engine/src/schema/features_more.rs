@@ -372,6 +372,10 @@ pub struct CoilParams {
     /// How the coil combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]

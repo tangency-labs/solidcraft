@@ -73,7 +73,7 @@ fn strict_keeps_todays_errors() {
 /// case is checked against the handler too.
 #[test]
 fn the_camera_and_aspect_schemas_take_what_the_handlers_take() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     let set = input_schema_for::<SetParams>();
     let set = set.as_value();
@@ -200,7 +200,7 @@ fn render_camera_commands_reply_with_their_schemas() {
 /// camera with `frame` in strict.
 #[test]
 fn a_framed_design_s_render_cameras_match_their_schemas() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     let facing = json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100});
     s.execute("view.frame", &json!({"set": "front", "camera": facing})).unwrap_or_else(|e| panic!("{e}"));

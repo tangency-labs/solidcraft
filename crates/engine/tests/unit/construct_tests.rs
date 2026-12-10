@@ -1,6 +1,7 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -17,7 +18,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn part() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.cylinder", json!({"base": [60, 0, 0], "radius": 5, "height": 10, "body_name": "Cyl"}));
     run(&mut s, "solid.sphere", json!({"center": [0, 0, 60], "radius": 5, "body_name": "Ball"}));
@@ -47,7 +48,7 @@ fn plane(s: &Session, name: &str) -> Plane {
 
 #[test]
 fn construction_plane_names_cannot_be_reused_by_new_features() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Block"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
     let before = s.doc.clone();
@@ -72,7 +73,7 @@ fn construction_plane_names_cannot_be_reused_by_new_features() {
 
 #[test]
 fn redefining_a_construction_plane_keeps_its_existing_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let id = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}))["feature"].as_u64().unwrap();
     run(&mut s, "sketch.create", json!({"plane": "Mid", "name": "Profile"}));
     run(&mut s, "sketch.finish", json!({}));
@@ -87,7 +88,7 @@ fn redefining_a_construction_plane_keeps_its_existing_name() {
     run(&mut s, "edit.undo", json!({}));
     assert!(near(plane(&s, "Mid").origin, Vec3::new(0.0, 0.0, 10.0)));
     run(&mut s, "edit.redo", json!({}));
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     reopened.refresh();
     assert_eq!(reopened.doc.feature(id).unwrap().name, "Mid");
     assert!(near(plane(&reopened, "Mid").origin, Vec3::new(0.0, 0.0, 20.0)));
@@ -96,19 +97,19 @@ fn redefining_a_construction_plane_keeps_its_existing_name() {
 
 #[test]
 fn renamed_construction_references_survive_edits_and_reopening() {
-    let mut s = Session::default();
-    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
+    let mut s = crate::session();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": "Spine"}, "name": "Fence"}));
-    run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}));
+    let pin = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "Pin"}, "b": {"point": [30, 30, 30]}, "name": "Brace"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"construct_point": "Pin"}, "name": "Copy"}));
     let before = (*s.doc).clone();
     run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
     run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
     let fence = run(&mut s, "timeline.inspect", json!({"feature": "Fence"}));
-    assert_eq!(fence["definition"]["plane"]["line"]["name"], "Mast");
+    assert_eq!(fence["definition"]["plane"]["line"]["feature"], spine);
     let brace = run(&mut s, "timeline.inspect", json!({"feature": "Brace"}));
-    assert_eq!(brace["definition"]["def"]["a"]["name"], "Peg");
+    assert_eq!(brace["definition"]["def"]["a"]["feature"], pin);
     let renamed = (*s.doc).clone();
     for _ in 0..2 {
         run(&mut s, "edit.undo", json!({}));
@@ -118,9 +119,19 @@ fn renamed_construction_references_survive_edits_and_reopening() {
         run(&mut s, "edit.redo", json!({}));
     }
     assert_eq!(*s.doc, renamed);
+    // An edit may still name a construction point or axis: it is kept by its id.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a": {"type": "construct_point", "name": "Peg"}}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line": {"type": "axis", "name": "mast"}}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
+    // So may an edit of just the name: `plane.line.name` is read as the stored reference's.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a.name": "Peg"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line.name": "Mast"}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
     run(&mut s, "timeline.edit", json!({"feature": "Mast", "set": {"def.b": {"type": "plane", "plane": {"type": "origin", "name": "XY"}}}}));
     let saved = serde_json::to_vec(&*s.doc).unwrap();
-    let mut reopened = Session::new(serde_json::from_slice(&saved).unwrap());
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
     reopened.refresh();
     for session in [&s, &reopened] {
         assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
@@ -130,9 +141,70 @@ fn renamed_construction_references_survive_edits_and_reopening() {
     }
 }
 
+/// A construction pick given by its id, or by its name in another letter case, is kept by the
+/// feature's id: a rename leaves it alone and the rebuild finds it, also after reopening (#28984,
+/// #28953).
+#[test]
+fn construction_picks_by_id_or_letter_case_keep_the_features_id() {
+    let mut s = part();
+    let spine = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let pin = run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}))["feature"].as_u64().unwrap();
+    let wall = run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": spine.to_string()}, "name": "Fence"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "pin"}, "b": {"point": [30, 30, 30]}, "name": "Brace"}));
+    let ring = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cyl"], "axis": "spine", "count": 3}))["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"plane": wall.to_string()}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let kept = |s: &Session, feature: &str| serde_json::to_string(s.doc.find_feature(feature).unwrap()).unwrap();
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    let axis_kept = format!("\"axis_feature\":{spine}");
+    let plane_kept = format!("{{\"type\":\"construction_plane\",\"feature\":{wall}}}");
+    assert!(kept(&s, &ring.to_string()).contains(&axis_kept), "{}", kept(&s, &ring.to_string()));
+    assert!(kept(&s, "Trace").contains(&plane_kept), "{}", kept(&s, "Trace"));
+    run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Wall", "name": "Side"}));
+    assert!(kept(&s, &ring.to_string()).contains(&axis_kept));
+    assert!(kept(&s, "Trace").contains(&plane_kept));
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|r| r.error.is_none()), "{:?}", session.model.results);
+        assert!(parallel(axis(session, "Brace").1, Vec3::new(1.0, 1.0, 1.0)));
+        assert_eq!(session.model.state().bodies.iter().filter(|b| b.name.starts_with("Cyl")).count(), 3);
+    }
+}
+
+/// A construction axis is kept by its id (#28953). Two axes may share a name: the name alone is
+/// refused, listing both ids, and an id picks one. Deleted, the axis is named in the error of the
+/// feature built on it, also after reopening.
+#[test]
+fn construction_axes_sharing_a_name_are_told_apart_by_id_and_named_when_deleted() {
+    let mut s = crate::session();
+    let first = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let second = run(&mut s, "construct.axis.two_planes", json!({"a": "XY", "b": "XZ", "name": "Spine"}))["feature"].as_u64().unwrap();
+    let error =
+        s.execute("construct.plane.perpendicular", &json!({"plane": "XZ", "line": {"axis": "Spine"}, "name": "Fence"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("ids {first}, {second}")), "{error}");
+    run(&mut s, "construct.plane.perpendicular", json!({"plane": "XZ", "line": {"axis": first.to_string()}, "name": "Fence"}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], first);
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    for session in [&s, &reopened] {
+        let fence = session.doc.find_feature("Fence").unwrap().id;
+        let error = session.model.results.iter().find(|r| r.id == fence).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("Spine"), "the deleted axis is named: {error}");
+    }
+}
+
 #[test]
 fn renamed_hidden_axes_and_points_stay_hidden_through_undo_redo() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
     run(&mut s, "construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"}));
     run(&mut s, "browser.visibility", json!({"items": ["Spine", "Pin", "XY"], "visible": false}));
@@ -161,7 +233,7 @@ fn on_plane(pl: &Plane, p: Vec3) -> bool {
 
 #[test]
 fn plane_through_axis_and_point_contains_both_and_rejects_an_on_axis_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.plane.axis_point", json!({"axis": {"axis": "Z"}, "point": {"point": [10, 20, 30]}, "name": "Fence"}));
     let pl = plane(&s, "Fence");
     for p in [Vec3::ZERO, Vec3::Z * 100.0, Vec3::new(10.0, 20.0, 30.0)] {
@@ -176,23 +248,24 @@ fn plane_through_axis_and_point_contains_both_and_rejects_an_on_axis_point() {
 
 #[test]
 fn plane_through_axis_and_point_follows_renamed_sources_edits_undo_and_reopen() {
-    let mut s = Session::default();
-    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}));
+    let mut s = crate::session();
+    let spine =
+        run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}))["feature"].as_u64().unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.axis_point", json!({"axis":{"axis":"Spine"},"point":{"construct_point":"Pin"},"name":"Fence"}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::Y));
     run(&mut s, "timeline.rename", json!({"feature":"Spine","name":"Mast"}));
     run(&mut s, "timeline.rename", json!({"feature":"Pin","name":"Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature":"Fence"}));
-    assert_eq!(definition["definition"]["plane"]["axis"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["axis"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature":"Peg","set":{"def.point":{"type":"point","p":[5,16,7]}}}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::X), "point edit rotates the dependent plane");
     run(&mut s, "edit.undo", json!({}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::Y));
     run(&mut s, "edit.redo", json!({}));
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-    let mut cold = Session::new(reopened);
+    let mut cold = crate::session_new(reopened);
     cold.refresh();
     assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
     let pl = plane(&cold, "Fence");
@@ -216,7 +289,7 @@ fn plane_through_axis_and_point_accepts_straight_model_and_sketch_lines() {
 
 #[test]
 fn plane_through_point_square_to_line_takes_a_point_on_or_off_the_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Z"}, "point": {"point": [0, 0, 5]}, "name": "Cap"}));
     let pl = plane(&s, "Cap");
     assert!(parallel(pl.normal(), Vec3::Z), "{pl:?}");
@@ -253,16 +326,18 @@ fn plane_through_point_square_to_line_accepts_a_model_edge_a_face_axis_and_a_ske
 
 #[test]
 fn plane_through_point_square_to_line_follows_renamed_sources_edits_undo_and_reopen() {
-    let mut s = Session::default();
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}));
+    let mut s = crate::session();
+    let spine = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Spine"}, "point": {"construct_point": "Pin"}, "name": "Ward"}));
     assert!(parallel(plane(&s, "Ward").normal(), Vec3::Z));
     run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
     run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature": "Ward"}));
-    assert_eq!(definition["definition"]["plane"]["line"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["line"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature": "Peg", "set": {"def.point": {"type": "point", "p": [5, 16, 17]}}}));
     let pl = plane(&s, "Ward");
     assert!(parallel(pl.normal(), Vec3::Z), "the plane stays square to the axis when the point moves");
@@ -276,7 +351,7 @@ fn plane_through_point_square_to_line_follows_renamed_sources_edits_undo_and_reo
     assert!(!on_plane(&pl, Vec3::new(5.0, 16.0, 17.0)), "undo puts the plane back too");
     run(&mut s, "edit.redo", json!({}));
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-    let mut cold = Session::new(reopened);
+    let mut cold = crate::session_new(reopened);
     cold.refresh();
     assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
     let pl = plane(&cold, "Ward");
@@ -291,7 +366,7 @@ fn plane_through_point_square_to_line_follows_renamed_sources_edits_undo_and_reo
 /// picked point on the edge, supporting picks at any angle around the rim.
 #[test]
 fn plane_through_axis_and_circular_edge_centered_on_axis_succeeds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 1, 0], "radius": 15, "height": 30, "body_name": "Cyl"}));
     // Edge at 0 degrees round the rim (x = 15, y = 30, z = 0).
     run(
@@ -325,7 +400,7 @@ fn plane_through_axis_and_circular_edge_centered_on_axis_succeeds() {
 
 #[test]
 fn plane_through_axis_and_point_in_a_moved_component_keeps_its_world_picks() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
     run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0]}));
     run(&mut s, "construct.axis.two_points", json!({"a":{"point":[50,0,0]},"b":{"point":[50,0,10]},"name":"Mast"}));
@@ -447,7 +522,7 @@ fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
     // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the
     // same-named edge of the bar, which runs along X.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [100, 0, 0]]}));
@@ -515,7 +590,7 @@ fn point_at_the_average_of_points_takes_any_number_in_any_order_and_follows_them
     let saved = s.doc.to_json();
     assert!(saved.contains(r#""type":"average""#) || saved.contains(r#""type": "average""#), "{saved}");
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
-    let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    let reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
     assert!(near(point(&reopened, "N"), Vec3::new(0.0, 10.0, 15.0)), "{:?}", point(&reopened, "N"));
     // fewer than two points, or no list, is refused and adds nothing
     let features = s.doc.features.len();
@@ -561,7 +636,7 @@ fn point_at_edge_and_plane() {
 /// #25365: a sketch curve that crosses the plane once gives the point where it does.
 #[test]
 fn point_where_a_sketch_curve_crosses_a_plane() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 8], [20, -3], [30, 5]]}));
     run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}));
@@ -610,7 +685,7 @@ fn point_along_a_path() {
     let path = json!({"sketch": "Round", "curve": arc});
     run(&mut s, "construct.point.along_path", json!({"path": path, "t": "1/3", "name": "Third"}));
     let third = point(&s, "Third");
-    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).cos(), 5.0, 0.0);
+    let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).det_cos(), 5.0, 0.0);
     assert!(third.dist(want) < 1e-12, "{third:?} is {:e} off", third.dist(want));
     for t in [json!(1.5), json!(-0.25), json!("2")] {
         let e = s.execute("construct.point.along_path", &json!({"path": path, "t": t})).unwrap_err();
@@ -726,7 +801,7 @@ fn plane_tangent_lined_up_with_a_reference() {
 /// same angle round the post: (0, 3.5) and (3.5, 0) for picks at (0, 5) and (5, 0).
 #[test]
 fn plane_tangent_to_a_side_piece_made_whole_again_follows_the_new_radius() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
     let post = |s: &mut Session, sketch: &str, x: f64| {
         run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
@@ -797,7 +872,7 @@ fn plane_along_a_path() {
 fn along_path_with_chain_runs_around_a_rounded_rim() {
     // A 40 × 30 × 20 box with its upright edges rounded (radius 5): its top rim is eight edges,
     // four lines and four quarter circles, each continuing the next tangentially (#26900).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
     let rim = json!({"edge": [20, 0, 20]});
@@ -826,7 +901,7 @@ fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
     // One upright edge of a 40 × 30 × 20 box rounded (radius 5): the rim's quarter circle runs on
     // smoothly into the front edge (35 long) and the left edge (25 long), and both of those meet
     // the next edges at a corner, so the chain is open (#26900). Picked on the quarter circle.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
     let h = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
@@ -847,7 +922,7 @@ fn along_path_with_chain_runs_from_end_to_end_of_an_open_chain() {
 fn along_path_with_chain_runs_around_a_projected_rim() {
     // The rounded box's top rim (as in the rim test above) projected into a sketch at its height:
     // eight sketch curves, each its own path, that Tangent chain walks as one loop (#26900).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
     let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Rim"}))["sketch"].as_u64().unwrap_or_default();
@@ -883,7 +958,7 @@ fn along_path_with_chain_runs_around_a_projected_rim() {
 fn along_path_with_chain_runs_along_drawn_sketch_curves_either_way_round() {
     // Two lines in a row, the second drawn back towards the first, then a corner: the chain is
     // the two lines, 30 long, and stops at the corner.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}))["sketch"].as_u64().unwrap_or_default();
     let first = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap_or_default().to_string();
     run(&mut s, "sketch.line", json!({"points": [[30, 0], [10, 0]]}));
@@ -909,7 +984,7 @@ fn along_path_with_chain_runs_along_drawn_sketch_curves_either_way_round() {
 fn along_path_with_chain_refuses_sketch_curves_that_branch() {
     // A third line leaves where the two meet, half a degree off straight on: the chain has two
     // ways on there.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Fork"}))["sketch"].as_u64().unwrap_or_default();
     let first = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap_or_default().to_string();
     run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
@@ -953,7 +1028,7 @@ fn plane_along_a_chain_lies_against_the_back_wall_at_the_back_edges_middle() {
     // (65 + 5π) of its 100 + 10π, is the back edge's middle. A plane lying along the rim there
     // is the back wall's plane, facing +Y, out of the part, with its x axis along the edge
     // (#26900).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 5}));
     let pi = std::f64::consts::PI;
@@ -969,7 +1044,7 @@ fn plane_along_a_holes_rim_faces_out_of_the_material() {
     // A hole of radius 5 through the box at (20, 15): its top rim is a loop like a post's, but
     // the part is outside it, so a plane lying along the rim touches the hole's wall facing in,
     // towards the axis (#26900).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
     run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5}));
@@ -989,7 +1064,7 @@ fn plane_along_a_hollow_round_faces_out_of_the_material_alone_or_in_its_chain() 
     // The U's notch corner at (40, 15), rounded (radius 4) about (36, 19) in the notch: picked
     // alone, the round turns towards the notch, but the plane along it still lies against the
     // round and faces out of the part, into the notch, as it does in the whole rim's chain.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1018,7 +1093,7 @@ fn plane_along_an_s_curve_lies_in_its_plane() {
     // An S (a cubic Bézier, point-symmetric about (15, 0)) bends one way and then the other as
     // much, but it still lies in one plane: a plane along it there stands square to that plane.
     // At its middle it runs along (2, -1, 0), so the plane faces along ±(1, 2, 0) (#26900).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let curve = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}))["curves"][0]
         .as_str()
@@ -1037,7 +1112,7 @@ fn plane_along_a_loop_faces_out_on_a_hollow_stretch_too() {
     // to the U's middle than its ends, and the plane along it there faces out of the U, into the
     // notch (+Y), not into the part (#26900). The chain starts on the picked edge (the floor, 20 - 2 × 4
     // long), so the floor's middle is at 6 of the rim's 186 + 16π.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40], [40, 40], [40, 15], [20, 15], [20, 40], [0, 40], [0, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1057,7 +1132,7 @@ fn plane_along_a_loop_faces_out_on_a_hollow_stretch_too() {
 
 #[test]
 fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.options", json!({"sketch_3d":true}));
     let wire = run(&mut s, "sketch.line3d", json!({"points":[[10,20,10],[30,35,40]]}))["curves"][0].as_str().unwrap().to_string();
@@ -1083,7 +1158,7 @@ fn construction_on_a_3d_wire_ignores_its_sketch_plane_and_follows_edits() {
 
 #[test]
 fn plane_on_a_3d_wire_moves_with_its_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
     let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.options", json!({"sketch_3d":true}));
@@ -1101,7 +1176,7 @@ fn plane_on_a_3d_wire_moves_with_its_component() {
 /// (it failed with "unknown construction `Ax`" on every evaluation after the component came).
 #[test]
 fn a_plane_through_a_construction_axis_follows_it_in_a_design_with_a_component() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": "d", "name": "P1"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "P2"}));
@@ -1118,7 +1193,7 @@ fn a_plane_through_a_construction_axis_follows_it_in_a_design_with_a_component()
 /// Built from model geometry, they follow when the model changes: the box gets taller.
 #[test]
 fn construction_follows_the_model() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
     run(
@@ -1146,7 +1221,7 @@ fn construction_follows_the_model() {
 /// meet there, they are the moved ones.
 #[test]
 fn a_plane_through_three_vertices_follows_them() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": "len", "width": 30, "height": 20, "body_name": "Box"}));
     run(
@@ -1171,7 +1246,7 @@ fn a_plane_through_three_vertices_follows_them() {
 /// "on one line".
 #[test]
 fn a_vertex_where_another_bodys_edge_runs_past_stays_its_corner() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [29, -22, 4], "length": 3, "width": 44, "height": 19, "body_name": "Side"}));
     run(&mut s, "solid.box", json!({"corner": [-29, 19, 4], "length": 58, "width": 3, "height": 19, "body_name": "Back"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [29, 19, 23]}, "name": "P"}));
@@ -1191,7 +1266,7 @@ fn a_vertex_where_another_bodys_edge_runs_past_stays_its_corner() {
 /// axis and point move with the occurrence.
 #[test]
 fn construction_lives_in_the_component_frame() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Pin"}));
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
@@ -1209,7 +1284,7 @@ fn construction_lives_in_the_component_frame() {
 /// about X laid along Y.
 #[test]
 fn a_section_on_a_construction_plane_cuts_where_the_component_stands() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
@@ -1243,7 +1318,7 @@ fn plane_perpendicular_to_a_plane_through_a_line() {
 #[test]
 fn ambiguous_plane_aliases_refuse_without_document_or_history_changes() {
     for alias in ["Top", "Front", "Right", "XY", "XZ", "YZ"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name":"height","expression":"19.05 mm"}));
         run(&mut s, "sketch.create", json!({"plane":alias}));
         run(&mut s, "sketch.finish", json!({}));
@@ -1275,7 +1350,7 @@ fn ambiguous_plane_aliases_refuse_without_document_or_history_changes() {
         let cut = run(&mut s, "inspect.section", json!({"plane":id}));
         assert_eq!(cut["section"]["origin"], json!([0.0, 0.0, 19.05]));
         run(&mut s, "parameters.change", json!({"name":"height","expression":"25.4 mm"}));
-        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         let old = run(&mut reopened, "sketch.inspect", json!({"sketch":"Sketch1"}));
         assert_eq!(old["plane"]["origin"], json!([0.0, 0.0, 0.0]), "saved origin reference is not reinterpreted");
         let linked = run(&mut reopened, "sketch.inspect", json!({"sketch":"Sketch2"}));
@@ -1285,7 +1360,7 @@ fn ambiguous_plane_aliases_refuse_without_document_or_history_changes() {
 
 #[test]
 fn disambiguated_top_plane_pocket_survives_undo_and_cold_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,200]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1306,7 +1381,7 @@ fn disambiguated_top_plane_pocket_survives_undo_and_cold_reopen() {
     assert_eq!(s.doc.to_json(), before);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc.to_json(), saved);
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     let measured = run(&mut reopened, "inspect.measure", json!({}));
     assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
 }
@@ -1314,7 +1389,7 @@ fn disambiguated_top_plane_pocket_survives_undo_and_cold_reopen() {
 /// #25221: a base plane given by its feature id, which stays when the plane is renamed.
 #[test]
 fn offset_plane_and_plane_at_angle_take_a_base_plane_by_feature_id_and_say_so() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let shelf = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"}))["feature"].as_u64().unwrap();
     // 5 above the plane at z = 10.
     run(&mut s, "construct.plane.offset", json!({"base": shelf, "offset": 5, "name": "Upper"}));
@@ -1334,7 +1409,7 @@ fn offset_plane_and_plane_at_angle_take_a_base_plane_by_feature_id_and_say_so() 
 /// and the plane turns about a pivot on that plane (#12041).
 #[test]
 fn plane_at_angle_direction_only_projects_the_axis_and_pivots() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // An axis that does not lie on XY: only its in-plane direction is used, about the origin.
     run(
         &mut s,
@@ -1416,7 +1491,7 @@ fn plane_at_angle_direction_only_projects_the_axis_and_pivots() {
 
     // Saved fields reopen and keep the pivot.
     let saved = s.doc.to_json();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!(near(plane(&reopened, "Pivoted").origin, Vec3::new(5.0, 0.0, 5.0)));
 }
 
@@ -1424,7 +1499,7 @@ fn plane_at_angle_direction_only_projects_the_axis_and_pivots() {
 /// the same numbers put it, and it follows the parameters as they change, are renamed and reopen.
 #[test]
 fn plane_at_angle_axis_origin_expressions_follow_their_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "r", "expression": "12 mm"}));
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
     let axis = |origin: Value| json!({"origin": origin, "dir": [0, 1, 0]});
@@ -1453,7 +1528,7 @@ fn plane_at_angle_axis_origin_expressions_follow_their_parameters() {
     run(&mut s, "parameters.change", json!({"name": "height", "expression": "8 mm"}));
     assert!(near(plane(&s, "Expr").origin, at_r20_h8), "{:?}", plane(&s, "Expr"));
     assert_eq!(saved(&s, "Expr"), json!(["r", "0 mm", "height"]));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(near(plane(&reopened, "Expr").origin, at_r20_h8), "{:?}", plane(&reopened, "Expr"));
 }
 
@@ -1463,7 +1538,7 @@ fn plane_at_angle_axis_origin_expressions_follow_their_parameters() {
 #[test]
 fn plane_at_angle_far_numeric_axis_origin_of_an_older_design_rebuilds() {
     use solidcraft_doc::{FeatureKind, PlaneRef};
-    let mut s = Session::default();
+    let mut s = crate::session();
     let axis = |origin: Value| json!({"origin": origin, "dir": [1, 0, 0]});
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis(json!([5, 0, 0])), "angle": "90 deg", "name": "Far"}));
     run(
@@ -1480,7 +1555,7 @@ fn plane_at_angle_far_numeric_axis_origin_of_an_older_design_rebuilds() {
         *axis_origin = solidcraft_doc::point_expr(Vec3::new(1e9, 0.0, 0.0));
     }
     let saved = s.doc.to_json();
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     for name in ["Far", "FarDirection"] {
         let f = reopened.doc.features.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name}"));
         assert_eq!(serde_json::to_value(&f.kind).unwrap()["plane"]["axis_origin"], json!([1e9, 0.0, 0.0]), "{name}");
@@ -1514,7 +1589,7 @@ fn sketch_with_two_lines(s: &mut Session) -> u64 {
 /// which points the same way however the line was drawn).
 #[test]
 fn plane_at_angle_from_one_sketch_line_is_square_to_its_sketch_and_turns_about_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = sketch_with_two_lines(&mut s);
     let l = json!({"sketch": sketch, "curve": "l"});
     run(&mut s, "construct.plane.at_angle", json!({"axis": l, "angle": 0, "name": "Square"}));
@@ -1523,7 +1598,7 @@ fn plane_at_angle_from_one_sketch_line_is_square_to_its_sketch_and_turns_about_i
     let square = plane(&s, "Square");
     assert!(parallel(square.normal(), Vec3::Y), "square to XY through the line: {square:?}");
     // The square plane's normal, ±Y, turned 30 degrees about +X.
-    let (c, n) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+    let (c, n) = (30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
     let turned = plane(&s, "Turned");
     assert!(parallel(turned.normal(), Vec3::new(0.0, c, n)), "{turned:?}");
     for p in [Vec3::ZERO, Vec3::X * 30.0] {
@@ -1551,7 +1626,7 @@ fn plane_at_angle_from_one_sketch_line_is_square_to_its_sketch_and_turns_about_i
 /// goes onto another plane; undo, redo, save and open keep it on the line.
 #[test]
 fn plane_at_angle_from_one_sketch_line_follows_the_line_its_sketch_undo_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = sketch_with_two_lines(&mut s);
     run(&mut s, "construct.plane.at_angle", json!({"axis": {"sketch": sketch, "curve": "l"}, "angle": 0, "name": "P"}));
     // The line turned to (30, 30) in its sketch: the plane holds it and the sketch's normal, Z.
@@ -1573,7 +1648,7 @@ fn plane_at_angle_from_one_sketch_line_follows_the_line_its_sketch_undo_and_reop
     assert!(parallel(plane(&s, "P").normal(), Vec3::new(1.0, -1.0, 0.0)), "{:?}", plane(&s, "P"));
     run(&mut s, "edit.redo", json!({}));
     on_xz(&s);
-    let mut cold = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     cold.refresh();
     on_xz(&cold);
 }
@@ -1585,7 +1660,7 @@ fn plane_at_angle_from_one_sketch_line_follows_the_line_its_sketch_undo_and_reop
 /// (-sin A cos 30, cos A cos 30, sin 30), worked out by hand for A = 30 and 60 degrees.
 #[test]
 fn plane_at_angle_from_one_sketch_line_follows_a_dimension_that_turns_the_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]], "ids": ["ref"], "infer": false}));
@@ -1609,7 +1684,7 @@ fn plane_at_angle_from_one_sketch_line_follows_a_dimension_that_turns_the_line()
     run(&mut s, "parameters.change", json!({"name": "A", "expression": "60 deg"}));
     let turned = (Vec3::new(0.5, 0.866_025_4, 0.0), Vec3::new(-0.75, 0.433_012_7, 0.5));
     holds(&s, turned.0, turned.1);
-    let mut cold = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut cold = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     cold.refresh();
     holds(&cold, turned.0, turned.1);
 }
@@ -1618,7 +1693,7 @@ fn plane_at_angle_from_one_sketch_line_follows_a_dimension_that_turns_the_line()
 /// side, and at a whole turn the square plane itself; both hold the line.
 #[test]
 fn plane_at_angle_from_one_sketch_line_at_a_half_and_a_whole_turn_is_square_to_its_sketch() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = sketch_with_two_lines(&mut s);
     for (angle, name) in [("0 deg", "Square"), ("180 deg", "Half"), ("360 deg", "Whole")] {
         run(&mut s, "construct.plane.at_angle", json!({"axis": {"sketch": sketch, "curve": "l"}, "angle": angle, "name": name}));
@@ -1648,7 +1723,7 @@ fn same_point(a: Vec3, b: Vec3) -> bool {
 /// tolerance here, and it builds without a warning.
 #[test]
 fn plane_at_angle_past_a_million_degrees_builds_the_plane_of_its_remainder() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let axis = json!({"origin": [10, 0, 5], "dir": [0, 1, 0]});
     // 1000001 = 2777 * 360 + 281, 3600000 = 10000 * 360, 1e8 = 277777 * 360 + 280,
     // 1.72e8 = 477777 * 360 + 280.
@@ -1681,13 +1756,13 @@ fn plane_at_angle_past_a_million_degrees_builds_the_plane_of_its_remainder() {
 #[test]
 fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
     use solidcraft_doc::{Document, expr::Kind};
-    let mut s = Session::default();
+    let mut s = crate::session();
     let vals = std::collections::BTreeMap::new();
     // About world Y through the origin, XY's x axis turns to (cos a, 0, -sin a) and y stays Y:
     // the plane as it was built before this check, from the stored angle `a`.
     let as_before = |angle: &str| {
         let a = Document::eval_in(&vals, angle, Kind::Angle).unwrap();
-        (Vec3::ZERO, Vec3::new(a.cos(), 0.0, -a.sin()), Vec3::Y)
+        (Vec3::ZERO, Vec3::new(a.det_cos(), 0.0, -a.det_sin()), Vec3::Y)
     };
     let cases = [
         ("1e308 deg", "1.000e308 deg"),
@@ -1715,7 +1790,7 @@ fn plane_at_angle_too_large_to_be_exact_builds_as_before_and_warns() {
     }
 
     // A design saved with such an angle opens and rebuilds to the same planes and warnings.
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     for f in s.doc.features.iter() {
         assert_eq!(feature_notes(&reopened, f.id), feature_notes(&s, f.id), "{}", f.name);
         let (a, b) = (plane(&reopened, &f.name), plane(&s, &f.name));
@@ -1753,7 +1828,7 @@ fn legacy_plane_name(s: &mut Session, id: u64, name: &str) {
 
 #[test]
 fn construction_planes_cannot_take_origin_plane_names() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let made = run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Lid"}));
     let id = made["feature"].as_u64().unwrap();
     for alias in ["XY", "XZ", "YZ", "Top", "Front", "Right", " top ", "xz"] {
@@ -1776,7 +1851,7 @@ fn construction_planes_cannot_take_origin_plane_names() {
 #[test]
 fn ambiguity_error_names_the_other_origin_alias() {
     for (name, other) in [("Top", "XY"), ("XY", "Top"), ("Front", "XZ"), ("XZ", "Front"), ("Right", "YZ"), ("YZ", "Right")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let made = run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":5,"name":"Lid"}));
         legacy_plane_name(&mut s, made["feature"].as_u64().unwrap(), name);
         let error = s.execute("sketch.create", &json!({"plane":name})).unwrap_err().to_string();
@@ -1792,7 +1867,7 @@ fn ambiguity_error_names_the_other_origin_alias() {
 /// vertex, a sketch point or a construction point, and moving with the point.
 #[test]
 fn offset_plane_through_a_point_follows_the_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
     // Through the box's top corner, parallel to XY: the top face's plane.
@@ -1829,7 +1904,7 @@ fn offset_plane_through_a_point_follows_the_point() {
 #[test]
 fn offset_plane_redefine_maps_world_geometry_into_its_owning_component() {
     use solidcraft_doc::{FeatureKind, PlaneRef};
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
     run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[20,30,40],"axis":[0,1,0],"angle":"90 deg"}));
     let base = json!({"origin":[0,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]});
@@ -1856,7 +1931,7 @@ fn offset_plane_redefine_maps_world_geometry_into_its_owning_component() {
 /// hides its bodies and sketches.
 #[test]
 fn hiding_an_occurrence_hides_its_construction_geometry() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "Shelf"}));
     run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"}));
@@ -1878,7 +1953,7 @@ fn hiding_an_occurrence_hides_its_construction_geometry() {
 /// turns the cylinder, as its faces do. One also pinned to a fixed point stays where it is.
 #[test]
 fn construction_on_a_moved_body_moves_with_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
     run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "activate": false}));
     run(&mut s, "component.move_bodies", json!({"bodies": ["Pin"], "component": "Part"}));
@@ -1941,7 +2016,7 @@ fn a_construction_plane_keeps_the_size_it_is_given() {
 /// every z, its slope is x²/300 and its normal runs along (-x²/300, 1, 0).
 #[test]
 fn plane_tangent_to_a_spline_wall_takes_its_exact_normal() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
     let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
         .as_str()
@@ -1988,7 +2063,7 @@ fn plane_tangent_to_a_spline_wall_takes_its_exact_normal() {
 /// cylinder.
 #[test]
 fn plane_tangent_to_an_elliptic_wall_faces_out_of_the_solid() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
     run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
     run(&mut s, "sketch.finish", json!({}));
@@ -2005,7 +2080,7 @@ fn plane_tangent_to_an_elliptic_wall_faces_out_of_the_solid() {
 /// (0.5, -1, 0.5), along (1, -2, 1).
 #[test]
 fn plane_tangent_to_a_loft_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Upper"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
@@ -2023,7 +2098,7 @@ fn plane_tangent_to_a_loft_face() {
 /// keeps one built on the body where it was; both survive a reopen.
 #[test]
 fn move_carries_and_leaves_the_constructions_it_lists() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
     run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [5, 0, 10]}, "name": "PinAxis"}));
     run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 20]}, "name": "Pole"}));
@@ -2039,7 +2114,7 @@ fn move_carries_and_leaves_the_constructions_it_lists() {
     };
     check(&s);
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-    let mut cold = Session::new(reopened);
+    let mut cold = crate::session_new(reopened);
     cold.refresh();
     check(&cold);
     let error = s.execute("solid.move", &json!({"bodies": ["Pin"], "carry": ["Nope"]})).unwrap_err();
@@ -2051,7 +2126,7 @@ fn move_carries_and_leaves_the_constructions_it_lists() {
 /// move, which moves the pin, leaves the axis the first one already carried.
 #[test]
 fn a_split_move_carries_an_axis_once() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "B", "grounded": false}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
     run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [40, 0, 0]}));
@@ -2072,7 +2147,7 @@ fn a_split_move_carries_an_axis_once() {
 /// pole stands where a cold rebuild puts it, not where the cache last left it.
 #[test]
 fn a_carried_pole_follows_its_component_turning_as_a_cold_rebuild_does() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "B", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [20, 0, 5], "body_name": "Pin"}));
     run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 15, 0]}));
@@ -2085,7 +2160,7 @@ fn a_carried_pole_follows_its_component_turning_as_a_cold_rebuild_does() {
     assert!(errors.is_empty(), "{errors:?}");
     let (o, d) = axis(&s, "Pole");
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-    let mut cold = Session::new(reopened);
+    let mut cold = crate::session_new(reopened);
     cold.refresh();
     let (co, cd) = axis(&cold, "Pole");
     assert!(parallel(d, cd) && on_line(o, d, co), "cached {o:?} {d:?}, cold {co:?} {cd:?}");
@@ -2095,7 +2170,7 @@ fn a_carried_pole_follows_its_component_turning_as_a_cold_rebuild_does() {
 /// review): a pole named after another pole's id is the one carried.
 #[test]
 fn carry_finds_a_name_before_the_id_it_reads_as() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 5, 0]}, "b": {"point": [5, 5, 10]}, "name": "First"}));
     let first = s.doc.features.last().unwrap().id;
@@ -2113,7 +2188,7 @@ fn carry_finds_a_name_before_the_id_it_reads_as() {
 /// it was drawn. Deleting the pole leaves the Move working, with nothing to carry.
 #[test]
 fn a_carried_pole_unsuppressed_or_deleted_keeps_the_move_right() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut s, "construct.axis.two_points", json!({"a": {"point": [10, 10, 0]}, "b": {"point": [10, 10, 10]}, "name": "Pole"}));
     run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [30, 0, 0], "carry": ["Pole"], "name": "Shift"}));
@@ -2122,7 +2197,7 @@ fn a_carried_pole_unsuppressed_or_deleted_keeps_the_move_right() {
     let (o, d) = axis(&s, "Pole");
     assert!(on_line(o, d, Vec3::new(40.0, 10.0, 0.0)), "the pole went with the block again: {o:?} {d:?}");
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-    let mut cold = Session::new(reopened);
+    let mut cold = crate::session_new(reopened);
     cold.refresh();
     let (co, cd) = axis(&cold, "Pole");
     assert!(parallel(d, cd) && on_line(o, d, co), "cached {o:?} {d:?}, cold {co:?} {cd:?}");
@@ -2138,7 +2213,7 @@ fn a_carried_pole_unsuppressed_or_deleted_keeps_the_move_right() {
 #[test]
 fn a_pasted_move_carries_its_own_copy_of_the_pole() {
     use solidcraft_doc::FeatureKind;
-    let mut s = Session::default();
+    let mut s = crate::session();
     let c = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
     let cid = c["component"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "ArmBody"}));
@@ -2169,10 +2244,10 @@ fn plane_tangent_on_a_mesh_body_says_it_has_no_faces() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let stl = dir.join("cube.stl");
-    let mut cube = Session::default();
+    let mut cube = crate::session();
     run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
     run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     let _ = std::fs::remove_dir_all(&dir);
     let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
@@ -2192,10 +2267,10 @@ fn plane_tangent_on_a_converted_mesh_facet() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let stl = dir.join("cyl.stl");
-    let mut src = Session::default();
+    let mut src = crate::session();
     run(&mut src, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 60, "height": 200, "body_name": "Cyl"}));
     run(&mut src, "file.export", json!({"path": stl.to_string_lossy()}));
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     let _ = std::fs::remove_dir_all(&dir);
     let (name, mesh) =
@@ -2223,7 +2298,7 @@ fn plane_tangent_on_a_converted_mesh_facet() {
 /// Without the feature the same pick is the component origin's, saved as its datum.
 #[test]
 fn feature_named_like_a_datum_key_stays_reachable() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let made = run(&mut s, "component.create", json!({"name": "Child", "grounded": false}));
     let child = made["occurrence"].as_u64().unwrap();
     run(&mut s, "occurrence.move", json!({"occurrence": child, "translate": [100, 0, 0]}));
@@ -2235,8 +2310,8 @@ fn feature_named_like_a_datum_key_stays_reachable() {
     let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Perpendicular { line, .. } } = &f.kind else {
         panic!("{:?}", f.kind)
     };
-    let solidcraft_doc::construct::GeoRef::Axis { name } = line.as_ref() else { panic!("{:?}", line) };
-    assert_eq!(name.to_string(), key);
+    let solidcraft_doc::construct::GeoRef::Axis { feature } = line.as_ref() else { panic!("{:?}", line) };
+    assert_eq!(feature.0, s.doc.find_feature(&key).unwrap().id);
     // Without the feature the same pick is the component origin axis, saved as its datum: it
     // follows the placement instead of staying where it was picked.
     run(&mut s, "construct.plane.perpendicular", json!({"plane": "XY", "line": {"axis": crate::origins::key(&[child], "Y")}, "name": "Q"}));
@@ -2358,7 +2433,7 @@ fn planes_made_of_picks_in_a_moved_component_go_through_their_world_picks() {
         ("construct.plane.three_points", json!({"a":{"point":[50,0,0]},"b":{"point":[50,0,10]},"c":{"point":[60,5,7]},"name":"F"})),
     ];
     for (cmd, params) in cases {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
         run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,3]}));
         run(&mut s, "construct.axis.two_points", json!({"a":{"point":[50,0,0]},"b":{"point":[50,0,10]},"name":"Mast"}));
@@ -2374,7 +2449,7 @@ fn planes_made_of_picks_in_a_moved_component_go_through_their_world_picks() {
 /// as a reference on that edge or face, so it follows the model.
 #[test]
 fn snapped_centres_and_middles_follow_the_model() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
     run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 4, "height": "h + 2 mm", "operation": "cut"}));
@@ -2400,7 +2475,7 @@ fn snapped_centres_and_middles_follow_the_model() {
 /// origin too, not about the world origin, so they stay on the body.
 #[test]
 fn construction_on_a_body_turned_about_an_origin_turns_about_it_too() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
     run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [5, 0, 10]}, "name": "PinAxis"}));
     run(&mut s, "construct.point.center", json!({"of": {"edge": [5, 0, 20]}, "name": "PinTop"}));
@@ -2418,7 +2493,7 @@ fn construction_on_a_body_turned_about_an_origin_turns_about_it_too() {
 /// while hovering the flat face builds construction geometry and follows the model.
 #[test]
 fn flat_face_edge_middle_and_hole_centre_snaps_follow_the_model() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
     run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 4, "height": "h + 2 mm", "operation": "cut"}));
@@ -2455,7 +2530,7 @@ fn flat_face_edge_middle_and_hole_centre_snaps_follow_the_model() {
 /// not the center of the circular boundary rim edge.
 #[test]
 fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Sphere"}));
     // Cut off the bottom at Z < 6 with a box to create a spherical cap with a circular rim at Z = 6
     run(&mut s, "solid.box", json!({"corner": [-15, -15, -15], "length": 30, "width": 30, "height": 21, "operation": "cut"}));
@@ -2484,18 +2559,18 @@ fn an_axis_of_planes_a_hair_from_parallel_refuses_as_parallel() {
 /// tends to their parallel midplane (not the difference of the normals, which is about -Y).
 #[test]
 fn a_midplane_of_planes_facing_one_way_follows_their_parallel_midplane() {
-    let mut s = Session::default();
-    let (sin, cos) = (1.0_f64.to_radians().sin(), 1.0_f64.to_radians().cos());
+    let mut s = crate::session();
+    let (sin, cos) = (1.0_f64.to_radians().det_sin(), 1.0_f64.to_radians().det_cos());
     run(&mut s, "construct.plane.midplane", json!({"a": "XY", "b": {"plane": {"origin": [0, 0, 10], "normal": [0, sin, cos]}}, "name": "M"}));
     let m = plane(&s, "M");
     let half = 0.5_f64.to_radians();
-    assert!(parallel(m.normal(), Vec3::new(0.0, half.sin(), half.cos())), "{m:?}");
+    assert!(parallel(m.normal(), Vec3::new(0.0, half.det_sin(), half.det_cos())), "{m:?}");
 }
 
 /// A plane turned about an axis turns its frame with it: a quarter turn about Y takes x to -Z and keeps y.
 #[test]
 fn a_plane_at_an_angle_keeps_turning_its_frame() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "construct.plane.at_angle",
@@ -2508,7 +2583,7 @@ fn a_plane_at_an_angle_keeps_turning_its_frame() {
 /// A spline edge has no centre: the centre is refused as not circular, not fitted to its drawn points.
 #[test]
 fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
     let cubic = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 30]]}))["curves"][0]
         .as_str()

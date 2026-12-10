@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
@@ -168,7 +169,7 @@ fn a_dimension_is_the_same_size_on_paper_at_any_scale() {
         }
         // Each arrowhead is the arrow's own size: as long as it is, and as wide as its point opens there.
         let Terminator::Arrow { length_mm, angle, .. } = ARROW else { panic!("a dimension's arrowhead is an arrow") };
-        let wide = 2.0 * length_mm * (angle / 2.0).tan();
+        let wide = 2.0 * length_mm * (angle / 2.0).det_tan();
         for item in group.items.iter().filter(|item| matches!(item, Item::Fill { .. })) {
             let size = fill_box(item);
             assert!(close(size.max.x - size.min.x, length_mm) && close(size.max.y - size.min.y, wide), "{scale}: {size:?}");
@@ -249,7 +250,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
     for (other_side, degrees) in [(false, 60.0_f64), (true, 120.0)] {
         let tips = parts(&drawn(kind(other_side), 20.0, &sixty, "1", "1:1")).1;
         assert!(tips.iter().all(|t| close(t.len(), 20.0)), "{tips:?}");
-        let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).acos();
+        let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).det_acos();
         assert!((between - degrees.to_radians()).abs() < 1e-9, "{other_side}: {tips:?}");
     }
 
@@ -308,7 +309,7 @@ fn a_cones_angle_is_drawn_between_its_silhouettes() {
     let sides = [[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]];
     let tips = parts(&drawn(DimensionKind::Cone { face: face() }, 20.0, &sides, "120.0°", "1:1")).1;
     assert!(tips.len() == 2 && tips.iter().all(|t| close(t.len(), 20.0) && t.y < 0.0), "below the apex: {tips:?}");
-    let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).acos();
+    let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).det_acos();
     assert!((between - 120f64.to_radians()).abs() < 1e-9, "{tips:?}");
 }
 
@@ -340,7 +341,7 @@ fn a_narrow_angles_number_goes_outside_the_angle() {
     let angle = || DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
     let ten = 10f64.to_radians();
     let end = Vec2::from_angle(ten);
-    let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.tan()], [0.0, 0.0]];
+    let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.det_tan()], [0.0, 0.0]];
     let group = drawn(angle(), 10.0, &wedge, "10.00°", "1:1");
     let (centre, crossed) = text_crossed(&group, Vec2::ZERO, [Vec2::X, end]);
     // From the tip at 10°, along the tangent there: a tail of 2 arrows, a gap and the box's half reach.
@@ -350,7 +351,7 @@ fn a_narrow_angles_number_goes_outside_the_angle() {
     assert!(!crossed, "{:?}", parts(&group));
 
     // A cone 10° across, its silhouettes running out from its apex: the same.
-    let (c, s) = ((ten / 2.0).cos(), (ten / 2.0).sin());
+    let (c, s) = ((ten / 2.0).det_cos(), (ten / 2.0).det_sin());
     let sides = [[0.0, 0.0], [50.0 * c, -50.0 * s], [0.0, 0.0], [50.0 * c, 50.0 * s]];
     let group = drawn(DimensionKind::Cone { face: face() }, 10.0, &sides, "10.0°", "1:1");
     let rays = [Vec2::new(c, -s), Vec2::new(c, s)];
@@ -583,6 +584,28 @@ fn ordinate_numbers_that_would_overlap_move_apart_and_their_leaders_jog() {
     let (centre, two) = middle(30.0, 31.0);
     assert!(two == 2 && close(centre, 30.5), "{centre} of {two}");
     assert!(lines.iter().any(|l| l.len() == 2 && close(l[0].x, 0.0)), "the origin's has room: {lines:?}");
+}
+
+/// An ordinate set from the hole at x = 30 to holes at 10 and 60 (#15539): the one before its origin
+/// is one more place along the same line, its leader up to y = 25 like the others and its number,
+/// -20.00, first along it, left of the origin's 0. The layout is the one a set on one side gets.
+#[test]
+fn an_ordinate_before_its_origin_is_one_more_place_along_its_line() {
+    let kind = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+    let member = |value: f64| Member { measured: Measured { value, foreshortened: false }, text: format!("{value:.2}") };
+    let mut r = read(&[[30.0, 15.0], [10.0, 15.0], [60.0, 15.0]], "30");
+    r.text = None;
+    r.members = vec![member(-20.0), member(30.0)];
+    let group = laid(&dimension(kind, 10.0, TextPlace::Centred), &r, &view_at("1:1")).unwrap().group;
+    let texts = runs(&group);
+    assert_eq!(texts.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["-20.00", "0", "30.00"]);
+    for (run, x) in texts.iter().zip([10.0, 30.0, 60.0]) {
+        assert!(close(run.origin.x, x + TEXT_MM * 0.5) && close(run.origin.y, 25.0 + SIZES.gap), "{}: {:?} at {x}", run.text, run.origin);
+    }
+    let (lines, tips) = parts(&group);
+    assert!(tips.is_empty(), "no arrows: {tips:?}");
+    let ends: Vec<(f64, f64)> = lines.iter().filter_map(|line| line.last().map(|p| (p.x, p.y))).collect();
+    assert!(ends.len() == 3 && ends.iter().all(|(_, y)| close(*y, 25.0)), "{ends:?}");
 }
 
 /// A chain as long as a chain goes, with tight spans between its points, stays in one group.
@@ -981,12 +1004,12 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
     let after = |d: &Dimension, r: &Resolved, drag: Drag| {
-        let (offset_mm, text) =
-            dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, drag).unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
+        let (offset_mm, text) = dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag)
+            .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
     let at = Vec2::new;
-    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     for points in [[[0.0, 0.0], [80.0, 0.0]], [[0.0, 0.0], [0.0, 80.0]], [[0.0, 0.0], [80.0 * c, 80.0 * s]]] {
         for text in ["80.00", "80\n00"] {
             let (d, r) = (dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred), read(&points, text));
@@ -1008,7 +1031,10 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
             assert!(off_the_line(&after(&d, &shaft, Drag::Line(p)), p) < 1e-9, "{p:?}");
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
-        assert_eq!(dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, Drag::Line(at(20.0, 0.0))), Err(NotDragged::BetweenEnds));
+        assert_eq!(
+            dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0))),
+            Err(NotDragged::BetweenEnds)
+        );
     }
 
     // An angle and a cone, each with its vertex at the origin.
@@ -1044,7 +1070,10 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let p = at(25.0, -12.0);
     let moved = after(&chain, &holes, Drag::Line(p));
     assert!(moved.arrows.len() == 6 && moved.arrows.iter().all(|(tip, _)| close(tip.y, p.y)), "{moved:?}");
-    assert_eq!(dragged(&chain, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, Drag::Text(p)), Err(NotDragged::ChainText));
+    assert_eq!(
+        dragged(&chain, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(p)),
+        Err(NotDragged::MemberTexts)
+    );
 }
 
 /// Any measured points and offsets, at the sizes and shapes that break layouts (zero spans, equal
@@ -1086,7 +1115,7 @@ fn hostile_points_and_offsets_never_panic() {
             let d = dimension(kind, offset, text);
             let direction = if next() % 2 == 0 { TextDirection::Aligned } else { TextDirection::Unidirectional };
             for drag in [Drag::Text(to), Drag::Line(to)] {
-                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, None, direction, &fonts, drag);
+                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, None, direction, &fonts, ViewShape::default(), drag);
             }
             if let Some(on) = laid_as(&d, &read(&points, "1"), &view_at("1:5"), 0.0, direction) {
                 let layout = on.layout;
@@ -1170,7 +1199,8 @@ fn unidirectional_drag_and_rotated_view_keep_text_horizontal() {
         assert_eq!(lines_as(&on.layout, LineRole::Dimension).len(), 2, "rotation {rotation}: {:?}", on.layout);
 
         for p in [at(25.0, 30.0), at(-15.0, 20.0)] {
-            let (offset_mm, text) = dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, Drag::Text(p)).unwrap();
+            let (offset_mm, text) =
+                dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), Drag::Text(p)).unwrap();
             let moved = laid_as(&Dimension { offset_mm, text, ..d.clone() }, &r, &frame, rotation, TextDirection::Unidirectional).unwrap();
             assert!(box_centre(&moved.layout).dist(p) < 1e-9, "rotation {rotation} {p:?}: {:?}", moved.layout);
             assert!(close(runs(&moved.group)[0].angle, 0.0), "rotation {rotation} {p:?}");
@@ -1250,4 +1280,66 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
+}
+
+/// A drag keeps the first side, positive then negative, whose offset is on it ([`side_of`]: -0.0 is on
+/// the positive side), and is refused when neither is.
+#[test]
+fn a_drag_keeps_the_first_side_its_offset_is_on() {
+    let kept = on_its_side(|side| Ok((-0.0 * side, TextPlace::Centred)), NotDragged::WithinSet);
+    assert_eq!(kept.map(|(offset, _)| (offset, offset.is_sign_negative())), Ok((0.0, true)), "-0.0 on the positive side");
+    let negative = on_its_side(|side| Ok((side - 3.0, TextPlace::Centred)), NotDragged::WithinSet);
+    assert_eq!(negative, Ok((-4.0, TextPlace::Centred)));
+    assert_eq!(on_its_side(|side| Ok((-side, TextPlace::Centred)), NotDragged::BetweenEnds), Err(NotDragged::BetweenEnds));
+}
+
+/// A set's line dragged through a point ([`dragged`]) runs through it past what it measures: a
+/// baseline's nearest member's line, above the holes or below them, and every ordinate leader's end.
+/// A point between the highest hole and the lowest is refused, as is a text drag, whose numbers sit
+/// on their members. An ordinate's leaders stand off what its view draws too, and end no nearer it
+/// than the shortest set its layout draws.
+#[test]
+fn a_sets_line_is_dragged_past_its_outermost_point() {
+    let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
+    let member = |value: f64| Member { measured: Measured { value, foreshortened: false }, text: format!("{value:.2}") };
+    let mut holes = read(&[[0.0, 0.0], [10.0, 5.0], [30.0, 0.0], [60.0, 8.0]], "60");
+    holes.text = None;
+    holes.members = vec![member(10.0), member(30.0), member(60.0)];
+    let at = Vec2::new;
+    let baseline = DimensionKind::Baseline { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+    let ordinate = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+    let drag = |kind: &DimensionKind, shape: ViewShape<'_>, p: Vec2| {
+        let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
+        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p)).map(|(offset_mm, text)| Dimension {
+            offset_mm,
+            text,
+            ..d
+        })
+    };
+    let after = |kind: &DimensionKind, p: Vec2| {
+        laid(&drag(kind, ViewShape::default(), p).unwrap_or_else(|why| panic!("{p:?}: {why:?}")), &holes, &frame).unwrap().group
+    };
+    // Above, 12 past the highest hole (y 8); below, 15 past the lowest (y 0).
+    for (p, above) in [(at(25.0, 20.0), true), (at(25.0, -15.0), false)] {
+        let tips = parts(&after(&baseline, p)).1;
+        let heights = tips.iter().map(|tip| tip.y);
+        let nearest = if above { heights.fold(f64::INFINITY, f64::min) } else { heights.fold(f64::NEG_INFINITY, f64::max) };
+        assert!(tips.len() == 6 && close(nearest, p.y), "{p:?}: {tips:?}");
+        let leaders = parts(&after(&ordinate, p)).0;
+        assert!(leaders.len() == 4 && leaders.iter().all(|l| l.last().is_some_and(|end| close(end.y, p.y))), "{p:?}: {leaders:?}");
+    }
+    for kind in [&baseline, &ordinate] {
+        assert_eq!(drag(kind, ViewShape::default(), at(25.0, 4.0)).map(|d| d.offset_mm), Err(NotDragged::WithinSet));
+        let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
+        let text = dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(at(25.0, 20.0)));
+        assert_eq!(text, Err(NotDragged::MemberTexts));
+    }
+    // The view draws up to y 14: the ordinate's offset is from there, a baseline's from its highest hole.
+    let boundary: Aabb2 = [at(-5.0, -2.0), at(70.0, 14.0)].into_iter().collect();
+    let view = || ViewShape { boundary: Some(boundary), lines: None, neighbours: &[] };
+    assert!(close(drag(&ordinate, view(), at(25.0, 34.0)).unwrap().offset_mm, 20.0));
+    assert!(close(drag(&baseline, view(), at(25.0, 34.0)).unwrap().offset_mm, 26.0));
+    // Nearer the view than the shortest set, its leaders end where the layout draws them.
+    assert!(close(drag(&ordinate, view(), at(25.0, 14.5)).unwrap().offset_mm, SHORTEST_SET_MM));
+    assert_eq!(drag(&ordinate, view(), at(25.0, 10.0)).map(|d| d.offset_mm), Err(NotDragged::WithinSet), "inside what the view draws");
 }
