@@ -4193,7 +4193,9 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
     let mut features = Vec::new();
     let mut lists: [(&str, Vec<Value>); 3] = [("created_bodies", Vec::new()), ("changed_bodies", Vec::new()), ("removed_bodies", Vec::new())];
-    let mut last = Value::Null;
+    // The first feature's reply, which `feature` names: its name and warning go with it.
+    let mut first = Value::Null;
+    let (mut bodies, mut warnings) = (None, Vec::new());
     for p in &about_once(moves) {
         let reply = move_body_feature(s, p)?;
         features.push(reply.get("feature").cloned().unwrap_or(Value::Null));
@@ -4204,18 +4206,27 @@ fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
                 }
             }
         }
-        last = reply;
-    }
-    if let Some(out) = last.as_object_mut() {
-        if let Some(first) = features.first() {
-            out.insert("feature".into(), first.clone());
+        // Every body after the last move.
+        bodies = reply.get("bodies").cloned();
+        warnings.extend(reply.get("warning").and_then(Value::as_str).map(str::to_string));
+        if first.is_null() {
+            first = reply;
         }
+    }
+    if let Some(out) = first.as_object_mut() {
         out.insert("features".into(), Value::Array(features));
         for (key, list) in lists {
             out.insert(key.into(), Value::Array(list));
         }
+        if let Some(bodies) = bodies {
+            out.insert("bodies".into(), bodies);
+        }
+        // Each feature's warning: none is dropped for being another frame's.
+        if !warnings.is_empty() {
+            out.insert("warning".into(), Value::String(warnings.join(" ")));
+        }
     }
-    Ok(last)
+    Ok(first)
 }
 
 /// The occurrence paths a copying move copies (`occurrences`, root first), `None` when it names
