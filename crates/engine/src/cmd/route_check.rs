@@ -407,10 +407,25 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
     // The shapes the motion's poses solve: the reply's `shape` block, and the same solved shapes
     // for the overlap check, so both speak about one cable a pose.
+    // Where the user accepted an installation, the chain follows it: the first pose is seeded
+    // from the accepted shape, and the reply says it did. A saved centreline that does not read
+    // back says so too, and the chain starts cold.
+    let accepted = saved.and_then(|route| route.accepted.as_ref());
+    let accepted_seed = accepted.and_then(|accepted| accepted.seed());
+    let followed_accepted = accepted.map(|_| accepted_seed.is_some());
     let (shape, solved_at) = match lengths.as_ref() {
         Some(lengths) => {
-            let (shape, solved) =
-                shapes(&sampled, &sampled_directions, &flags, lengths, default_radius, explicit_od.or(saved.and_then(|r| r.od)), cmd)?;
+            let (shape, solved) = shapes(
+                &sampled,
+                &sampled_directions,
+                &flags,
+                lengths,
+                default_radius,
+                explicit_od.or(saved.and_then(|r| r.od)),
+                accepted_seed.as_ref(),
+                followed_accepted,
+                cmd,
+            )?;
             (Some(shape), Some(solved))
         }
         None => (None, None),
@@ -466,12 +481,15 @@ fn shapes(
     lengths: &[f64],
     radius: Option<f64>,
     od: Option<f64>,
+    initial: Option<&Shape>,
+    followed_accepted: Option<bool>,
     cmd: &str,
 ) -> Result<(RouteShape, Vec<std::result::Result<Shape, ShapeError>>)> {
     let world = |v: Vec3| [v.x, v.y, v.z];
     // The last pose that solved: the next pose is seeded from it, over any that failed between,
-    // as the loop follows one cable.
-    let mut seed: Option<Shape> = None;
+    // as the loop follows one cable. The chain starts from the accepted installation where the
+    // route holds one.
+    let mut seed: Option<Shape> = initial.cloned();
     let mut solved_at = Vec::with_capacity(sampled.len());
     let mut samples = Vec::with_capacity(sampled.len());
     let mut tightest: Option<RouteBend> = None;
@@ -518,7 +536,7 @@ fn shapes(
             }
         }
     }
-    Ok((RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact) }, solved_at))
+    Ok((RouteShape { samples, tightest, poses_below_radius: radius.map(|_| below), self_contact: od.map(|_| contact), followed_accepted }, solved_at))
 }
 
 /// Why no cable body stands at a pose, from the shape that did not solve. The same failure is in

@@ -1970,6 +1970,10 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 `exhausted` (`limit` is `fuel`, `memory_mib`, `host_calls`, `stack_kib`, `deadline_ms` or `design_mib`, with
 `allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
 
+Native `file` and `doc` commands also stay within the caller's file scope. Plugin grants cannot widen it.
+Plugin scopes exclude hidden descendants, including when the caller explicitly approves a folder.
+Named grants and read-only input grants retain these caller restrictions.
+
 ## Plugin data in a design
 
 A plugin chooses the lifetime of each setting. Keep values that determine a particular part
@@ -2043,9 +2047,28 @@ Revoking approvals or disabling the plugin keeps its settings.
 
 ### Design storage (`storage@0.1`)
 
-A design container reserves `plugins/<plugin-id>/` for a plugin's own files. They are kept and
-saved back untouched when the plugin is missing, and opening a design never fails because a plugin
-is missing.
+A design container reserves `plugins/<plugin-id>/` for a plugin's own files. A supported key is
+`<plugin-id>/<relative-path>`, at most 255 bytes including the id and separators. The id has
+1..64 lowercase ASCII letters, digits or internal hyphens. Each path component contains ASCII
+letters, digits, `.`, `_` or `-`; it must be nonempty and cannot start with `.`. Unsupported names
+are ignored.
+
+SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
+excess files and unreadable supported data never prevent a design from opening. Readable files
+within the limit remain available, and warnings name supported files left out and the reasons.
+An incomplete design remains editable and autosaves normally. Use **Save As** to save your work
+to a different .sc file: it keeps all readable data and the warning, but cannot recreate the
+omitted files. SolidCraft refuses to overwrite the original source (including its filesystem
+aliases) while plugin data is missing. Recovery snapshots and partial copies record the omitted
+filenames, reasons and original source paths, so reopening or recovering them keeps this
+protection. It survives undo, cloning and edits to loaded files; saving the copy again is allowed.
+Keep the original to recover its unread data separately. Plain JSON still cannot carry loaded
+binary files; use a container for those.
+
+When nothing is missing, readable files are saved back byte for byte even if the plugin is absent.
+Every container writer checks the file count once before writing, including designs without mesh
+imports. Low-level byte encoders can make partial snapshots with omission evidence; file writers
+must check the recorded source paths before replacing a file.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it

@@ -858,8 +858,11 @@ fn update_from_design(s: &mut Session, p: &Value) -> Result<Value> {
 fn not_captured(s: &Session) -> Vec<String> {
     // Before any row was put on the design in this session: the design as it was opened or last saved.
     // A row put on the design and undone since (another active row) falls back the same way.
+    // The row by its id, which a rename keeps.
     let baseline = match &s.config_baseline {
-        Some((id, baseline)) if *id == s.document_id && baseline.configs.active == s.doc.configs.active => baseline,
+        Some((id, baseline)) if *id == s.document_id && baseline.configs.active_row().map(|r| r.id) == s.doc.configs.active_row().map(|r| r.id) => {
+            baseline
+        }
         _ => &s.saved,
     };
     let columns = &s.doc.configs.columns;
@@ -1044,6 +1047,29 @@ mod tests {
         assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
     }
 
+    /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
+    /// rename, as the text parameter's own expression does, and keeps the parameter from being
+    /// deleted while it reads it.
+    #[test]
+    fn a_text_cell_built_from_a_parameter_follows_its_rename() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "'STRIP-' + number(k, 0)", "unit": "text"}));
+        run(&mut s, "parameters.add", json!({"name": "tag", "expression": "'T'", "unit": "text"}));
+        run(&mut s, "config.configure", json!({"params": ["code", "tag"]}));
+        run(&mut s, "config.row", json!({"name": "Long", "values": {"code": "'LONG-' + number(k, 0)", "tag": "k plain"}}));
+        run(&mut s, "parameters.rename", json!({"name": "k", "new_name": "n"}));
+        let long = s.doc.configs.row(solidcraft_doc::config::RowKey::Name("Long")).map(|r| r.cells.clone());
+        assert_eq!(long, Some(vec!["'LONG-' + number(n, 0)".to_string(), "k plain".to_string()]), "a text as typed is not renamed");
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        assert_eq!(s.doc.text_value("code", &s.doc.param_values().0).ok().as_deref(), Some("LONG-4"));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        // Only the row reads n now: deleting it is refused, naming the row.
+        run(&mut s, "parameters.change", json!({"name": "code", "expression": "'X'"}));
+        let e = s.execute("parameters.delete", &json!({"name": "n"})).unwrap_err().to_string();
+        assert!(e.contains("Long"), "{e}");
+    }
+
     #[test]
     fn configuration_alternative_body_names_two() {
         check_alternative_body_names(2);
@@ -1092,6 +1118,28 @@ mod tests {
     #[test]
     fn coexisting_body_names_stay_pinned_after_plain_suppression() {
         check_coexisting_body_names(false);
+    }
+
+    /// Renaming the active row keeps what Update from Design compares with: it still lists only
+    /// the changes made since the row was put on the design, not every change since the design
+    /// was opened.
+    #[test]
+    fn renaming_the_active_row_keeps_what_update_from_design_compares_with() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["w"]}));
+        run(&mut s, "parameters.add", json!({"name": "extra", "expression": "5 mm"}));
+        run(&mut s, "config.row", json!({"name": "Wide", "values": {"w": "20 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Wide"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        run(&mut s, "config.row", json!({"name": "Wide", "rename": "Broad"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]), "{res}");
+        // A change made after the rename is still listed.
+        run(&mut s, "parameters.change", json!({"name": "extra", "expression": "6 mm"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!(["param:extra"]), "{res}");
     }
 
     #[test]
@@ -1828,6 +1876,29 @@ mod tests {
         assert_eq!(rule["length_unit"], "mm");
         let preview = run(&mut s, "config.preview", json!({"row":"Default"}));
         assert_eq!(preview["trace"][1]["matched"], true);
+    }
+
+    /// A rule keeps the unit it was written in. Edited after the design went to inches, its bare
+    /// number for a feature length is still read in mm, so the next unit change writes `mm` after
+    /// it, not the inches the design had.
+    #[test]
+    fn a_rule_with_its_own_unit_keeps_its_feature_length_through_two_unit_changes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":20,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        let rule = |value: &str| json!({"rule":{"id":"drive","name":"Stock","condition":{"type":"always"},"effect":{"type":"drive_parameter","parameter":length,"expression":value}}});
+        run(&mut s, "config.rule", rule("12"));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "config.rule", rule("13"));
+        assert_eq!(s.doc.configs.rules[0].length_unit.as_deref(), Some("mm"));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "13 mm long in the inch design");
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        let rule = serde_json::to_value(&s.doc.configs.rules[0]).unwrap();
+        assert_eq!(rule["effect"]["expression"], "13 mm");
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        assert!((volume(&mut s) - 2600.0).abs() < 1e-6, "still 13 mm long in the cm design");
     }
 
     #[test]
@@ -2734,5 +2805,24 @@ mod tests {
         run(&mut s, "config.column", json!({"feature": "Extra"}));
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!([]));
+    }
+    /// A text with spaces at its ends, or quotes of its own, is put in a row so that applying the
+    /// row gives back that text: the table matches the design it was taken from, and switching
+    /// away and back returns the same text.
+    #[test]
+    fn a_text_taken_into_a_row_comes_back_unchanged() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        for (name, typed) in [("padded", "'  padded  '"), ("quoted", "'''quoted'''"), ("looks_built", "'''A'' + k'")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": typed, "unit": "text"}));
+        }
+        let before = s.doc.text_params.clone();
+        let table = run(&mut s, "config.configure", json!({"params": ["padded", "quoted", "looks_built"]}));
+        assert_eq!(table["matches"], true, "{table}");
+        run(&mut s, "config.row", json!({"name": "Other", "values": {"padded": "x", "quoted": "y", "looks_built": "z"}}));
+        run(&mut s, "config.activate", json!({"row": "Other"}));
+        let back = run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(s.doc.text_params, before);
+        assert_eq!(back["matches"], true, "{back}");
     }
 }

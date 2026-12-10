@@ -66,12 +66,15 @@ pub fn unquote(s: &str) -> String {
 /// import would read as something else, as one quoted text with its quotes doubled, so the import
 /// gives back the same text. That is a text that reads like one built from parameters
 /// (`"A" + k`), which the import would build, and a text with a space at an end or in quotes
-/// itself (`"A"`), which the import would take off ([`unquote`]). Anything else as it is.
+/// itself (`"A"`), which the import would take off ([`unquote`]). Anything else as it is. The
+/// quote is the one the text holds fewer of, so the export is never longer than the text as it
+/// was typed, and an import, which takes at most 4096 bytes, takes it back.
 pub fn exported(text: &str, built: bool) -> String {
     if built || (!is_built(text) && unquote(text) == text) {
         return text.to_string();
     }
-    format!("'{}'", text.replace('\'', "''"))
+    let q = if text.matches('"').count() < text.matches('\'').count() { '"' } else { '\'' };
+    format!("{q}{}{q}", text.replace(q, &format!("{q}{q}")))
 }
 
 /// Whether a text parameter's input is a words expression built from parameters rather than a
