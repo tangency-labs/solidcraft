@@ -1185,6 +1185,13 @@ fn run_macro(body: &str, params: Vec<f64>) -> Result<Vec<Island>, String> {
                 if count > MAX_OUTLINE_POINTS {
                     return Err(format!("an aperture macro outline has more than {MAX_OUTLINE_POINTS} points"));
                 }
+                // An outline lists the point it starts at and then `count` more. One that lists
+                // fewer is broken, and building the points it leaves out would cost as much as
+                // the ones it claims.
+                let given = words.len().saturating_sub(3) / 2;
+                if given < count + 1 {
+                    return Err(format!("an aperture macro outline needs {} points and lists {given}", count + 1));
+                }
                 let deg = arg(5 + 2 * count);
                 let pts: Vec<Vec2> = (0..=count).map(|k| turn(Vec2::new(arg(3 + 2 * k), arg(4 + 2 * k)), deg)).collect();
                 polygon(&pts)
