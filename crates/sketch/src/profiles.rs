@@ -1755,20 +1755,78 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
 }
 
 /// Island results by fingerprint, shared by every search (live drag frames, evaluation, the
-/// profile pickers). Bounded: it is emptied when it grows past its limits.
+/// profile pickers). Bounded: past its limits, the islands used least recently are dropped one
+/// by one, so the ones every search still asks for (all but the dragged one) stay (#28649).
 mod island_cache {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use super::Island;
 
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_WEIGHT: usize = 250_000;
+    pub(super) const MAX_ENTRIES: usize = 4096;
+    pub(super) const MAX_WEIGHT: usize = 250_000;
+
+    struct Entry {
+        island: Arc<Island>,
+        weight: usize,
+        /// When it was last put or found: its key in [`Cache::order`].
+        used: u64,
+    }
 
     #[derive(Default)]
-    struct Cache {
-        map: HashMap<u128, Arc<Island>>,
+    pub(super) struct Cache {
+        map: HashMap<u128, Entry>,
+        /// The keys by their last use, oldest first.
+        order: BTreeMap<u64, u128>,
+        clock: u64,
         weight: usize,
+    }
+
+    impl Cache {
+        pub(super) fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+            let entry = self.map.get_mut(&key)?;
+            self.order.remove(&entry.used);
+            self.clock += 1;
+            entry.used = self.clock;
+            self.order.insert(self.clock, key);
+            Some(Arc::clone(&entry.island))
+        }
+
+        pub(super) fn put(&mut self, key: u128, island: &Arc<Island>) {
+            let weight = island_weight(island);
+            if weight > MAX_WEIGHT {
+                return;
+            }
+            if let Some(old) = self.map.remove(&key) {
+                self.order.remove(&old.used);
+                self.weight = self.weight.saturating_sub(old.weight);
+            }
+            while self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                let Some((_, oldest)) = self.order.pop_first() else { break };
+                if let Some(old) = self.map.remove(&oldest) {
+                    self.weight = self.weight.saturating_sub(old.weight);
+                }
+            }
+            self.clock += 1;
+            self.order.insert(self.clock, key);
+            self.map.insert(key, Entry { island: Arc::clone(island), weight, used: self.clock });
+            self.weight += weight;
+        }
+
+        /// The number of islands held and their weight, after checking that the order and the
+        /// weight agree with the entries.
+        #[cfg(test)]
+        pub(super) fn len_and_weight(&self) -> (usize, usize) {
+            assert_eq!(self.order.len(), self.map.len());
+            assert!(self.map.iter().all(|(key, e)| self.order.get(&e.used) == Some(key)));
+            assert_eq!(self.map.values().map(|e| e.weight).sum::<usize>(), self.weight);
+            (self.map.len(), self.weight)
+        }
+    }
+
+    /// Rough size of an island, for bounding the cache.
+    pub(super) fn island_weight(island: &Island) -> usize {
+        island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1
     }
 
     fn cache() -> &'static Mutex<Cache> {
@@ -1777,21 +1835,12 @@ mod island_cache {
     }
 
     pub(super) fn get(key: u128) -> Option<Arc<Island>> {
-        cache().lock().ok()?.map.get(&key).cloned()
+        cache().lock().ok()?.get(key)
     }
 
     pub(super) fn put(key: u128, island: &Arc<Island>) {
-        let Ok(mut c) = cache().lock() else { return };
-        let weight: usize = island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1;
-        if weight > MAX_WEIGHT {
-            return;
-        }
-        if c.map.len() >= MAX_ENTRIES || c.weight.saturating_add(weight) > MAX_WEIGHT {
-            c.map.clear();
-            c.weight = 0;
-        }
-        if c.map.insert(key, Arc::clone(island)).is_none() {
-            c.weight += weight;
+        if let Ok(mut c) = cache().lock() {
+            c.put(key, island);
         }
     }
 }
@@ -5895,6 +5944,182 @@ mod tests {
             assert_eq!(new, old);
             println!("island course splits: old {old_splits}, new {new_splits}");
             assert!(new_splits > 100 && old_splits >= 3 * new_splits, "old {old_splits}, new {new_splits}");
+        }
+    }
+
+    /// #28649: a full island cache drops the islands used least recently, one by one, instead of
+    /// emptying itself. What it answers does not change, only how often it has the answer.
+    mod island_cache_eviction {
+        use super::*;
+        use crate::profiles::island_cache::{Cache, MAX_ENTRIES, MAX_WEIGHT, island_weight};
+        use std::collections::HashMap;
+
+        /// The cache before #28649, kept as the reference: emptied whole when an island does not fit.
+        #[derive(Default)]
+        struct Emptied {
+            map: HashMap<u128, Arc<Island>>,
+            weight: usize,
+        }
+
+        trait IslandCache {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>>;
+            fn put(&mut self, key: u128, island: &Arc<Island>);
+        }
+
+        impl IslandCache for Emptied {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                self.map.get(&key).cloned()
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>) {
+                let weight = island_weight(island);
+                if weight > MAX_WEIGHT {
+                    return;
+                }
+                if self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                    self.map.clear();
+                    self.weight = 0;
+                }
+                if self.map.insert(key, Arc::clone(island)).is_none() {
+                    self.weight += weight;
+                }
+            }
+        }
+
+        impl IslandCache for Cache {
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                Cache::get(self, key)
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>) {
+                Cache::put(self, key, island);
+            }
+        }
+
+        /// [`search`] through `cache`, counting the islands it computes.
+        fn search_through(sk: &Sketch, cache: &mut impl IslandCache, computed: &mut usize) -> Vec<Profile> {
+            let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
+                .iter()
+                .map(|group| {
+                    let key = fingerprint(sk, group, MAX_EDGES);
+                    if let Some(hit) = cache.get(key) {
+                        return hit;
+                    }
+                    *computed += 1;
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES));
+                    cache.put(key, &island);
+                    island
+                })
+                .collect();
+            assemble(sk, &found)
+        }
+
+        /// Whether `cache` has `key`, checking that it answers `island`; puts it when not.
+        fn ask(cache: &mut impl IslandCache, key: u128, island: &Arc<Island>) -> bool {
+            let hit = cache.get(key);
+            if let Some(hit) = &hit {
+                assert!(Arc::ptr_eq(hit, island), "key {key}");
+            } else {
+                cache.put(key, island);
+            }
+            hit.is_some()
+        }
+
+        /// An island of `weight` (even, 8 or more): one polygon of `weight / 2 - 1` corners.
+        fn island_of(weight: usize) -> Arc<Island> {
+            let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
+            let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
+            Arc::new(Island { loops: vec![lp], incomplete: false })
+        }
+
+        /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
+        /// the cache with one frame's moved circles but not with two, so the old cache emptied
+        /// itself on most frames and computed every island again; now a frame computes the moved
+        /// ones only. Both give, on every frame, what a search without the cache finds. The
+        /// circles are far enough apart for each to be an island of its own: [`islands`] boxes a
+        /// circle small against the sketch by its point at angle 0 grown by twice its radius.
+        #[test]
+        fn a_full_island_cache_keeps_the_islands_a_drag_does_not_move() {
+            let mut sk = Sketch::new();
+            let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
+            add(&mut sk, 0);
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES));
+            let moved = 10;
+            let held = MAX_WEIGHT / w - moved - 1;
+            for k in 1..held + moved {
+                add(&mut sk, k);
+            }
+            assert_eq!(islands(&sk, &searched_curves(&sk)).len(), held + moved);
+            let centres: Vec<usize> = sk.curves[held..]
+                .iter()
+                .map(|curve| match curve.kind {
+                    CurveKind::Circle { c, .. } => c,
+                    _ => panic!("a circle"),
+                })
+                .collect();
+            let (mut old, mut new, mut old_count, mut new_count) = (Emptied::default(), Cache::default(), 0, 0);
+            for frame in 0..20 {
+                for &p in &centres {
+                    sk.points[p].pos.y = 5.0 * f64::from(frame);
+                }
+                let fresh = search(&sk, MAX_EDGES, true, false).profiles;
+                assert_same(&search_through(&sk, &mut old, &mut old_count), &fresh);
+                assert_same(&search_through(&sk, &mut new, &mut new_count), &fresh);
+            }
+            assert_eq!(new_count, held + moved + 19 * moved);
+            assert!(old_count >= 5 * new_count, "{old_count} islands computed before, {new_count} now");
+        }
+
+        /// Random gets and puts (fixed seed): a hit is the island put under that key, and the
+        /// cache stays within both limits, its weight that of what it holds. There are more keys
+        /// than `MAX_ENTRIES`, and one in two hundred is heavy: each limit is reached in turn.
+        #[test]
+        fn the_island_cache_stays_within_its_limits_and_answers_what_was_put() {
+            let (light, heavy) = (island_of(8), island_of(10_000));
+            let (mut old, mut new, mut old_hits, mut new_hits) = (Emptied::default(), Cache::default(), 0, 0);
+            let (mut full_of_islands, mut full_of_weight) = (false, false);
+            let mut state = 28_649_u64;
+            for step in 0..20_000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = u128::from(state % 6_000);
+                let island = if key % 200 == 0 { &heavy } else { &light };
+                old_hits += usize::from(ask(&mut old, key, island));
+                new_hits += usize::from(ask(&mut new, key, island));
+                if step % 64 == 63 {
+                    let (len, weight) = new.len_and_weight();
+                    assert!(len <= MAX_ENTRIES && weight <= MAX_WEIGHT, "{len} islands of weight {weight}");
+                    full_of_islands |= len == MAX_ENTRIES;
+                    full_of_weight |= weight > MAX_WEIGHT - 10_000;
+                }
+            }
+            assert!(full_of_islands && full_of_weight);
+            assert!(old_hits > 0 && new_hits > 0, "{old_hits} {new_hits}");
+        }
+
+        /// At the limits: an island heavier than the whole cache is not kept, one exactly as heavy
+        /// is and drops all others; putting a key again does not count it twice; past
+        /// `MAX_ENTRIES` the island used least recently goes, not the one found last.
+        #[test]
+        fn the_island_cache_at_its_limits() {
+            let light = island_of(8);
+            let mut cache = Cache::default();
+            cache.put(1, &light);
+            cache.put(2, &island_of(MAX_WEIGHT + 2));
+            assert!(cache.get(2).is_none());
+            cache.put(1, &light);
+            assert_eq!(cache.len_and_weight(), (1, 8));
+            cache.put(3, &island_of(MAX_WEIGHT));
+            assert_eq!(cache.len_and_weight(), (1, MAX_WEIGHT));
+            assert!(cache.get(1).is_none() && cache.get(3).is_some());
+
+            let mut cache = Cache::default();
+            for key in 0..MAX_ENTRIES as u128 {
+                cache.put(key, &light);
+            }
+            assert!(cache.get(0).is_some());
+            cache.put(u128::MAX, &light);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(0).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
         }
     }
 }
