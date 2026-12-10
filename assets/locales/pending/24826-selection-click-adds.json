@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.selection_click_adds": "A plain click adds to the selection (Esc clears it)",
+    "prefs.selection_click_adds_tip": "On: a click adds what it picks, a click on a selected item takes it off, and a click on empty space keeps the selection; Esc clears it. Off (default): a click replaces the selection."
+  },
+  "ar": {
+    "prefs.selection_click_adds": "النقرة العادية تضيف إلى التحديد (Esc يمسحه)",
+    "prefs.selection_click_adds_tip": "تشغيل: النقرة تضيف ما تلتقطه، والنقرة على عنصر محدد تزيله، والنقرة على مساحة فارغة تبقي التحديد؛ Esc يمسحه. إيقاف (الافتراضي): النقرة تستبدل التحديد."
+  },
+  "de": {
+    "prefs.selection_click_adds": "Ein einfacher Klick fügt zur Auswahl hinzu (Esc leert sie)",
+    "prefs.selection_click_adds_tip": "Ein: Ein Klick fügt das Angeklickte hinzu, ein Klick auf ein ausgewähltes Element entfernt es, und ein Klick ins Leere behält die Auswahl; Esc leert sie. Aus (Standard): Ein Klick ersetzt die Auswahl."
+  },
+  "he": {
+    "prefs.selection_click_adds": "לחיצה רגילה מוסיפה לבחירה (Esc מנקה אותה)",
+    "prefs.selection_click_adds_tip": "מופעל: לחיצה מוסיפה את מה שנבחר, לחיצה על פריט בחור מסירה אותו, ולחיצה על שטח ריק שומרת את הבחירה; Esc מנקה אותה. כבוי (ברירת מחדל): לחיצה מחליפה את הבחירה."
+  },
+  "ja": {
+    "prefs.selection_click_adds": "通常のクリックで選択に追加 (Esc で解除)",
+    "prefs.selection_click_adds_tip": "オン: クリックで対象を選択に追加し、選択済みの項目をクリックすると外し、何もない所をクリックしても選択は残ります。Esc で解除します。オフ (既定): クリックで選択を置き換えます。"
+  },
+  "ko": {
+    "prefs.selection_click_adds": "일반 클릭으로 선택에 추가 (Esc로 해제)",
+    "prefs.selection_click_adds_tip": "켜기: 클릭하면 대상을 선택에 추가하고, 선택된 항목을 클릭하면 빼며, 빈 곳을 클릭해도 선택이 유지됩니다. Esc로 해제합니다. 끄기(기본값): 클릭하면 선택을 바꿉니다."
+  },
+  "vi": {
+    "prefs.selection_click_adds": "Nhấp thường sẽ thêm vào vùng chọn (Esc để xóa)",
+    "prefs.selection_click_adds_tip": "Bật: nhấp sẽ thêm đối tượng được chọn, nhấp vào mục đã chọn sẽ bỏ nó, nhấp vào chỗ trống vẫn giữ vùng chọn; Esc để xóa. Tắt (mặc định): nhấp sẽ thay thế vùng chọn."
+  },
+  "zh": {
+    "prefs.selection_click_adds": "普通单击添加到选择集（Esc 清除）",
+    "prefs.selection_click_adds_tip": "开启：单击会添加所选对象，单击已选中的项目会将其移除，单击空白处保留选择集；按 Esc 清除。关闭（默认）：单击替换选择集。"
+  }
+}

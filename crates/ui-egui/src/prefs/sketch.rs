@@ -514,6 +514,13 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
             Some("ui.selection_shift_add_only_tip"),
             &mut app.preferences.selection_shift_add_only,
         );
+        check(
+            ui,
+            "selection_click_adds",
+            "prefs.selection_click_adds",
+            Some("prefs.selection_click_adds_tip"),
+            &mut app.preferences.selection_click_adds,
+        );
         // Draw after the checkbox so the Shift legend reflects this frame's change.
         let click = tr!(app, "prefs.click");
         let shift = tr!(app, "prefs.shift");
@@ -522,7 +529,7 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_bindings(
             ui,
             &[
-                (&[click], tr!(app, "prefs.select_one_item")),
+                (&[click], if app.preferences.selection_click_adds { toggle } else { tr!(app, "prefs.select_one_item") }),
                 (&[shift, click], if app.preferences.selection_shift_add_only { tr!(app, "prefs.add_item") } else { toggle }),
                 (&[ctrl, click], toggle),
             ],

@@ -116,6 +116,7 @@ const PROFILE_KEYS: &[&str] = &[
     "right_drag_orbits",
     "roll_key",
     "select_other_hidden",
+    "selection_click_adds",
     "selection_shift_add_only",
     "shortcut_again_ends_tool",
     "shortcut_cycles_modes",

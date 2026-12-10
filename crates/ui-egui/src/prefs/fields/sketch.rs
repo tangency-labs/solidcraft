@@ -90,6 +90,11 @@ macro_rules! sketch_preferences {
             select_hidden_edges: bool = false, PAGE_SKETCH;
             /// Include hidden geometry and a small pointer neighbourhood in Select Other.
             select_other_hidden: bool = true, PAGE_SKETCH;
+            /// Add mode (#24826): a plain click in the view adds what it picks to the selection, and
+            /// on what is already selected takes it off, as Ctrl/Cmd+click does; a click on nothing
+            /// keeps the selection, and Esc clears it. Off (the default): a plain click replaces the
+            /// selection and a click on nothing clears it, as before.
+            selection_click_adds: bool = false, PAGE_SKETCH;
             /// When true: Shift+click adds without removing; Primary toggles.
             /// When false (default): Shift and Primary both toggle.
             selection_shift_add_only: bool = false, PAGE_SKETCH;

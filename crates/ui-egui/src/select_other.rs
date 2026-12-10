@@ -982,7 +982,7 @@ pub fn is_open(app: &SolveApp) -> bool {
 pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<Row, String> {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return Err("Select Other is not open".into()) };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
+    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click_for(p.held, &app.preferences);
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
     let shift = p.held.shift;
@@ -1003,7 +1003,7 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
 fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool) {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
+    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click_for(p.held, &app.preferences);
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let sel = Sel::Occurrence { path };
     close(app);
@@ -1900,11 +1900,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (pressed, pointer, mods) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.modifiers));
     if let Some(i) = picked {
         let held = Held::from_modifiers(mods);
-        let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
+        let (add, toggle) = crate::tool_modifiers::selection_click_for(held, &app.preferences);
         let _ = choose(app, i, add, toggle);
     } else if let Some(path) = picked_occ {
         let held = Held::from_modifiers(mods);
-        let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
+        let (add, toggle) = crate::tool_modifiers::selection_click_for(held, &app.preferences);
         choose_occurrence(app, path, add, toggle);
     } else if pressed && !pointer.is_some_and(|q| resp.response.rect.contains(q)) {
         // A press elsewhere only closes the list.

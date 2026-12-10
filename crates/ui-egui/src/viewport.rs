@@ -11686,7 +11686,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Selection chords via resolve (add-only Shift is a preference; default both toggle).
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
-    let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
+    let (add, allow_toggle) = crate::tool_modifiers::selection_click_for(held_mods, &app.preferences);
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
@@ -21620,6 +21620,55 @@ mod tests {
                 let expected = if add { vec![existing, selected] } else { vec![selected] };
                 assert_eq!(app.session.selection, expected, "the click must select the face under the current camera");
             }
+        }
+    }
+
+    /// Add mode (#24826), through real clicks in the view: a plain click on a second face adds it,
+    /// a plain click on a selected face takes it off, and a click on nothing keeps the selection.
+    /// With the setting off the same clicks replace and clear, as before.
+    #[test]
+    fn add_mode_plain_clicks_add_take_off_and_keep_the_selection_on_nothing() {
+        let click = |app: &mut SolveApp, ctx: &egui::Context, at: egui::Pos2| {
+            let m = egui::Modifiers::NONE;
+            hover_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+            hover_frame(app, ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+            hover_frame(app, ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        };
+        for adds in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            let mut app = SolveApp::new(s, crate::Services::default());
+            app.set_origin_shown(false);
+            app.preferences.selection_click_adds = adds;
+            app.cam.target = Vec3::new(20.0, 15.0, 10.0);
+            hover_frame(&mut app, &ctx, vec![]);
+            let rect = app.viewport.rect.unwrap();
+            let proj = projection(&app, rect);
+            let face_at = |p: egui::Pos2| match candidate(&app, &pick(&app, &proj, p)) {
+                Some((_, sel @ Sel::Face { .. })) => Some(sel),
+                _ => None,
+            };
+            let top_at = proj.to_screen(Vec3::new(20.0, 15.0, 20.0)).unwrap();
+            let top = face_at(top_at).expect("the top face is under its middle");
+            let (side_at, side) = [Vec3::new(20.0, 0.0, 10.0), Vec3::new(40.0, 15.0, 10.0), Vec3::new(0.0, 15.0, 10.0), Vec3::new(20.0, 30.0, 10.0)]
+                .into_iter()
+                .filter_map(|w| proj.to_screen(w))
+                .find_map(|p| face_at(p).filter(|f| *f != top).map(|f| (p, f)))
+                .expect("a side face is in view");
+            let nothing = rect.left_top() + vec2(4.0, 4.0);
+            assert!(pick(&app, &proj, nothing).is_empty(), "the corner of the view is empty");
+            click(&mut app, &ctx, top_at);
+            assert_eq!(app.session.selection, vec![top.clone()], "adds={adds}: the first click selects the face");
+            click(&mut app, &ctx, side_at);
+            let both = if adds { vec![top.clone(), side.clone()] } else { vec![side.clone()] };
+            assert_eq!(app.session.selection, both, "adds={adds}: a plain click on a second face");
+            click(&mut app, &ctx, top_at);
+            let after = if adds { vec![side.clone()] } else { vec![top.clone()] };
+            assert_eq!(app.session.selection, after, "adds={adds}: a plain click on the first face again");
+            click(&mut app, &ctx, nothing);
+            let kept = if adds { after } else { Vec::new() };
+            assert_eq!(app.session.selection, kept, "adds={adds}: a click on nothing");
         }
     }
 
