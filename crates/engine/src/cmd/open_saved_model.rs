@@ -475,6 +475,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     if changes.is_empty() {
         return Vec::new();
     }
+    let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
     let mut warnings = Vec::new();
     let not_kept = |name: &str, why: &str, how: &str| {
@@ -562,6 +563,10 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     }
     s.set_doc(doc);
     s.refresh();
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
     s.undo.push(before);
     s.trim_undo_history();
     for k in kept {
@@ -903,6 +908,7 @@ impl Session {
         // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
+        let clean = !self.document_differs();
         if let Some((mut doc, mut model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
@@ -918,6 +924,10 @@ impl Session {
             model.evaluate_shared(&self.doc);
             self.model = model;
             self.refresh();
+            if self.read_only && clean {
+                self.saved = self.doc.clone();
+                self.forget_dirty_answer();
+            }
             if changed {
                 self.undo.push(before);
                 self.trim_undo_history();
@@ -930,6 +940,10 @@ impl Session {
         rebuilt.evaluate_shared(&self.doc);
         self.model = rebuilt;
         self.refresh();
+        if self.read_only && clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         differs
             .into_iter()
             .map(|(body, feature, why)| {

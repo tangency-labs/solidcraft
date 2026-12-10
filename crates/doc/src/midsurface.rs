@@ -1590,10 +1590,67 @@ fn edge_inside(
 /// point classification: `Some(false)` in its material, `None` on its boundary or where the
 /// classification refuses.
 fn air_at(body: &Body, p: [f64; 3]) -> Option<bool> {
-    match body.classify_point(vec3(p)).ok()? {
+    #[cfg(test)]
+    AIR_ASKS.with(|n| n.set(n.get() + 1));
+    air(body.classify_point(vec3(p)).ok()?)
+}
+
+/// [`air_at`]'s answer for a point of class `c`.
+fn air(c: solidcraft_kernel::PointClass) -> Option<bool> {
+    match c {
         solidcraft_kernel::PointClass::Outside => Some(true),
         solidcraft_kernel::PointClass::Inside => Some(false),
         solidcraft_kernel::PointClass::OnBoundary => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the openings' middle points were classified on this thread (a batch counts
+    /// once).
+    static AIR_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: [`Airs`] classifies each point on its own, as before the batch.
+    static AIR_ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`air_at`] at the middle point of each opening of a wall (`None`: it has none), with all the
+/// points classified in one call ([`Body::classify_points`]: one classification of the body, not
+/// one a point). The batch gives each point the class [`Body::classify_point`] gives it. When it
+/// fails (as a whole, on the first point it cannot classify) or another kernel holds the body
+/// (which the single call asks first), each point is classified on its own when it is read.
+struct Airs<'a> {
+    body: &'a Body,
+    middles: Vec<Option<[f64; 3]>>,
+    /// Each opening's class from the batch, when it answered.
+    batch: Option<Vec<Option<solidcraft_kernel::PointClass>>>,
+}
+
+impl<'a> Airs<'a> {
+    fn of(body: &'a Body, middles: Vec<Option<[f64; 3]>>) -> Self {
+        let at: Vec<Vec3> = middles.iter().flatten().map(|p| vec3(*p)).collect();
+        #[cfg(test)]
+        if AIR_ONE_BY_ONE.get() {
+            return Airs { body, middles, batch: None };
+        }
+        let batch = if at.len() > 1 && body.held_body().is_none() {
+            #[cfg(test)]
+            AIR_ASKS.with(|n| n.set(n.get() + 1));
+            body.classify_points(&at).ok().map(|classes| {
+                let mut classes = classes.into_iter();
+                middles.iter().map(|p| p.and_then(|_| classes.next())).collect()
+            })
+        } else {
+            None
+        };
+        Airs { body, middles, batch }
+    }
+
+    /// [`air_at`] at opening `i`'s middle point; `None` when it has none.
+    fn at(&self, i: usize) -> Option<bool> {
+        match &self.batch {
+            Some(classes) => air(classes.get(i).copied().flatten()?),
+            None => air_at(self.body, self.middles.get(i).copied().flatten()?),
+        }
     }
 }
 
@@ -1679,18 +1736,22 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // The edges' points between the faces, tested once for every opening below and the blocking
     // test after them.
     let mut walls = HalfWalls::new(samples, a, &mid, gap, tol * 100.0);
-    for r in &mouths {
+    // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a boss on
+    // each face): the body's exact point classification says which, at the mouth's middle on the
+    // mid-plane. Every mouth's middle is classified in one call.
+    let middles = mouths
+        .iter()
+        .map(|r| ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p)).ok())
+        .collect();
+    let airs = Airs::of(body, middles);
+    for (i, r) in mouths.iter().enumerate() {
         // The one bore behind the mouth (its section's centre in it), if just one.
         let behind: Vec<&Bore> = bores.iter().filter(|x| r.contains(x.centre)).collect();
         let bore = if let [one] = behind.as_slice() { Some(*one) } else { None };
         let cut = bore.map_or(r, |x| &x.section);
         let own = bore.map(|x| own_points(&x.faces)).unwrap_or_default();
-        // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a
-        // boss on each face): the body's exact point classification says which, at the mouth's
-        // middle on the mid-plane.
-        let middle = ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p));
         match between(r.interior_point(), &[]) {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
@@ -2203,11 +2264,12 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
-    for r in mouths {
-        // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector.
-        let middle = ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]);
+    // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector,
+    // every mouth's middle classified in one call.
+    let airs = Airs::of(body, mouths.iter().map(|r| ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]).ok()).collect());
+    for (i, r) in mouths.into_iter().enumerate() {
         match between(r.interior_point())? {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
@@ -6313,5 +6375,68 @@ mod tests {
         for (name, old_time, new_time) in times {
             println!("| {name} | {:.1} | {:.1} |", old_time.as_secs_f64() * 1e3, new_time.as_secs_f64() * 1e3);
         }
+    }
+
+    /// A plate 100 x 100 x 4 with 4 x 4 through holes of radius 3, centred 20 apart from (20, 20).
+    fn plate_with_16_holes() -> Body {
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn the_middles_of_the_openings_get_the_class_each_point_gets_on_its_own() {
+        let plate = plate_with_16_holes();
+        let mut seed = 29_924_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // Random points in and around the plate (in a hole, in the material, outside), a hole's
+        // middle, points on the top face, on a side face and on a hole's wall, a duplicate, and
+        // no point at all.
+        let mut points: Vec<Option<[f64; 3]>> = (0..40).map(|_| Some([110.0 * unit() - 5.0, 110.0 * unit() - 5.0, 6.0 * unit() - 1.0])).collect();
+        points.extend([
+            Some([20.0, 20.0, 2.0]),
+            Some([30.0, 30.0, 4.0]),
+            Some([0.0, 50.0, 2.0]),
+            Some([23.0, 20.0, 2.0]),
+            Some([20.0, 20.0, 2.0]),
+            None,
+        ]);
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_some(), "the batch answered");
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        let one_by_one: Vec<Option<bool>> = points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect();
+        assert_eq!(answers, one_by_one);
+        assert!(answers.contains(&Some(true)) && answers.contains(&Some(false)) && answers.contains(&None), "{answers:?}");
+        // A point the kernel refuses fails the batch as a whole: every point is then asked alone,
+        // with the same answers.
+        points.insert(7, Some([f64::NAN, 50.0, 2.0]));
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_none());
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        assert_eq!(answers, points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect::<Vec<_>>());
+        assert_eq!(answers[7], None);
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_classifies_its_openings_in_one_call_and_builds_the_same_sheet() {
+        let plate = plate_with_16_holes();
+        let run = |one_by_one: bool| {
+            AIR_ONE_BY_ONE.with(|s| s.set(one_by_one));
+            AIR_ASKS.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            let asks = AIR_ASKS.with(std::cell::Cell::get);
+            AIR_ONE_BY_ONE.with(|s| s.set(false));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), asks)
+        };
+        let (before, before_sheets, asks_before) = run(true);
+        let (now, now_sheets, asks_now) = run(false);
+        println!("classifications of the 16 openings' middles: {asks_before} before, {asks_now} now");
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        assert!(now.contains("High"), "{now}");
+        assert_eq!((asks_before, asks_now), (16, 1));
     }
 }

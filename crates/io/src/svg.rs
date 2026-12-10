@@ -397,7 +397,9 @@ impl Out {
         if text.is_empty() {
             return Ok(());
         }
-        let k = t.uniform().unwrap_or(1.0);
+        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`), the
+        // scale along its up direction.
+        let k = t.uniform().unwrap_or_else(|| t.vec(Vec2::Y).len());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -660,16 +662,18 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
 
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
+/// With both `width` and `height`, the `viewBox` is fitted to that box as the root's
+/// `preserveAspectRatio` says ([`fit`]), as a nested `svg` is.
 fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) {
     let vb = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4);
     let (w, h) = (attr(a, "width").and_then(|v| length_mm(v, px_mm)), attr(a, "height").and_then(|v| length_mm(v, px_mm)));
-    let (sx, sy, ox, oy, sheet) = match (vb, w, h) {
-        (Some(v), Some(w), Some(h)) if v[2] > 0.0 && v[3] > 0.0 => (w / v[2], h / v[3], v[0], v[1], Some([v[0], v[1], v[2], v[3]])),
-        (Some(v), _, _) => (px_mm, px_mm, v[0], v[1], (v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])),
-        (None, Some(w), Some(h)) if w > 0.0 && h > 0.0 => (px_mm, px_mm, 0.0, 0.0, Some([0.0, 0.0, w / px_mm, h / px_mm])),
-        _ => (px_mm, px_mm, 0.0, 0.0, None),
+    let ((sx, sy, tx, ty), ox, oy, sheet) = match (vb, w, h) {
+        (Some(v), Some(w), Some(h)) if v[2] > 0.0 && v[3] > 0.0 => (fitted(a, w, h, v[2], v[3]), v[0], v[1], Some([v[0], v[1], v[2], v[3]])),
+        (Some(v), _, _) => ((px_mm, px_mm, 0.0, 0.0), v[0], v[1], (v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])),
+        (None, Some(w), Some(h)) if w > 0.0 && h > 0.0 => ((px_mm, px_mm, 0.0, 0.0), 0.0, 0.0, Some([0.0, 0.0, w / px_mm, h / px_mm])),
+        _ => ((px_mm, px_mm, 0.0, 0.0), 0.0, 0.0, None),
     };
-    (Tf([sx, 0.0, 0.0, -sy, -ox * sx, oy * sy]), sheet)
+    (Tf([sx, 0.0, 0.0, -sy, tx - ox * sx, oy * sy - ty]), sheet)
 }
 
 /// The length an element gives, in user units: an absolute length as that many pixels
@@ -731,7 +735,9 @@ enum Fit {
 fn fit(a: &[(String, String)]) -> Fit {
     let default = Fit::Keep { x: 0.5, y: 0.5, slice: false };
     let Some(value) = attr(a, "preserveAspectRatio") else { return default };
-    let mut words = value.split_whitespace().skip_while(|w| *w == "defer");
+    let mut words = value.split_whitespace().peekable();
+    // One `defer` may come first.
+    words.next_if_eq(&"defer");
     let (align, slice) = match (words.next(), words.next(), words.next()) {
         (Some(align), None, None) => (align, false),
         (Some(align), Some("meet"), None) => (align, false),
@@ -753,6 +759,19 @@ fn fit(a: &[(String, String)]) -> Fit {
     }
 }
 
+/// The scales along x and y and the shift that fit a `viewBox` `vw` by `vh` to a box `w` by `h`,
+/// as the element's `preserveAspectRatio` says ([`fit`]).
+fn fitted(a: &[(String, String)], w: f64, h: f64, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
+    match fit(a) {
+        Fit::Stretch => (w / vw, h / vh, 0.0, 0.0),
+        // The drawing keeps its shape, scaled to fit the box or to cover it, and is aligned in it.
+        Fit::Keep { x, y, slice } => {
+            let k = if slice { (w / vw).max(h / vh) } else { (w / vw).min(h / vh) };
+            (k, k, (w - vw * k) * x, (h - vh * k) * y)
+        }
+    }
+}
+
 /// The transformation that draws the element a reference points at: a `symbol` or `svg` is drawn
 /// in the box the reference gives it, its `viewBox` fitted to the box as its `preserveAspectRatio`
 /// says ([`fit`]). A box of no size, or a `viewBox` of no size, draws nothing.
@@ -769,14 +788,7 @@ fn reference_tf(a: &[(String, String)], px_mm: f64, r: Reference) -> Ref {
     }
     let w = box_.width.unwrap_or(vb[2]);
     let h = box_.height.unwrap_or(vb[3]);
-    let (sx, sy, tx, ty) = match fit(a) {
-        Fit::Stretch => (w / vb[2], h / vb[3], 0.0, 0.0),
-        // The drawing keeps its shape, scaled to fit the box or to cover it, and is aligned in it.
-        Fit::Keep { x, y, slice } => {
-            let k = if slice { (w / vb[2]).max(h / vb[3]) } else { (w / vb[2]).min(h / vb[3]) };
-            (k, k, (w - vb[2] * k) * x, (h - vb[3] * k) * y)
-        }
-    };
+    let (sx, sy, tx, ty) = fitted(a, w, h, vb[2], vb[3]);
     // What the element holds is measured in the `viewBox`'s units, so a percentage in it is of
     // the `viewBox`, not of the box that is given in the units outside (SVG 1.1, 7.10).
     Ref::Draw(Tf::translate(tx - vb[0] * sx, ty - vb[1] * sy).mul(Tf::scale(sx, sy)), Viewport { width: Some(vb[2]), height: Some(vb[3]) })
@@ -1356,6 +1368,37 @@ mod tests {
         assert!(close(wh.0, Vec2::new(0.0, -20.0)) && close(wh.1, Vec2::new(30.0, 0.0)), "{wh:?}");
         assert!(svg_sheet(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="3" height="4"/></svg>"#).is_none());
         assert!(svg_sheet(r#"<svg viewBox="0 0 0 10"/>"#).is_none(), "a sheet without area is none");
+    }
+
+    /// SVG 1.1, 7.8: the root fits its `viewBox` to its `width` and `height` as its
+    /// `preserveAspectRatio` says, like a nested `svg`. The default, `xMidYMid meet`, keeps the
+    /// shape; only `none` stretches it.
+    #[test]
+    fn the_root_fits_its_viewbox_as_preserve_aspect_ratio_says() {
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        // A 10 by 10 `viewBox` on a root 20 mm wide and 10 mm high; the line runs from (0, 0) to (10, 10).
+        let line = |ratio: &str| {
+            let g = read_svg(&format!(r#"<svg width="20mm" height="10mm" viewBox="0 0 10 10"{ratio}><line x1="0" y1="0" x2="10" y2="10"/></svg>"#))
+                .unwrap();
+            match g.as_slice() {
+                [Geom2::Line(a, b)] => (*a, *b),
+                other => panic!("{ratio}: expected one line, got {other:?}"),
+            }
+        };
+        // The default: one millimetre to the unit, centred along x.
+        let (a, b) = line("");
+        assert!(near(a, 5.0, 0.0) && near(b, 15.0, -10.0), "default: {a:?} {b:?}");
+        let (a, b) = line(r#" preserveAspectRatio="xMinYMin""#);
+        assert!(near(a, 0.0, 0.0) && near(b, 10.0, -10.0), "xMinYMin: {a:?} {b:?}");
+        // `slice`: two to the unit, the 20 high drawing cut to the box in the middle.
+        let (a, b) = line(r#" preserveAspectRatio="xMidYMid slice""#);
+        assert!(near(a, 0.0, 5.0) && near(b, 20.0, -15.0), "slice: {a:?} {b:?}");
+        // `none`: two to the unit along x, one along y.
+        let (a, b) = line(r#" preserveAspectRatio="none""#);
+        assert!(near(a, 0.0, 0.0) && near(b, 20.0, -10.0), "none: {a:?} {b:?}");
+        // The sheet is the `viewBox` where the drawing puts it.
+        let sheet = svg_sheet(r#"<svg width="20mm" height="10mm" viewBox="0 0 10 10"/>"#).unwrap();
+        assert!(near(sheet.0, 5.0, -10.0) && near(sheet.1, 15.0, 0.0), "{sheet:?}");
     }
 
     /// The parser recurses over groups and reads numbers out of a document the user did not write,
@@ -1968,10 +2011,13 @@ mod tests {
             assert!(near(a, 0.0, -(20.0 + shift)) && near(b, 40.0, -(40.0 + shift)), "{ratio}: {a:?} {b:?}");
         }
         // A value that does not follow the grammar is the default, `xMidYMid meet`.
-        for ratio in ["", "stretch", "xMidYMid fit", "xMidYMidx", "xmidymid", "none meet slice"] {
+        for ratio in ["", "stretch", "xMidYMid fit", "xMidYMidx", "xmidymid", "none meet slice", "defer defer none"] {
             let (a, b) = nested(ratio);
             assert!(near(a, 10.0, -10.0) && near(b, 30.0, -20.0), "{ratio:?}: {a:?} {b:?}");
         }
+        // Text in a stretched drawing takes the scale along its height: a font size of 1 is 2 high here.
+        let g = read(r#"<svg width="40" height="20" viewBox="0 0 10 10" preserveAspectRatio="none"><text x="1" y="5" font-size="1">A</text></svg>"#);
+        assert!(matches!(&g[..], [Geom2::Text { at, height, .. }] if near(*at, 4.0, -10.0) && (height - 1.4).abs() < 1e-9), "{g:?}");
         // A symbol says it too: drawn 20 by 10 with `none`, its 10 by 10 square is twice as wide.
         let g = read(
             r##"<defs><symbol id="s" viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0 0 L10 10"/></symbol></defs><use href="#s" width="20" height="10"/>"##,

@@ -6,7 +6,8 @@ For prerequisites, a readable options table and a first example, open the
 Features live on the **timeline** and rebuild incrementally from the first one that changed.
 Each one can be edited (double-click), suppressed, renamed, reordered (if nothing it depends on
 moves after it), rolled back to, and deleted. Deleting asks first when other features depend on
-it.
+it. In the view, double-click a body's face to edit the feature that made it, or a construction
+plane, axis or point to edit it.
 
 ## Step by step
 
