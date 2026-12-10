@@ -4007,7 +4007,10 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {
-    let mut h = fixture();
+    // An empty design. With bodies shown, the window works out its operation by building each
+    // coil it is given beside the design (up to 1500 turns, about 100 s), which the arrows don't
+    // need.
+    let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name":"turns","expression":"3","unit":""})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
     d.preview_enabled = false; // Count arrows exercise command parameters, not preview geometry.
