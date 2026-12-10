@@ -2028,7 +2028,7 @@ impl Sketch {
         // takes its curves' ids with it. The pieces no such face pairs (a face gone or split, a
         // piece no face names, a name that follows no exact history) take the places the paired
         // ones leave, in the order they come, as they would without names. Only when some paired
-        // piece is not in its old place. A face's pieces pair by their places about the face's
+        // piece is not in its old place (another index, or another piece nearer it). A face's pieces pair by their places about the face's
         // middle, not by the order read, which may start the section elsewhere after an edit.
         let by_face: Option<Vec<(usize, usize)>> = (by_name.is_none()
             && self.link(id).is_some_and(|l| l.kind == LinkKind::Intersect)
@@ -2057,7 +2057,18 @@ impl Sketch {
                     pairs.extend(h.iter().copied().zip(order.iter().filter_map(|k| f.get(*k).copied())));
                 }
             }
-            let moved = pairs.iter().any(|(i, j)| i != j);
+            // A section read face by face (exact) keeps each face's pieces at their indices while
+            // they move along it, so a piece is also out of its old place when another fresh
+            // piece lies nearer its held spot than the one its face gives it.
+            let spots: Option<Vec<Vec2>> = geom.iter().map(LinkGeom::spot).map(Some).collect();
+            let nearer_elsewhere = |&(i, j): &(usize, usize)| -> bool {
+                let (Some(held), Some(spots)) = (curves.get(i).and_then(|c| self.curve_link_geom(*c)).map(|g| g.spot()), spots.as_ref()) else {
+                    return false;
+                };
+                let Some(own) = spots.get(j).map(|s| s.dist(held)) else { return false };
+                spots.iter().enumerate().any(|(k, s)| k != j && s.dist(held) < own - 1e-9)
+            };
+            let moved = pairs.iter().any(|(i, j)| i != j) || pairs.iter().any(nearer_elsewhere);
             let (mut free_held, mut free_fresh): (Vec<usize>, Vec<usize>) = ((0..geom.len()).collect(), (0..geom.len()).collect());
             free_held.retain(|i| !pairs.iter().any(|(h, _)| h == i));
             free_fresh.retain(|j| !pairs.iter().any(|(_, f)| f == j));
