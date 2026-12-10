@@ -2631,6 +2631,7 @@ pub fn trim_raise_distance(
             return Ok(distance);
         }
     }
+    k.work_counters.add_trim_raise_proof();
     // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
     // A bound above both twice the drop distance and the check's edge tolerance limit

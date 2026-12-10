@@ -86,6 +86,40 @@ pub fn complete_periodic_seams_noted(
     ),
     PeriodicSeamError,
 > {
+    complete_periodic_seams_in(&mut solidcore::Kernel::default(), record)
+}
+
+/// [`complete_periodic_seams_noted`] in `kernel`. The completion is part of reading a file, so
+/// the trims it builds again raise their edges by the drop's sampled distance, as the rest of a
+/// file import's trims do ([`solidcore::Kernel::with_sampled_trim_raise`]), not by a proved
+/// bound: on an 80-hole STEP plate that proof took 3.7 of the 7.4 s the file took to read
+/// (#29335), and the exported mesh and STEP data come out the same.
+#[allow(clippy::type_complexity)]
+pub(crate) fn complete_periodic_seams_in(
+    kernel: &mut solidcore::Kernel,
+    record: &solidcore_record::brep::Brep,
+) -> std::result::Result<
+    (
+        Option<(solidcore_record::brep::Brep, Vec<usize>)>,
+        Option<String>,
+    ),
+    PeriodicSeamError,
+> {
+    kernel.with_sampled_trim_raise(|kernel| complete_in(kernel, record))
+}
+
+/// [`complete_periodic_seams_in`] with the trim raise `kernel` is set to.
+#[allow(clippy::type_complexity)]
+pub(crate) fn complete_in(
+    kernel: &mut solidcore::Kernel,
+    record: &solidcore_record::brep::Brep,
+) -> std::result::Result<
+    (
+        Option<(solidcore_record::brep::Brep, Vec<usize>)>,
+        Option<String>,
+    ),
+    PeriodicSeamError,
+> {
     use solidcore_convert::brep::{to_kernel_enclosing_first, to_record};
     use solidcore_record::brep::Loop;
     use std::collections::{BTreeMap, BTreeSet};
@@ -121,9 +155,8 @@ pub fn complete_periodic_seams_noted(
     if targets.is_empty() {
         return Ok((None, None));
     }
-    let mut kernel = solidcore::Kernel::default();
-    let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
-        .map_err(PeriodicSeamError::Conversion)?;
+    let (mut body, order) =
+        to_kernel_enclosing_first(kernel, record, true).map_err(PeriodicSeamError::Conversion)?;
     let mut origins: BTreeMap<_, _> = order
         .faces
         .iter()
@@ -137,7 +170,7 @@ pub fn complete_periodic_seams_noted(
             .get(i)
             .ok_or(PeriodicSeamError::InputFaceLost(i))?;
         let Some(pieces) =
-            solidcore::topology::face::p1::complete_imported_face_seams(&mut kernel, &mut body, f)
+            solidcore::topology::face::p1::complete_imported_face_seams(kernel, &mut body, f)
                 .map_err(PeriodicSeamError::Topology)?
         else {
             continue;
@@ -160,7 +193,7 @@ pub fn complete_periodic_seams_noted(
     // consecutive uses lie either side of the cut with no seam edge between them (a vertex sits
     // on the cut), the pieces end a whole period apart and the record no longer agrees with
     // itself: the same checks refuse that completion too.
-    let (mut completed, order) = match to_record(&mut kernel, &mut body) {
+    let (mut completed, order) = match to_record(kernel, &mut body) {
         Ok(made) => made,
         Err(e) => {
             return Ok((

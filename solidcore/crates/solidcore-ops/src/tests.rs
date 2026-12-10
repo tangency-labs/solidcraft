@@ -1590,6 +1590,68 @@ fn periodic_seam_completion_ends_a_fitted_pcurve_on_the_cut_it_crosses() {
     }
 }
 
+/// #29335: seam completion is part of reading a file, so the trims it builds again raise their
+/// edges by the sampled distance, as the import's other trims do, and prove no raise. The body is
+/// a plate with one hole as the STEP reader has it just before completion
+/// (`periodic_seam_g1.record.json.gz`). With the proved raise its completion proves a trim's
+/// raise; on the 80-hole plate of #29335 those proofs took 3.7 of the 7.4 s the file took to
+/// read. The result is the same B-rep, and every tolerance the sampled raise leaves covers at
+/// least what the proof would have left.
+#[test]
+fn seam_completion_of_an_import_proves_no_trim_raise() {
+    use std::io::Read as _;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/periodic_seam_g1.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let source: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    let mut proving = solidcore::Kernel::default();
+    let (proved, proved_skip) = crate::pcurve::complete_in(&mut proving, &source).unwrap();
+    assert!(
+        proving.work_counters.trim_raise_proofs() > 0,
+        "the fixture reaches the proved raise"
+    );
+    let mut kernel = solidcore::Kernel::default();
+    let (sampled, skipped) =
+        crate::pcurve::complete_periodic_seams_in(&mut kernel, &source).unwrap();
+    assert_eq!(
+        kernel.work_counters.trim_raise_proofs(),
+        0,
+        "an import's completion proves no raise"
+    );
+    assert_eq!(skipped, proved_skip);
+    let untoleranced = |record: &solidcore_record::brep::Brep| {
+        let mut record = record.clone();
+        record.edges.iter_mut().for_each(|e| e.tolerance = 0.0);
+        record.vertices.iter_mut().for_each(|v| v.tolerance = 0.0);
+        record
+    };
+    match (&sampled, &proved) {
+        (Some((sampled, sampled_origins)), Some((proved, proved_origins))) => {
+            assert_eq!(sampled_origins, proved_origins);
+            assert_eq!(
+                untoleranced(sampled),
+                untoleranced(proved),
+                "the same B-rep but for tolerances"
+            );
+            for (s, p) in sampled.edges.iter().zip(&proved.edges) {
+                assert!(
+                    s.tolerance >= p.tolerance,
+                    "a sampled raise {} under the proved {}",
+                    s.tolerance,
+                    p.tolerance
+                );
+            }
+        }
+        (None, None) => {}
+        _ => panic!("completed with one raise and not the other"),
+    }
+}
+
 /// The sheet of [`periodic_seam_completion_ends_a_fitted_pcurve_on_the_cut_it_crosses`], its top
 /// arc written against the axis when `reversed`, completed and checked.
 fn fitted_pcurve_sheet_completes(reversed: bool) {
