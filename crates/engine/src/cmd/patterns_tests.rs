@@ -8726,3 +8726,31 @@ fn a_pattern_of_a_first_placement_is_a_feature_whose_copy_follows_its_seed() {
     assert!(r.get("feature").is_none() && r["warning"].as_str().is_some_and(|w| w.contains("placed once")), "{r}");
     assert_eq!((s.doc.features.len(), r["occurrences"].as_array().map(Vec::len)), (features, Some(1)));
 }
+
+/// #29369: with a component placed turned active, a picked first placement is placed once, where
+/// the pattern's direction says in the world: a feature's goes into that component's frame, which
+/// is not where the picked placement is.
+#[test]
+fn a_pattern_of_a_first_placement_with_a_turned_component_active_copies_along_the_world() {
+    let mut s = placed_parts(90.0, 0.0);
+    let path = |s: &Session, part: &str| {
+        let component = s.doc.resolve_component(part).unwrap().unwrap();
+        (component, s.doc.occurrence_of(component).unwrap().id)
+    };
+    let (_, a) = path(&s, "A");
+    let (b, _) = path(&s, "B");
+    let p = json!({"occurrences": [[a]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104});
+    for (active, feature) in [(b, false), (0, true)] {
+        run(&mut s, "component.activate", json!({"component": active}));
+        let r = run(&mut s, "solid.pattern.rectangular", p.clone());
+        assert_eq!((r["feature"].is_u64(), r["warning"].is_string()), (feature, !feature), "{active}: {r}");
+        let made = r["occurrences"][0].as_u64().unwrap();
+        let o = s.doc.occurrences.iter().find(|o| o.id == made).unwrap();
+        assert_eq!(o.parent, 0);
+        let seed = s.doc.occurrences.iter().find(|o| o.id == a).unwrap();
+        for (k, (got, want)) in o.transform.iter().flatten().zip(seed.transform.iter().flatten()).enumerate() {
+            let want = if k == 12 { want + 104.0 } else { *want };
+            assert!((got - want).abs() < 1e-9, "{active}: {:?}", o.transform);
+        }
+    }
+}

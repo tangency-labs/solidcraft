@@ -1476,9 +1476,10 @@ pub struct PatternCircularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again. When each is the first,
-    /// root-level placement of its component, the pattern is of those components (a timeline
-    /// feature); other placements are placed once, as free placements, and the reply warns.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1747,9 +1748,10 @@ pub struct PatternRectangularParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again. When each is the first,
-    /// root-level placement of its component, the pattern is of those components (a timeline
-    /// feature); other placements are placed once, as free placements, and the reply warns.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -2009,9 +2011,10 @@ pub struct PatternPathParams {
     /// The components to place more of, by id or name. The reply then lists the new occurrences.
     #[serde(default)]
     pub components: Option<NameList>,
-    /// Exact component placement paths from the root to place again. When each is the first,
-    /// root-level placement of its component, the pattern is of those components (a timeline
-    /// feature); other placements are placed once, as free placements, and the reply warns.
+    /// Exact component placement paths from the root to place again. A new pattern whose paths are
+    /// each the first, root-level placement of a different component is a pattern of those
+    /// components (a timeline feature), unless the active component is placed moved or turned.
+    /// Otherwise they are all placed once, as free placements, and the reply warns.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
