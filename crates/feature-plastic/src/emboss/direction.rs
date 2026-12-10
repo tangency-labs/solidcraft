@@ -575,8 +575,8 @@ mod tests {
                 // along the radius.
                 let raised = solidcraft_kernel::boolean(&result, &body, BoolOp::Cut).unwrap().unwrap();
                 let b = raised.exact_bounds().unwrap();
-                assert!((b.max.x - 11. * 0.75f64.sin()).abs() < 1e-6, "{b:?}");
-                assert!((b.min.y - 10. * 0.75f64.cos()).abs() < 1e-6, "{b:?}");
+                assert!((b.max.x - 11. * cad_geom::det::sin(0.75)).abs() < 1e-6, "{b:?}");
+                assert!((b.min.y - 10. * cad_geom::det::cos(0.75)).abs() < 1e-6, "{b:?}");
                 assert!((b.max.y - 11.).abs() < 1e-6 && (b.min.z - 7.5).abs() < 1e-6 && (b.max.z - 12.5).abs() < 1e-6, "{b:?}");
             }
         }
@@ -648,7 +648,7 @@ mod tests {
         let at = Vec3::new(0., 10., 0.);
         // A 4 x 2 rectangle on the tangent plane at radius 10, raised 1: its solid angle from the
         // centre times (11³ - 10³) / 3.
-        let solid_angle = 4. * (8. / ((16f64 + 400.) * (4. + 400.)).sqrt()).asin();
+        let solid_angle = 4. * cad_geom::det::asin(8. / ((16f64 + 400.) * (4. + 400.)).sqrt());
         for (depth, shell) in [(1., 1331. - 1000.), (-1., 729. - 1000.)] {
             let result = emboss_on_face(&ball, face, at, &facing_y(20.), &[rect(-2., -1., 2., 1.)], depth, EmbossDirection::Face, false).unwrap();
             let want = solid_angle * shell / 3.;
