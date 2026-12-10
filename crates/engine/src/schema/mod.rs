@@ -58,6 +58,7 @@ pub(crate) mod tests;
 pub mod align;
 pub mod annotation;
 pub mod appearance;
+pub mod apps;
 pub mod assemble_mode;
 pub mod bend_notes;
 pub mod board_import;
@@ -235,6 +236,7 @@ pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod weld_import;
 pub mod where_used;
 
 pub use check::Contract;

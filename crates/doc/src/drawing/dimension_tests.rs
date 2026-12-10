@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -873,7 +874,7 @@ fn lost_leads_list_the_blend_then_its_edges_then_the_makers_faces() {
 
 /// Quarter arcs of radius `r` round `c` in the plane z = 0, from `from` degrees, as a tessellated edge.
 fn arc_at(c: [f64; 2], r: f64, from: f64) -> (usize, Vec<Vec3>) {
-    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().cos(), c[1] + r * (from + d).to_radians().sin(), 0.0);
+    let at = |d: f64| Vec3::new(c[0] + r * (from + d).to_radians().det_cos(), c[1] + r * (from + d).to_radians().det_sin(), 0.0);
     (0, (0..=9).map(|i| at(f64::from(i) * 10.0)).collect())
 }
 

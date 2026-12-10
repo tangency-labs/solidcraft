@@ -30,5 +30,6 @@ pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, 
 
 /// The maths traits, for a glob import.
 pub mod prelude {
+    pub use cad_geom::det::DetMath as _;
     pub use cad_geom::prelude::*;
 }

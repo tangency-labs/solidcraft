@@ -113,15 +113,23 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
 /// picks' names on the final model and built there ([`solidcraft_doc::weld_follow::follow_document`]),
 /// on a copy of the design: nothing is saved, the bodies built are dropped.
 fn status(s: &mut Session, p: &Value) -> Result<Value> {
-    use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
     const CMD: &str = "weld.status";
     let params: WeldStatusParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
     let mut doc = (*s.doc).clone();
     if let Some(id) = params.id {
         let record = doc.welds.iter().find(|w| w.id == id).cloned().ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
         doc.welds = vec![record];
     }
+    let welds = statuses_of(s, doc, CMD)?;
+    serde_json::to_value(WeldStatuses { welds, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// Where each weld of `doc` (the session's design, or a copy holding some of its welds) stands
+/// with its parts as they are now, in `doc`'s order: weld.status's entries, read by `weld.export`
+/// too. Built on `doc`, which is dropped.
+pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
+    use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
+    let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
     let numbers: Vec<u32> = doc.welds.iter().map(|w| w.number).collect();
     let welds = follow_document(&mut doc, &state)
         .into_iter()
@@ -153,7 +161,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
             entry
         })
         .collect();
-    serde_json::to_value(WeldStatuses { welds, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    Ok(welds)
 }
 /// A pick's point, edge and face coordinates, given as weld.create takes them, as `[x, y, z]`.
 fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
