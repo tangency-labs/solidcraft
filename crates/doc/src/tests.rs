@@ -497,6 +497,92 @@ fn boundary_fill_without_planes_reads_and_saves_as_before() {
 }
 
 #[test]
+fn plugin_data_json_preserves_every_file_at_the_limit() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Legacy plugin files").to_json()).unwrap();
+    let files: std::collections::BTreeMap<_, _> = (0..crate::plugin_data::MAX_FILES)
+        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
+        .collect();
+    raw["plugin_data"] = serde_json::to_value(&files).unwrap();
+    let opened = Document::from_json(&raw.to_string()).unwrap();
+    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
+    for (key, encoded) in files {
+        assert_eq!(opened.plugin_data[&key].as_bytes(), crate::canvas::base64_decode(&encoded).unwrap());
+    }
+}
+
+#[test]
+fn plugin_data_json_opens_excess_files_with_loss_protection() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Too many legacy plugin files").to_json()).unwrap();
+    let files: std::collections::BTreeMap<_, _> = (0..=crate::plugin_data::MAX_FILES)
+        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
+        .collect();
+    raw["plugin_data"] = serde_json::to_value(files).unwrap();
+    let opened = Document::from_json(&raw.to_string()).unwrap();
+    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
+    assert!(opened.plugin_data.warnings().iter().any(|warning| warning.contains("uninstalled-plugin/file-1024.bin")));
+    assert!(opened.plugin_data.save_error().is_some());
+}
+
+#[test]
+fn plugin_data_newer_json_opens_excess_files_with_loss_protection() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Newer plugin files").to_json()).unwrap();
+    let files: std::collections::BTreeMap<_, _> = (0..=crate::plugin_data::MAX_FILES)
+        .map(|i| (format!("uninstalled-plugin/file-{i:04}.bin"), crate::canvas::base64_encode(&i.to_le_bytes())))
+        .collect();
+    raw["plugin_data"] = serde_json::to_value(files).unwrap();
+    raw["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+    let opened = Document::from_json(&raw.to_string()).unwrap();
+    assert!(opened.newer_file.is_some());
+    assert_eq!(opened.plugin_data.len(), crate::plugin_data::MAX_FILES);
+    assert!(opened.plugin_data.save_error().is_some());
+}
+
+#[test]
+fn plugin_data_omissions_json_roundtrip_and_malformed_records_never_block_open() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Partial work").to_json()).unwrap();
+    raw["plugin_data_omissions"] = serde_json::json!({
+        "files": {"tool/missing.bin": "bad checksum"},
+        "source_paths": ["/original.sc"]
+    });
+    for newer in [false, true] {
+        if newer {
+            raw["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        }
+        let doc = Document::from_json(&raw.to_string()).unwrap();
+        let copy = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(copy.plugin_data.warnings(), doc.plugin_data.warnings());
+        assert_eq!(copy.plugin_data.protected_sources().collect::<Vec<_>>(), vec!["/original.sc"]);
+    }
+    for damaged in [
+        serde_json::json!(42),
+        serde_json::json!({"files": []}),
+        serde_json::json!({"files": {"tool/file.bin": 4}, "source_paths": [7]}),
+        serde_json::json!({"files": {"tool/file.bin": "unread"}, "source_paths": ["\0"]}),
+    ] {
+        raw["plugin_data_omissions"] = damaged;
+        let doc = Document::from_json(&raw.to_string()).unwrap();
+        assert_eq!(doc.name, "Partial work");
+        assert!(!doc.plugin_data.warnings().is_empty());
+        assert!(!Document::from_json(&doc.to_json_checked().unwrap()).unwrap().plugin_data.warnings().is_empty());
+    }
+}
+
+#[test]
+fn plugin_data_json_damage_warns_without_refusing_the_design() {
+    let mut raw: serde_json::Value = serde_json::from_str(&Document::new("Readable design").to_json()).unwrap();
+    for data in [serde_json::json!({"tool/good.bin": "a2VwdA==", "tool/broken.bin": "!", "tool/wrong.bin": 7}), serde_json::json!(42)] {
+        raw["plugin_data"] = data;
+        let opened = Document::from_json(&raw.to_string()).unwrap();
+        assert_eq!(opened.name, "Readable design");
+        assert!(!opened.plugin_data.warnings().is_empty());
+        assert!(opened.plugin_data.save_error().is_some());
+        let mut edited = opened.clone();
+        edited.plugin_data.clear();
+        assert!(edited.plugin_data.save_error().is_some(), "ordinary edits must not erase evidence of omitted data");
+    }
+}
+
+#[test]
 fn component_lookup_refuses_duplicate_names_and_keeps_explicit_ids() {
     let mut doc = Document::new("A");
     let first = doc.add_component(Some("A"), 0).unwrap();
