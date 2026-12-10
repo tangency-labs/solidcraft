@@ -218,7 +218,9 @@ impl<'a> Reader<'a> {
         r
     }
 
-    /// Each body's look: the material bound to the body or to its mesh, else its display colour.
+    /// Each body's look: the material bound to the body or to its mesh, or to the definition that
+    /// holds them or the one placement of that definition (cadmpeg 0.7.3 binds a mesh prim's
+    /// material to its occurrence), else its display colour.
     fn read_looks(&mut self) {
         let ir = self.ir;
         let appearances: HashMap<&str, &cadmpeg_ir::appearance::Appearance> = ir.model.appearances.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -235,17 +237,39 @@ impl<'a> Reader<'a> {
                 self.looks.insert(t.id.as_str(), Look::imported(srgb(*c), c.a(), None));
             }
         }
+        // What a definition shows: its own meshes and its bodies.
+        let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        for t in &ir.model.tessellations {
+            if let Meshed::Definition { definition, .. } = &t.of {
+                shown_by.entry(definition.as_str()).or_default().push(t.id.as_str());
+            }
+        }
+        for d in &ir.model.product_definitions {
+            shown_by.entry(d.id.as_str()).or_default().extend(d.bodies.iter().map(|b| b.as_str()));
+        }
+        let mut placements: HashMap<&str, usize> = HashMap::new();
+        for o in &ir.model.occurrences {
+            *placements.entry(o.prototype.as_str()).or_default() += 1;
+        }
+        let prototype_of: HashMap<&str, &str> = ir.model.occurrences.iter().map(|o| (o.id.as_str(), o.prototype.as_str())).collect();
         for binding in &ir.model.appearance_bindings {
             // A binding to one placed instance is not taken: its look is that placement's alone.
             if binding.target.path.is_some() {
                 continue;
             }
-            let body = match &binding.target.entity {
-                AppearanceTarget::Body(b) => Some(b.as_str()),
-                AppearanceTarget::Tessellation(t) => owner_of_tessellation.get(t.as_str()).copied(),
-                _ => None,
+            let definition = |d: &str| shown_by.get(d).cloned().unwrap_or_default();
+            let targets: Vec<&str> = match &binding.target.entity {
+                AppearanceTarget::Body(b) => vec![b.as_str()],
+                AppearanceTarget::Tessellation(t) => owner_of_tessellation.get(t.as_str()).copied().into_iter().collect(),
+                AppearanceTarget::Definition(d) => definition(d.as_str()),
+                // An occurrence's look is its definition's only where nothing else places it.
+                AppearanceTarget::Occurrence(o) => match prototype_of.get(o.as_str()) {
+                    Some(d) if placements.get(d) == Some(&1) => definition(d),
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
             };
-            let (Some(body), Some(a)) = (body, appearances.get(binding.appearance.as_str())) else { continue };
+            let Some(a) = appearances.get(binding.appearance.as_str()) else { continue };
             let Some(c) = a.base_color else { continue };
             let opacity = c.a();
             let mut look = Look::imported(srgb(c), opacity, a.name.as_deref().map(clean_name).filter(|n| !n.is_empty()).as_deref());
@@ -256,7 +280,9 @@ impl<'a> Reader<'a> {
             {
                 look.pbr = solidcraft_doc::pbr_appearance::PbrParameters::new(metallic, roughness, 1.5).ok();
             }
-            self.looks.insert(body, look);
+            for target in targets {
+                self.looks.insert(target, look.clone());
+            }
         }
     }
 

@@ -34,6 +34,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
     let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
     crate::decode::hide_binders(&mut ir);
+    crate::decode::fold_freecad_bodies(&mut ir);
     restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));

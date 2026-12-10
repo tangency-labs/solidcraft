@@ -83,7 +83,7 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
     // Decode in memory under the caps, the whole model: the records read the bodies, and a
     // FreeCAD history rebuild reads the design too. No loss refuses the decode: what was lost is
     // reported, and the import says so.
-    let options = DecodeOptions { depth: DecodeDepth::Design, policy, strictness: Default::default() };
+    let options = DecodeOptions { demand: DecodeDepth::Design.into(), policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
         ExchangeError::Unreadable(match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
@@ -114,6 +114,86 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
     for body in &mut ir.geometry.bodies {
         if object(body.id.as_str()).is_some_and(|o| binders.contains(&o)) {
             body.visible = Some(false);
+        }
+    }
+}
+
+/// Fold each FreeCAD PartDesign Body back into the document, so a FreeCAD file's solids come in
+/// as one component, as before cadmpeg 0.7.2: 0.7.2 makes each Body a definition of its own,
+/// placed in the document by one occurrence. A definition the document places once that holds
+/// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
+/// placement put on each; anything else stays as cadmpeg read it.
+pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
+    use cadmpeg_ir::appearance::AppearanceTarget;
+    use cadmpeg_ir::tessellation::Meshed;
+    if ir.native.namespace("fcstd").is_none() {
+        return;
+    }
+    // The document: the definition stored as the file, which no occurrence places.
+    let placed_anywhere: std::collections::HashSet<&str> = ir.model.occurrences.iter().map(|o| o.prototype.as_str()).collect();
+    let mut tops = ir
+        .model
+        .product_definitions
+        .iter()
+        .filter(|d| matches!(d.storage, cadmpeg_ir::products::Storage::File { .. }) && !placed_anywhere.contains(d.id.as_str()));
+    let (Some(root), None) = (tops.next().map(|d| d.id.clone()), tops.next()) else { return };
+    let placed = |ir: &CadIr, id: &str| ir.model.occurrences.iter().filter(|o| o.prototype.as_str() == id).count();
+    let occurrences = ir.model.product_definitions.iter().find(|d| d.id == root).map(|d| d.occurrences.clone()).unwrap_or_default();
+    for occurrence in occurrences {
+        let Some(o) = ir.model.occurrences.iter().find(|o| o.id == occurrence) else { continue };
+        let (definition, placement) = (o.prototype.clone(), o.transform);
+        let Some(d) = ir.model.product_definitions.iter().find(|d| d.id == definition) else { continue };
+        let lone = placed(ir, definition.as_str()) == 1
+            && !d.bodies.is_empty()
+            && d.occurrences.is_empty()
+            && d.instance_bodies.is_empty()
+            && d.representations.as_ref().is_none_or(Vec::is_empty);
+        let named = ir.model.appearance_bindings.iter().any(|b| match &b.target.entity {
+            AppearanceTarget::Occurrence(x) => *x == occurrence,
+            AppearanceTarget::Definition(x) => *x == definition,
+            _ => false,
+        }) || ir.model.tessellations.iter().any(|t| matches!(&t.of, Meshed::Definition { definition: x, .. } if *x == definition))
+            || ir.model.presentation_layers.iter().any(|l| {
+                let items = format!("{:?}", l.items);
+                items.contains(definition.as_str()) || items.contains(occurrence.as_str())
+            });
+        if !lone || named {
+            continue;
+        }
+        let bodies = d.bodies.clone();
+        // Each body placed where the occurrence put it.
+        let mut placed_bodies = Vec::with_capacity(bodies.len());
+        for id in &bodies {
+            let Some(b) = ir.geometry.bodies.iter().find(|b| b.id == *id) else { continue };
+            let t = match (placement, b.transform) {
+                (Some(p), Some(t)) => match p.compose(t) {
+                    Ok(t) => Some(t),
+                    Err(_) => break,
+                },
+                (Some(p), None) => Some(p),
+                (None, t) => t,
+            };
+            placed_bodies.push((id.clone(), t));
+        }
+        if placed_bodies.len() != bodies.len() {
+            continue;
+        }
+        for (id, t) in placed_bodies {
+            if let Some(b) = ir.geometry.bodies.iter_mut().find(|b| b.id == id) {
+                b.transform = t;
+            }
+        }
+        if let Some(r) = ir.model.product_definitions.iter_mut().find(|d| d.id == root) {
+            r.occurrences.retain(|x| *x != occurrence);
+            r.bodies.extend(bodies);
+        }
+        ir.model.occurrences.retain(|x| x.id != occurrence);
+        ir.model.product_definitions.retain(|d| d.id != definition);
+        for f in &mut ir.design.features {
+            // The document's own features name no component.
+            if f.component.as_ref() == Some(&definition) {
+                f.component = None;
+            }
         }
     }
 }

@@ -31,6 +31,7 @@ pub(crate) fn records_of(
     shown: bool,
 ) -> Result<Read, ExchangeError> {
     decode::hide_binders(&mut ir);
+    decode::fold_freecad_bodies(&mut ir);
     if !report.geometry_transferred() {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
