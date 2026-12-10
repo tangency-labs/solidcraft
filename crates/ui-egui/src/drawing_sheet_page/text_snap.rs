@@ -27,6 +27,8 @@ pub(crate) struct TextSnap {
     lines: Vec<[Vec2; 2]>,
     /// Its extension lines when it was asked.
     extensions: Vec<[Vec2; 2]>,
+    /// The outermost point it measures on its line's side ([`dimension_snap::Snaps::reach`]).
+    reach: Option<f64>,
     /// What the last step snapped to, if anything.
     now: Option<Snapped>,
 }
@@ -51,8 +53,23 @@ impl TextSnap {
             along: list("along"),
             lines: lines("lines_mm"),
             extensions: lines("extensions_mm"),
+            reach: read["reach_mm"].as_f64(),
             now: None,
         })
+    }
+
+    /// Whether the pointer at `paper` takes the line across what it measures, to the side its snaps,
+    /// asked on the other, don't cover ([`dimension_snap::side`]): then they are asked again there.
+    pub(crate) fn crossed(&self, paper: Vec2) -> bool {
+        let Some(&[on_line, _]) = self.lines.first() else { return false };
+        let moved = on_line + dimension_snap::line_moved_by(self.unit, paper - self.press);
+        dimension_snap::side(self.unit, self.reach, moved) != dimension_snap::side(self.unit, self.reach, on_line)
+    }
+
+    /// `fresh`, asked again partway through a drag, kept on the pointer: the text it starts from
+    /// moved with the pointer since this was asked, so the press it is measured from moves as much.
+    pub(crate) fn asked_again(&self, fresh: TextSnap) -> TextSnap {
+        TextSnap { press: self.press + (fresh.text - self.text), ..fresh }
     }
 
     /// Where the pointer at `paper` goes for the text to land on the nearest snap within 8 points

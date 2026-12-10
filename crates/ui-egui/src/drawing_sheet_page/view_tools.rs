@@ -366,6 +366,12 @@ impl Canvas<'_> {
                 let free = ui.input(|input| input.modifiers.alt);
                 let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, self.at, free));
                 crate::dim_view::drag_to(app, to);
+                // Moved across what it measures, its line snaps on that side: asked again where it is now.
+                if let Some(old) = state.snap.take_if(|snap| snap.crossed(paper))
+                    && let Some(crate::dim_view::Dragged::Drawing(id)) = crate::dim_view::dragged()
+                {
+                    state.snap = TextSnap::ask(app, id, paper).map(|fresh| old.asked_again(fresh));
+                }
             }
             if let Some(snap) = &state.snap {
                 let (_, paper, ink) = super::sheet_colours(app);

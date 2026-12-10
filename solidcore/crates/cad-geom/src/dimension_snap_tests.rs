@@ -267,3 +267,17 @@ fn only_a_move_across_moves_the_line() {
     let up = Vec2::new(0.0, 1.0);
     assert_eq!(line_moved_by(up, Vec2::new(3.0, 9.0)), Vec2::new(3.0, 0.0));
 }
+
+/// The dragged dimension's line is above its edge at y = 20: a point below the edge is on the
+/// other side, where the line has other snaps; on the edge counts as the line's side.
+#[test]
+fn a_point_past_what_is_measured_is_on_its_other_side() {
+    let flat = Vec2::new(1.0, 0.0);
+    let reach = snaps(DRAGGED, &[], DISTANCES).unwrap().reach;
+    assert_eq!(reach, Some(20.0));
+    let own = side(flat, reach, DRAGGED.line[0]);
+    assert_eq!(side(flat, reach, Vec2::new(5.0, 40.0)), own);
+    assert_eq!(side(flat, reach, Vec2::new(5.0, 20.0)), own);
+    assert_eq!(side(flat, reach, Vec2::new(5.0, 19.0)), -own);
+    assert_eq!(side(flat, None, Vec2::new(5.0, 19.0)), 1.0);
+}

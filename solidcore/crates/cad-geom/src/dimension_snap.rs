@@ -69,6 +69,9 @@ pub struct Snaps {
     pub across: Vec<Snap>,
     /// The places along its line.
     pub along: Vec<Snap>,
+    /// The outermost point measured on its line's side, across the line (along `unit.perp()`):
+    /// the line is on the [`side`] of it a point on the line is. None without extension lines.
+    pub reach: Option<f64>,
 }
 
 /// A point after [`snapped`]: where it goes, and the snap it took across and along, if any.
@@ -169,7 +172,7 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
                 }
             }))
         });
-    let side = reach.map_or(1.0, |r| if own >= r { 1.0 } else { -1.0 });
+    let side = side(unit, reach, a);
     let beside: Vec<f64> = others
         .iter()
         .filter_map(|&[p, q]| {
@@ -193,6 +196,7 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
         unit,
         across,
         along,
+        reach,
     })
 }
 
@@ -246,6 +250,14 @@ pub fn across_snaps(
     out.sort_by(|x, y| x.at.total_cmp(&y.at).then(x.kind.cmp(&y.kind)));
     out.dedup_by(|later, kept| (later.at - kept.at).abs() <= SAME_MM);
     out
+}
+
+/// The side of what a dimension measures that `p` is on, across its line along `unit`, as 1 or -1:
+/// `reach` is [`Snaps::reach`]; on it, or with none, 1. Its line snaps only on its own side, so a line
+/// moved to the other side asks for its snaps again.
+pub fn side(unit: Vec2, reach: Option<f64>, p: Vec2) -> f64 {
+    let across = p.dot(unit.perp());
+    reach.map_or(1.0, |r| if across >= r { 1.0 } else { -1.0 })
 }
 
 /// How far a dimension's line moves when its text moves by `by`, on a line running along `unit`:

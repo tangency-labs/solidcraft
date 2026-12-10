@@ -574,9 +574,12 @@ impl Draft {
     /// Where the new dimension goes with the pointer at `point`: its line moved for its text to sit on
     /// the nearest snap within reach, as a placed one's drag moves it ([`TextSnap`]); `free` (Alt
     /// held) leaves it at the pointer. A radius's or a sphere's text, placed by itself, doesn't snap.
+    /// They are asked again when the pointer crosses what it measures: the first ask comes with the
+    /// pointer on the edge just picked, where the line is on either side.
     fn snapped(&mut self, app: &SolveApp, at: OnScreen, point: Vec2, free: bool) -> Vec2 {
         let Some(params) = params_for(app, self, point).filter(|p| p.get("line_through_mm").is_some()) else { return point };
-        if self.snap.as_ref().is_none_or(|(kind, _)| *kind != params["kind"]) {
+        let stale = |(kind, snap): &(Value, Option<TextSnap>)| *kind != params["kind"] || snap.as_ref().is_some_and(|s| s.crossed(point));
+        if self.snap.as_ref().is_none_or(stale) {
             let snaps = solidcraft_engine::cmd::drawing_dimension_preview_snaps(&app.session, &params).ok();
             self.snap = Some((params["kind"].clone(), snaps.and_then(|read| TextSnap::of_reply(&read, point))));
         }

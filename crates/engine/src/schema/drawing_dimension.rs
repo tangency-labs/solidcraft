@@ -621,6 +621,10 @@ pub struct SnapsResult {
     pub lines_mm: Vec<[[f64; 2]; 2]>,
     /// Its extension lines on the sheet now, each its two ends.
     pub extensions_mm: Vec<[[f64; 2]; 2]>,
+    /// The outermost point it measures on its line's side, across the line (along `unit` turned a
+    /// quarter anticlockwise), in paper mm: the places are for that side. None without extension lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_mm: Option<f64>,
 }
 
 /// What `drawing.dimension.edit` takes: the dimension, and what to change.

@@ -1032,6 +1032,7 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
         text_mm: found.as_ref().map(|f| [f.text.x, f.text.y]),
         lines_mm: found.as_ref().map_or_else(Vec::new, |f| ends_mm(&f.lines)),
         extensions_mm: found.as_ref().map_or_else(Vec::new, |f| ends_mm(&f.extensions)),
+        reach_mm: found.as_ref().and_then(|f| f.snaps.reach),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
