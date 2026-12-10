@@ -595,6 +595,106 @@ fn a_tangent_to_an_ellipse_or_a_conic_touches_and_never_crosses() {
     }
 }
 
+/// The unit tangent of free-form curve `c` where its exact pieces pass nearest `q`, and the gap
+/// to it.
+fn tangent_nearest(sk: &Sketch, c: usize, q: Vec2) -> (Vec2, f64) {
+    let mut best = (Vec2::X, f64::INFINITY);
+    for seg in sk.exact_segs(c).unwrap() {
+        let t = seg.closest_param(q);
+        let gap = q.dist(seg.point_at(t));
+        if gap < best.1 {
+            best = (seg.derivative(t).normalized().unwrap(), gap);
+        }
+    }
+    best
+}
+
+/// A fixed spline (fit, control or closed control), conic or ellipse, a line whose end is held on
+/// it partway along, as the end-tangent command leaves them: a Tangent then turns the line along
+/// the curve at that end. An open spline was read at its first point instead, a closed control
+/// spline and a conic not at all, and an ellipse along a chord of its display polyline (0.9° off
+/// here), so the line stayed across the curve and the solve said it was tangent.
+#[test]
+fn a_line_end_held_on_a_spline_conic_or_ellipse_is_tangent_there() {
+    use ConstraintKind::*;
+    for kind in ["fit spline", "control spline", "closed control spline", "conic", "ellipse"] {
+        let mut sk = Sketch::new();
+        let points = |sk: &mut Sketch, at: &[Vec2]| at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect::<Vec<_>>();
+        let c = match kind {
+            "conic" => {
+                let [a, apex, b] = points(&mut sk, &[v(0.0, 0.0), v(10.0, 20.0), v(20.0, 0.0)])[..] else { panic!("three points") };
+                sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap()
+            }
+            "ellipse" => {
+                let [c, m] = points(&mut sk, &[v(10.0, 0.0), v(22.0, 0.0)])[..] else { panic!("two points") };
+                sk.add_curve(CurveKind::Ellipse { c, m, r: 10.0 }, None).unwrap()
+            }
+            _ => {
+                let (control, periodic) = (kind != "fit spline", kind == "closed control spline");
+                let at: &[Vec2] = match kind {
+                    "fit spline" => &[v(0.0, 0.0), v(10.0, 10.0), v(20.0, 0.0)],
+                    "control spline" => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0)],
+                    _ => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0), v(10.0, -8.0)],
+                };
+                let pts = points(&mut sk, at);
+                sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap()
+            }
+        };
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let l = sk.add_line(v(-5.0, 25.0), v(8.0, 9.5), None, None, None).unwrap();
+        let (_, end) = sk.curves[l].kind.ends().unwrap();
+        sk.add_constraint(PointOnCurve { p: end, c }, None).unwrap();
+        let on = solve(&mut sk);
+        assert!(on.ok(), "{kind}: {on:?}");
+        sk.add_constraint(Tangent { a: l, b: c }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{kind}: {rep:?}");
+        assert_eq!(rep.dof + 1, on.dof, "{kind}: the tangent takes one freedom");
+        let (a, b) = line_pts(&sk, l);
+        let (along, gap) = tangent_nearest(&sk, c, b);
+        let sine = (b - a).normalized().unwrap().cross(along);
+        assert!(gap < 1e-6, "{kind}: the end is {gap} off the curve");
+        assert!(sine.abs() < 1e-6, "{kind}: the line crosses the curve at its end (sine {sine})");
+    }
+}
+
+/// Two fit splines whose ends are joined by Coincident (not one shared point), the second drawn
+/// from its far end: a Tangent lines them up at the joint. It compared the first spline's end
+/// with the second's start, a whole spline away.
+#[test]
+fn splines_joined_by_coincident_ends_are_tangent_at_the_joint() {
+    use ConstraintKind::*;
+    for reversed in [false, true] {
+        let mut sk = Sketch::new();
+        let spline = |sk: &mut Sketch, at: &[Vec2]| {
+            let pts: Vec<usize> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            let ends = (pts[0], pts[pts.len() - 1]);
+            (
+                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap(),
+                ends,
+            )
+        };
+        let (a, (_, a_end)) = spline(&mut sk, &[v(0.0, 0.0), v(10.0, 8.0), v(20.0, 0.0)]);
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let mut second = vec![v(20.5, 0.5), v(30.0, 10.0), v(40.0, -5.0)];
+        if reversed {
+            second.reverse();
+        }
+        let (b, (b_start, b_end)) = spline(&mut sk, &second);
+        sk.add_constraint(Coincident { p: a_end, q: if reversed { b_end } else { b_start } }, None).unwrap();
+        sk.add_constraint(Tangent { a, b }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "reversed {reversed}: {rep:?}");
+        let joint = sk.points[a_end].pos;
+        let sine = tangent_nearest(&sk, a, joint).0.cross(tangent_nearest(&sk, b, joint).0);
+        assert!(sine.abs() < 1e-6, "reversed {reversed}: the splines meet at an angle (sine {sine})");
+    }
+}
+
 #[test]
 fn line_tangent_to_circle_and_angles() {
     let mut sk = Sketch::new();
