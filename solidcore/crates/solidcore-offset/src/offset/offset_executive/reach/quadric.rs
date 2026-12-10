@@ -137,9 +137,15 @@ pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
 /// ([`Radical::quadric`]), in closed form; Newton started at the old edge would converge on
 /// the other nappe once the moved cone's apex passed the edge.
 ///
+/// Two cylinders whose stored axes differ, but only within the rounding of a unit vector
+/// ([`within_rounding`]), have their plane built on the first axis: it holds the meeting
+/// only with an allowance for the difference, bounded near the points it is used at
+/// ([`Radical::allowance`]).
+///
 /// Not for two cones, a cone and a cylinder whose axis lines are not certified one, a
-/// cylinder's radius below zero (or a cone's cylinder at radius zero), or axes that differ
-/// in any bit: [`meet`] decides those.
+/// cylinder's radius below zero (or a cone's cylinder at radius zero), a cone and a cylinder
+/// whose axes differ in any bit, or two cylinders whose axes differ by more than rounding:
+/// [`meet`] decides those.
 #[derive(Clone, Copy)]
 pub(super) struct Radical {
     origin: Vec3,
@@ -151,6 +157,36 @@ pub(super) struct Radical {
     /// Whether the two quadrics are proved to cross at an angle wherever they meet on the
     /// plane ([`Radical::crosses`]).
     crossing: bool,
+    /// Two cylinders' axes that differ within rounding, not bit for bit.
+    skew: Option<Skew>,
+}
+
+/// The axes of two cylinders whose radical plane was built on the first's
+/// ([`Radical::allowance`]): the first axis, the second in the first's sense, and the
+/// second cylinder's origin.
+#[derive(Clone, Copy)]
+struct Skew {
+    first: Vec3,
+    second: Vec3,
+    origin: Vec3,
+}
+
+/// `b` in the sense of `a` (`b` or `−b`, negated exactly) where the two stored axes agree
+/// within the rounding of a unit vector: every component within `8 ε` (`ε` the machine
+/// epsilon) of `a`'s. A unit axis computed in a few rounded operations is off by a few ulps
+/// in each component, so two axes of one direction computed apart (a face's and its
+/// offset's, or two faces' about one axis) differ by that much and no more. `8 ε` is that
+/// rounding of the stored vectors, not a geometric tolerance: an axis tilted by 1e-13 or 1e-9
+/// is never taken, and the difference that is taken is carried into the plane as a certified
+/// bound ([`Radical::allowance`]).
+fn within_rounding(a: Vec3, b: Vec3) -> Option<Vec3> {
+    const ROUNDING: f64 = 8.0 * f64::EPSILON;
+    let close = |c: Vec3| {
+        (a.x - c.x).abs() <= ROUNDING
+            && (a.y - c.y).abs() <= ROUNDING
+            && (a.z - c.z).abs() <= ROUNDING
+    };
+    [b, -b].into_iter().find(|&c| close(c))
 }
 
 impl Radical {
@@ -173,10 +209,20 @@ impl Radical {
         else {
             return None;
         };
-        // the same stored axis line direction, exactly
-        if !(ab == aa || ab == -aa) {
-            return None;
-        }
+        // the same stored axis line direction, exactly; or, for two cylinders, within the
+        // rounding of a unit vector, the difference allowed for where the plane is used
+        let skew = if ab == aa || ab == -aa {
+            None
+        } else {
+            if !(ta == 0.0 && tb == 0.0) {
+                return None;
+            }
+            Some(Skew {
+                first: aa,
+                second: within_rounding(aa, ab)?,
+                origin: ob,
+            })
+        };
         let axis = Dv::constant(aa);
         let w = Dv::constant(ob).sub(Dv::constant(oa));
         let z = w.dot(axis);
@@ -195,6 +241,7 @@ impl Radical {
                     height: (ra * ra - rb * rb + pw.dot(pw)) * Di::constant(0.5),
                     on: *a,
                     crossing: false,
+                    skew,
                 })
             }
             // a cone and a cylinder, the cone's origin `o₁` (`n` from the other origin is
@@ -236,6 +283,7 @@ impl Radical {
             height: Di::constant(r2) - Di::constant(r1),
             on: cylinder,
             crossing: false,
+            skew: None,
         })
     }
 
@@ -321,6 +369,7 @@ impl Radical {
             height,
             on: *cylinder,
             crossing,
+            skew: None,
         };
         if rs == rc {
             return kept.then(|| vec![plane(m, false)]);
@@ -349,6 +398,65 @@ impl Radical {
     pub fn over(&self, p: Dv) -> (Dv, Di) {
         let height = self.height - p.sub(Dv::constant(self.origin)).dot(self.normal);
         (self.normal, height)
+    }
+
+    /// Whether the plane is two cylinders' whose axes differ within rounding: it holds their
+    /// meeting only with [`Radical::allowance`].
+    pub fn is_skewed(&self) -> bool {
+        self.skew.is_some()
+    }
+
+    /// [`Radical::over`] with the height widened by `half` either way.
+    pub fn widened(&self, p: Dv, half: f64) -> (Dv, Di) {
+        let (normal, height) = self.over(p);
+        if half == 0.0 {
+            return (normal, height);
+        }
+        let allowance = Di {
+            v: Ivl::new(-half, half),
+            d: Ivl::from(0.0),
+        };
+        (normal, height + allowance)
+    }
+
+    /// How far the height of a skewed plane ([`Radical::is_skewed`]) must be widened either
+    /// way ([`Radical::widened`]) to hold every meeting within `reach` of every point of `p`;
+    /// zero for any other plane. The plane was built on the first axis `a` for both
+    /// cylinders; the second's own function, on its axis `b`, differs from that by
+    /// `e = k_a (a·v)² − k_b (b·v)² = k_a ((a − b)·v)((a + b)·v) + (b·b − a·a)(b·v)²`, with
+    /// `v = x − o₂` and `k_q = 2 − q·q` (the projection's form, [`Radical`]). Where both
+    /// cylinders vanish the plane's function is then `e`, so the meeting lies on
+    /// `n·(x − o₁) = h + e/2`. `e` is enclosed in rounded interval arithmetic over the box
+    /// `p ± reach` (the factored form keeps it of the size of the axes' difference), so the
+    /// widened plane holds every meeting within `reach` of `p`; a meeting farther is not
+    /// covered, and the caller keeps a bound only where it stays within `reach`. `None`
+    /// where the allowance is not finite.
+    pub fn allowance(&self, p: Dv, reach: f64) -> Option<f64> {
+        let Some(skew) = self.skew else {
+            return Some(0.0);
+        };
+        if !(reach >= 0.0 && reach.is_finite()) {
+            return None;
+        }
+        let i = Ivl::from;
+        let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+        let dot = |a: I3, b: I3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let around = Ivl::new(-reach, reach);
+        let [px, py, pz] = values(p);
+        let o = skew.origin;
+        let v = [
+            px - i(o.x) + around,
+            py - i(o.y) + around,
+            pz - i(o.z) + around,
+        ];
+        let (a, b) = (of(skew.first), of(skew.second));
+        let difference = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let sum = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        let ka = i(2.0) - dot(a, a);
+        let bv = dot(b, v);
+        let e = ka * dot(difference, v) * dot(sum, v) + (dot(b, b) - dot(a, a)) * bv * bv;
+        let half = (Ivl::from(e.mag()) * i(0.5)).hi;
+        half.is_finite().then_some(half)
     }
 
     /// The quadric whose meeting with the plane is the two quadrics' meeting.

@@ -2056,11 +2056,7 @@ fn radical_piece(
 ) -> PieceBound {
     let mut found = PieceBound::Apart;
     for radical in planes {
-        let trace = |p: Dv, t: Dv| {
-            let (nu, h) = radical.over(p);
-            section_trace(p, t, nu, h)
-        };
-        let piece = trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance);
+        let piece = radical_plane_piece(over, mid, dt, radical, tolerance);
         found = match (found, piece) {
             (PieceBound::Unknown, _) | (_, PieceBound::Unknown) => PieceBound::Unknown,
             (
@@ -2085,6 +2081,52 @@ fn radical_piece(
         };
     }
     found
+}
+
+/// One radical plane's [`trace_quadric_piece`]. A skewed plane (two cylinders whose axes
+/// differ within rounding, [`quadric::Radical::is_skewed`]) holds the meeting only with an
+/// allowance near the edge: the bound found on the bare plane is found again with the plane
+/// widened for every meeting within twice that bound and the tolerance of the piece's points
+/// ([`quadric::Radical::allowance`]), and kept only where it stays within that reach.
+/// Otherwise, or apart on the bare plane (the allowance grows without end along the line),
+/// the piece is not decided here.
+fn radical_plane_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    radical: &quadric::Radical,
+    tolerance: f64,
+) -> PieceBound {
+    let piece = |half: f64| {
+        let trace = |p: Dv, t: Dv| {
+            let (nu, h) = radical.widened(p, half);
+            section_trace(p, t, nu, h)
+        };
+        trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance)
+    };
+    let bare = piece(0.0);
+    if !radical.is_skewed() {
+        return bare;
+    }
+    let PieceBound::Value { upper, .. } = bare else {
+        return PieceBound::Unknown;
+    };
+    let reach = 2.0 * upper + tolerance;
+    let Some(half) = radical.allowance(over.0, reach) else {
+        return PieceBound::Unknown;
+    };
+    match piece(half) {
+        PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        } if upper <= reach => PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        },
+        _ => PieceBound::Unknown,
+    }
 }
 
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
@@ -2839,6 +2881,8 @@ fn corner_with_quadric(
 /// so a plane a small angle off it still meets it on a line, however far from the vertex
 /// (the tangency tolerance does not apply); a line not established on the enclosures (the
 /// two planes' determinant not certified apart from zero) is not decided, never nowhere.
+/// A skewed plane ([`quadric::Radical::is_skewed`]) is widened as [`radical_plane_piece`]
+/// widens it, its meeting kept only within that reach, and nowhere is not decided for it.
 fn corner_with_cylinders(
     p: Vec3,
     a: Tangent,
@@ -2849,9 +2893,24 @@ fn corner_with_cylinders(
     let pv = Dv::constant(p);
     let na = Dv::constant(a.raw);
     let ha = Dv::constant(a.point).sub(pv).dot(na);
-    match line_of(pv, (na, ha), radical.over(pv), None) {
+    let meeting = |half: f64| match line_of(pv, (na, ha), radical.widened(pv, half), None) {
         Some(line) => line_with_quadric(Some(line), q, tolerance),
         None => CornerMeeting::Uncertified,
+    };
+    let bare = meeting(0.0);
+    if !radical.is_skewed() {
+        return bare;
+    }
+    let CornerMeeting::Within(upper) = bare else {
+        return CornerMeeting::Uncertified;
+    };
+    let reach = 2.0 * upper + tolerance;
+    let Some(half) = radical.allowance(pv, reach) else {
+        return CornerMeeting::Uncertified;
+    };
+    match meeting(half) {
+        CornerMeeting::Within(upper) if upper <= reach => CornerMeeting::Within(upper),
+        _ => CornerMeeting::Uncertified,
     }
 }
 
@@ -3626,8 +3685,16 @@ pub fn local_extension_reach_across(
                         // one tangent to a kept one is not decided there)
                         _ => {
                             if let Some(planes) = quadric::Radical::planes(q, r, false) {
-                                let piece = |over, mid, dt| {
-                                    Ok(radical_piece(over, mid, dt, &planes, tolerance))
+                                // a skewed plane's piece it does not decide goes to the
+                                // certificate, as the pair would without the plane
+                                let skewed = planes.iter().any(quadric::Radical::is_skewed);
+                                let piece = |over, mid, dt| match radical_piece(
+                                    over, mid, dt, &planes, tolerance,
+                                ) {
+                                    PieceBound::Unknown if skewed => {
+                                        quadric_pair_piece(k, over, mid, dt, a, c)
+                                    }
+                                    found => Ok(found),
                                 };
                                 let (reach, apart, crosses) =
                                     pieces(&piece, bounds, pair, surfaces.as_deref())?;
@@ -4258,13 +4325,17 @@ fn corner(
                                     .iter()
                                     .zip(three)
                                     .all(|(&f, x)| !matches!(x, Exact::Quadric(_)) || !is_moved(f));
-                                if let Some(planes) = quadric::Radical::planes(a, c, kept) {
-                                    // two cylinders on one axis direction, or a cone and a
-                                    // cylinder on one axis line: where the plane's line with
-                                    // their radical plane meets the (first) cylinder; a sphere
-                                    // and a cylinder whose axis holds its centre: the farther
-                                    // of their two planes' meetings
-                                    let meeting = planes
+                                // two cylinders on one axis direction, or a cone and a
+                                // cylinder on one axis line: where the plane's line with
+                                // their radical plane meets the (first) cylinder; a sphere
+                                // and a cylinder whose axis holds its centre: the farther
+                                // of their two planes' meetings
+                                let planes = quadric::Radical::planes(a, c, kept);
+                                let skewed = planes.as_ref().is_some_and(|planes| {
+                                    planes.iter().any(quadric::Radical::is_skewed)
+                                });
+                                let decided = planes.map(|planes| {
+                                    planes
                                         .iter()
                                         .map(|radical| {
                                             let on = radical.quadric();
@@ -4276,13 +4347,17 @@ fn corner(
                                                 at.tolerance,
                                             )
                                         })
-                                        .fold(CornerMeeting::Nowhere, CornerMeeting::either);
-                                    match meeting {
-                                        CornerMeeting::Within(reach) => Some(reach),
-                                        CornerMeeting::Nowhere => None,
-                                        CornerMeeting::Uncertified => return Err(refuse()),
-                                    }
+                                        .fold(CornerMeeting::Nowhere, CornerMeeting::either)
+                                });
+                                if let Some(CornerMeeting::Within(reach)) = decided {
+                                    Some(reach)
+                                } else if decided == Some(CornerMeeting::Nowhere) {
+                                    None
+                                } else if decided.is_some() && !skewed {
+                                    return Err(refuse());
                                 } else {
+                                    // no plane, or a skewed plane's meeting not decided: the
+                                    // certificate, as the pair would go without the plane
                                     let section =
                                         quadric::Section::corner(p, plane.point, plane.raw);
                                     let meeting =
@@ -6292,9 +6367,34 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // a cone, or an axis a rounding off, is left to the certificate
-        let tilted = cylinder(15.5, Vec3::new(1.44e-13, 0.0, 1.0), 3.5);
-        assert!(quadric::Radical::of(&bore, &tilted).is_none());
+        // a cone, or an axis tilted past the rounding of a unit vector (1.44e-13, 1e-9), is
+        // left to the certificate
+        for tilt in [1.44e-13, 1e-9] {
+            let tilted = cylinder(15.5, Vec3::new(tilt, 0.0, 1.0), 3.5);
+            assert!(quadric::Radical::of(&bore, &tilted).is_none(), "{tilt}");
+        }
+        // (solidcraft#29695, #29697) the round's axis a rounding off the bore's, as an
+        // offset's stored axis is (an ulp along, or a few in the 16th digit across): one
+        // direction, the plane built on the bore's with the difference allowed for, and the
+        // same meetings as on one axis exactly, within the rounding of a double root
+        for axis in [
+            Vec3::new(0.0, 0.0, 1.0 + f64::EPSILON),
+            Vec3::new(4.4e-16, -3.3e-16, -1.0),
+        ] {
+            let skewed = cylinder(15.5, axis, 3.5);
+            let radical = quadric::Radical::of(&bore, &skewed).unwrap();
+            assert!(radical.is_skewed(), "{axis:?}");
+            match corner_with_cylinders(p, floor, &radical, &bore, 1e-6) {
+                CornerMeeting::Within(r) => assert!(corner <= r && r < corner + 1e-6, "{r}"),
+                other => panic!("{axis:?}: {other:?}"),
+            }
+            match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+                PieceBound::Value { upper, .. } => {
+                    assert!(along <= upper && upper < along + 1e-6, "{axis:?}: {upper}");
+                }
+                other => panic!("{axis:?}: {other:?}"),
+            }
+        }
         let cone = Implicit::Cone {
             origin: Vec3::new(15.5, 0.0, 0.0),
             axis: Vec3::Z,

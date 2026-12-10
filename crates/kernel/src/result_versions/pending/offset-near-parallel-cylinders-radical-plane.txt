@@ -1,0 +1,1 @@
+offset: two cylinders whose stored axes differ only by rounding meet on their radical plane, with the difference allowed for, so a tangent or near-tangent pair gets a reach bound (#29695, #29697)
