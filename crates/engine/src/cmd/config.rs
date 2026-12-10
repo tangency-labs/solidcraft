@@ -1044,6 +1044,29 @@ mod tests {
         assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
     }
 
+    /// A row's text built from a parameter (`'LONG-' + number(k, 0)`) follows the parameter's
+    /// rename, as the text parameter's own expression does, and keeps the parameter from being
+    /// deleted while it reads it.
+    #[test]
+    fn a_text_cell_built_from_a_parameter_follows_its_rename() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "code", "expression": "'STRIP-' + number(k, 0)", "unit": "text"}));
+        run(&mut s, "parameters.add", json!({"name": "tag", "expression": "'T'", "unit": "text"}));
+        run(&mut s, "config.configure", json!({"params": ["code", "tag"]}));
+        run(&mut s, "config.row", json!({"name": "Long", "values": {"code": "'LONG-' + number(k, 0)", "tag": "k plain"}}));
+        run(&mut s, "parameters.rename", json!({"name": "k", "new_name": "n"}));
+        let long = s.doc.configs.row(solidcraft_doc::config::RowKey::Name("Long")).map(|r| r.cells.clone());
+        assert_eq!(long, Some(vec!["'LONG-' + number(n, 0)".to_string(), "k plain".to_string()]), "a text as typed is not renamed");
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        assert_eq!(s.doc.text_value("code", &s.doc.param_values().0).ok().as_deref(), Some("LONG-4"));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        // Only the row reads n now: deleting it is refused, naming the row.
+        run(&mut s, "parameters.change", json!({"name": "code", "expression": "'X'"}));
+        let e = s.execute("parameters.delete", &json!({"name": "n"})).unwrap_err().to_string();
+        assert!(e.contains("Long"), "{e}");
+    }
+
     #[test]
     fn configuration_alternative_body_names_two() {
         check_alternative_body_names(2);
