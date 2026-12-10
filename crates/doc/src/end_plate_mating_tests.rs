@@ -715,8 +715,7 @@ fn square_meets_angled(ep1: Vec<Hole>, ep2: Vec<Hole>) -> (Document, u64, u64) {
     add_member(&mut doc, [[0.0, 0.0], [500.0, 0.0]], tube(), "A", json!({}));
     let (s, c) = cad_geom::det::sin_cos(30f64.to_radians());
     let b = add_member(&mut doc, [[520.0, 0.0], [520.0 + 400.0 * c, 400.0 * s]], tube(), "B", json!({}));
-    let name = doc.feature(b).unwrap().name.clone();
-    let trim = json!({"type": "frame_trim", "members": [{"feature": name, "line": "l1"}],
+    let trim = json!({"type": "frame_trim", "members": [{"feature": b, "line": "l1"}],
         "to": [{"type": "plane", "plane": {"type": "offset", "distance": "520", "base": {"type": "origin", "name": "YZ"}}}]});
     doc.add_feature(serde_json::from_value(trim).unwrap(), None).unwrap();
     let st = evaluated(&doc);

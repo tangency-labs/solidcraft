@@ -1420,6 +1420,7 @@ fn end_plate_shift_click_on_a_plate_takes_its_end_out() {
     h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "shift": true})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, items[..1]);
+}
 
 /// The open editor's state.
 fn editing(h: &crate::scenario::Harness) -> EndPlate {
