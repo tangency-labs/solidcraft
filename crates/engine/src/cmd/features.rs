@@ -8201,7 +8201,7 @@ pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft
 /// Where the viewport shows the frame of `component`: the placement the active component is
 /// worked on at, else the component's own placement in the document as shown (uncaptured moves
 /// and previewed poses included), as a mirror reads a named plane's frame.
-fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+pub(super) fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 

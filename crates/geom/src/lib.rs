@@ -53,7 +53,7 @@ pub mod table;
 /// through geom. Each module goes as its maths moves out of solidcore into that crate
 /// (docs/design/kernel-layer.md §12).
 pub mod form_services {
-    pub use solidcraft_kernel_services::{form_cage, form_curves, form_match, form_pipe, form_subdivision};
+    pub use solidcraft_kernel_services::{form_cage, form_curves, form_match, form_pipe, form_subdivision, form_symmetry};
 }
 /// The plan evaluator and the display plan, solidcore-tess's (RFC 0003, items 1.1 and 1.8;
 /// `solidcore_tess::eval`), under their old path: the kernel services' plan glue
