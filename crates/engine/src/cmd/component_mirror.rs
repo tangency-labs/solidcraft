@@ -230,6 +230,18 @@ fn opposite_hand(
 /// the pass before placed its source, so the passes repeat until nothing moves: a chain of
 /// mirrors settles in as many passes as it is long.
 pub(crate) fn follow(s: &mut Session) {
+    place(s, true);
+}
+
+/// [`follow`] for a drive's trial placements: the mirrored occurrences move with their sources,
+/// and the model is not rebuilt, as the drive moves the other parts without rebuilding it. So a
+/// study exported, traced, plotted, checked for collisions or previewed places a mirrored part
+/// where playing the study does.
+pub(crate) fn follow_in_drive(s: &mut Session) {
+    place(s, false);
+}
+
+fn place(s: &mut Session, rebuild: bool) {
     for _ in 0..=s.doc.assembly.mirrors.len().min(occurrence_mirror::MAX_MIRRORS) {
         if s.doc.assembly.mirrors.is_empty() {
             return;
@@ -251,7 +263,7 @@ pub(crate) fn follow(s: &mut Session) {
             }
         }
         // A feature that reads where a part is placed sees the new placements.
-        if !moves.is_empty() {
+        if rebuild && !moves.is_empty() {
             s.model.evaluate(&s.doc);
         }
     }
