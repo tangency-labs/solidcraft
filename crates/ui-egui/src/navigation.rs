@@ -519,6 +519,14 @@ fn zoom_in_view(app: &mut SolveApp, factor: f64, anchor: Option<Vec3>) {
     with_fov(&mut app.cam, fov, |cam| cam.zoom_at(factor, anchor));
 }
 
+/// `Camera::pan` on the app's camera at the drawn angle: the model at the view's centre moves
+/// with the pointer. The stored angle (0 unless a saved view set one) would pan a perspective view
+/// faster than the pointer, as the touchpad's and the 3D mouse's pans never did.
+fn pan_in_view(app: &mut SolveApp, dx: f64, dy: f64, height: f64) {
+    let fov = crate::viewport::drawn_camera(app).fov;
+    with_fov(&mut app.cam, fov, |cam| cam.pan(dx, dy, height));
+}
+
 /// Zoom anchor: the model point under the cursor, else the target's depth.
 /// Preferences › Navigation › Zoom to the cursor (off: toward the view's centre).
 pub(crate) fn zoom_anchor(app: &mut SolveApp, rect: egui::Rect, hover: Option<egui::Pos2>, surface: bool) -> Option<Vec3> {
@@ -1187,7 +1195,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             camera_motion(app, rect, json!({"motion":"pan","delta":[pan.x,pan.y]}));
         } else {
             app.cancel_view_animation();
-            app.cam.pan(f64::from(pan.x), f64::from(pan.y), h);
+            pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h);
         }
     }
     if wheel_inside && caps.orbit && trackpad_orbit && orbit_points != egui::Vec2::ZERO {
@@ -1479,7 +1487,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.mode == Some(NavMode::Orbit) && caps.orbit && touch.delta != egui::Vec2::ZERO {
             orbit(app, rect, f64::from(touch.delta.x), f64::from(touch.delta.y), touch.centre);
         } else if touch.mode == Some(NavMode::Pan) && touch.delta != egui::Vec2::ZERO {
-            app.cam.pan(f64::from(touch.delta.x), f64::from(touch.delta.y), h);
+            pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h);
         }
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
@@ -1569,7 +1577,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 app.cancel_view_animation();
             }
             match mode {
-                Some(NavMode::Pan) => app.cam.pan(f64::from(delta.x), f64::from(delta.y), h),
+                Some(NavMode::Pan) => pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h),
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
@@ -1755,28 +1763,37 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
     // Off by default: the cap (and a device app, read as one) can pass through the model, as before. The wheel and
     // pinch keep their separate "Zoom to the cursor" preference.
     let anchor = model_zoom_anchor(app, rect, Some(rect.center()), caps.orbit);
-    // The view turns around the model in the middle of the view, else the middle of the bodies in
-    // view, so what the user is looking at stays put. Off: around the view's centre, as before.
-    // The cap keeps the point it started turning around until it is back at rest (and the view
-    // shows it there).
-    // With Orbit around the selection on and something selected, it turns about the middle of
-    // the selection instead, whichever of the two is chosen.
-    let pivot = if turn && (app.preferences.space_mouse_model_pivot || selection_orbits(app)) {
-        let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
-        match app.viewport.device_pivot.filter(|_| cap) {
-            Some(p) => Some(p),
-            None => {
-                let p = selection_pivot(app).or_else(|| {
-                    app.preferences.space_mouse_model_pivot.then(|| crate::prefs::pivot_under(app, &projection(app, rect), rect.center()))
-                });
-                if cap {
-                    app.viewport.device_pivot = p;
-                }
-                p
-            }
-        }
-    } else {
+    // The point the view turns around, held still on screen and marked with the faint ball
+    // (`viewport::paint_device_pivot`). With Orbit around the selection on and something selected,
+    // the middle of the selection. Else Traced (`space_mouse_model_pivot`) turns around the model
+    // in the middle of the view, else the middle of the bodies in view, so what the user is
+    // looking at stays put (#7435). Else (Classic) Preferences' Orbit around decides, as it does
+    // for a drag: the world origin, the model point under the pointer, or the view's centre, which
+    // is no point and unmarked, as before (#10452). The cap keeps the point it started turning
+    // around until it is back at rest (and the view shows it there).
+    let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
+    let pivot = if !turn {
         None
+    } else if let Some(p) = app.viewport.device_pivot.filter(|_| cap) {
+        Some(p)
+    } else {
+        let p = selection_pivot(app).or_else(|| {
+            if app.preferences.space_mouse_model_pivot {
+                return Some(pivot_under(app, &projection(app, rect), rect.center()));
+            }
+            match app.preferences.orbit_around {
+                OrbitAround::ViewCentre => None,
+                OrbitAround::Origin => Some(Vec3::ZERO),
+                OrbitAround::Cursor => {
+                    let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
+                    Some(pivot_under(app, &projection(app, rect), at))
+                }
+            }
+        });
+        if cap {
+            app.viewport.device_pivot = p;
+        }
+        p
     };
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
@@ -3599,6 +3616,34 @@ mod tests {
         }
         let after = projection(&h.app, rect).to_screen(model).expect("the model is on screen");
         assert!(after.distance(before) < 0.5, "the model swung from {before:?} to {after:?}");
+    }
+
+    /// A middle-button drag moves the model at the view's centre with the pointer, in perspective
+    /// as in a parallel view. The stored camera keeps its own angle (0) while the view is drawn at
+    /// the perspective preference's; the pan took the stored one, and in perspective the model ran
+    /// ahead of the pointer by 0.4 / tan(0.3), about 1.29 times.
+    #[test]
+    fn a_middle_drag_pan_moves_the_model_with_the_pointer_in_both_projections() {
+        use super::*;
+        for perspective in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.settle();
+            h.app.animate_view("home");
+            h.settle();
+            h.app.ui.auto_ortho_faces = false;
+            h.app.ui.perspective = perspective;
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            assert_eq!(h.app.cam.fov, 0.0, "the stored camera keeps its own angle");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let centre = h.app.cam.target;
+            let before = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            h.call("ui.drag", json!({"x0": rect.left() + 300.0, "y0": rect.top() + 300.0, "x1": rect.left() + 360.0, "y1": rect.top() + 340.0, "button": "middle", "steps": 6}));
+            h.settle();
+            let after = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            let moved = after - before;
+            assert!((moved - egui::vec2(60.0, 40.0)).length() < 0.5, "perspective {perspective}: moved {moved:?} for a drag of (60, 40)");
+        }
     }
 
     fn touchpad_frame(app: &mut crate::SolveApp, ctx: &egui::Context, caps: super::NavCaps, at: egui::Pos2, mods: egui::Modifiers, time: &mut f64) {
@@ -6039,6 +6084,63 @@ mod tests {
                 assert_eq!(at(&h).distance(before) < 1.0, keep, "keep={keep}: the twist after clearing the selection moved {middle:?}");
             }
         }
+    }
+
+    /// With Orbit Classic, the cap turns the view around what Preferences' Orbit around names, as a
+    /// drag does: the world origin, or the model point under the pointer when the turn began. That
+    /// point stays on screen and is marked; the view's centre, the default, stays unmarked (#10452).
+    #[test]
+    fn the_3d_mouse_turns_around_the_orbit_around_point() {
+        use super::*;
+        use crate::prefs::OrbitAround;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for free in [false, true] {
+            for around in [OrbitAround::Origin, OrbitAround::Cursor] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+                h.app.preferences.orbit_around = around;
+                h.app.preferences.free_orbit = free;
+                h.settle();
+                // The view's centre is off the origin and off the pointer, so a turn around either
+                // would swing the other away.
+                h.app.cam = Camera { target: Vec3::new(5.0, -7.0, 3.0), distance: 400.0, yaw: 0.4, pitch: 0.3, ..Camera::default() };
+                let corner = Vec3::new(-20.0, -20.0, 20.0);
+                let at = projection(&h.app, rect).to_screen(corner).expect("the corner on screen");
+                h.app.viewport.mouse = Some(at);
+                let held = if around == OrbitAround::Origin { Vec3::ZERO } else { crate::prefs::pivot_under(&h.app, &projection(&h.app, rect), at) };
+                assert_ne!(held, h.app.cam.target, "the point is off the view's centre");
+                let was = projection(&h.app, rect).to_screen(held).expect("the held point on screen");
+                for _ in 0..10 {
+                    h.app.viewport.device_motion =
+                        Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+                    device(&mut h.app, rect, NavCaps::MODEL);
+                }
+                let now = projection(&h.app, rect).to_screen(held).expect("the held point on screen");
+                assert!((now - was).length() < 0.5, "{around:?} free={free}: the held point moved from {was:?} to {now:?}");
+                assert_eq!(h.app.viewport.device_pivot, Some(held), "{around:?} free={free}: the held point is marked");
+                // Panning while it turns brings other parts of the view under it; the turn keeps
+                // the point it began with.
+                for _ in 0..10 {
+                    h.app.viewport.device_motion =
+                        Some(DeviceMotion { motion: Motion { translation: [0.5, 0.0, 0.0], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+                    device(&mut h.app, rect, NavCaps::MODEL);
+                }
+                assert_eq!(h.app.viewport.device_pivot, Some(held), "{around:?} free={free}: the turn kept its point");
+            }
+        }
+        // The view's centre is what Classic turned around before: unmarked, and the view turns.
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+        h.settle();
+        h.app.cam = Camera { target: Vec3::new(5.0, -7.0, 3.0), distance: 400.0, yaw: 0.4, pitch: 0.3, ..Camera::default() };
+        let before = h.app.cam;
+        for _ in 0..10 {
+            h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+            device(&mut h.app, rect, NavCaps::MODEL);
+        }
+        assert_ne!(h.app.cam, before, "the cap still turns the view");
+        assert_eq!(h.app.viewport.device_pivot, None, "the view's centre is unmarked");
     }
 
     /// While a sketch is edited the cap pans and zooms without turning a square-on view; after the

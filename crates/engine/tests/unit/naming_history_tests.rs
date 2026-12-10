@@ -2435,3 +2435,45 @@ fn saved_symmetric_thicken_skin_names_survive_a_copy_and_reopen() {
     let join = cold.execute("solid.combine", &json!({"target": "Vane", "tools": ["Vane (2)"], "operation": "join"}));
     eprintln!("vane join after restoring saved skin names: {join:?}");
 }
+
+/// An inner copy suffix belongs to the source face; only the outer one is an instance.
+#[test]
+fn saved_symmetric_thicken_skin_names_nested_copy() {
+    let mut doc = (*symmetric_thicken_skin_copy().doc).clone();
+    doc.features.truncate(3);
+    let mut s = Session::new(doc);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "angle": "90 deg", "copy": true}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Body1 (2)"], "thickness": "3 mm", "symmetric": true, "body_name": "Nested"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Nested"], "angle": "90 deg", "copy": true}));
+    let copy = s.doc.features[3].id;
+    let thicken = s.doc.features[4].id;
+    let outer = s.doc.features[5].id;
+    for format in ["solidcraft/83", "solidcraft/85"] {
+        for (body, suffix) in [("Nested", String::new()), ("Nested (2)", format!("@F{outer}.1"))] {
+            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            saved["features"].as_array_mut().unwrap().push(json!({
+                "id": 100, "name": "SavedShell", "type": "shell", "suppressed": false,
+                "body": body, "thickness": "3 mm", "faces": [[0, 0, 25], [0, 0, 25]],
+                "face_names": [format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#1{suffix}"),
+                               format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#2{suffix}")]
+            }));
+            saved["next_id"] = json!(101);
+            saved.as_object_mut().unwrap().remove("format_pending");
+            saved["format"] = json!(format);
+            let reopened = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+            let migrated: Value = serde_json::from_str(&reopened.to_json()).unwrap();
+            let refs = &migrated["features"].as_array().unwrap().last().unwrap()["face_names"];
+            let mut actual: Vec<_> = refs.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect();
+            actual.sort();
+            let mut expected = vec![format!("F3:side:l1@F{copy}.1{suffix}"), format!("F{thicken}:inner(F3:side:l1@F{copy}.1){suffix}")];
+            expected.sort();
+            assert_eq!(actual, expected, "{format}: {body}");
+            let mut cold = Session::new(reopened);
+            run(&mut cold, "model.faces", json!({"body": body}));
+            assert_eq!(error(&cold, "SavedShell"), None, "{format}: {body}");
+            let state = cold.model.state();
+            let built = state.body(body).unwrap();
+            assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
+        }
+    }
+}
