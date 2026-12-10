@@ -3933,6 +3933,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
+/// Whether `old` is a revolve whose To reference no longer finds what it names, such as a
+/// construction plane deleted after the revolve was made.
+fn revolve_reference_gone(s: &Session, old: &Feature) -> bool {
+    let FeatureKind::Revolve { to_ref: Some(r), .. } = &old.kind else { return false };
+    let (vals, _) = s.doc.param_values();
+    solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), old.component, r).is_err()
+}
+
 /// An extrude's To, From and second side's To references, and a revolve's or a hole's To
 /// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
 /// the point stored with it and send that point back unchanged: the same point keeps the
@@ -4251,6 +4259,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
         && cid == "solid.revolve"
         && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
+        && !revolve_reference_gone(s, &old)
         && let Ok(reference) = serde_json::to_value(&r.0)
         && let Some(parameters) = params.as_object_mut()
     {
@@ -4811,7 +4820,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
-        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
+        // A revolve's reference that is gone (its construction plane was deleted) is not brought
+        // back: the stored point it was shown as stays what the revolve turns to.
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some() || revolve_reference_gone(s, &old), false, false],
         FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
         _ => [false; 3],
     };

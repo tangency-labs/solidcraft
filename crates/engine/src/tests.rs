@@ -8539,6 +8539,26 @@ fn a_revolve_edit_that_sends_the_stored_to_point_keeps_the_plane() {
     }
 }
 
+/// Edit Feature sends a revolve's stored reference back as `{saved, at}`, in the component's frame
+/// as it is stored: it is kept as it is. A reference whose plane was deleted since is not brought
+/// back: the shown point stays what the revolve turns to.
+#[test]
+fn a_revolve_redefined_with_its_saved_to_reference_keeps_it_and_a_gone_plane_stays_a_point() {
+    let (mut s, _) = revolve_reference_ring();
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::Revolve { to: Some(at), to_ref: Some(r), .. } = s.doc.feature(id).unwrap().kind.clone() else {
+        panic!("a revolve to a plane")
+    };
+    let saved = json!({"saved": serde_json::to_value(&r.0).unwrap(), "at": [at.0.x, at.0.y, at.0.z]});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": {"sketch": "S", "axis": "Z", "to": saved}}));
+    let solidcraft_doc::FeatureKind::Revolve { to: now, to_ref: kept, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a revolve") };
+    assert_eq!((now.map(|p| p.0), kept.as_ref().map(|k| &k.0)), (Some(at.0), Some(&r.0)));
+    for wrong in [json!({"saved": "XY", "at": [0, 0, 0]}), json!({"saved": serde_json::to_value(&r.0).unwrap()})] {
+        let error = s.execute("solid.revolve", &json!({"sketch": "S", "axis": "Z", "to": wrong})).unwrap_err();
+        assert!(matches!(error, EngineError::BadParams { .. }), "{error:?}");
+    }
+}
+
 /// The Revolve dialog sends the point stored with a To plane back on a redefine (#8527). That
 /// point is 1 mm off the axis, here on the side of a Ø2 mm pin round the axis (z from -5 to 5,
 /// 10π mm³). A redefine that sends it back keeps the plane, names no face, and builds the ring

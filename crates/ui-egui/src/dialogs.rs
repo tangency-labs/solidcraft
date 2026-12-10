@@ -8180,6 +8180,20 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
     }
 }
 
+/// The `to` that sends a Revolve's stored To Object reference `r` back unchanged (it is shown as
+/// the point `shown`; `at` is the stored point): a face as `face`; any other as `saved`, as it is
+/// stored in the component's frame, so it keeps its kind and place exactly. `None` when the
+/// reference no longer resolves: OK then sends the point, as it did before.
+fn kept_revolve_to(s: &Session, component: u64, r: &solidcraft_engine::doc::ObjectRef, at: Vec3, shown: Vec3) -> Option<Value> {
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    if matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }) {
+        return Some(json!({"face": pt(shown)}));
+    }
+    let (vals, _) = s.doc.param_values();
+    solidcraft_engine::doc::construct::object_at_in(&s.doc, &vals, &*s.world_state().ok()?, component, r).ok()?;
+    Some(json!({"saved": serde_json::to_value(&r.0).ok()?, "at": pt(at)}))
+}
+
 /// A To Object input filled from a stored place (editing).
 fn with_to_object(d: &mut Dialog, s: &Session, to: Option<Vec3>) {
     with_object(d, s, TO_OBJECT, to);
@@ -12794,13 +12808,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     // plane) shows at its point; OK unchanged sends it as it was: a face as `face`,
                     // any other as its saved form, so it keeps its kind.
                     if pick.is_none() {
-                        let send = match to_ref.as_ref().map(|r| &r.0) {
-                            Some(solidcraft_engine::doc::construct::GeoRef::Plane { plane: solidcraft_engine::doc::PlaneRef::Face { .. } }) => {
-                                Some(json!({"face": pt(shown)}))
-                            }
-                            Some(reference) => serde_json::to_value(reference).ok(),
-                            None => None,
-                        };
+                        let send = to_ref.as_ref().and_then(|r| kept_revolve_to(s, f.component, r, point.0, shown));
                         if let Some(send) = send {
                             d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(shown), "send": send}));
                         }

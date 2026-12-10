@@ -556,7 +556,8 @@ fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>
         *angle = "45 deg".into();
     }
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    let want = sent.unwrap_or_else(|| serde_json::to_value(&before.as_ref().unwrap().0).unwrap());
+    let FeatureKind::Revolve { to: Some(at), .. } = h.app.session.doc.find_feature("Turn").unwrap().kind.clone() else { panic!("revolve") };
+    let want = sent.unwrap_or_else(|| json!({"saved": serde_json::to_value(&before.as_ref().unwrap().0).unwrap(), "at": [at.0.x, at.0.y, at.0.z]}));
     assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the stored reference, not the point");
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{to}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
@@ -580,4 +581,58 @@ fn edit_feature_ok_keeps_a_revolves_fixed_and_script_plane_to_object() {
     edit_keeps_to_object(Some([5, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
     edit_keeps_to_object(Some([-20, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
     edit_keeps_to_object(None, json!({"plane": {"origin": [0, 0, "8 mm"], "normal": [0, 0, 1]}}), None);
+}
+
+/// A Placed plane To Object in a moved component, and one whose construction plane was deleted:
+/// the reference survives Edit Feature with the To Object untouched (a moved component's frame
+/// is not applied twice), and a reference that no longer resolves still lets OK succeed.
+#[test]
+fn edit_feature_ok_keeps_a_revolves_placed_plane_in_a_moved_component() {
+    for (translate, turn) in [(json!([0, 0, 2]), None), (json!([100, 0, 20]), Some(17.0))] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "H", "expression": "8 mm"})).unwrap();
+        let created = h.app.run("component.create", json!({"name": "Owner", "grounded": false})).unwrap();
+        let occurrence = created["occurrence"].as_u64().unwrap();
+        let mut h = fixture(h, json!({"to": {"plane": {"origin": [0, 0, "H"], "normal": [0, 0, 1]}}}));
+        let mut moved = json!({"occurrence": occurrence, "translate": translate});
+        if let Some(degrees) = turn {
+            moved["axis"] = json!([0, 0, 1]);
+            moved["angle"] = json!(degrees);
+        }
+        h.app.run("occurrence.move", moved).unwrap();
+        h.frames(4);
+        let feature = |h: &Harness| h.app.session.doc.find_feature("Turn").unwrap().kind.clone();
+        let before = feature(&h);
+        let volume_before = volume(&h);
+        open(&mut h);
+        if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *angle = "45 deg".into();
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{translate}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let (FeatureKind::Revolve { to, to_ref, .. }, FeatureKind::Revolve { to: to0, to_ref: ref0, .. }) = (feature(&h), before) else {
+            panic!("revolve")
+        };
+        assert_eq!((to, to_ref), (to0, ref0), "{translate}: the reference is kept as it was stored");
+        assert!((volume(&h) - volume_before).abs() < 1e-6, "{translate}: {} != {volume_before}", volume(&h));
+    }
+}
+
+#[test]
+fn edit_feature_ok_sends_the_point_of_a_deleted_construction_plane_to_object() {
+    let mut h = Harness::new();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "Stop"})).unwrap();
+    let mut h = fixture(h, json!({"to": "Stop"}));
+    h.app.run("timeline.delete", json!({"feature":"Stop"})).unwrap();
+    assert!(h.app.session.doc.find_feature("Turn").is_some(), "the revolve stays");
+    h.frames(4);
+    open(&mut h);
+    if let Some(crate::dialogs::Kind::Revolve { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "45 deg".into();
+    }
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let FeatureKind::Revolve { to, to_ref, angle, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    assert!(to_ref.is_none() && to.is_some_and(|p| (p.0.z - 8.0).abs() < 1e-6), "the shown point stays: {to:?} {to_ref:?}");
+    assert_eq!(format!("{angle:?}"), r#"Expr("45 deg")"#);
 }

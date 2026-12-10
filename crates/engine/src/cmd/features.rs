@@ -2624,6 +2624,17 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     // A face's plane is already in the active component's frame, as captured or as saved: it is
     // put in, with the point on it, after the rest of the feature is mapped there.
     let (to, to_ref, face_plane) = match p.get("to") {
+        // Edit Feature sends back the reference a revolve stores, as it is stored: in the
+        // component's frame already (`{saved: <reference>, at: [x, y, z]}`), so it is kept as it is.
+        Some(v) if v.get("saved").is_some() && vec3(v).is_none() => {
+            let wrong = || bad(cmd, "`to`: `saved` must be a saved plane or construction point reference, with `at` a point on it");
+            let r: GeoRef = serde_json::from_value(v["saved"].clone()).map_err(|_| wrong())?;
+            let at = v.get("at").and_then(vec3).ok_or_else(wrong)?;
+            if !matches!(r, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin) {
+                return Err(wrong());
+            }
+            (None, None, Some((FacePick(at), ObjectRef(r))))
+        }
         Some(v) if v.get("face").is_some() && vec3(v).is_none() => {
             let plane = super::sketch::face::capture(s, v, cmd)?;
             super::sketch::face::capture_positions(s, &plane)?;
