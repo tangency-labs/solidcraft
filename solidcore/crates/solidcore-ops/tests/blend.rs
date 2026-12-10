@@ -19405,3 +19405,37 @@ fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
         "shelled: measured={measured} expected={expected}"
     );
 }
+
+/// #29970: the top rail consumes the entire annulus at bore radius 12.2.
+/// The cone slope is 9/40 and its slant factor 41/40, so the setback is 2.4.
+/// Pappus applied to the kite minus the circular sector gives 100.538815264
+/// removed from 15278.4*pi, hence 47897.970383342 cubic millimetres.
+#[test]
+fn cone_rim_round_lands_on_bore_rim() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    for diameter in [20.0, 24.39, 24.3999, 24.4, 24.4001, 24.41] {
+        let plate = make_cylinder([0.0; 3], 40.0, 8.0).unwrap();
+        let boss = make_cone([0.0, 0.0, 8.0], 20.0, 14.6, 24.0).unwrap();
+        let joined = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let drill = make_cylinder([0.0, 0.0, -1.0], diameter / 2.0, 34.0).unwrap();
+        let body = boolean(joined, drill, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let rim = edge_at(&body, [8.76, 11.68, 32.0]);
+        blend(&body, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let actual = volume(&body);
+        // The bore changes by pi*32*(r^2-12.2^2); above contact the
+        // extra missing torus sliver is bounded by 1e-6 at the largest 0.005
+        // radius change here: 2*pi*(12.205)*0.005^3/(3*(3+sqrt(9-0.005^2))).
+        let expected =
+            47897.970383342 - PI * 32.0 * (det::powi(diameter / 2.0, 2) - det::powi(12.2, 2));
+        eprintln!("diameter={diameter}: volume={actual}, expected={expected}");
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "diameter={diameter}: {actual}"
+        );
+    }
+}
