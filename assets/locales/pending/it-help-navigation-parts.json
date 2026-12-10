@@ -99,6 +99,7 @@
     "parts.dimension.shoulder": "Diametro dello spallamento",
     "parts.dimension.thread": "Filettatura",
     "parts.dimension.thread_length": "Lunghezza della filettatura",
-    "parts.family.set_screw_cone": "Grano con esagono incassato, punta conica"
+    "parts.family.set_screw_cone": "Grano con esagono incassato, punta conica",
+    "ui.change_link_configuration": "Cambia configurazione…"
   }
 }
