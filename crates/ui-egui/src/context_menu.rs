@@ -1277,9 +1277,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
-        // A dimension being placed on a circle or arc: the one row that is about it, at the top of
-        // the sketch's usual menu (#26649).
-        if let Some(diameter) = crate::dim_view::placing_radial(app) {
+        // A dimension, circle or arc being placed: the one row that is about it, at the top of
+        // the sketch's usual menu (#26649, #26227).
+        if let Some(diameter) = crate::tools::placing_radial_switch(app) {
             let label =
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
@@ -2465,7 +2465,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -2925,7 +2927,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
         "ui.togglePlacementDiameter" => {
-            crate::dim_view::toggle_radial_placement(app);
+            if !crate::dim_view::toggle_radial_placement(app)
+                && let Some(t) = app.tool.as_mut()
+            {
+                crate::sketch_dims::toggle_radial(t);
+            }
         }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
@@ -4035,6 +4041,7 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn view_family_handles_its_menu_items() {
@@ -4675,7 +4682,11 @@ mod tests {
                 .map(|i| sk.curves[i].id.clone())
         }
         .expect("the box's edge along y = 0 is projected");
-        assert!(h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).is_err(), "a linked edge is not trimmed");
+        // Trim cuts a live copy of a projected edge and hides the edge itself (#8979); undo brings
+        // the edge back so Break Link below starts from the whole projection.
+        let live = h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+        assert_eq!(live["result"]["follows"], json!(edge), "a linked edge is trimmed live: {live}");
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
@@ -4886,7 +4897,7 @@ mod tests {
         let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
         let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
         let corner = sk.point(corner).unwrap();
-        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        assert!((corner.x - 25.0).det_hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
         h.settle();

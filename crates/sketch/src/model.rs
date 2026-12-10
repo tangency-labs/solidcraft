@@ -1,3 +1,5 @@
+use cad_geom::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
@@ -360,6 +362,10 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
+    /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
+    /// by constraints and follows it when the link rebuilds; the source is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<String>,
 }
 
 impl Curve {
@@ -408,7 +414,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }
@@ -1445,6 +1451,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1485,6 +1492,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1522,6 +1530,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1690,6 +1699,8 @@ impl Sketch {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
+            // A line perpendicular to a circle or arc is normal to it: through its centre (#29416).
+            Perpendicular { a, b } if is_line(a) && is_round(b) || is_round(a) && is_line(b) => {}
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;
@@ -2718,6 +2729,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -3083,6 +3095,8 @@ impl Sketch {
         self.keep_ties_through(&orphans);
         self.remove_points(&orphans);
         self.prune_links();
+        // A source deleted by id leaves its pieces plain curves of the sketch (#8979).
+        self.release_cut_pieces();
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);

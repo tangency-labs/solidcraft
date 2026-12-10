@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -179,10 +180,10 @@ fn click_near_a_tangent_point(command: &str, align_points: bool) -> (cad_values:
     use cad_values::Vec2;
     let (o, r, first) = (Vec2::new(20.0, 10.0), 10.0, Vec2::new(-20.0, -10.0));
     let to_first = first - o;
-    let turn = (r / to_first.length()).acos();
-    let along = to_first.y.atan2(to_first.x) + turn;
-    let tangent = o + Vec2::new(along.cos(), along.sin()) * r;
-    let pointer = o + Vec2::new((along + 0.053).cos(), (along + 0.053).sin()) * r;
+    let turn = (r / to_first.length()).det_acos();
+    let along = to_first.y.det_atan2(to_first.x) + turn;
+    let tangent = o + Vec2::new(along.det_cos(), along.det_sin()) * r;
+    let pointer = o + Vec2::new((along + 0.053).det_cos(), (along + 0.053).det_sin()) * r;
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.preferences.sketch_align_points = align_points;
@@ -242,4 +243,31 @@ fn a_line_click_near_a_tangent_point_takes_the_tangent_point() {
         assert!(hovered.dist(tangent) < 1e-6, "align {align_points}: the hover shows the tangent point: {hovered:?}, {tangent:?}");
         assert!(points.iter().any(|p| p.dist(tangent) < 1e-6), "align {align_points}: no point at {tangent:?}: {points:?}");
     }
+}
+
+/// #29215: in a 3D sketch, a corner added with Include 3D Geometry is offered as a 3D point
+/// (`{wire}:0`). The Coincident tool takes it as that included point, which holds a 3D line's
+/// end where the corner is, not as the model vertex under it, which it would project onto the
+/// sketch plane. A tool that takes no 3D point still sees no point there.
+#[test]
+fn coincident_takes_an_included_3d_corner_as_itself() {
+    use crate::viewport::Hit;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let link = h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap()["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wire = {
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let wires = sk.link_wires(&link);
+        assert_eq!(wires.len(), 1, "the corner is one included 3D point");
+        sk.wires[wires[0]].id.clone()
+    };
+    let node = Hit::SketchPoint3d { sketch, id: format!("{wire}:0"), at: cad_values::Vec3::new(40.0, 20.0, 10.0) };
+    assert_eq!(super::active_entity(&h.app, std::slice::from_ref(&node), "sketch.constraint.coincident"), Some((wire, false)));
+    assert_eq!(super::active_entity(&h.app, &[node], "sketch.constraint.horizontal"), None);
 }

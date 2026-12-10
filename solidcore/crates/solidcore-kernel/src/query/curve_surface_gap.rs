@@ -2583,8 +2583,8 @@ fn bisect_core_with(
 /// The pieces worked out together are the one the bisection needs now, those next on its
 /// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
 /// those (the pieces it reaches next where they do not close). Halves are only a guess: they
-/// are added while at least half of those worked out so far were taken, as a bisection that
-/// closes most of its pieces would only wait for halves it throws away. The first
+/// are added while at least a third of those worked out so far were taken, as a bisection
+/// that closes most of its pieces would only wait for halves it throws away. The first
 /// [`AHEAD_AFTER`] pieces are worked out one after another: most bisections end within them,
 /// and there handing pieces to the workers costs more than it saves.
 pub(crate) struct Ahead<'a> {
@@ -2677,9 +2677,10 @@ impl<'a> Ahead<'a> {
         }
         let needed = batch.len();
         let mut next = 0;
-        // (halves only while at least half the halves worked out ahead were taken: where the
-        // bisection closes most pieces, their halves are work thrown away that it waits for)
-        let guess = self.guesses < AHEAD_LEAST || 2 * self.guessed_taken >= self.guesses;
+        // (halves only while at least a third of the halves worked out ahead were taken:
+        // where the bisection closes most pieces, their halves are work thrown away that it
+        // waits for)
+        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
         while guess && batch.len() < AHEAD_LEAST {
             let Some(&(x, y, d)) = batch.get(next) else {
                 break;
@@ -7223,6 +7224,10 @@ struct TrimPair {
     /// The digest of `net`'s net ([`net_digest`]), kept on the surface the net is read from
     /// ([`Surface::exact_net_digest`]); `None` for a kernel that keeps no memo.
     net_digest: Option<crate::geom::content::ContentId>,
+    /// For a pair moved onto the grid ([`TrimPair::on_grid`]): the net's distance to the
+    /// surface of the pair it was moved from ([`bisection_residual`]), which the moved net no
+    /// longer lies on. `None` for a pair read from its surface and curves.
+    grid_residual: Option<f64>,
 }
 
 impl TrimPair {
@@ -7295,9 +7300,141 @@ impl TrimPair {
             wn,
             net,
             net_digest,
+            grid_residual: None,
         }))
     }
+
+    /// Not upstream (#29348): this pair moved by minus its curve's first control point and
+    /// rounded onto a grid of step `g`, a power of two set by `enough`
+    /// ([`trim_grid_step`]), as [`bound_trim_pair`] bounds a same-parameter pair before it
+    /// bisects it. The moved pair's slack is `2 g`, and its residual is `residual`, the
+    /// net's distance to the surface before the move.
+    ///
+    /// Why a bound of the moved pair bounds this one: the moved data has this data's degrees,
+    /// knots and weights, and the trim is this trim, so at each parameter both share one
+    /// rational basis, non-negative with sum `1` for positive weights. A point of the moved
+    /// data is then within the largest control point distance (`δc` for the curve, `δs` for
+    /// the net, enclosed by [`moved_points_room`] against the translation) of this data's point
+    /// moved, and the trim lies within the net's knots ([`trim_within_knots`]), so the net is
+    /// evaluated by that basis and not continued past its ends. A translation keeps distances,
+    /// so at every parameter `|c(t) - n(w(t))| <= |c'(t) - n'(w(t))| + δc + δs`. The curve lies
+    /// within its slack of its data and the surface within `residual` of the net, so the moved
+    /// pair's bisection, which adds its slack `2 g >= δc + δs + slack` and `residual`, bounds
+    /// this pair's gap. This is [`moved_pair_data`]'s argument, with the move a translation.
+    ///
+    /// The grid makes the moved pair's data the same, bit for bit, for each translated copy of
+    /// one pair: a translation rounds each control point by an ulp, far below `g`, so the
+    /// copies' points land on the same grid points (unless one lies within that rounding of a
+    /// grid line), and the moved pair's key ([`trim_bound_key`]) finds the bound an earlier
+    /// copy proved. The moved pair depends only on this pair's data, so the bound is the same
+    /// whether it was kept or not, and the move is made whether or not the kernel keeps a memo:
+    /// the memo changes the work, never the bound.
+    ///
+    /// `None` for a moved pair, an offset's net or a cone apex's, a trim not within the net's
+    /// knots, an `enough` that sets no step, and data whose move is not finite or rounds by
+    /// more than `2 g` with the slack.
+    fn on_grid(&self, enough: f64, residual: f64) -> Option<Self> {
+        if self.grid_residual.is_some()
+            || self.net.offset.is_some()
+            || self.net.ends.apex.is_some()
+            || !trim_within_knots(&self.wn, &self.net.net)
+        {
+            return None;
+        }
+        let g = trim_grid_step(enough)?;
+        let &[x, y, z, w] = self.cn.pw.get(..4)? else {
+            return None;
+        };
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let origin = [x / w, y / w, z / w];
+        let onto = |pw: &[f64]| -> Option<Vec<f64>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(pw.len()).ok()?;
+            for q in pw.chunks_exact(4) {
+                let &[x, y, z, w] = q else {
+                    return None;
+                };
+                if !(w.is_finite() && w > 0.0) {
+                    return None;
+                }
+                for (c, o) in [x, y, z].into_iter().zip(origin) {
+                    // (`g` is a power of two, so dividing and multiplying by it is exact; the
+                    // product by a weight other than `1` rounds, and `moved_points_room`
+                    // below counts it with the rest)
+                    let moved = ((c / w - o) / g).round() * g * w;
+                    if !moved.is_finite() {
+                        return None;
+                    }
+                    out.push(moved);
+                }
+                out.push(w);
+            }
+            (out.len() == pw.len()).then_some(out)
+        };
+        let cn = NurbsCurve {
+            pw: onto(&self.cn.pw)?,
+            ..self.cn.clone()
+        };
+        let net = Nurbs {
+            pw: onto(&self.net.net.pw)?,
+            ..self.net.net.clone()
+        };
+        let [ox, oy, oz] = origin;
+        let m = [
+            [1.0, 0.0, 0.0, -ox],
+            [0.0, 1.0, 0.0, -oy],
+            [0.0, 0.0, 1.0, -oz],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let points = net.nu.checked_mul(net.nv)?;
+        let dc = moved_points_room(&self.cn.pw, &cn.pw, self.cn.n, m)?;
+        let ds = moved_points_room(&self.net.net.pw, &net.pw, points, m)?;
+        let slack = 2.0 * g;
+        let room = Ivl::from(dc) + Ivl::from(ds) + Ivl::from(self.c_slack);
+        // (a NaN room is not within the slack either)
+        if room
+            .hi
+            .partial_cmp(&slack)
+            .is_none_or(std::cmp::Ordering::is_gt)
+        {
+            return None;
+        }
+        let far_from_origin = is_far_from_origin(&net);
+        let net_digest = Some(net_digest(&net));
+        Some(Self {
+            cn,
+            c_slack: slack,
+            wn: self.wn.clone(),
+            net: NetSurface {
+                net,
+                ends: self.net.ends,
+                offset: None,
+                far_from_origin,
+                memo: Box::default(),
+            },
+            net_digest,
+            grid_residual: Some(residual),
+        })
+    }
 }
+
+/// Not upstream (#29348): the grid step [`TrimPair::on_grid`] rounds a pair onto for a bound
+/// asked within `enough`: the largest power of two at most `enough / 2^14`, so the moved
+/// pair's slack `2 g` is at most `enough / 8192`; `None` for an `enough` that is not a positive
+/// normal float or a step that is not one.
+fn trim_grid_step(enough: f64) -> Option<f64> {
+    let scaled = enough * TRIM_GRID_FRACTION;
+    if !(enough.is_normal() && enough > 0.0 && scaled.is_normal()) {
+        return None;
+    }
+    // (the sign and the exponent alone: the largest power of two at most `scaled`)
+    Some(f64::from_bits(scaled.to_bits() & 0xFFF0_0000_0000_0000))
+}
+
+/// [`trim_grid_step`]'s fraction of `enough`.
+const TRIM_GRID_FRACTION: f64 = 1.0 / 16384.0;
 
 /// Not upstream (#20373): [`structured_trim_gap_bound`] of a pair, the curve's slack added;
 /// `None` where it does not apply or is not finite, and for an offset surface's pair (its
@@ -7942,8 +8079,15 @@ fn bound_trim_pair(
     // surface ([`bisection_residual`]) is added to the curve's slack, so a bound past the
     // net's is not taken for the surface's; a net it does not enclose is not bounded. Taken
     // once, before the structured bound, which adds the same distance: #20643)
-    let Some(to_surface) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
-        return Ok(TrimBoundOutcome::Unproved);
+    // (a pair moved onto the grid carries the residual of the pair it was moved from: its net
+    // is not on `surface`)
+    let to_surface = if let Some(residual) = pair.grid_residual {
+        residual
+    } else {
+        let Some(r) = bisection_residual(k, surface, net, nurbs_uv_box(wn))? else {
+            return Ok(TrimBoundOutcome::Unproved);
+        };
+        r
     };
     // (#22467: pure exact-input memoisation of `bound_trim_pair` for move pairs. Every input
     // that affects the outcome is encoded in `memo_key`, the pair's data bit for bit and, for
@@ -8039,6 +8183,37 @@ fn bound_trim_pair(
             let bound = structured.map_or(piece, |s| s.min(piece));
             if meets(bound) {
                 return finish(memo_key, TrimBoundOutcome::Proved(bound));
+            }
+        }
+    }
+    // (#29348: a same-parameter pair is bisected moved onto the grid first
+    // ([`TrimPair::on_grid`]), so a translated copy of a pair proved before reads the earlier
+    // proof back from the moved pair's key. A Join of a moved copy proves each trim the copy
+    // carries, and each copy's exact bits are new. The moved pair's bound is taken where it
+    // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
+    // only on this pair's data.)
+    if !fitted && enough.is_finite() {
+        if let Some(moved) = pair.on_grid(enough, to_surface) {
+            let outcome = bound_trim_pair(
+                k,
+                surface,
+                curve,
+                uv,
+                range,
+                floor,
+                [enough, over],
+                budget,
+                correspondence,
+                collapse_unproved,
+                any_within_enough,
+                leap,
+                count_move_pieces,
+                &moved,
+            )?;
+            if let TrimBoundOutcome::Proved(bound) = outcome {
+                if bound <= enough && bound <= over {
+                    return finish(memo_key, outcome);
+                }
             }
         }
     }
@@ -12875,6 +13050,107 @@ mod tests {
         let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
         let (cn, wn, net) = trim_data(&k, &s, &rail, &drifting, [0.0, 1.0]);
         assert_eq!(iso_row_gap_bound(&cn, &wn, &net, [0.0, 1.0], true), None);
+    }
+
+    /// #29348: a translated copy of a trim pair reads back the bound proved for the pair, with
+    /// no bisection of its own. The pair is a rail along the top row of a net quadratic across
+    /// it, under a trim whose `v` drifts off the row: no structure proves it, so the first
+    /// bound bisects. Its copies moved by `(0.1, 46.3, -7.7)` and by `(0, 46, 0)` (each control
+    /// point rounded, as a move rounds it) are bounded without bisecting, at the first bound
+    /// bit for bit, which is at least the gap sampled at equal parameters on each copy. The
+    /// copy's bound is the same on a fresh kernel, with nothing kept, and on one that keeps no
+    /// memo. A rail a hundredth off
+    /// the row, moved the same way, is still turned away.
+    #[test]
+    fn a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (_, _, row, u) = loft_wall([0.25, 0.625]);
+        let pair = |t: [f64; 3], lift: f64| {
+            let net: Vec<Vec<CPoint>> = row
+                .iter()
+                .map(|p| {
+                    (0..3)
+                        .map(|j| {
+                            let (dy, dz) = (f64::from(j), f64::from(j * j));
+                            CPoint::new(p.x + t[0], p.y + dy + t[1], p.z + dz + t[2], 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let s =
+                NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(s, false));
+            let top: Vec<CPoint> = row
+                .iter()
+                .map(|p| CPoint::new(p.x + t[0], p.y + 2.0 + t[1], p.z + 4.0 + lift + t[2], 1.0))
+                .collect();
+            (s, cubic(top, u.clone()))
+        };
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let gate = |k: &Kernel, s: &Surface, rail: &Curve| {
+            trim_same_parameter_gap_bound_within(
+                k,
+                s,
+                rail,
+                &drifting,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let k = Kernel::default();
+        let (s, rail) = pair([0.0; 3], 0.0);
+        let before = k.work_counters.same_parameter_bisections();
+        let first = gate(&k, &s, &rail);
+        assert!(
+            k.work_counters.same_parameter_bisections() > before,
+            "the pair was proved without a bisection ({first:e}): the test proves nothing"
+        );
+        assert!(first <= 1e-5, "{first:e}");
+        assert!(first >= sampled_same_parameter_gap(&k, &s, &rail, &drifting, [0.0, 1.0]));
+        for t in [[0.1, 46.3, -7.7], [0.0, 46.0, 0.0]] {
+            let (s, rail) = pair(t, 0.0);
+            let before = k.work_counters.same_parameter_bisections();
+            let copy = gate(&k, &s, &rail);
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "the copy moved by {t:?} was bisected ({copy:e})"
+            );
+            assert_eq!(
+                copy.to_bits(),
+                first.to_bits(),
+                "{t:?}: {copy:e} against {first:e}"
+            );
+            let sampled = sampled_same_parameter_gap(&k, &s, &rail, &drifting, [0.0, 1.0]);
+            assert!(
+                copy >= sampled,
+                "{t:?}: {copy:e} under the sampled {sampled:e}"
+            );
+            assert_eq!(
+                gate(&Kernel::default(), &s, &rail).to_bits(),
+                copy.to_bits()
+            );
+            // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
+            let unkept = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            assert_eq!(
+                gate(&unkept, &s, &rail).to_bits(),
+                copy.to_bits(),
+                "{t:?} with no memo"
+            );
+        }
+        // (a rail a hundredth above the row: as far at equal parameters on every copy)
+        for t in [[0.0; 3], [0.1, 46.3, -7.7]] {
+            let (s, rail) = pair(t, 1e-2);
+            assert!(gate(&k, &s, &rail) > 1e-5, "{t:?}");
+        }
     }
 
     /// #22273: a circle split into pieces, as a boolean splits a cylinder's end circle where it
