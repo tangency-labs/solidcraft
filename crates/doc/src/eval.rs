@@ -18629,16 +18629,20 @@ enum LoftEndDraft {
     Angle(f64),
     /// The host face exists, but its neighbouring faces are not uniform straight or drafted walls.
     UnsupportedWalls,
-    /// The sketch's host face could not be resolved on its body (for example, cut away earlier).
+    /// The sketch's host face is no longer present on its body (for example, cut away earlier).
     MissingFace(String),
+    /// The sketch's host face attachment could not be resolved (for example, split or ambiguous).
+    UnresolvedFace(String),
 }
 
 /// The draft a loft end on the section drawn in sketch `sketch` leaves it with to meet the faces
 /// beside it the way its end continuity says (#20545): 0 for a sketch that is not on a body's
 /// face; on a face (a face section's sketch, attached to it), the one draft its walls all have
 /// (`kernel::walls_draft_to`: 0 for straight walls square to it, the angle of planes and cones
-/// drafted alike), [`LoftEndDraft::UnsupportedWalls`] when they have none, and
-/// [`LoftEndDraft::MissingFace`] when the host face is no longer there on its body (#29700).
+/// drafted alike), [`LoftEndDraft::UnsupportedWalls`] when they have none,
+/// [`LoftEndDraft::MissingFace`] when the host face is no longer there on its body (#29700), and
+/// [`LoftEndDraft::UnresolvedFace`] when the face attachment could not be resolved (for example,
+/// split on purpose or ambiguous).
 fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft {
     let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
         return LoftEndDraft::Angle(0.0);
@@ -18649,7 +18653,13 @@ fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft 
         Ok(_) => {
             return LoftEndDraft::MissingFace(format!("{} on `{}` no longer exists", doc.describe_face_target(&anchor.target), anchor.target.body));
         }
-        Err(err) => return LoftEndDraft::MissingFace(err.to_string()),
+        Err(err) => {
+            let reason = err.to_string();
+            if reason.contains("no longer exists") {
+                return LoftEndDraft::MissingFace(reason);
+            }
+            return LoftEndDraft::UnresolvedFace(reason);
+        }
     };
     let mut draft = None;
     for face in &faces {
@@ -20158,6 +20168,11 @@ fn feature_tools_with_constructor(
                     LoftEndDraft::MissingFace(reason) => {
                         return Err(DocError::Invalid(format!(
                             "the loft's {which} section is on a face that is no longer there ({reason}), so an end above g0 cannot follow it: set that end to g0"
+                        )));
+                    }
+                    LoftEndDraft::UnresolvedFace(reason) => {
+                        return Err(DocError::Invalid(format!(
+                            "the loft's {which} section is on a face attachment that could not be resolved ({reason}), so an end above g0 cannot follow it: set that end to g0"
                         )));
                     }
                 };
@@ -34200,8 +34215,8 @@ mod blend_failing_edge_diagnostic_tests {
         )
         .unwrap();
 
-        let loft_with = |sections: [u64; 2], continuity: [kernel::Continuity; 2]| {
-            let mut d = doc.clone();
+        let loft_on = |source: &Document, sections: [u64; 2], continuity: [kernel::Continuity; 2]| {
+            let mut d = source.clone();
             d.add_feature(
                 FeatureKind::Loft {
                     sections: sections
@@ -34232,7 +34247,7 @@ mod blend_failing_edge_diagnostic_tests {
 
         // Missing host face on the last section with G1/G2 names the last section and suggests g0.
         for ends in [[kernel::Continuity::G1, kernel::Continuity::G1], [kernel::Continuity::G0, kernel::Continuity::G1]] {
-            let errors = loft_with([sk3, sk2], ends);
+            let errors = loft_on(&doc, [sk3, sk2], ends);
             assert_eq!(errors.len(), 1, "{ends:?}: {errors:?}");
             let msg = &errors[0].1;
             assert!(
@@ -34245,7 +34260,7 @@ mod blend_failing_edge_diagnostic_tests {
 
         // Missing host face on the first section with G1/G2 names the first section and suggests g0.
         for ends in [[kernel::Continuity::G1, kernel::Continuity::G0], [kernel::Continuity::G2, kernel::Continuity::G0]] {
-            let errors = loft_with([sk2, sk3], ends);
+            let errors = loft_on(&doc, [sk2, sk3], ends);
             assert_eq!(errors.len(), 1, "{ends:?}: {errors:?}");
             let msg = &errors[0].1;
             assert!(
@@ -34258,8 +34273,97 @@ mod blend_failing_edge_diagnostic_tests {
 
         // Setting the missing-face end to G0 builds cleanly.
         for ends in [[kernel::Continuity::G1, kernel::Continuity::G0], [kernel::Continuity::G0, kernel::Continuity::G0]] {
-            let errors = loft_with([sk3, sk2], ends);
+            let errors = loft_on(&doc, [sk3, sk2], ends);
             assert!(errors.is_empty(), "{ends:?}: {errors:?}");
         }
+
+        // Splitting a lineage-anchored host face on purpose leaves both pieces present: the G1
+        // loft still refuses and suggests g0, but reports an unresolved attachment with the
+        // lookup's own split-on-purpose reason rather than claiming the face is no longer there.
+        let mut split_doc = Document::new("test");
+        let xy_split = PlaneRef::Origin { name: "XY".into() };
+        let sk_s1 = split_doc.add_feature(FeatureKind::Sketch { plane: xy_split.clone(), sketch: rect_sketch(20.0) }, None).unwrap();
+        let extent_s = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        split_doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: crate::SketchId(sk_s1),
+                    profiles: crate::ProfileSel::All,
+                    extent: extent_s,
+                    operation: crate::Operation::NewBody,
+                    targets: Vec::new(),
+                },
+                Some("Extrude1".into()),
+            )
+            .unwrap();
+        split_doc
+            .add_feature(
+                FeatureKind::OffsetFace { faces: vec![crate::FacePick(picked.origin)], distance: crate::Expr::new("2"), body: Some("Body1".into()) },
+                Some("OffsetFace1".into()),
+            )
+            .unwrap();
+        let mut split_model = Model::new();
+        split_model.evaluate(&split_doc);
+        let split_st = split_model.state();
+        let split_body = split_st.body("Body1").unwrap();
+        let offset_top = (0..split_body.body.face_count())
+            .find(|&fi| split_body.body.planar_face(fi).is_some_and(|p| p.origin.z > 11.5 && p.normal().z > 0.9))
+            .unwrap();
+        let offset_plane = Plane::new(Vec3::new(0.0, 0.0, 12.0), Vec3::X, Vec3::Y).unwrap();
+        let offset_anchor = split_doc.capture_face_anchor(split_body, offset_top, &offset_plane, &[], 0, &[]).unwrap();
+        assert_eq!(offset_anchor.target.certificate, Some(crate::config::FaceCertificate::Lineage));
+        let sk_s2 = split_doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Face {
+                        plane: offset_plane,
+                        at: Vec3::new(0.0, 0.0, 12.0),
+                        name: None,
+                        anchor: Some(Box::new(offset_anchor)),
+                        centred: false,
+                    },
+                    sketch: rect_sketch(8.0),
+                },
+                Some("Sketch2".into()),
+            )
+            .unwrap();
+        let sk_s3 = split_doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(xy_split), distance: crate::Expr::new("30") },
+                    sketch: rect_sketch(6.0),
+                },
+                Some("Sketch3".into()),
+            )
+            .unwrap();
+        split_doc
+            .add_feature(
+                FeatureKind::SplitFace {
+                    faces: vec![crate::FacePick(Vec3::new(0.0, 0.0, 12.0))],
+                    body: Some("Body1".into()),
+                    plane: PlaneRef::Origin { name: "YZ".into() },
+                    tool: None,
+                    sketch: None,
+                    loops: false,
+                    wires: Vec::new(),
+                    direction: None,
+                    drawn_polylines: false,
+                },
+                Some("SplitFace1".into()),
+            )
+            .unwrap();
+        let split_errors = loft_on(&split_doc, [sk_s3, sk_s2], [kernel::Continuity::G0, kernel::Continuity::G1]);
+        assert_eq!(split_errors.len(), 1, "{split_errors:?}");
+        let split_msg = &split_errors[0].1;
+        assert!(
+            split_msg.contains("the loft's last section is on a face attachment that could not be resolved")
+                && split_msg.contains("split on purpose")
+                && !split_msg.contains("is no longer there")
+                && split_msg.contains("set that end to g0"),
+            "{split_msg}"
+        );
+        let split_g0 = loft_on(&split_doc, [sk_s3, sk_s2], [kernel::Continuity::G0, kernel::Continuity::G0]);
+        assert!(split_g0.is_empty(), "{split_g0:?}");
     }
 }
