@@ -295,9 +295,6 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius above the plane",
                 ));
             };
-            // The wall's plane is where the cable's surface rests: the centreline's solve is
-            // held a radius above it.
-            let local = local + unit * (od / 2.0);
             // The normal is read where the point is, as the anchors' directions are: into the
             // part's own frame, out again at each pose.
             let mut placed = s.scratch();
@@ -305,6 +302,10 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, &path, cmd)?)
                 .ok_or_else(|| bad(cmd, "the wall's occurrence placement is not invertible"))?;
             let local_normal = super::routes::turned(&inverse, unit);
+            // The wall's plane is where the cable's surface rests: the centreline's solve is
+            // held a radius above it — the offset in the part's own frame, along the normal
+            // there, not the world's: a part turned carries its wall with it.
+            let local = local + local_normal * (od / 2.0);
             Some((path, local, local_normal))
         }
         None => None,

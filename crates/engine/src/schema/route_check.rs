@@ -431,7 +431,8 @@ pub struct RouteShape {
 pub enum RouteWallSample {
     /// The cable stands clear of the wall: nothing to lean on.
     Free { sample: usize },
-    /// The cable leans on the wall: the touch, in world mm at that pose.
+    /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
+    /// centreline where it rests, a cable radius off the wall's own surface.
     Contact { sample: usize, at: [f64; 3] },
     /// The wall cannot be held as asked: the reason. The pose has no solved shape, and is
     /// never passed off as clear.

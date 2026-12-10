@@ -587,9 +587,8 @@ fn tied(
     // A free shape given in (already solved, sliding anchors' lengths shared out): where it
     // dips under the wall, hold the dipping node; where it does not, it stands as it is.
     if let (Some(wall), Some(given)) = (&wall, &free) {
-        held = deepest_crossing(given, wall)
-            .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
-            .map(|(span, node, _)| WallOn { span, node });
+        held =
+            deepest_crossing(given, wall).filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths)).map(|(span, node, _)| WallOn { span, node });
         if held.is_none() {
             return Ok(TiedOutcome::Solved(given.clone(), None));
         }
@@ -621,7 +620,7 @@ fn tied(
                 None => return Ok(TiedOutcome::Solved(solved, None)),
                 Some(wall) => {
                     held = deepest_crossing(&solved, wall)
-                        .filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths))
+                        .filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths))
                         .map(|(span, node, _)| WallOn { span, node });
                     if held.is_none() {
                         return Ok(TiedOutcome::Solved(solved, None));
@@ -634,11 +633,11 @@ fn tied(
             // cable onto the wall is no lean — and no other crossing: one touch holds the
             // whole cable off the wall.
             let Some(wall) = &wall else { unreachable!("a lean without a wall") };
-            if state.reaction > 1e-9 * options_scale(anchors, lengths) {
+            if state.reaction > 1e-9 * cable_scale(lengths) {
                 return Ok(TiedOutcome::Refused("the wall's hold on the cable would pull it onto the wall"));
             }
             let crossed = deepest_crossing(&solved, wall);
-            let Some((span, node, _)) = crossed.filter(|&(_, _, depth)| depth < -1e-7 * options_scale(anchors, lengths)) else {
+            let Some((span, node, _)) = crossed.filter(|&(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) else {
                 let contact = held.map(|on| WallContact { span: on.span, node: on.node, at: solved.spans[on.span].points[on.node] });
                 return Ok(TiedOutcome::Solved(solved, contact));
             };
@@ -1601,6 +1600,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_across_a_sliding_anchors_spans_is_said_so() {
+        // A sliding route whose free solve dips under the wall: the sliding share and the lean
+        // are one problem, and the solve does not take it yet — said so, never answered by
+        // solving either half first (the review's own counterexample: unshared lengths that
+        // come back too short where the free solve shared them out).
+        let anchors = vec![
+            ShapeAnchor { point: v(-10.0, 10.0, 0.0), hold: Hold::Tied, direction: None },
+            ShapeAnchor { point: v(0.0, 16.0, 0.0), hold: Hold::Sliding, direction: None },
+            ShapeAnchor { point: v(10.0, 10.0, 0.0), hold: Hold::Tied, direction: None },
+        ];
+        let lengths = vec![13.0, 13.0];
+        // The wall the free solve's fold dips under: a plane over the sliding anchor's bow,
+        // the cable's own side below it (the anchors at y = 10 stand clear).
+        let wall = Wall { point: v(0.0, 16.4, 0.0), normal: v(0.0, -1.0, 0.0) };
+        let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
+        assert!(deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < 0.0), "the free solve dips");
+        let err = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap_err();
+        assert_eq!(
+            err,
+            WallError::Unsupported("a wall across a sliding anchor's spans is not solved yet: the sliding share and the lean are one problem")
+        );
+    }
+
+    #[test]
     fn a_deep_parallel_dip_is_refused_not_pretended() {
         let (anchors, lengths) = r20();
         // The wall 1 mm past the chord: the arc's bulge dips 4.86 mm under along a stretch
@@ -2006,12 +2029,27 @@ pub fn shape_with_wall(
     // A clamp under the wall is the design's own conflict, not a solve to attempt: the anchor
     // is not the cable's to move, and the pose would otherwise come back as a confusing
     // numerical failure — or, a hair under, as a lean that never notices.
-    if anchors.iter().any(|a| wall.clearance(a.point) < -1e-7 * options_scale(anchors, lengths)) {
+    if anchors.iter().any(|a| wall.clearance(a.point) < -1e-7 * cable_scale(lengths)) {
         return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
     }
+    // A wall across a sliding anchor's spans is one problem the solve does not take yet: the
+    // sliding share and the lean would have to be solved together, and solving either first
+    // answers the other wrong. Said so, before any of it.
     // The free solve, as `shape` solves it — sliding anchors' lengths shared out — so a cable
     // that never touches the wall is answered by the same shape `shape` would give.
     let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    // Where the free solve dips under the wall, the lean holds; a wall across a sliding
+    // anchor's spans is one problem the solve does not take yet — the sliding share and the
+    // lean would have to be solved together, and solving either first answers the other wrong.
+    // Said so before any of it. A sliding route clear of the wall keeps `shape`'s own answer.
+    if deepest_crossing(&free, wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
+        let sliding = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).any(|a| a.hold == Hold::Sliding);
+        if sliding {
+            return Err(WallError::Unsupported(
+                "a wall across a sliding anchor's spans is not solved yet: the sliding share and the lean are one problem",
+            ));
+        }
+    }
     match tied(anchors, lengths, seed, options, Some(wall), Some(free)) {
         Ok(TiedOutcome::Solved(shape, contact)) => Ok(WallShape { shape, contact }),
         Ok(TiedOutcome::Refused(why)) => Err(WallError::Unsupported(why)),
@@ -2035,7 +2073,9 @@ fn deepest_crossing(shape: &Shape, wall: &Wall) -> Option<(usize, usize, f64)> {
         .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
 }
 
-/// The solve's own scale, for tolerances that must not ask more of a small cable than a big one.
-fn options_scale(anchors: &[ShapeAnchor], lengths: &[f64]) -> f64 {
-    lengths.iter().sum::<f64>().max(anchors.iter().map(|a| a.point.len()).fold(1.0, f64::max))
+/// The cable's own scale, for tolerances that must not ask more of a small cable than a big
+/// one: the length it holds, and nowhere it lies — a wall's tolerance is as tight a
+/// millimetre from the origin as a kilometre away.
+fn cable_scale(lengths: &[f64]) -> f64 {
+    lengths.iter().sum::<f64>().max(1e-9)
 }
