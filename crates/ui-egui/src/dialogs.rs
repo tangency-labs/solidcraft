@@ -5318,7 +5318,8 @@ fn pick_text(
                 })
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
-        } else if stored_reference.is_some() && matches!(d.kind, Kind::OffsetPlane { .. }) {
+        } else if stored_reference.is_some() && (matches!(d.kind, Kind::OffsetPlane { .. }) || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0))
+        {
             tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
@@ -14241,7 +14242,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             match &**base {
                 // A fixed plane ("Use fixed plane", #29494) stays as saved until another Plane is
                 // picked: a face that happens to lie at its origin is not what it was made from.
-                PlaneRef::Custom { .. } => refill_plane_input(s, &mut d, f.component, base, 0, "base"),
+                // It goes back in the component's own frame, as the axis below does: an edit reads
+                // Plane at Angle's inputs there.
+                PlaneRef::Custom { plane } => {
+                    d.extra.insert("base".into(), json!({"origin": pt(plane.origin), "x_dir": pt(plane.x), "y_dir": pt(plane.y)}));
+                }
                 _ => {
                     if let Some(inp) = d.inputs.first_mut() {
                         inp.items = plane_sel(s, base).into_iter().collect();
