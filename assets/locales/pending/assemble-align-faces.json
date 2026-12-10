@@ -9,5 +9,60 @@
     "ui.align_faces_pick_target": "Pick a flat face on another part for it to meet",
     "ui.align_faces_same_part": "Pick the second face on another part: both faces are on the part that moves",
     "ui.assemble_snap_faces": "Faces"
+  },
+  "ar": {
+    "ALIGN FACES": "محاذاة الوجوه",
+    "align_faces.face_to_meet": "الوجه المقابل",
+    "align_faces.face_to_move": "الوجه المراد تحريكه",
+    "help.occurrence.align": "يحرّك جزءًا بحيث يستقر أحد وجوهه المستوية على وجه مستوٍ لجزء آخر مقابلًا له؛ ويجعلهما خيار «قلب» ظهرًا لظهر. اختر الوجه على الجزء المراد تحريكه، ثم الوجه المقابل. استخدمه لمحاذاة الأجزاء بدقة قبل ربطها.",
+    "ui.align_faces_not_a_part": "هذا الوجه ليس على جزء يمكن تحريكه: إنه مثبّت، أو ليس في أي مكوّن",
+    "ui.align_faces_pick_moving": "اختر وجهًا مستويًا على الجزء المراد تحريكه",
+    "ui.align_faces_pick_target": "اختر وجهًا مستويًا على جزء آخر ليلتقي به",
+    "ui.align_faces_same_part": "اختر الوجه الثاني على جزء آخر: كلا الوجهين على الجزء الذي يتحرك",
+    "ui.assemble_snap_faces": "الوجوه"
+  },
+  "he": {
+    "ALIGN FACES": "יישור פאות",
+    "align_faces.face_to_meet": "פאה לפגוש",
+    "align_faces.face_to_move": "פאה להזזה",
+    "help.occurrence.align": "מזיז חלק כך שאחת מהפאות השטוחות שלו מונחת צמודה לפאה שטוחה של חלק אחר, מולה; 'היפוך' מציב אותן גב אל גב. בחר את הפאה בחלק שיש להזיז, ואז את הפאה לפגוש. השתמש בזה כדי ליישר חלקים בדיוק לפני חיבורם.",
+    "ui.align_faces_not_a_part": "הפאה הזו אינה על חלק שאפשר להזיז: הוא מקובע, או שאינו בשום רכיב",
+    "ui.align_faces_pick_moving": "בחר פאה שטוחה על החלק שיש להזיז",
+    "ui.align_faces_pick_target": "בחר פאה שטוחה על חלק אחר שתפגוש אותה",
+    "ui.align_faces_same_part": "בחר את הפאה השנייה על חלק אחר: שתי הפאות על החלק שזז",
+    "ui.assemble_snap_faces": "פאות"
+  },
+  "ja": {
+    "ALIGN FACES": "面を合わせる",
+    "align_faces.face_to_meet": "合わせ先の面",
+    "align_faces.face_to_move": "動かす面",
+    "help.occurrence.align": "部品を動かして、その平面を別の部品の平面に向かい合わせでぴったり重ねます。「反転」では背中合わせにします。動かす部品の面を選び、次に合わせ先の面を選びます。ジョイントで結ぶ前に部品を正確に揃えるのに使います。",
+    "ui.align_faces_not_a_part": "この面は動かせる部品の面ではありません。固定されているか、どのコンポーネントにも属していません",
+    "ui.align_faces_pick_moving": "動かす部品の平面を選択してください",
+    "ui.align_faces_pick_target": "合わせ先として別の部品の平面を選択してください",
+    "ui.align_faces_same_part": "2つ目の面は別の部品で選んでください。両方の面が動く部品にあります",
+    "ui.assemble_snap_faces": "面"
+  },
+  "vi": {
+    "ALIGN FACES": "CĂN MẶT",
+    "align_faces.face_to_meet": "Mặt đích",
+    "align_faces.face_to_move": "Mặt cần di chuyển",
+    "help.occurrence.align": "Di chuyển một chi tiết để một mặt phẳng của nó áp sát lên mặt phẳng của chi tiết khác, đối diện nhau; Lật sẽ đặt chúng lưng tựa lưng. Chọn mặt trên chi tiết cần di chuyển, rồi chọn mặt đích. Dùng nó để căn chính xác các chi tiết trước khi nối chúng.",
+    "ui.align_faces_not_a_part": "Mặt này không thuộc chi tiết nào có thể di chuyển: chi tiết được cố định, hoặc không thuộc thành phần nào",
+    "ui.align_faces_pick_moving": "Chọn một mặt phẳng trên chi tiết cần di chuyển",
+    "ui.align_faces_pick_target": "Chọn một mặt phẳng trên chi tiết khác để áp vào",
+    "ui.align_faces_same_part": "Chọn mặt thứ hai trên chi tiết khác: cả hai mặt đều thuộc chi tiết đang di chuyển",
+    "ui.assemble_snap_faces": "Mặt"
+  },
+  "zh": {
+    "ALIGN FACES": "对齐面",
+    "align_faces.face_to_meet": "目标面",
+    "align_faces.face_to_move": "要移动的面",
+    "help.occurrence.align": "移动零件，使其一个平面与另一个零件的平面贴合并相对；“翻转”则使两者背靠背。先选要移动零件上的面，再选目标面。用于在添加关节之前精确对齐零件。",
+    "ui.align_faces_not_a_part": "该面不在可移动的零件上：零件已固定，或不属于任何组件",
+    "ui.align_faces_pick_moving": "选择要移动零件上的一个平面",
+    "ui.align_faces_pick_target": "选择另一个零件上的平面作为目标",
+    "ui.align_faces_same_part": "请在另一个零件上选择第二个面：两个面都在要移动的零件上",
+    "ui.assemble_snap_faces": "面"
   }
 }
