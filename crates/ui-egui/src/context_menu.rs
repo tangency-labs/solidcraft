@@ -2465,7 +2465,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                             || c.link.as_deref().and_then(|k| ss.sketch.link(k)).is_some_and(|k| {
                                 matches!(
                                     k.source,
-                                    solidcraft_engine::sketch::LinkSource::Axis { .. } | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
+                                    solidcraft_engine::sketch::LinkSource::Axis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::ConstructionAxis { .. }
+                                        | solidcraft_engine::sketch::LinkSource::SketchAxis { .. }
                                 )
                             }))
                 })
@@ -4039,6 +4041,7 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn view_family_handles_its_menu_items() {
@@ -4894,7 +4897,7 @@ mod tests {
         let [a, b] = outputs.as_slice() else { panic!("two offset lines: {offset}") };
         let corner = ids(a).into_iter().find(|p| ids(b).contains(p)).expect("the offset lines share their corner");
         let corner = sk.point(corner).unwrap();
-        assert!((corner.x - 25.0).hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
+        assert!((corner.x - 25.0).det_hypot(corner.y - 5.0) > 2.0, "the offset corner is apart: {corner:?}");
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
         h.settle();

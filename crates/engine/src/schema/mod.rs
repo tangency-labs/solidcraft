@@ -100,6 +100,7 @@ pub mod drawing_sheet;
 pub mod drawing_sketch;
 pub mod drawing_symbol;
 pub mod drawing_table;
+pub mod drawing_template_import;
 pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
@@ -234,6 +235,7 @@ pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod weld_import;
 pub mod where_used;
 
 pub use check::Contract;
