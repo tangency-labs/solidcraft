@@ -1676,6 +1676,8 @@ fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_a
     let authored = p["thread"].as_str().expect("thread param").to_string();
     assert!(authored.contains("ScrewDiameter"), "expected parameter reference in thread designation, got `{authored}`");
     assert_eq!(p["modeled"], json!(true));
+    let hole_cmd = cmd.clone();
+    let mut drill_p = p.clone();
     let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
 
     let check_hole = |h: &Harness, want_desig: &str, want_param: &str| -> f64 {
@@ -1696,6 +1698,20 @@ fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_a
     h.app.run("parameters.change", json!({"name":"ScrewDiameter","expression":"20 mm"})).unwrap();
     let vol_20 = check_hole(&h, "Custom 20x2x60", "ScrewDiameter");
     assert!(vol_20 < vol_15 - 1000.0, "larger tapped hole should remove more material: vol_20={vol_20}, vol_15={vol_15}");
+
+    // Drill-only control at the same 20 mm custom size proves the modeled helical groove was
+    // actually cut on rebuild, not only the larger tap drill.
+    let mut control = Harness::new();
+    control.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    drill_p["modeled"] = json!(false);
+    drill_p["thread"] = json!("Custom 20x2x60");
+    control.app.run(&hole_cmd, drill_p).unwrap();
+    let control_world = crate::open_meshing::session_world(&control.app.session);
+    let vol_20_drill_only = solidcraft_engine::kernel::measure(&control_world.bodies[0].body).unwrap().volume;
+    assert!(
+        vol_20 < vol_20_drill_only - 10.0,
+        "modeled thread groove must remove more material than a drill-only control: modeled={vol_20}, drill_only={vol_20_drill_only}"
+    );
 
     // Reopening the hole preserves the Custom series and the ScrewDiameter expression.
     let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
@@ -1720,7 +1736,8 @@ fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_a
     assert_eq!(custom.diameter.as_str(), "BoltDiameter");
 
     // Even if the parameter changes to a value refused by the thread service, reopening keeps
-    // Series = Custom and the parameter name so the user can see and fix it.
+    // Series = Custom and the parameter name so the user can see and fix it, and fixing the
+    // parameter while the dialog stays open clears the refusal warning live.
     h.app.dialog = None;
     h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"1 mm"})).unwrap();
     h.app.edit_feature(id);
@@ -1730,15 +1747,22 @@ fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_a
     assert_eq!(series, ThreadItem::Custom);
     assert_eq!(custom.diameter.as_str(), "BoltDiameter");
     assert!(custom.refusal.is_some(), "expected thread service refusal for 1 mm x 2 mm");
+
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"20 mm"})).unwrap();
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after live parameter fix");
+    assert!(custom.refusal.is_none(), "refusal warning should clear live when parameter becomes valid: {:?}", custom.refusal);
 }
 
 /// Custom thread rows keep parameter expressions in inch designs (evaluating lengths in mm), for
-/// compound expressions in diameter, pitch and V angle, for buttress profiles (keeping Steep Flank
-/// visible), and in the Thread dialog (`solid.thread`).
+/// compound expressions in diameter, pitch and V angle, for leading `=` formulas, spaced inch
+/// marks (`ShaftD + 0.01 "`), unitless parameters later changed to lengths, buttress profiles, and
+/// leave hand-authored non-6-place `number(...)` designations untouched.
 #[test]
 fn custom_thread_rows_preserve_expressions_across_units_profiles_and_thread_dialog() {
     let mut h = shaft();
     h.app.run("parameters.add", json!({"name":"ShaftD","expression":"8 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"UnitlessD","expression":"8"})).unwrap();
     h.app.run("parameters.add", json!({"name":"ThreadPitch","expression":"1.25 mm"})).unwrap();
     h.app.run("parameters.add", json!({"name":"FlankAngle","expression":"45 deg"})).unwrap();
 
@@ -1768,6 +1792,31 @@ fn custom_thread_rows_preserve_expressions_across_units_profiles_and_thread_dial
         (rows.profile, rows.diameter.as_str(), rows.pitch.as_str(), rows.angle.as_str()),
         (V_AT_AN_ANGLE, "ShaftD + 0 mm", "ThreadPitch", "FlankAngle")
     );
+
+    // Leading formula marker (`=ShaftD`) and spaced inch mark (`ShaftD + 0.01 "`) compose into
+    // valid words expressions that evaluate cleanly in Apply.
+    type_in(&mut h, "thread.diameter", "=ShaftD");
+    let eq_desig = params(&h)["params"]["designation"].as_str().expect("eq designation").to_string();
+    assert!(!eq_desig.contains("=ShaftD"), "leading `=` must not be embedded in number(): {eq_desig}");
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &eq_desig)).unwrap().designation, "Custom 8x1.25x45");
+
+    type_in(&mut h, "thread.diameter", "ShaftD + 0.01 \"");
+    let in_desig = params(&h)["params"]["designation"].as_str().expect("spaced inch designation").to_string();
+    let parsed_in = threads::read_thread(&evaluated_designation(&h.app.session.doc, &in_desig)).unwrap();
+    assert!((parsed_in.major_diameter - 8.254).abs() < 1e-6, "expected 8.254 mm, got {}", parsed_in.major_diameter);
+
+    // A unitless parameter (`UnitlessD = 8`) stored from a length row stays in mm even when it
+    // later becomes a length (`0.5 in` -> 12.7 mm, not 0.5 mm) in an inch design.
+    type_in(&mut h, "thread.diameter", "UnitlessD");
+    let ul_desig = params(&h)["params"]["designation"].as_str().expect("unitless designation").to_string();
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap().designation, "Custom 8x1.25x45");
+    h.app.run("parameters.change", json!({"name":"UnitlessD","expression":"0.5 in"})).unwrap();
+    let parsed_len = threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap();
+    assert!((parsed_len.major_diameter - 12.7).abs() < 1e-6, "expected 12.7 mm, got {}", parsed_len.major_diameter);
+
+    // Hand-authored custom expressions with non-6-place precision (e.g. `number(D, 0)`) are not
+    // parsed into CustomRows so their precision is never silently rewritten to 6 places.
+    assert!(CustomRows::of("'Custom ' + number(UnitlessD, 0) + 'x1x60'").is_none());
 
     // Parametric custom buttress thread still shows the Steep Flank row.
     choose(&mut h, "thread.profile", "thread.profile.buttress_3_30");

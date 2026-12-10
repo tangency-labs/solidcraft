@@ -1018,15 +1018,15 @@ impl CustomRows {
             if expr::references(&with_unit).is_empty() {
                 return Ok((number, None));
             }
-            let term = match (kind, value.kind()) {
-                (Quantity::Length, Some(Quantity::Length)) => {
-                    if is_simple_atom(raw) {
-                        format!("number({raw} / 1 mm, 6)")
-                    } else {
-                        format!("number(({raw}) / 1 mm, 6)")
-                    }
+            let body = normalize_unit_marks(expr_body(raw));
+            let term = match kind {
+                Quantity::Length => {
+                    // Add `0 mm` before dividing by `1 mm` so both unitless parameters (`8` -> 8 mm)
+                    // and length parameters (`0.5 in` -> 12.7 mm) resolve in millimetres even if a
+                    // parameter later changes between unitless and length or the design uses inches.
+                    if is_simple_atom(&body) { format!("number(({body} + 0 mm) / 1 mm, 6)") } else { format!("number((({body}) + 0 mm) / 1 mm, 6)") }
                 }
-                _ => format!("number({raw}, 6)"),
+                _ => format!("number({body}, 6)"),
             };
             Ok((number, Some(term)))
         };
@@ -1044,8 +1044,46 @@ impl CustomRows {
             return Ok((evaluated.clone(), evaluated));
         }
         let authored = build_custom_expr(profile, diameter, diameter_term, pitch, pitch_term, angle_term);
+        // Validate the authored words expression with the same evaluator Apply uses so exotic
+        // row syntax never writes a broken designation.
+        let authored = if doc.eval_words(&authored, &vals).is_ok() { authored } else { evaluated.clone() };
         Ok((evaluated, authored))
     }
+}
+
+/// Strip a leading formula marker (`=expr`) or inline parameter definition (`name = expr`) so the
+/// expression body can be embedded inside `number(...)`.
+fn expr_body(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('=') {
+        return solidcraft_engine::doc::expr::without_formula_marker(trimmed).trim();
+    }
+    solidcraft_engine::doc::expr::definition(trimmed).map_or(trimmed, |(_, rhs)| rhs.trim())
+}
+
+/// Normalize inch (`"`) and foot (`'`) unit marks in a numeric expression so `text_params`'s
+/// `number(...)` scanner accepts them (closing up `0.01 "` to `0.01"` and spelling standalone marks
+/// as `in` / `ft`).
+fn normalize_unit_marks(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    for c in expr.chars() {
+        if c == '"' || c == '\'' {
+            let trimmed_len = out.trim_end_matches(char::is_whitespace).len();
+            let after_num = out.get(..trimmed_len).and_then(|s| s.chars().last()).is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
+            if after_num {
+                out.truncate(trimmed_len);
+                out.push(c);
+            } else {
+                if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(if c == '"' { "in" } else { "ft" });
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A piece of a parametric custom thread words expression: a literal text fragment or a
@@ -1222,21 +1260,24 @@ fn tokenize_custom_expr(s: &str) -> Option<Vec<ParsedCustomTerm>> {
                 return None;
             }
             let mut close = end;
-            if cs.get(close).is_some_and(|x| x.1 == ',') {
+            // Only recover `number(..., 6)` terms authored at six places so hand-authored expressions
+            // with custom rounding (such as `number(D, 0)`) stay untouched in Designation.
+            if !cs.get(close).is_some_and(|x| x.1 == ',') {
+                return None;
+            }
+            close += 1;
+            while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
                 close += 1;
-                while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
-                    close += 1;
-                }
-                let d_start = close;
-                while cs.get(close).is_some_and(|x| x.1.is_ascii_digit()) {
-                    close += 1;
-                }
-                if close == d_start {
-                    return None;
-                }
-                while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
-                    close += 1;
-                }
+            }
+            let d_start = close;
+            while cs.get(close).is_some_and(|x| x.1.is_ascii_digit()) {
+                close += 1;
+            }
+            if s.get(at(d_start)..at(close)) != Some("6") {
+                return None;
+            }
+            while cs.get(close).is_some_and(|x| x.1.is_whitespace()) {
+                close += 1;
             }
             if !cs.get(close).is_some_and(|x| x.1 == ')') {
                 return None;
@@ -1255,11 +1296,21 @@ fn tokenize_custom_expr(s: &str) -> Option<Vec<ParsedCustomTerm>> {
 }
 
 /// Recover the user's length expression from `number(inner, 6)` by stripping the trailing
-/// `/ 1 mm` (and matching outer parentheses added around compound expressions).
+/// `/ 1 mm`, `+ 0 mm` unit-coercion wrapper, and matching outer parentheses added by [`CustomRows::made`].
 fn unwrap_mm_expr(inner: &str) -> String {
+    fn strip_parens(s: &str) -> &str {
+        if has_outer_parens(s) { s.get(1..s.len() - 1).unwrap_or(s).trim() } else { s }
+    }
     let trimmed = inner.trim();
-    let base = trimmed.strip_suffix("/ 1 mm").or_else(|| trimmed.strip_suffix("/ (1 mm)")).map(str::trim).unwrap_or(trimmed);
-    if has_outer_parens(base) { base.get(1..base.len() - 1).unwrap_or(base).trim().to_string() } else { base.to_string() }
+    let Some(before_div) = trimmed.strip_suffix("/ 1 mm").or_else(|| trimmed.strip_suffix("/ (1 mm)")).map(str::trim) else {
+        return trimmed.to_string();
+    };
+    let unwrapped = strip_parens(before_div);
+    if let Some(before_zero) = unwrapped.strip_suffix("+ 0 mm").map(str::trim) {
+        strip_parens(before_zero).to_string()
+    } else {
+        unwrapped.to_string()
+    }
 }
 
 /// A parsed diameter, pitch, or angle slot in a parametric custom thread expression.
@@ -1694,6 +1745,12 @@ fn custom_rows(
         }
     }
     let Some(r) = rows.as_mut() else { return false };
+    // Keep the thread-service refusal in step with the current parameter values even while the
+    // dialog stays open and the authored designation text has not changed.
+    if r.error.is_none() {
+        let evaluated = evaluated_designation(doc, designation);
+        r.refusal = if thread(&evaluated).is_some() { None } else { threads::read_thread(&evaluated).err() };
+    }
     let before = (r.profile, r.diameter.clone(), r.pitch.clone(), r.angle.clone());
     let labels: Vec<&str> = CUSTOM_PROFILES.iter().map(|(label, _)| *label).collect();
     render(host, [Field::choice("thread_custom_profile", "thread.profile", &mut r.profile, &labels)]);
