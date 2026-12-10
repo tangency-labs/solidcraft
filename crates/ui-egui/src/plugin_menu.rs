@@ -799,6 +799,10 @@ fn refresh_with_memory(fields: &mut [(Field, Input)], remembered: Option<&Value>
 /// The parameters the fields make, or why Run stays off. An optional field left empty is left out,
 /// so the plugin's own default stands.
 pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
+    params_with_font_preview(fields, None)
+}
+
+fn params_with_font_preview(fields: &[(Field, Input)], font_preview: Option<&(String, String)>) -> Result<Value, Problem> {
     let mut out = Map::new();
     for (field, input) in fields {
         if !sends_field(field) {
@@ -806,6 +810,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
         }
         let missing = || Problem::Missing(field.label.clone());
         let invalid = || Problem::Invalid(field.label.clone());
+        let font = font_preview.filter(|(key, _)| field.font && field.enabled && key == &field.key);
         let value = match (&field.kind, input) {
             (Kind::Number { .. }, Input::Number(n)) => Some(json!(n)),
             (Kind::Integer { .. }, Input::Integer(n)) => Some(json!(n)),
@@ -825,8 +830,10 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled => None,
-            (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
+            (Kind::Text { .. }, Input::Text(text)) => {
+                let text = font.map_or(text, |(_, name)| name);
+                (!text.is_empty() || field.prefilled).then(|| json!(text))
+            }
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
             (Kind::Selection { min, .. }, Input::Selection(picks)) if picks.is_empty() => {
@@ -1479,6 +1486,7 @@ pub(crate) struct EntryDialog {
     /// The entry's schema says `"x-solidcraft-preview": false`: its result is not in the design,
     /// so the dialog has no Preview box and runs nothing until Run.
     pub(crate) no_preview: bool,
+    font_preview: Option<(String, String)>,
     /// The fields, or `None` when the schema needs the agent or the CLI.
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
@@ -1861,6 +1869,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
         job: entry.job,
         no_preview,
+        font_preview: None,
         fields,
         plugin,
         session: app.session.uid,
@@ -2573,6 +2582,10 @@ impl EntryDialog {
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
+        self.ready_with_font_preview(app, None)
+    }
+
+    fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
         if self.session != app.session.uid {
             return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
@@ -2599,7 +2612,7 @@ impl EntryDialog {
         {
             return Err(error.clone());
         }
-        let mut values = params(fields).map_err(|problem| match problem {
+        let mut values = params_with_font_preview(fields, font_preview).map_err(|problem| match problem {
             Problem::Missing(label) => tr!("ui.plugin_dialog_missing", field = &label),
             Problem::Invalid(label) => tr!("ui.plugin_dialog_invalid", field = &label),
         })?;
@@ -2680,7 +2693,7 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
-    let params = dialog.ready(app).ok()?;
+    let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
@@ -3439,6 +3452,7 @@ fn body(
         render(ui, [ToolField::error_status("preview_failed", &tr!("ui.plugin_dialog_preview_failed", error = error))]);
     }
     let mut browse = None;
+    dialog.font_preview = None;
     match dialog.fields.as_mut() {
         None => {
             render(ui, [ToolField::warning("unsupported", tr!(app, "ui.plugin_dialog_unsupported"))]);
@@ -3498,7 +3512,10 @@ fn body(
                             let (index, target) = if let Some(index) = slot { (index, &mut *picker) } else { (pick_index, &mut idle) };
                             selection_row(app, ui, id, index, field, items, target, claim);
                         } else {
-                            let (browsed, edited) = form_fields::field_row(app, ui, plugin, field, input);
+                            let (browsed, edited, highlighted) = form_fields::field_row(app, ui, plugin, field, input);
+                            if let Some(font) = highlighted {
+                                dialog.font_preview = Some((field.key.clone(), font));
+                            }
                             row_edited |= edited;
                             if browsed {
                                 browse = Some(field.key.clone());
