@@ -7,7 +7,7 @@ use solidcraft_sketch::Sketch;
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
-use crate::names::{BodyName, FeatureId, FeatureName, SketchId, copy_name};
+use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
@@ -763,6 +763,11 @@ pub struct Extent {
     /// they keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_snapped_face: bool,
+    /// To Next: each part of the profile runs on until it first meets a solid body's material,
+    /// or, where it starts inside it, until it leaves it, instead of `distance`. Off in every
+    /// design saved before it (`format/v85/extrude-to-next.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_next: bool,
 }
 
 impl Extent {
@@ -832,6 +837,12 @@ pub struct ThinWall {
     /// piece, unnamed, so their stored face names resolve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole_curves: bool,
+    /// The wall follows the outline of the extrude's `profiles` (#29484): only the pieces of
+    /// `curves` that bound the picked areas, not each whole curve, which runs past an area's
+    /// corners where curves cross. `curves` then lists the curves of that outline, which name
+    /// the wall's sides. False for a wall along picked curves, and for walls saved before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,
@@ -1012,8 +1023,8 @@ pub enum AxisRef {
     /// An edge or round face of the model (a straight or circular edge, a cylinder, cone or
     /// torus face), found again on each evaluation: [`crate::construct::model_axis`].
     Model { geo: GeoRef },
-    /// A construction axis feature, by name, where it is when the revolve is evaluated.
-    Construction { name: FeatureName },
+    /// A construction axis feature, by id (#28953), where it is when the revolve is evaluated.
+    Construction { feature: FeatureId },
 }
 
 /// Persistent cylindrical Emboss selection, authored in the feature component frame.
@@ -1798,6 +1809,10 @@ pub enum FeatureKind {
         /// (`format/pending/thread-series.rs`); an edit drops it, and a hole made now never has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
+        /// A modelled tapped thread saved before continuous flanks keeps its half-turn flank faces.
+        /// Only the format note sets it; an edit keeps it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        half_turn_flanks: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
         /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5220,10 +5235,10 @@ pub enum PatternKind {
         /// when picked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis_ref: Option<GeoRef>,
-        /// A construction axis the copies turn about, by name, followed when it moves;
+        /// A construction axis the copies turn about, by id (#28953), followed when it moves;
         /// `origin` and `axis` are where it was when the pattern was made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        axis_feature: Option<FeatureName>,
+        axis_feature: Option<FeatureId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6696,6 +6711,11 @@ pub struct Document {
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reserved_body_names: std::collections::BTreeSet<String>,
+    /// The names of deleted features, by id, as they were when deleted (#28953). A reference
+    /// keeps a feature's id, and ids are never used again, so a reference to a deleted feature
+    /// finds nothing; its error names the feature from here rather than by a bare id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deleted_feature_names: std::collections::BTreeMap<u64, String>,
     /// Components below the root, as a tree (by parent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<Component>,
@@ -6829,6 +6849,9 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
+    pub weld_execution_class: Option<crate::weld::ExecutionClass>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7203,6 +7226,7 @@ impl Document {
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
+            deleted_feature_names: Default::default(),
             components: Vec::new(),
             next_component_color_index: 0,
             occurrences: Vec::new(),
@@ -7241,6 +7265,7 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_execution_class: None,
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -8067,6 +8092,74 @@ impl Document {
         self.features.iter().position(|f| f.id == id)
     }
     /// Find a feature by id (number) or name.
+    /// How an error names the feature `id` a reference keeps: its name, or the name it had when
+    /// it was deleted (#28953), or the bare id when neither is known.
+    pub fn feature_label(&self, id: u64) -> String {
+        match self.feature(id) {
+            Some(f) => f.name.clone(),
+            None => self.deleted_feature_names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
+        }
+    }
+
+    /// The one feature `keep` accepts that the text `r` names, for a feature of `component`. Every
+    /// lookup of a typed name or a pick uses this one rule, in this order:
+    /// - the exact name in `component`, since a name belongs to the component that holds the
+    ///   feature (#11258);
+    /// - the exact name anywhere in the design;
+    /// - the id the text reads as: an exact name wins over an id it looks like (#9748);
+    /// - the name in any letter case, in `component` first, for older scripts.
+    ///
+    /// The first step that finds any feature decides. Several features found there are ambiguous:
+    /// `Err` lists their ids, for the caller to refuse the name and ask for an id (#28953). `None`
+    /// for `component` skips the component's own steps. `Ok(None)`: nothing found.
+    pub fn find_one_feature_in(
+        &self,
+        r: &str,
+        component: Option<u64>,
+        keep: impl Fn(&Feature) -> bool,
+    ) -> std::result::Result<Option<&Feature>, Vec<u64>> {
+        self.find_one_preferring(r, component, keep, |_| false)
+    }
+
+    /// [`Self::find_one_feature_in`], where several features found at one step count as one when
+    /// exactly one of them is one `prefer` accepts.
+    fn find_one_preferring(
+        &self,
+        r: &str,
+        component: Option<u64>,
+        keep: impl Fn(&Feature) -> bool,
+        prefer: impl Fn(&Feature) -> bool,
+    ) -> std::result::Result<Option<&Feature>, Vec<u64>> {
+        let own = |f: &Feature| component.is_some_and(|c| f.component == c);
+        let exact = |f: &Feature| f.name == r;
+        let any_case = |f: &Feature| same_feature_name(&f.name, r);
+        let by_id = |f: &Feature| r.parse::<u64>().is_ok_and(|id| f.id == id);
+        let steps: [&dyn Fn(&Feature) -> bool; 5] = [&|f| own(f) && exact(f), &exact, &by_id, &|f| own(f) && any_case(f), &any_case];
+        for step in steps {
+            let found: Vec<&Feature> = self.features.iter().filter(|f| keep(f) && step(f)).collect();
+            let preferred: Vec<&Feature> = found.iter().copied().filter(|f| prefer(f)).collect();
+            match (&found[..], &preferred[..]) {
+                ([], _) => {}
+                ([f], _) | (_, [f]) => return Ok(Some(*f)),
+                _ => return Err(found.iter().map(|f| f.id).collect()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The one feature [`Self::find_one_feature_in`] finds, or why there is none: `what` names
+    /// the kind of feature in the message.
+    fn one_feature<'a>(r: &str, what: &str, found: std::result::Result<Option<&'a Feature>, Vec<u64>>) -> Result<&'a Feature> {
+        match found {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(DocError::Invalid(format!("no {what} `{r}`"))),
+            Err(ids) => {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                Err(DocError::Invalid(format!("ambiguous {what} `{r}`: the features {ids} have that name. Use its numeric id")))
+            }
+        }
+    }
+
     pub fn find_feature(&self, r: &str) -> Option<&Feature> {
         if let Ok(id) = r.parse::<u64>()
             && let Some(f) = self.feature(id)
@@ -8076,16 +8169,31 @@ impl Document {
         self.features.iter().find(|f| same_feature_name(&f.name, r))
     }
 
-    /// Whether a new feature of `kind` called `name` would be ambiguous. Plane references share
-    /// the feature namespace, and sketches are also referenced by name (`extrude` by sketch name
-    /// takes the first match), so a duplicate would silently select the first feature. Other
-    /// shared names (a sketch and its extrude) remain supported. Two sketches clash the way
-    /// lookup matches them (ASCII case does not matter); a plane clashes on the exact name, as
-    /// it always has.
-    pub fn name_clash(&self, kind: &FeatureKind, name: &str) -> bool {
+    /// Whether a new feature of `kind` called `name` would be ambiguous in `component`. Plane
+    /// references share the feature namespace, and sketches are also referenced by name (`extrude`
+    /// by sketch name takes the first match), so a duplicate would silently select the first
+    /// feature. Other shared names (a sketch and its extrude) remain supported. Two sketches
+    /// clash the way lookup matches them (ASCII case does not matter); a plane clashes on the
+    /// exact name, as it always has.
+    ///
+    /// A name belongs to the component that holds the feature (#11258): only the features of
+    /// `component` are compared, so two components may hold features with the same name and each
+    /// of them finds its own.
+    pub fn name_clash(&self, kind: &FeatureKind, name: &str, component: u64) -> bool {
+        self.name_clash_where(kind, name, Some(component))
+    }
+
+    /// Whether a new feature of `kind` called `name` would be ambiguous anywhere in the
+    /// design. The copies of an imported file are numbered, so each copy keeps its own name
+    /// even when the copies live in different components (#11258).
+    pub fn name_clash_anywhere(&self, kind: &FeatureKind, name: &str) -> bool {
+        self.name_clash_where(kind, name, None)
+    }
+
+    fn name_clash_where(&self, kind: &FeatureKind, name: &str, component: Option<u64>) -> bool {
         let is_plane = matches!(kind, FeatureKind::ConstructionPlane { .. });
         let is_sketch = matches!(kind, FeatureKind::Sketch { .. });
-        self.features.iter().any(|f| {
+        self.features.iter().filter(|f| component.is_none_or(|c| f.component == c)).any(|f| {
             let other_sketch = matches!(f.kind, FeatureKind::Sketch { .. });
             let other_plane = matches!(f.kind, FeatureKind::ConstructionPlane { .. });
             (is_sketch && other_sketch && same_feature_name(&f.name, name)) || ((is_plane || other_plane) && f.name == name)
@@ -8098,35 +8206,36 @@ impl Document {
         if taken(name) { copy_name(name, taken) } else { name.to_string() }
     }
 
-    /// Resolve a textual timeline reference. An exact name wins even when it looks like an id.
-    /// Older scripts also pass ids as strings or use a different case for a unique name.
+    /// Resolve a textual timeline reference, by [`Self::find_one_feature_in`]'s rule. An exact
+    /// name wins even when it looks like an id. Older scripts also pass ids as strings or use a
+    /// different case for a unique name.
     pub fn resolve_feature_name(&self, name: &str) -> Result<&Feature> {
-        if let Some(feature) = self.features.iter().find(|f| f.name == name) {
-            return Ok(feature);
-        }
-        if let Ok(id) = name.parse::<u64>()
-            && let Some(feature) = self.feature(id)
-        {
-            return Ok(feature);
-        }
-        let mut matches = self.features.iter().filter(|f| same_feature_name(&f.name, name));
-        let feature = matches.next().ok_or_else(|| DocError::Invalid(format!("no feature `{name}`")))?;
-        if matches.next().is_some() {
-            return Err(DocError::Invalid(format!("ambiguous feature `{name}`. Use its exact name or numeric id")));
-        }
-        Ok(feature)
+        Self::one_feature(name, "feature", self.find_one_feature_in(name, None, |_| true))
     }
 
-    /// The feature a pattern or mirror seed names, resolved the way `replay()` resolved seed
-    /// names before seeds were keyed by id (#1134): an exact name match on a feature that is
-    /// not a sketch or a construction plane wins — a sketch and its extrude often share a
-    /// name, and the feature that makes geometry is the one to copy. Other references use
-    /// the timeline lookup.
-    pub fn seed_feature(&self, name: &str) -> Option<&Feature> {
-        self.features
-            .iter()
-            .find(|x| x.name == name && !matches!(x.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. }))
-            .or_else(|| self.resolve_feature_name(name).ok())
+    /// [`Self::resolve_feature_name`] for the component that asks: its own feature of that name
+    /// wins, since a name belongs to the component that holds the feature (#11258).
+    pub fn resolve_feature_name_in(&self, name: &str, component: u64) -> Result<&Feature> {
+        Self::one_feature(name, "feature", self.find_one_feature_in(name, Some(component), |_| true))
+    }
+
+    /// The feature a pattern or mirror seed names, by [`Self::find_one_feature_in`]'s rule, as
+    /// `replay()` resolved seed names before seeds were keyed by id (#1134): where a feature that
+    /// is not a sketch or a construction plane shares the name, it wins. A sketch and its extrude
+    /// often share a name, and the feature that makes geometry is the one to copy.
+    pub fn seed_feature(&self, name: &str) -> Result<&Feature> {
+        self.seed_feature_with(name, None)
+    }
+
+    /// [`Self::seed_feature`] for the component that asks: its own feature of that name wins,
+    /// since a name belongs to the component that holds the feature (#11258).
+    pub fn seed_feature_in(&self, name: &str, component: u64) -> Result<&Feature> {
+        self.seed_feature_with(name, Some(component))
+    }
+
+    fn seed_feature_with(&self, name: &str, component: Option<u64>) -> Result<&Feature> {
+        let geometry = |x: &Feature| !matches!(x.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. });
+        Self::one_feature(name, "feature", self.find_one_preferring(name, component, |_| true, geometry))
     }
 
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.
@@ -8173,7 +8282,14 @@ impl Document {
     }
 
     /// Insert a feature at the marker (or the end) and return its id.
-    pub fn add_feature(&mut self, mut kind: FeatureKind, name: Option<&str>) -> Result<u64> {
+    pub fn add_feature(&mut self, kind: FeatureKind, name: Option<&str>) -> Result<u64> {
+        self.add_feature_in(kind, name, 0)
+    }
+
+    /// Insert a feature at the marker (or the end) and return its id, in `component` (0 is the
+    /// root). The name is checked against the features of that component: a name belongs to the
+    /// component that holds the feature (#11258).
+    pub fn add_feature_in(&mut self, mut kind: FeatureKind, name: Option<&str>, component: u64) -> Result<u64> {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
@@ -8183,13 +8299,13 @@ impl Document {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
         } else {
-            0
+            component
         };
         let name = match name {
             Some(n) if !n.trim().is_empty() => n.trim().to_string(),
             _ => self.unique_name(kind.base_name()),
         };
-        if self.name_clash(&kind, &name) {
+        if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.next_id.max(1);
@@ -8400,6 +8516,10 @@ impl Document {
         self.configs
             .rules
             .retain(|rule| !rule.references_features(&gone) && !rule.parameter_references().iter().any(|name| gone_params.contains(name)));
+        // Their names, kept by id: a reference to one of them then fails naming it (#28953).
+        for f in self.features.iter().filter(|f| gone.contains(&f.id)) {
+            self.deleted_feature_names.insert(f.id, f.name.clone());
+        }
         self.features.retain(|f| !gone.contains(&f.id));
         for group in &mut self.timeline_groups {
             group.features.retain(|feature| !gone.contains(feature));

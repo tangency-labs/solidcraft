@@ -918,6 +918,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
+    let renames_an_edit = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -944,6 +945,10 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // Edit Feature adds a rename after the redefine when the name changed. The name is
+            // part of the setup (another name is another setup), and the values still stream. A
+            // rename on its own has nothing to stream.
+            "timeline.rename" if renames_an_edit => &[],
             _ => return None,
         };
         let params = params.as_object_mut()?;

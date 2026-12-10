@@ -16,6 +16,14 @@ use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
+/// How far the cable turns between two points the swept arcs pass through, radians: the finest
+/// the fitted arcs resolve a solved centreline for sweeping. Exact arcs sweep to tori, which
+/// hold for any bend wider than the cable's radius; a spline's swept control net folds back on
+/// the inside of a bend several times wider. The Cable feature's body and a route check's
+/// overlap analysis both read this, so one solved cable is swept the same way wherever its
+/// body is asked for. See [`Shape::arcs`].
+pub const SWEEP_ARC_TURN: f64 = 0.2;
+
 /// How an anchor holds the cable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
@@ -600,6 +608,14 @@ impl Problem {
             Some(sh) => sh.spans.iter().map(|sp| sp.tangents.len()).collect(),
             None => held.iter().map(|l| if total > 0.0 { ((options.segments as f64 * l / total).round() as usize).max(4) } else { 4 }).collect(),
         };
+        // The cap is on the segments the solve takes, which is not what was asked for: rounding
+        // moves each span's share by less than one, and the floor of 4 a span has no limit of
+        // its own (a route of 1,025 anchors took 4,096 segments: a matrix 11,264 square, 1 GB).
+        // Nor is a share a count where the request times a length is more than a double holds:
+        // it comes out as the largest count there is, so the sum must not wrap.
+        if n.iter().fold(0usize, |sum, &k| sum.saturating_add(k)) > MAX_SEGMENTS + spans {
+            return Err(ShapeError::Invalid("the route's spans take more than 1024 segments between them, at least 4 each"));
+        }
         let fixed_start: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s]).collect();
         let fixed_end: Vec<Option<Vec3>> = (0..spans).map(|s| directions[s + 1]).collect();
         let mut col = 0;
@@ -1495,6 +1511,16 @@ mod tests {
         // The dense Newton matrix is bounded before it is made.
         let many = ShapeOptions { segments: MAX_SEGMENTS + 1, ..ShapeOptions::default() };
         assert!(matches!(shape(&a, &[2.0], None, many), Err(ShapeError::Invalid(_))));
+        // It is the segments the solve takes that are bounded, not only the ones asked for: at
+        // the floor of 4 a span, 400 spans take 1,600 whatever was asked. The most anchors the
+        // route commands take (64) are far inside.
+        let chain: Vec<ShapeAnchor> = (0..=400).map(|i| tied(v(f64::from(i), 0.0, 0.0))).collect();
+        assert!(matches!(shape(&chain, &[1.0; 400], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
+        assert!(shape(&chain[..64], &[1.0; 63], None, ShapeOptions::default()).is_ok());
+        // Nor may the count wrap. 160 times a length of 2e306 is more than a double holds, so
+        // that span's share comes out as the largest count there is, and two of those and a 4
+        // add up to 2.
+        assert!(matches!(shape(&chain[..4], &[2e306, 2e306, 1.0], None, ShapeOptions::default()), Err(ShapeError::Invalid(_))));
     }
 
     #[test]

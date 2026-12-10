@@ -629,6 +629,9 @@ pub struct ViewportState {
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
     pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// In Assemble mode the left button was pressed on a part that can't move: the status line
+    /// says why, and the press draws no selection box until the button goes up.
+    pub(crate) refused_press: bool,
     /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
@@ -6228,6 +6231,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
+    app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -6319,7 +6323,7 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
 }
 
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
@@ -6330,7 +6334,7 @@ pub(crate) fn pick_with_tool(app: &SolveApp, tool: Option<&crate::tools::Tool>, 
     if let Some(hit) = &app.viewport.select_other.forced {
         return vec![hit.clone()];
     }
-    pick_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { tool, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick`], but also returns points of every visible sketch: only for the 3D drawing snap,
@@ -6343,7 +6347,7 @@ pub fn pick_3d(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
 /// vertex, edge, axis and profile near the cursor, and the nearest face of every body along the
 /// ray, instead of the nearest of each kind. Each kind is nearest first.
 pub fn pick_all(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
+    scoped_hits(app, proj, pos, PickOptions { all: true, include_midpoints: true, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// See-through candidates in a small screen-space disk. The nine rays are fixed and bounded;
@@ -6365,7 +6369,7 @@ pub(crate) fn pick_through(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
             inner_faces: probe_inner_faces && x == 0.0 && y == 0.0,
             ..PickOptions::default()
         };
-        for hit in pick_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
+        for hit in scoped_hits(app, proj, pos + vec2(x, y), options).unwrap_or_default() {
             if !out.iter().any(|previous| same_target(previous, &hit)) {
                 out.push(hit);
             }
@@ -6384,7 +6388,7 @@ fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_poin
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
     }
-    let mut hits = pick_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
+    let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;
     // A Single hole's face place snaps to the face's centre and its round edges' centres.
     crate::hole_place::snap_hits(app, proj, pos, &mut hits);
     Some(hits)
@@ -6414,20 +6418,30 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
 }
 
 /// The candidates of one kind: the nearest only, or with `all` every target (nearest first).
-struct Near<T> {
+struct Near<'a, T> {
     all: bool,
     v: Vec<(T, Hit)>,
+    /// Pick only in this sketch (#29459): what lies outside the edited sketch isn't offered, so
+    /// it can't take the place of a farther hit inside it.
+    keep: Option<&'a dyn Fn(&Hit) -> bool>,
 }
 
-impl<T: PartialOrd + Copy> Near<T> {
+impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     fn new(all: bool) -> Self {
-        Near { all, v: Vec::new() }
+        Near { all, v: Vec::new(), keep: None }
+    }
+    /// Offered only hits that `keep` takes, when there is one.
+    fn keeping(self, keep: Option<&'a dyn Fn(&Hit) -> bool>) -> Self {
+        Near { keep, ..self }
     }
     /// Whether a candidate at `d` would be kept.
     fn wants(&self, d: T) -> bool {
         self.all || self.v.first().is_none_or(|(b, _)| d < *b)
     }
     fn offer(&mut self, d: T, h: Hit) {
+        if self.keep.is_some_and(|keep| !keep(&h)) {
+            return;
+        }
         if !self.all {
             if self.wants(d) {
                 self.v = vec![(d, h)];
@@ -6548,6 +6562,13 @@ impl Iterator for BodyIndices {
     }
 }
 
+/// [`pick_hits`], kept to the edited sketch when Pick only in this sketch is on (#29459): every
+/// pick goes through here, so clicks, tool picks, snaps, the hover and Select Other all follow it.
+fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
+    let tool = options.tool.or(app.tool.as_ref());
+    pick_hits(app, proj, pos, options).map(|hits| crate::sketch_pick_scope::keep_inside(app, tool, hits))
+}
+
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
     let other_sketch_points = options.other_sketch_points;
@@ -6556,6 +6577,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let through = options.through;
     let feedback = options.feedback;
     let active_tool = options.tool.or(app.tool.as_ref());
+    // With Pick only in this sketch (#29459) the sketch's points, curves and axes compete only with
+    // each other; `scoped_hits` drops the rest.
+    let in_sketch = |hit: &Hit| crate::sketch_pick_scope::inside(app, hit);
+    let scope: Option<&dyn Fn(&Hit) -> bool> = crate::sketch_pick_scope::applies(app, active_tool).then_some(&in_sketch);
     // Select Other and tool picks share the same visible-image boundary as ordinary picks.
     if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
         return Some(Vec::new());
@@ -6604,7 +6629,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && app.dialog.is_none()
         && let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
     {
-        let mut mids = Near::new(all);
+        let mut mids = Near::new(all).keeping(scope);
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, curve) in ss.sketch.curves.iter().enumerate() {
             if !shown.get(i).copied().unwrap_or(false) {
@@ -6646,7 +6671,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // point that isn't shown (a letter's outline) neither takes the pick nor hides a shown one.
     let snapping = app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| crate::dialogs::snaps_to_points(i.accept));
     let prefer_free = app.preferences.prefer_free_sketch_points && include_midpoints && active_tool.is_none() && app.dialog.is_none();
-    let mut best = Near::new(all);
+    let mut best = Near::new(all).keeping(scope);
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
     let mut woken_far: Option<(f32, Hit)> = None;
@@ -6780,12 +6805,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let after_points = hits.len();
     // Sketch curves: the active sketch's own before projected and other sketches' ones, then
     // nearest (the active sketch wins ties).
-    let mut bestc = Near::new(all);
+    let mut bestc = Near::new(all).keeping(scope);
     // When the active dialog input wants straight sketch lines rather than arbitrary curves
     // (Direction, Direction 2, Mirror line, Bend Line, ...), keep the nearest straight curve too
     // so an adjacent arc or spline cannot hide a straight line under the pointer (#25647).
     let wants_straight_line = !all && accept & crate::selection::AXES != 0 && accept & crate::selection::CURVES == 0;
-    let mut best_straight = Near::new(false);
+    let mut best_straight = Near::new(false).keeping(scope);
     // The nearest curve whatever its tier: a woken point wins only over a curve further off.
     let mut curve_near = f32::INFINITY;
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
@@ -7222,7 +7247,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     hits.extend(beste.hits());
     // Origin axes, at the size they are drawn (`origin_axis_size_at`).
     let size = origin_axis_size_at(app, Vec3::ZERO);
-    let mut besta = Near::new(all);
+    let mut besta = Near::new(all).keeping(scope);
     // The short axis from the origin is picked as it always was, ahead of the surfaces.
     for (name, dir) in origin_axes(app) {
         if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
@@ -7237,7 +7262,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // axes) or by a dialog input that takes axes. Elsewhere a click in empty space stays empty,
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
-    let mut far_axes = Near::new(all);
+    let mut far_axes = Near::new(all).keeping(scope);
     let axis_wanted = crate::sketch_view::active_sketch(app).is_some()
         || app.dialog.as_ref().and_then(|dl| dl.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
     if app.preferences.origin_axes_across_view && axis_wanted {
@@ -7270,6 +7295,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut bestp: Option<(f64, f64, Hit)> = None;
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
+        // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
+        if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
+            continue;
+        }
         let Some(ss) = st.sketch(sid) else { continue };
         let n = ss.plane.normal();
         let den = n.dot(d);
@@ -12447,6 +12476,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
         {
@@ -12491,6 +12521,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
     }
+    let refused_press = app.viewport.refused_press;
+    if refused_press && (resp.drag_stopped() || !primary_down) {
+        app.viewport.refused_press = false;
+    }
     // Pulling a face or profile extrudes it; the release applies. A move that arrives with the
     // release (#26394) is followed first, by the same rule as any move (`drag_at`), when the pull
     // is already running: the release never starts one.
@@ -12530,6 +12564,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::drag_fillet::started(app)
         && !crate::dim_view::dragging()
