@@ -5965,11 +5965,14 @@ fn diameter_about(sk: &Sketch, l: usize, ty: &str, across: bool) -> bool {
 
 /// Whether curve `c` is the sketch's copy of an origin axis, a construction axis or a sketch axis.
 fn is_axis(sk: &Sketch, c: usize) -> bool {
-    sk.curves
-        .get(c)
-        .and_then(|c| c.link.as_deref())
-        .and_then(|l| sk.link(l))
-        .is_some_and(|l| matches!(l.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::ConstructionAxis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. }))
+    sk.curves.get(c).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l)).is_some_and(|l| {
+        matches!(
+            l.source,
+            solidcraft_sketch::LinkSource::Axis { .. }
+                | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                | solidcraft_sketch::LinkSource::SketchAxis { .. }
+        )
+    })
 }
 
 fn arc_len(sk: &Sketch, c: usize) -> Option<f64> {
