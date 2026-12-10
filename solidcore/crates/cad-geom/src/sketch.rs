@@ -457,6 +457,16 @@ pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
 }
 
+/// `q` and `t` lie across the line through `p0` and `p1`: on opposite sides of it, their signed
+/// distances from the line having opposite signs, so the segment from `q` to `t` crosses the line.
+/// `false` where the line has no direction (its ends coincide) or either point lies on it.
+pub fn across_line(p0: Vec2, p1: Vec2, q: Vec2, t: Vec2) -> bool {
+    crate::vec_geom::Vec2Geom::normalized(p1 - p0).is_some_and(|d| {
+        crate::vec_geom::Vec2Geom::cross(d, q - p0) * crate::vec_geom::Vec2Geom::cross(d, t - p0)
+            < 0.0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +495,45 @@ mod tests {
             "{to:?}"
         );
         assert!(slid_along(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0), Vec2::ZERO).is_none());
+    }
+
+    /// The line (0, 0)–(4, 0) runs along x: (1, 1) and (1, -1) lie across it in either pick
+    /// order, (1, 1) and (2, 2) do not, a point on the line never does, and coinciding ends give
+    /// no direction and so no crossing.
+    #[test]
+    fn across_line_tells_points_on_opposite_sides_of_a_line() {
+        let p0 = Vec2::new(0.0, 0.0);
+        let p1 = Vec2::new(4.0, 0.0);
+        assert!(across_line(
+            p0,
+            p1,
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, -1.0)
+        ));
+        assert!(across_line(
+            p0,
+            p1,
+            Vec2::new(1.0, -1.0),
+            Vec2::new(1.0, 1.0)
+        ));
+        assert!(!across_line(
+            p0,
+            p1,
+            Vec2::new(1.0, 1.0),
+            Vec2::new(2.0, 2.0)
+        ));
+        assert!(!across_line(
+            p0,
+            p1,
+            Vec2::new(1.0, 0.0),
+            Vec2::new(2.0, 1.0)
+        ));
+        assert!(!across_line(
+            Vec2::new(3.0, 3.0),
+            Vec2::new(3.0, 3.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, -1.0),
+        ));
     }
 
     /// Every point `seg_point_at` computes, at 0…1 in 1/1000 steps, lies in `segs_reach` grown by

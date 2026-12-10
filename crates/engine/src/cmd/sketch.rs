@@ -1,6 +1,7 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
 use cad_geom::det::DetMath;
+use cad_geom::sketch::across_line;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
@@ -5330,7 +5331,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let dir = (b - a).normalized();
                 let d = dir.map(|d| d.cross(pq - a).abs()).unwrap_or(0.0);
                 // Text placed across the line from the point asks for the diameter (#22916).
-                let across = text_at.zip(dir).is_some_and(|(t, d)| d.cross(pq - a) * d.cross(t - a) < 0.0);
+                let across = text_at.is_some_and(|t| across_line(a, b, pq, t));
                 if diameter_about(sk, l, &ty, across) {
                     (ConstraintKind::LinearDiameter { p: q, l, value: 2.0 * d }, 2.0 * d)
                 } else {
@@ -5367,7 +5368,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     // too, for its diameter (#22916).
                     let centerline = |c: usize| sk.curves.get(c).is_some_and(|c| c.centerline);
                     let construction = |c: usize| sk.curves.get(c).is_some_and(|c| c.construction);
-                    let text_across_a = text_at.zip(da.normalized()).is_some_and(|(t, d)| d.cross(b0 - a0) * d.cross(t - a0) < 0.0);
+                    let text_across_a = text_at.is_some_and(|t| across_line(a0, a1, b0, t));
                     let a_ref = centerline(a)
                         || (!centerline(b) && axis(a) && !linked(b))
                         || (text_across_a && construction(a) && !centerline(b) && !axis(b) && !construction(b));
@@ -5376,7 +5377,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     let (a0, a1) = line_pts(sk, a).unwrap_or_default();
                     let dir = (a1 - a0).normalized();
                     let d = dir.map(|d| d.cross(b0 - a0).abs()).unwrap_or(0.0);
-                    let across = text_at.zip(dir).is_some_and(|(t, d)| d.cross(b0 - a0) * d.cross(t - a0) < 0.0);
+                    let across = text_at.is_some_and(|t| across_line(a0, a1, b0, t));
                     if diameter_about(sk, a, &ty, across) {
                         (ConstraintKind::LinearDiameter { p: bq, l: a, value: 2.0 * d }, 2.0 * d)
                     } else {
