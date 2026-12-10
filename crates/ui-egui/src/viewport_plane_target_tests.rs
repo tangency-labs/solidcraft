@@ -375,8 +375,8 @@ fn double_clicking_a_construction_plane_or_axis_edits_it() {
     assert_eq!(editing(&h), Some(id(&h, "Post")), "the axis's editor opens");
 }
 
-/// The origin planes have no editor, and in an open sketch a double-click on a construction plane
-/// does what it did: nothing opens.
+/// The origin planes have no editor, and with a sketch open, in this view or another, a
+/// double-click on a construction plane does what it did: nothing opens.
 #[test]
 fn double_clicking_an_origin_plane_or_in_a_sketch_opens_nothing() {
     let mut h = construction_geometry();
@@ -390,5 +390,11 @@ fn double_clicking_an_origin_plane_or_in_a_sketch_opens_nothing() {
     h.step(&json!({"click": {"world": [10, 6, 20]}, "double": true})).unwrap();
     h.frames(8);
     assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "the sketch stays open");
+    assert!(h.app.session.active_sketch.is_some());
+    // The sketch open in another view: a double-click here still leaves it open.
+    h.app.session.sketching_view = Some(u64::MAX);
+    h.step(&json!({"click": {"world": [10, 6, 20]}, "double": true})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "a sketch open in another view stays open");
     assert!(h.app.session.active_sketch.is_some());
 }
