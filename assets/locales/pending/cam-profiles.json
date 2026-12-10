@@ -40,5 +40,11 @@
     "ui.cam_profiles_many": "{count} 个轮廓",
     "ui.cam_profiles_one": "1 个轮廓",
     "ui.cam_profiles_use_selected": "使用所选轮廓"
+  },
+  "vi": {
+    "ui.cam_profiles_all": "Tất cả biên dạng",
+    "ui.cam_profiles_one": "1 biên dạng",
+    "ui.cam_profiles_many": "{count} biên dạng",
+    "ui.cam_profiles_use_selected": "Dùng (các) biên dạng đã chọn"
   }
 }

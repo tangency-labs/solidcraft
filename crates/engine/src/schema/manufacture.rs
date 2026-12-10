@@ -5,6 +5,30 @@ use serde::{Deserialize, Serialize};
 
 use super::types::{IdOrName, LengthExpr, Point3, ProfilesParam, present};
 
+/// Change whether a CAM operation is included in the program.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OpSetEnabledParams {
+    /// The operation, by id or name.
+    pub op: IdOrName,
+    /// The setup it is in (default: the only setup).
+    #[serde(default)]
+    pub setup: Option<IdOrName>,
+    /// Whether the operation is cut.
+    pub enabled: bool,
+}
+
+/// What `cam.op.set_enabled` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OpSetEnabledResult {
+    /// The operation's id.
+    pub operation: u64,
+    /// Its name.
+    pub name: String,
+    /// Whether it is cut now.
+    pub enabled: bool,
+}
+
 /// A planar face to cut, by a point on it.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -97,4 +121,22 @@ pub struct VCarveResult {
     pub lowest_z: Option<f64>,
     /// Number of moves.
     pub moves: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cam_enable_contract_matches_handler_forms_and_reply() {
+        let cmd = "cam.op.set_enabled";
+        for params in [json!({"op": 1, "setup": "Top", "enabled": true}), json!({"op": "Pocket", "enabled": false})] {
+            assert!(crate::schema::issues(cmd, &params).is_empty(), "{params}");
+        }
+        let schema = crate::schema::output_schema_for::<OpSetEnabledResult>();
+        let schema = schema.as_value();
+        let reply = json!(OpSetEnabledResult { operation: 1, name: "Pocket".into(), enabled: false });
+        assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
 }

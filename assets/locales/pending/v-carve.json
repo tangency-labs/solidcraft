@@ -1,34 +1,34 @@
 {
   "ar": {
-    "cmd.cam_op_vcarve": "نقش بشكل V",
-    "help.cam_op_vcarve": "يقص أخاديد على شكل V بعمق متغيّر باستخدام رأس مخروطي، متتبعًا إزاحات متتالية نحو الداخل لمنطقة مغلقة حتى قاع مستوٍ. استخدمه للحروف واللافتات والأخاديد الشبيهة بالمشطوف."
+    "cmd.cam.op.vcarve": "نقش بشكل V",
+    "help.cam.op.vcarve": "يقص أخاديد على شكل V بعمق متغيّر باستخدام رأس مخروطي، متتبعًا إزاحات متتالية نحو الداخل لمنطقة مغلقة حتى قاع مستوٍ. استخدمه للحروف واللافتات والأخاديد الشبيهة بالمشطوف."
   },
   "de": {
-    "cmd.cam_op_vcarve": "V-Gravur",
-    "help.cam_op_vcarve": "Frässt Nuten mit veränderlicher Tiefe in V-Form mit einem Kegelfräser, der aufeinanderfolgende Innenversätze eines geschlossenen Bereichs bis zu einem ebenen Boden abfährt. Für Beschriftungen, Schilder und fasenartige Nuten."
+    "cmd.cam.op.vcarve": "V-Gravur",
+    "help.cam.op.vcarve": "Frässt Nuten mit veränderlicher Tiefe in V-Form mit einem Kegelfräser, der aufeinanderfolgende Innenversätze eines geschlossenen Bereichs bis zu einem ebenen Boden abfährt. Für Beschriftungen, Schilder und fasenartige Nuten."
   },
   "en": {
-    "cmd.cam_op_vcarve": "V-Carve",
-    "help.cam_op_vcarve": "Cuts variable-depth V grooves with a conical bit, following successive inward offsets of a closed region down to a flat floor. Use it for lettering, signmaking and chamfer-like grooves."
+    "cmd.cam.op.vcarve": "V-Carve",
+    "help.cam.op.vcarve": "Cuts variable-depth V grooves with a conical bit, following successive inward offsets of a closed region down to a flat floor. Use it for lettering, signmaking and chamfer-like grooves."
   },
   "he": {
-    "cmd.cam_op_vcarve": "חריטת V",
-    "help.cam_op_vcarve": "חותך חריצי V בעומק משתנה בעזרת ראש חרוטי, לאורך היסטים פנימיים עוקבים של אזור סגור עד לתחתית שטוחה. מתאים לאותיות, שלטים וחריצים דמויי שיפוע."
+    "cmd.cam.op.vcarve": "חריטת V",
+    "help.cam.op.vcarve": "חותך חריצי V בעומק משתנה בעזרת ראש חרוטי, לאורך היסטים פנימיים עוקבים של אזור סגור עד לתחתית שטוחה. מתאים לאותיות, שלטים וחריצים דמויי שיפוע."
   },
   "ja": {
-    "cmd.cam_op_vcarve": "V字彫刻",
-    "help.cam_op_vcarve": "円錐形のビットで、閉じた領域の内側へのオフセットを順にたどり、平らな底面までの深さが変わるV字の溝を削ります。文字、看板、面取り状の溝に使います。"
+    "cmd.cam.op.vcarve": "V字彫刻",
+    "help.cam.op.vcarve": "円錐形のビットで、閉じた領域の内側へのオフセットを順にたどり、平らな底面までの深さが変わるV字の溝を削ります。文字、看板、面取り状の溝に使います。"
   },
   "ko": {
-    "cmd.cam_op_vcarve": "V 조각",
-    "help.cam_op_vcarve": "원뿔형 비트로 닫힌 영역의 안쪽 오프셋을 차례로 따라가며 평평한 바닥까지 깊이가 변하는 V자 홈을 깎습니다. 글자, 간판, 모따기 모양 홈에 사용하세요."
+    "cmd.cam.op.vcarve": "V 조각",
+    "help.cam.op.vcarve": "원뿔형 비트로 닫힌 영역의 안쪽 오프셋을 차례로 따라가며 평평한 바닥까지 깊이가 변하는 V자 홈을 깎습니다. 글자, 간판, 모따기 모양 홈에 사용하세요."
   },
   "vi": {
-    "cmd.cam_op_vcarve": "Khắc chữ V",
-    "help.cam_op_vcarve": "Cắt các rãnh chữ V có độ sâu thay đổi bằng mũi dao hình nón, đi theo các đường bù vào trong liên tiếp của một vùng kín xuống tới đáy phẳng. Dùng cho chữ khắc, biển hiệu và rãnh dạng vát."
+    "cmd.cam.op.vcarve": "Khắc chữ V",
+    "help.cam.op.vcarve": "Cắt các rãnh chữ V có độ sâu thay đổi bằng mũi dao hình nón, đi theo các đường bù vào trong liên tiếp của một vùng kín xuống tới đáy phẳng. Dùng cho chữ khắc, biển hiệu và rãnh dạng vát."
   },
   "zh": {
-    "cmd.cam_op_vcarve": "V 形雕刻",
-    "help.cam_op_vcarve": "用锥形刀具切削深度变化的 V 形槽，沿闭合区域逐步向内的偏置线加工至平坦底面。用于文字、招牌和倒角状凹槽。"
+    "cmd.cam.op.vcarve": "V 形雕刻",
+    "help.cam.op.vcarve": "用锥形刀具切削深度变化的 V 形槽，沿闭合区域逐步向内的偏置线加工至平坦底面。用于文字、招牌和倒角状凹槽。"
   }
 }
