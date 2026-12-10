@@ -12247,11 +12247,11 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
 /// ("Face Near missing Seam") failure on the offset chamfer B-spline face.
 ///
 /// Exact shell volume:
-/// - Outer cylinder + 3:4:5 frustum: V_out = pi * (20^2 * 26 + 4/3 * (20^2 + 20*17 + 17^2)) * 10^9
-///   = 11_772 * 10^9 * pi mm^3.
-/// - Inner cavity (r_in = 18 m, top at 28 m, inner chamfer shifted (-1.6 m, -1.2 m) meets r = 18 m
-///   at z = 76/3 m and z = 28 m at r = 16 m): V_in = (80_816 / 9) * 10^9 * pi mm^3.
-/// - V_shell = (25_132 / 9) * 10^9 * pi ≈ 8_772_722_952_230.5625 mm^3.
+/// - Outer cylinder + 3:4:5 frustum: `V_out = pi * (20^2 * 26 + 4/3 * (20^2 + 20*17 + 17^2)) * 10^9`
+///   `= 11_772 * 10^9 * pi mm^3`.
+/// - Inner cavity (`r_in = 18 m`, top at 28 m, inner chamfer shifted (-1.6 m, -1.2 m) meets `r = 18 m`
+///   at `z = 76/3 m` and `z = 28 m` at `r = 16 m`): `V_in = (80_816 / 9) * 10^9 * pi mm^3`.
+/// - `V_shell = (25_132 / 9) * 10^9 * pi ≈ 8_772_722_952_230.5625 mm^3`.
 #[test]
 fn chamfered_large_cylinder_off_origin_shells_without_near_seam_refusal() {
     let expected_volume = (25_132.0 / 9.0) * 1.0e9 * PI;
