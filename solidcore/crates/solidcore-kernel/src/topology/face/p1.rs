@@ -3138,7 +3138,10 @@ fn complete_face_seams_edit(
             }
             if let Some(bx) = trims_box {
                 let surface_domain = surface_deref(b, face)?.natural_uv_domain_with_nurb(k)?;
-                fp2::set_uv_domain(b, face, &bx.intersect(&surface_domain)?)?;
+                // A trims' box that misses the surface's domain leaves the face as it was.
+                if !bx.are_disjoint(&surface_domain, 0.0) {
+                    fp2::set_uv_domain(b, face, &bx.intersect(&surface_domain)?)?;
+                }
             }
             let domain =
                 calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
