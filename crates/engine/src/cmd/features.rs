@@ -337,6 +337,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "spacing (between instances) | distance (first to last); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
+            "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
             "flip?: bool (run from the path's other end); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
         )),
@@ -5454,6 +5455,11 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         Some("path" | "path_direction" | "along_path") => true,
         Some(o) => return Err(bad(cmd, format!("unknown orientation `{o}` (identical or path)"))),
     };
+    let straight_spacing = match str_(p, "spacing_measured") {
+        None | Some("along_path") => false,
+        Some("straight") => true,
+        Some(m) => return Err(bad(cmd, format!("unknown spacing_measured `{m}` (along_path or straight)"))),
+    };
     let flip = bool_(p, "flip").unwrap_or(false);
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
@@ -5495,6 +5501,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         from_seed: true,
         skip,
         skip_members,
+        straight_spacing,
     };
     Ok((features, pattern, bodies))
 }

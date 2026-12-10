@@ -17,6 +17,7 @@ pub mod arc_fit;
 pub mod bezier;
 pub mod box2;
 pub mod chain;
+pub mod chord_step;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;

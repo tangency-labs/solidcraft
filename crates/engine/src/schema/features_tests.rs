@@ -1723,6 +1723,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "skip",
             "skip_members",
             "spacing",
+            "spacing_measured",
             "start",
             "start_fraction",
         ],

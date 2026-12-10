@@ -1995,6 +1995,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
+            // Along the path, or in a straight line from one copy's start on the path to the next
+            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+            extra_choice(
+                host,
+                &mut d.extra,
+                "pattern.spacing_measured",
+                "pp_spacing_measured",
+                "spacing_measured",
+                &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
+            );
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             let mut mode = usize::from(*fraction);
