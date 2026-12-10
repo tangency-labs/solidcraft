@@ -14,6 +14,9 @@
   "ja": {
     "ui.drawing_dimension_tool.outline_no_size": "この輪郭線にはそれ自体の寸法がありません。エッジか、円柱、円錐または球の輪郭線を選んでください。"
   },
+  "ko": {
+    "ui.drawing_dimension_tool.outline_no_size": "이 윤곽선에는 치수를 붙일 자체 크기가 없습니다. 모서리나 원통, 원뿔 또는 구의 윤곽선을 선택하세요."
+  },
   "vi": {
     "ui.drawing_dimension_tool.outline_no_size": "Đường bao này không có kích thước riêng để ghi: hãy chọn một cạnh, hoặc đường bao của một hình trụ, hình nón hay hình cầu."
   },

@@ -1198,7 +1198,8 @@ impl Outline {
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner: of the
 /// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
 /// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
-pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+#[cfg(test)]
+fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
     picked_outline(s, view, body, face, path, at_mm)?.outline
 }
 
@@ -1209,10 +1210,13 @@ pub struct PickedOutline {
     pub outline: Option<Outline>,
 }
 
-/// The outline of face `face` (as [`outline`] takes it) through `at_mm`: the face is named once, on
-/// the placed design, as `drawing.dimension.add` names a picked face, then read on the session its
-/// view draws, where the surface it lies on and, on a cylinder, its outline are found. None when
-/// the face can't be named or read there (a lost or mesh body), or the view can't be placed.
+/// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
+/// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner. The face
+/// is named once, on the placed design, as `drawing.dimension.add` names a picked face, then read on
+/// the session its view draws, where the surface it lies on and, on a cylinder, which of its
+/// silhouettes on the body's faces the stroke is (the one on `at_mm`'s side of the axis, or the
+/// only one) are found. None when the face can't be named or read there (a lost or mesh body), or
+/// the view can't be placed.
 pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<PickedOutline> {
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
@@ -1226,7 +1230,7 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
-/// `on` its sheet, draws through `at_mm` ([`outline`]).
+/// `on` its sheet, draws through `at_mm` ([`picked_outline`]).
 fn cylinder_outline(
     from: &Session,
     face: &ModelFace,

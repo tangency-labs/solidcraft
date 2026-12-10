@@ -1429,7 +1429,8 @@ fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_c
     assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the cone's outline is refused");
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
     assert_eq!(refusal(&h.app), None);
-    // A sphere beside a block: the block's right edge, then the sphere's left outline.
+    // A sphere right of a block: the first edge from the left (the block's left end), then the
+    // first outline from the right (the sphere's right side).
     let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-40, -5, -5], "body_name": "Block"}));
     let ball = ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
     let mut h = side_on_dimensioning(&[block, ball], &[]);
