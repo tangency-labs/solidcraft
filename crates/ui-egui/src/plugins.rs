@@ -2003,6 +2003,27 @@ mod tests {
     /// A new user's Plugins page leads with installation help. Resource controls remain
     /// available under Advanced, and the saved preference restores their earlier layout (#18764).
     #[test]
+    fn plugin_file_associations_control_round_trips_and_respects_cancel() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["plugin_file_associations"], false);
+        let reply = h.call("ui.prefs", json!({"open":"Plugins", "plugin_file_associations":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["plugin_file_associations"], true);
+        assert!(h.app.preferences.plugin_file_associations);
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(!h.app.preferences.plugin_file_associations);
+        for bad in [json!("true"), json!(1), json!(null)] {
+            assert_eq!(h.call("ui.prefs", json!({"plugin_file_associations":bad}))["ok"], false);
+            assert!(!h.app.preferences.plugin_file_associations);
+        }
+        h.call("ui.prefs", json!({"open":"Plugins", "plugin_file_associations":true, "button":"apply"}));
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["plugin_file_associations"], true);
+        assert_eq!(h.call("ui.prefs", json!({"plugin_file_associations":false}))["result"]["plugin_file_associations"], false);
+    }
+
+    #[test]
     fn plugin_file_associations_preferences_switch_is_opt_in() {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.join("plugins");
