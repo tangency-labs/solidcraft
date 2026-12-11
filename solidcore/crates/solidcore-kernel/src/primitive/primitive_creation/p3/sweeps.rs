@@ -71,6 +71,7 @@ use crate::sweep::topology_sweep::{
 };
 use crate::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
 use crate::topology::{BrepId, FaceId};
+use cad_geom::interval::Ivl;
 const OP: &str = "primitive::primitive_creation::p3::sweeps";
 const OP_SPLIT_ON_AXIS: &str = "primitive::primitive_creation::p3::sweeps::split_curves_on_axis";
 
@@ -1062,96 +1063,6 @@ fn turn_keeps_face_in_plane(
     })
 }
 
-/// Exact certified upper bound `[lo, hi]` on `(p - ref_pt) · unit_axis` over the control
-/// polygon of a B-spline curve with strictly positive finite weights. Returns `Ok(None)`
-/// when the curve has no control points or any non-positive/non-finite weight, so callers
-/// never falsely refuse a curve whose convex-hull bound does not hold.
-fn bspline_axial_range(
-    bs: &BSplineCurve,
-    ref_pt: Point3,
-    unit_axis: Vec3,
-) -> Result<Option<(f64, f64)>> {
-    let cpts = bs.nurb_ref()?.cpts();
-    if cpts.is_empty() {
-        return Ok(None);
-    }
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for cp in cpts {
-        let p = if cp.w == NOW {
-            Point3::new(cp.x, cp.y, if cp.z == NOZ { 0.0 } else { cp.z })
-        } else if cp.w > 0.0 && cp.w.is_finite() {
-            let inv_w = 1.0 / cp.w;
-            Point3::new(
-                cp.x * inv_w,
-                cp.y * inv_w,
-                if cp.z == NOZ { 0.0 } else { cp.z * inv_w },
-            )
-        } else {
-            return Ok(None);
-        };
-        let h = (p - ref_pt).dot(unit_axis);
-        if !h.is_finite() {
-            return Ok(None);
-        }
-        if h < lo {
-            lo = h;
-        }
-        if h > hi {
-            hi = h;
-        }
-    }
-    Ok(Some((lo, hi)))
-}
-
-/// Exact certified upper bound `[lo, hi]` on `(p - ref_pt) · unit_axis` over `curve`:
-/// - `Line`: exact endpoint projections.
-/// - `Ellipse`: exact full-ellipse support `hc ± sqrt(ax² + ay²)` where `ax = rx · (X · a)`
-///   and `ay = ry · (Y · a)`.
-/// - B-spline-backed kinds (`BSpline`, `Hyperbola`, `Parabola`): convex hull of the
-///   control polygon when all weights are positive.
-///
-/// Other curve kinds return `Ok(None)` so valid curves are never falsely refused.
-fn curve_axial_range(
-    k: &Kernel,
-    curve: &Curve,
-    ref_pt: Point3,
-    unit_axis: Vec3,
-) -> Result<Option<(f64, f64)>> {
-    match curve.kind() {
-        CurveKind::Line(_) => {
-            let ends = curve.ends(k)?;
-            let h0 = (ends.start - ref_pt).dot(unit_axis);
-            let h1 = (ends.end - ref_pt).dot(unit_axis);
-            if h0.is_finite() && h1.is_finite() {
-                Ok(Some((h0.min(h1), h0.max(h1))))
-            } else {
-                Ok(None)
-            }
-        }
-        CurveKind::Ellipse(e) => {
-            if !e.radius_x.is_finite() || !e.radius_y.is_finite() {
-                return Ok(None);
-            }
-            let hc = (e.position.origin() - ref_pt).dot(unit_axis);
-            let ax = e.radius_x * e.position.x_axis().dot(unit_axis);
-            let ay = e.radius_y * e.position.y_axis().dot(unit_axis);
-            let amp = (ax * ax + ay * ay).sqrt();
-            let lo = hc - amp;
-            let hi = hc + amp;
-            if lo.is_finite() && hi.is_finite() {
-                Ok(Some((lo, hi)))
-            } else {
-                Ok(None)
-            }
-        }
-        _ => match curve.bspline_part(k)? {
-            Some(bs) => bspline_axial_range(&bs, ref_pt, unit_axis),
-            None => Ok(None),
-        },
-    }
-}
-
 /// Not upstream (#30535): whether `curves` contains any connected closed profile component
 /// whose entire axial extent along `axis` fits within `tolerance`.
 ///
@@ -1160,8 +1071,9 @@ fn curve_axial_range(
 /// `tolerance` therefore sweeps a flat self-overlapping sheet in its own plane enclosing no
 /// volume. Open profiles in that plane (such as a radial line segment sweeping a flat annular
 /// disk) have unmatched endpoints and are not refused. Profiles containing a missing (`None`)
-/// slot or a degenerate zero-length curve return `Ok(false)` so the sweep's own input errors
-/// keep precedence.
+/// slot, a curve whose certified convex hull ([`Curve::piece_hull_points`]) is unavailable, or
+/// a degenerate zero-length curve return `Ok(false)` so valid curves are never falsely refused
+/// and the sweep's own input errors keep precedence.
 fn closed_profile_normal_to_axis(
     k: &Kernel,
     curves: &[Option<Curve>],
@@ -1234,15 +1146,40 @@ fn closed_profile_normal_to_axis(
                 range_known = false;
                 break;
             };
-            if let Some((c_lo, c_hi)) = curve_axial_range(k, curve, ref_pt, unit_axis)? {
-                if c_lo < lo {
-                    lo = c_lo;
-                }
-                if c_hi > hi {
-                    hi = c_hi;
-                }
-            } else {
+            let Some(hull) = curve.piece_hull_points(&curve.natural_interval()) else {
                 range_known = false;
+                break;
+            };
+            if hull.is_empty() {
+                range_known = false;
+                break;
+            }
+            for (p, err) in hull {
+                if !(p.x.is_finite()
+                    && p.y.is_finite()
+                    && p.z.is_finite()
+                    && err.is_finite()
+                    && err >= 0.0)
+                {
+                    range_known = false;
+                    break;
+                }
+                let slack = Ivl::new(-err, err);
+                let proj = (Ivl::from(p.x) + slack - Ivl::from(ref_pt.x)) * Ivl::from(unit_axis.x)
+                    + (Ivl::from(p.y) + slack - Ivl::from(ref_pt.y)) * Ivl::from(unit_axis.y)
+                    + (Ivl::from(p.z) + slack - Ivl::from(ref_pt.z)) * Ivl::from(unit_axis.z);
+                if !(proj.lo.is_finite() && proj.hi.is_finite()) {
+                    range_known = false;
+                    break;
+                }
+                if proj.lo < lo {
+                    lo = proj.lo;
+                }
+                if proj.hi > hi {
+                    hi = proj.hi;
+                }
+            }
+            if !range_known {
                 break;
             }
         }
