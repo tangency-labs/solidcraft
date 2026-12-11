@@ -230,7 +230,7 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     let n = s.doc.features.len();
     let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B"})).unwrap_err().to_string();
     assert!(e.contains("cannot close: no neighbouring plane extends across it"), "{e}");
-    assert!(e.ends_with(&format!("(the pick also takes face {other}, which continues a picked face on its surface)")), "{e}");
+    assert!(e.ends_with(&format!("(the pick also takes face {other}, which joins it on the same surface)")), "{e}");
     assert_eq!(s.doc.features.len(), n);
 }
 

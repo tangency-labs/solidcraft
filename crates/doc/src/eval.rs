@@ -247,8 +247,8 @@ fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel:
     let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
     kernel::KernelError::Invalid(match took {
         [] => why,
-        [_] => format!("{why} (the pick also takes face {list}, which continues a picked face on its surface)"),
-        _ => format!("{why} (the pick also takes faces {list}, which continue picked faces on their surface)"),
+        [_] => format!("{why} (the pick also takes face {list}, which joins it on the same surface)"),
+        _ => format!("{why} (the pick also takes faces {list}, which join it on the same surface)"),
     })
 }
 
