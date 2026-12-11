@@ -241,6 +241,20 @@ impl PlacementRemap<'_> {
     }
 }
 
+/// Map a datum's placement, and the coordinate system it belongs to when that one is copied too
+/// (#14644). A coordinate system at the top has no placement to map.
+fn remap_datum(datum: &mut crate::construct::DatumRef, ids: &BTreeMap<u64, u64>, placements: PlacementRemap<'_>) -> crate::Result<()> {
+    if let crate::construct::DatumSource::Frame(id) = &mut datum.source {
+        if let Some(new) = ids.get(id) {
+            *id = *new;
+        }
+        if datum.path.is_empty() {
+            return Ok(());
+        }
+    }
+    placements.remap(&mut datum.path, true)
+}
+
 fn remap_geo(
     g: &mut crate::construct::GeoRef,
     ids: &BTreeMap<u64, u64>,
@@ -286,7 +300,7 @@ fn remap_geo(
             }
         }
         GeoRef::Plane { plane } => remap_plane(plane, ids, bodies, depth + 1, placements)?,
-        GeoRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
+        GeoRef::Datum { datum } => remap_datum(datum, ids, placements)?,
         GeoRef::Snap { of, .. } => remap_geo(of, ids, bodies, depth + 1, placements)?,
         _ => {}
     }
@@ -304,7 +318,7 @@ fn remap_plane(
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match p {
-        PlaneRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
+        PlaneRef::Datum { datum } => remap_datum(datum, ids, placements)?,
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => remap_plane(base, ids, bodies, depth + 1, placements)?,
         PlaneRef::ThroughPoint { base, point } => {
             remap_plane(base, ids, bodies, depth + 1, placements)?;
@@ -510,6 +524,11 @@ impl crate::Feature {
                     checked_geo(r, 0)?;
                 }
             }
+            K::CoordinateSystem { origin, z, x, .. } => {
+                for r in std::iter::once(origin).chain(z.as_ref()).chain(x.as_ref()) {
+                    checked_geo(r, 0)?;
+                }
+            }
             K::Revolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Coil { axis_ref: Some(crate::AxisRef::Model { geo }), .. }
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
@@ -645,6 +664,11 @@ impl crate::Feature {
             }
             K::ConstructionPoint { def } => {
                 for r in def.refs_mut() {
+                    remap_geo(r, ids, bodies, 0, placements)?;
+                }
+            }
+            K::CoordinateSystem { origin, z, x, .. } => {
+                for r in std::iter::once(origin).chain(z.as_mut()).chain(x.as_mut()) {
                     remap_geo(r, ids, bodies, 0, placements)?;
                 }
             }
@@ -818,10 +842,28 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 mod clone_tests {
     use super::*;
 
+    /// A reference to a coordinate system follows its copy (#14644), one at the top needs no
+    /// placement, and one that isn't copied keeps the original; an origin datum still needs one.
+    #[test]
+    fn a_copied_datum_follows_its_copied_coordinate_system() {
+        use crate::construct::{DatumItem, DatumRef, DatumSource};
+        let datum = |source| DatumRef { path: Vec::new(), source, item: DatumItem::XY };
+        let ids = BTreeMap::from([(7, 17)]);
+        for (from, to) in [(7, 17), (8, 8)] {
+            for placements in [PlacementRemap::InPlace, PlacementRemap::Clone(None)] {
+                let mut plane = PlaneRef::Datum { datum: datum(DatumSource::Frame(from)) };
+                remap_plane(&mut plane, &ids, &BTreeMap::new(), 0, placements).unwrap();
+                assert_eq!(plane, PlaneRef::Datum { datum: datum(DatumSource::Frame(to)) });
+            }
+        }
+        let mut origin = PlaneRef::Datum { datum: datum(DatumSource::Origin) };
+        assert!(remap_plane(&mut origin, &ids, &BTreeMap::new(), 0, PlacementRemap::Clone(None)).is_err());
+    }
+
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {
-        use crate::construct::{DatumItem, DatumRef};
-        let datum = DatumRef { path: vec![4, 9], item: DatumItem::XY };
+        use crate::construct::{DatumItem, DatumRef, DatumSource};
+        let datum = DatumRef { path: vec![4, 9], source: DatumSource::Origin, item: DatumItem::XY };
         let mut doc = crate::Document::new("Mirror");
         let id = doc
             .add_feature(

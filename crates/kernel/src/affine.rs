@@ -159,6 +159,23 @@ pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefus
     cad_geom::affine::frame_axes(d, v).ok_or_else(|| AffineRefused(cad_geom::Refused.to_string()))
 }
 
+/// A coordinate system's unit axes X, Y and Z: X along the part of `x` square to `z` (without
+/// one, the model's X, or its Y when Z runs along X), and Y = Z × X. Refused for numbers not
+/// finite, a direction of no length, or an `x` along `z`.
+pub fn coordinate_axes(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.coordinate_axes(z, x),
+    }
+}
+
+/// How far `at` is from the nearest piece of the polyline `line`, and that piece's unit
+/// direction; none when no piece has a length.
+pub fn nearest_piece(line: &[[f64; 3]], at: [f64; 3]) -> Option<(f64, [f64; 3])> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.nearest_piece(line, at),
+    }
+}
+
 /// A plane's axes with the coordinates smaller than `noise` dropped, each unit again. `None`
 /// when nothing sound is left; the caller keeps its own axes.
 pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]> {

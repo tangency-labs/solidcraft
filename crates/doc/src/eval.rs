@@ -1572,6 +1572,11 @@ fn show_mm(v: f64) -> String {
 }
 
 impl ModelState {
+    /// Coordinate system `feature`'s frame in its own component's coordinates, once evaluated.
+    pub fn frame_of(&self, feature: u64) -> Option<Mat> {
+        self.frames.get(&feature).copied()
+    }
+
     /// The smallest radius fillet `feature` used when it reduced a radius too large for its edges.
     pub fn fitted_radius(&self, feature: u64) -> Option<f64> {
         self.fitted_range(feature).map(|(lo, _)| lo)
@@ -1737,6 +1742,10 @@ pub struct ModelState {
     pub surface_sheets: Vec<crate::SurfaceSheet>,
     /// Construction planes, axes and points as evaluated (by feature).
     pub construct: Vec<crate::construct::Construct>,
+    /// Each coordinate system's frame in its own component's coordinates, by feature id
+    /// (#14644). Unlike `construct`, never mapped into another frame: datums of a coordinate
+    /// system are placed from it through their exact placement.
+    pub frames: BTreeMap<u64, Mat>,
     /// Frame members as made and trimmed so far (`frame.member`, `frame.trim`).
     pub frame_members: Vec<crate::frame::MemberRecord>,
     /// Evaluation-cache keys of the sketches (by sketch feature id).
@@ -1942,6 +1951,7 @@ impl ModelState {
             reserved_body_names,
             surface_sheets,
             construct,
+            frames,
             frame_members,
             sketch_keys,
             blend_edges,
@@ -1974,6 +1984,7 @@ impl ModelState {
             reserved_body_names: reserved_body_names.clone(),
             surface_sheets: surface_sheets.clone(),
             construct: construct.clone(),
+            frames: frames.clone(),
             frame_members: frame_members.clone(),
             sketch_keys: sketch_keys.clone(),
             blend_edges: blend_edges.clone(),
@@ -4978,6 +4989,14 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
                 ids.insert(id.0);
             }
         });
+        // And a coordinate system by its datum key (#14644), whatever it is called now.
+        for key in &names {
+            if let Some(crate::construct::DatumRef { source: crate::construct::DatumSource::Frame(id), .. }) =
+                crate::construct::DatumRef::parse_key(key)
+            {
+                ids.insert(id);
+            }
+        }
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
         for c in constructions
@@ -29885,6 +29904,21 @@ fn eval_feature_kind(
             });
             Ok(())
         }
+        FeatureKind::CoordinateSystem { .. } => {
+            let cst = construction_state(doc, st, f.component)?;
+            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+            let (origin, [x, y, z]) = crate::construct::resolve_frame(&ctx, &f.kind)?;
+            let refs = crate::construct::frame_refs(&f.kind);
+            let bodies = crate::construct::source_bodies(&ctx, &refs);
+            st.frames.insert(f.id, crate::construct::frame_matrix(origin, [x, y, z]));
+            st.construct.push(crate::construct::Construct {
+                feature: f.id,
+                name: f.name.clone(),
+                geom: crate::construct::ConstructGeom::Frame { origin, x, y, z },
+                bodies,
+            });
+            Ok(())
+        }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
@@ -32008,6 +32042,10 @@ fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::
     }
     for (k, geom) in placed {
         if let Some(c) = st.construct.get_mut(k) {
+            // A coordinate system's frame goes with it.
+            if let Some(m) = geom.frame() {
+                st.frames.insert(c.feature, m);
+            }
             c.geom = geom;
         }
     }
@@ -33012,6 +33050,7 @@ fn world_state_placed(
                 let geom = if ident { c.geom.clone() } else { c.geom.placed(&m) };
                 out.construct.push(crate::construct::Construct { geom, ..c.clone() });
             }
+            out.frames.clone_from(&st.frames);
         }
         // Unlike editable sketch guides, cosmetic surfaces belong to every occurrence.
         for (t, offset) in threads_by_comp.get(&comp).into_iter().flatten().copied() {

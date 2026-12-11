@@ -1913,6 +1913,33 @@ pub fn polyline_2d_closest_point(
     Ok(best.or_else(|| points.first().map(|&q| (point.distance(q), q))))
 }
 
+/// Distance from `point` to the nearest piece of a 3D polyline and that piece's unit direction,
+/// via [`segment_point_distance`]. The first of equally near pieces is taken and pieces of no
+/// length are skipped; `None` when no piece has a length.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for non-finite inputs.
+pub fn polyline_nearest_piece(point: Point3, points: &[Point3]) -> Result<Option<(f64, Vec3)>> {
+    let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !finite(&point) {
+        return Err(SolidError::invalid_input(OP, "non-finite query point"));
+    }
+    if !points.iter().all(finite) {
+        return Err(SolidError::invalid_input(OP, "non-finite polyline point"));
+    }
+    let mut best: Option<(f64, Vec3)> = None;
+    for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
+        let Some((_, direction)) = (b - a).length_and_unit() else {
+            continue;
+        };
+        let (distance, _) = segment_point_distance(a, b, point);
+        if best.is_none_or(|(nearest, _)| distance < nearest) {
+            best = Some((distance, direction));
+        }
+    }
+    Ok(best)
+}
+
 /// Intersection point of two 2D line segments via [`segment_segment_intersect`].
 ///
 /// # Errors

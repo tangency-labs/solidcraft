@@ -1004,7 +1004,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         // nothing of the model and makes no body.
         FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
         // Defined by faces, edges or points of the model, which may be any component's.
-        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } => false,
+        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } | FeatureKind::CoordinateSystem { .. } => false,
         // Holds what a newer version wrote; this one cannot tell what it reads.
         FeatureKind::NewerFileFeature { .. } => false,
         // Records the occurrences' placements: it reads them by definition.

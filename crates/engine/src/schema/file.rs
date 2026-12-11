@@ -118,6 +118,10 @@ pub struct ExportStepParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Write the bodies in a coordinate system's frame (#14644), by name (`CS1`) or datum key,
+    /// instead of the world's. Not with URDF or the design file.
+    #[serde(default)]
+    pub frame: Option<String>,
     /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
@@ -156,6 +160,10 @@ pub struct ExportMeshParams {
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// Write the bodies in a coordinate system's frame (#14644), by name (`CS1`) or datum key,
+    /// instead of the world's. Not with URDF or the design file.
+    #[serde(default)]
+    pub frame: Option<String>,
     /// Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000 (the
     /// farthest a facet may stand off a curved face; coarser gives fewer triangles). Refused with
     /// `quality`. Default: none, `quality` decides.
@@ -196,6 +204,10 @@ pub struct ExportStlParams {
     /// as it lies in the design.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// Write the bodies in a coordinate system's frame (#14644), by name (`CS1`) or datum key,
+    /// instead of the world's. Not with `lay_on_print_faces`.
+    #[serde(default)]
+    pub frame: Option<String>,
     /// True writes ASCII STL instead of binary. Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -246,6 +258,10 @@ pub struct Export3mfParams {
     /// its shape. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// Write the bodies in a coordinate system's frame (#14644), by name (`CS1`) or datum key,
+    /// instead of the world's. Not with URDF or the design file.
+    #[serde(default)]
+    pub frame: Option<String>,
 }
 
 /// Export the whole assembly as a robot description (URDF), with an STL mesh for each link
@@ -530,6 +546,10 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// Write the bodies in a coordinate system's frame (#14644), by name (`CS1`) or datum key,
+    /// instead of the world's. Not with URDF, SDF, the design file, or a format cadmpeg or a plugin writes.
+    #[serde(default)]
+    pub frame: Option<String>,
     /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
     /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
     /// other formats. Default: shaped.
@@ -745,6 +765,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            frame: None,
             flat_faces: None,
             hierarchy: None,
             solids: None,
@@ -783,6 +804,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
+        out.frame = text::<D::Error>(&m, "frame")?;
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,

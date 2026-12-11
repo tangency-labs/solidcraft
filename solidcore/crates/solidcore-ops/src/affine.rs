@@ -17,6 +17,7 @@ use solidcore::geom::affine_fit;
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::math::AxisRefusal;
+use solidcore::query::api_queries::polyline_nearest_piece;
 use solidcore::{Transform, Vec3};
 use solidcore_convert::{record_vec3, vec3 as kernel_vec3};
 use solidcore_record::Vec3 as RecordVec3;
@@ -134,6 +135,28 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2]> {
 /// to `d` by about `4ε / sin`; a caller that needs it closer compares that sine itself.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2]> {
     cad_geom::affine::frame_axes(d, v).ok_or(Error::Argument)
+}
+
+/// The unit axes X, Y and Z of a coordinate system, through the kernel's
+/// [`Transform::coordinate_axes`]: X along the part of `x` square to `z` (without one, the
+/// model's X, or its Y when Z runs along X), and Y = Z × X.
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite, a direction of no length, or an `x` along `z`
+/// ([`solidcore::math::AXIS_LEAN`]).
+pub fn coordinate_axes(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3]> {
+    Transform::coordinate_axes(vec3(z), x.map(vec3))
+        .map(|axes| axes.map(Vec3::to_array))
+        .ok_or(Error::Argument)
+}
+
+/// How far `at` is from the nearest piece of the polyline `line`, and that piece's unit
+/// direction, through the kernel's [`polyline_nearest_piece`]. `None` without a piece of some
+/// length, or for a number not finite.
+pub fn nearest_piece(line: &[[f64; 3]], at: [f64; 3]) -> Option<(f64, [f64; 3])> {
+    let points: Vec<Vec3> = line.iter().copied().map(vec3).collect();
+    let (distance, direction) = polyline_nearest_piece(vec3(at), &points).ok()??;
+    Some((distance, direction.to_array()))
 }
 
 /// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit
@@ -796,6 +819,50 @@ mod tests {
         );
         assert!(frame_axes([0.0, 0.0, 1.0], [0.0, 0.0, 3.0]).is_err());
         assert!(frame_axes([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_err());
+    }
+
+    /// A coordinate system's axes: X square to Z, Y = Z × X; without an X, the model's X, or its
+    /// Y when Z runs along X; a right-handed unit frame whatever way Z points. An X along Z
+    /// (either way), a direction of no length and one not finite are refused.
+    #[test]
+    fn coordinate_axes_square_x_to_z() {
+        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let near = |got: [[f64; 3]; 3], want: [[f64; 3]; 3]| {
+            let off = |(a, b): (&[f64; 3], &[f64; 3])| (0..3).any(|i| (a[i] - b[i]).abs() > 1e-15);
+            assert!(!got.iter().zip(&want).any(off), "{got:?} is not {want:?}");
+        };
+        near(coordinate_axes([0.0, 0.0, 5.0], None).unwrap(), [x, y, z]);
+        near(
+            coordinate_axes(z, Some([3.0, 0.0, 4.0])).unwrap(),
+            [x, y, z],
+        );
+        // Z down: Y = -Z × X = -Y.
+        let (down, minus_y) = ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0]);
+        near(coordinate_axes(down, None).unwrap(), [x, minus_y, down]);
+        // Z along X: X is the model's Y, and Y = X × Y = Z.
+        near(coordinate_axes(x, None).unwrap(), [y, z, x]);
+        for along in [z, down, [0.0; 3], [1e-10, 0.0, 1.0], [f64::NAN, 0.0, 0.0]] {
+            assert!(coordinate_axes(z, Some(along)).is_err(), "{along:?}");
+        }
+        near(
+            coordinate_axes(z, Some([1e-8, 0.0, 1.0])).unwrap(),
+            [x, y, z],
+        );
+        assert!(coordinate_axes([0.0; 3], None).is_err());
+    }
+
+    /// The nearest piece of a bent line, past one of no length: (5, 1) is 1 from the first run,
+    /// (12, 5) is 2 from the second, and (-3, 4) is 5 from the first one's start.
+    #[test]
+    fn the_nearest_piece_gives_its_distance_and_direction() {
+        let (a, b, c) = ([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]);
+        let line = [a, a, b, c];
+        let (along_x, along_y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(nearest_piece(&line, [5.0, 1.0, 0.0]), Some((1.0, along_x)));
+        assert_eq!(nearest_piece(&line, [12.0, 5.0, 0.0]), Some((2.0, along_y)));
+        assert_eq!(nearest_piece(&line, [-3.0, 4.0, 0.0]), Some((5.0, along_x)));
+        assert_eq!(nearest_piece(&[a, a], b), None);
+        assert_eq!(nearest_piece(&line, [f64::NAN, 0.0, 0.0]), None);
     }
 
     /// brett19's probes on #22066: `v` the unit `d` leaned by `k` ulps along `p` square to it.

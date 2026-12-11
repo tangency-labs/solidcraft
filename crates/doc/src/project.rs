@@ -1276,7 +1276,7 @@ fn resolve_uncached(
                     let (author, frame_mat) = frame.copied().unwrap_or((0, crate::IDENTITY));
                     crate::eval::construction_axis_in_frame(doc, st, crate::FeatureId(*feature), author, &frame_mat)?
                 }
-                LinkSource::Axis { name } => origin_axis_line(doc, name, frame).map_err(|_| lost(&format!("axis {name}")))?,
+                LinkSource::Axis { name } => origin_axis_line(doc, st, name, frame).map_err(|_| lost(&format!("axis {name}")))?,
                 _ => return Err(lost("the axis")),
             };
             let o = plane.to_local(o);
@@ -1312,7 +1312,7 @@ fn resolve_uncached(
 
 /// An origin axis (`X`, `Y`, `Z`) or a component origin's axis by its datum key (#15086), where
 /// that component now stands, in the sketch's frame: a point on it and its direction.
-fn origin_axis_line(doc: &Document, name: &str, frame: Option<&(u64, crate::Mat)>) -> Result<(Vec3, Vec3)> {
+fn origin_axis_line(doc: &Document, st: &ModelState, name: &str, frame: Option<&(u64, crate::Mat)>) -> Result<(Vec3, Vec3)> {
     match name.to_ascii_uppercase().as_str() {
         "X" => return Ok((Vec3::ZERO, Vec3::X)),
         "Y" => return Ok((Vec3::ZERO, Vec3::Y)),
@@ -1320,7 +1320,7 @@ fn origin_axis_line(doc: &Document, name: &str, frame: Option<&(u64, crate::Mat)
         _ => {}
     }
     let datum = crate::construct::DatumRef::parse_key(name).ok_or_else(|| DocError::Unknown(format!("axis `{name}`")))?;
-    let resolved = crate::construct::resolve_datum(doc, &datum)?;
+    let resolved = crate::construct::resolve_datum(doc, Some(st), &datum)?;
     let geom = match frame {
         Some((_, frame_mat)) => {
             let inverse = crate::mat_inverse(frame_mat).ok_or_else(|| DocError::Invalid("the sketch's frame cannot be inverted".into()))?;

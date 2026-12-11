@@ -664,7 +664,7 @@ impl Mapper<'_> {
                     // (for the part's own body that is the part's plane, at its local position).
                     let doc = self.s.placed_document();
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
-                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, &d).ok()) {
+                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, Some(&self.s.model.state()), &d).ok()) {
                         Some(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
                         _ => {
                             refuse(format!(

@@ -3349,7 +3349,7 @@ fn joint_origin_markers_belong_to_the_displayed_design() {
 
 #[test]
 fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
-    use solidcraft_engine::doc::construct::{DatumItem, DatumRef};
+    use solidcraft_engine::doc::construct::{DatumItem, DatumRef, DatumSource};
     use solidcraft_engine::doc::joints::NamedOrigin;
     use solidcraft_engine::doc::{Document, PlaneRef, apply_point, rigid};
 
@@ -3360,7 +3360,7 @@ fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
     let inner = doc.occurrence_of(leaf).unwrap().id;
     let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
     let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
-    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
+    let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], source: DatumSource::Origin, item: DatumItem::XY } };
     let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
     for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
         doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
