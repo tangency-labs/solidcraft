@@ -205,6 +205,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     // The parameters of the originals' dimensions and inputs, by the names their copies have.
     let mut parameters: BTreeMap<String, String> = BTreeMap::new();
+    // Every parameter the paste makes for a dimension: two dimensions of a copy can share one
+    // original parameter (an offset's instances), and each gets its own.
+    let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut made = Vec::new();
     for f in feats {
         let mut kind = f.kind.clone();
@@ -308,6 +311,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     let (e, u) = doc.param(&pn).map(|x| (x.expr.clone(), x.unit.clone())).unwrap_or_else(|| (pn.clone(), "mm".into()));
                     let fresh = doc.new_model_param(&e, &u)?;
                     parameters.insert(pn, fresh.clone());
+                    fresh_params.insert(fresh.clone());
                     *param = Some(fresh);
                 }
             }
@@ -370,8 +374,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // copy as it was pasted.
     if !parameters.is_empty() {
         let doc = s.doc_mut();
-        let fresh: std::collections::BTreeSet<&String> = parameters.values().collect();
-        for p in doc.params.iter_mut().filter(|p| fresh.contains(&p.name)) {
+        for p in doc.params.iter_mut().filter(|p| fresh_params.contains(&p.name)) {
             p.expr = solidcraft_doc::clone_expression(&p.expr, &parameters);
         }
         for pasted in &made {
@@ -831,6 +834,8 @@ mod tests {
         run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": format!("{depth} / 5")}));
         // A pattern's count is an expression outside the feature's inputs.
         run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [50, 60], "count": format!("{depth} / (5 mm)")}));
+        // Two offset rings share one offset parameter; each copy's follows the copy.
+        run(&mut s, "sketch.offset", json!({"curves": ["c1"], "distance": format!("{depth} / 10"), "side": [50, 55], "instances": 2}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "timeline.copy", json!({"features": ["S", "E", "T"]}));
         let r = run(&mut s, "timeline.paste", json!({"translate": [30, 0, 0]}));
