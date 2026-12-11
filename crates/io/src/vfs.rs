@@ -2109,7 +2109,7 @@ mod tests {
 
     #[test]
     fn installed_font_folders_grant_only_contained_font_reads() {
-        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let root = super::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
         let fonts = root.join("Fonts");
         std::fs::create_dir_all(&fonts).unwrap();
         let font = fonts.join("Bold.ttf");
