@@ -660,10 +660,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // part is left a coil (#29912): refused, with the size the wall needs and, in a hole, the
     // largest thread of the series its wall takes. A taper thread's root runs along its taper. A
     // runout at a free end fades the groove inside the face, so its full depth stops short of it.
-    let full_depth = (
-        if ends[0] == End::Free { a + ease[0] } else { a },
-        if ends[1] == End::Free { b - ease[1] } else { b },
-    );
+    let full_depth = (if ends[0] == End::Free { a + ease[0] } else { a }, if ends[1] == End::Free { b - ease[1] } else { b });
     if ask.modeled
         && !taper
         && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)
