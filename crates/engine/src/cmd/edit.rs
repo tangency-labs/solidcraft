@@ -4417,6 +4417,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
     }
+    // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
+    if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind
+        && cid == "surface.offset"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("tolerance").or_insert_with(|| json!(tolerance));
+    }
+    // The Unfold window has no input for the fixed point: an edit that names none keeps it while
+    // the body is the same. `fixed: null` takes it away.
+    if let FeatureKind::SheetUnfold { body, refold: false, fixed: Some(fixed) } = &old.kind
+        && cid == "sheet.unfold"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("body").and_then(Value::as_str) == body.as_ref().map(|b| b.0.as_str())
+    {
+        parameters.entry("fixed").or_insert_with(|| json!(fixed));
+    }
     // An edit keeps the stored `grow`.
     if let FeatureKind::DeleteFace { grow, .. } = &old.kind
         && cid == "face.delete"
