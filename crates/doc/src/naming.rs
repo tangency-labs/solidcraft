@@ -19,7 +19,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::history_names::Names;
@@ -126,12 +126,21 @@ impl VertexNameIndex {
     }
 }
 
+/// Retired symmetric-Thicken skin spellings, rebuilt only by the reopen migration.
+pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
+    let origin = b.names.origin.as_ref()?;
+    if !matches!(origin.feature.kind, FeatureKind::Thicken { symmetric: true, .. }) {
+        return None;
+    }
+    crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
     pub origin: Option<Arc<NamingOrigin>>,
-    /// Direct construction verified from identical cached body/name cells during adoption.
-    /// Used only by manual Project compatibility, independently of general naming history.
+    /// Direct construction verified at stamp time or from identical cached body/name cells during
+    /// adoption. Used only by manual Project compatibility, independently of general naming history.
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
@@ -216,7 +225,7 @@ impl NameCell {
         {
             let stem = format!("{old}:face:");
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
-            let mut cell = Self::saved(Arc::new(crate::history_names::Names { faces: Arc::new(faces), info: names.info.clone() }), self.saved_depth);
+            let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
             return cell;
         }
@@ -268,6 +277,10 @@ impl NameCell {
     pub(crate) fn retains_ancestors(&self) -> bool {
         self.origin.is_some() || self.copy_of.is_some()
     }
+    /// The model state before the feature that made this body, if retained for naming.
+    pub(crate) fn origin_before(&self) -> Option<&Arc<ModelState>> {
+        self.origin.as_ref().map(|origin| &origin.before)
+    }
     /// The body this cell copies its names from, if any.
     pub(crate) fn copy_source(&self) -> Option<&Arc<ModelBody>> {
         self.copy_of.as_ref()
@@ -310,9 +323,10 @@ impl Drop for NameCell {
     }
 }
 
+pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one,
-    locate_vertex,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
+    locate_face_on_body, locate_one, locate_vertex, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -765,6 +779,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::Cone { operation: Operation::Join, .. }
         | FeatureKind::Sphere { operation: Operation::Join, .. }
         | FeatureKind::Torus { operation: Operation::Join, .. }
+        | FeatureKind::Wedge { operation: Operation::Join, .. }
         | FeatureKind::Extrude { operation: Operation::Join, .. }
         | FeatureKind::Revolve { operation: Operation::Join, .. }
         | FeatureKind::Sweep { operation: Operation::Join, .. }
@@ -848,6 +863,18 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
     Some(derived)
 }
 
+/// Whether a feature of this kind makes a new body on its own, so that the body, until a later
+/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
+/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Box { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
+    )
+}
+
 /// Returns a detached `NameCell` for storing `b` inside `EvalCache` without pinning
 /// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
 /// without meshing and no downstream compatibility path needs its live `origin`.
@@ -863,13 +890,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     resolve_names_no_mesh(b, 16)?;
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;
-        (o.feature.id == b.feature
-            && matches!(
-                &o.feature.kind,
-                FeatureKind::Box { operation: crate::Operation::NewBody, .. } | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
-            )
-            && o.before.body(&b.name).is_none())
-        .then_some(o.feature.id)
+        (o.feature.id == b.feature && makes_body_alone(&o.feature.kind) && o.before.body(&b.name).is_none()).then_some(o.feature.id)
     });
     Some(NameCell {
         origin: None,
@@ -957,6 +978,8 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
@@ -1231,7 +1254,7 @@ pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>
 fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
-        FeatureKind::Extrude { sketch, .. } => {
+        FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
             let Some(ss) = before.sketch(sketch.0) else { return format!("F{fid}:face:{fi}") };
             let n = ss.plane.normal();
             // A face across the extrusion is a cap; others sweep a sketch curve.
@@ -1426,7 +1449,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 }
 
 /// Names of a body's edges from its faces' names `faces`.
-fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();
@@ -1517,7 +1540,7 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
-pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1637,7 +1660,7 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
     let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
         // Exact B-rep match: when records were preserved directly without a STEP round-trip,
         // face indices agree 1:1 with no tessellation or spatial lookup needed.
-        if let Some(exact) = solids.iter().filter(|b| b.body.record() == read.body.record()).max_by_key(|b| b.name == read.name) {
+        if let Some(exact) = solids.iter().filter(|b| b.body.same_content(&read.body)).max_by_key(|b| b.name == read.name) {
             if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
                 return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
             }
@@ -2096,7 +2119,7 @@ mod tests {
         let ss = crate::SolvedSketch {
             feature: 1,
             name: "S".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles,
@@ -2209,8 +2232,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);

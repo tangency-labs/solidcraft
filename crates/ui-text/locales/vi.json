@@ -34,7 +34,7 @@
   "prefs.context_menu_ring": "Menu ngữ cảnh · giữ để hiện menu tròn xoay",
   "prefs.cpu": "CPU (phần mềm)",
   "prefs.curved_surfaces": "Các mặt cong",
-  "prefs.cut_preview_tint_help": "Bản xem trước tô vật liệu mà đặc trưng loại bỏ, và hình dạng mà nó thay thế, bằng một bóng mờ màu đỏ. Khi tắt, các phần tô này hoàn toàn trong suốt và chỉ vẽ đường viền của chúng.",
+  "prefs.cut_preview_tint_help": "Bản xem trước tô đỏ các mặt mà một tính năng cắt ra, và vẽ công cụ của phép cắt thành bóng mờ đỏ trong suốt. Khi tắt, các mặt đó không được tô đỏ và bóng mờ hoàn toàn trong suốt, chỉ vẽ đường viền của nó.",
   "prefs.dark_parts_shading_help": "Tô bóng khung nhìn bằng ánh sáng tuyến tính với ánh sáng bầu trời dịu, để các mặt tối giữ được dải chuyển màu thay vì thành màu đen",
   "prefs.design_reopen_views": "Mở lại các góc nhìn của thiết kế ở lần mở sau",
   "prefs.design_reopen_views_note": "Thiết kế mở với các góc nhìn có khi bạn đóng. Tắt: chỉ mở với góc nhìn Mô hình.",

@@ -2,8 +2,9 @@
 use crate::scenario::Harness;
 use crate::sketch_display::{curve_sample, projection_key};
 use crate::viewport::{Hit, Proj, pick, projection};
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::{SampledPath, SamplingQuality};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f64 {
     let py = f64::from(p.y - a.y);
     let length = dx * dx + dy * dy;
     let t = if length > 0.0 { ((px * dx + py * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
-    (px - t * dx).hypot(py - t * dy)
+    (px - t * dx).det_hypot(py - t * dy)
 }
 
 fn dense_circle_error(path: &SampledPath, plane: &Plane, proj: &Proj, radius: f64, ppp: f32) -> f64 {
@@ -40,7 +41,7 @@ fn dense_circle_error(path: &SampledPath, plane: &Plane, proj: &Proj, radius: f6
     (0..8192)
         .map(|i| {
             let angle = i as f64 * std::f64::consts::TAU / 8192.0;
-            let p = proj.to_screen(plane.to_world(Vec2::new(radius * angle.cos(), radius * angle.sin()))).unwrap();
+            let p = proj.to_screen(plane.to_world(Vec2::new(radius * angle.det_cos(), radius * angle.det_sin()))).unwrap();
             lines.iter().map(|&(a, b)| segment_distance(p, a, b)).fold(f64::INFINITY, f64::min) * f64::from(ppp)
         })
         .fold(0.0, f64::max)
@@ -69,7 +70,7 @@ fn pixel_circle_fit_exact_half_chord_hover_click_and_model_invariance() {
     // Midpoints of the old ten-chord pick outline. No centre/point handle is nearby.
     for k in [0, 2, 5, 7] {
         let angle = (2 * k + 1) as f64 * std::f64::consts::PI / 10.0;
-        let world = plane.to_world(Vec2::new(angle.cos(), angle.sin()));
+        let world = plane.to_world(Vec2::new(angle.det_cos(), angle.det_sin()));
         let screen = proj.to_screen(world).unwrap();
         assert!(pick(&h.app, &proj, screen).iter().any(|hit| matches!(hit, Hit::SketchCurve { sketch, id, .. } if *sketch == sid && id == "c1")));
         h.step(&json!({"move":{"world":[world.x,world.y,world.z]}})).unwrap();
@@ -163,7 +164,7 @@ fn pixel_adapter_uses_exact_ellipse_periodic_fit_and_control_spline_spans() {
         let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sid).unwrap();
         let exact = ss.sketch.exact_segs(0).unwrap();
-        assert!(exact.iter().all(|s| !matches!(s, solidcore_record::Seg2::Line { .. })), "freeform display must reach the exact span extractor");
+        assert!(exact.iter().all(|s| !matches!(s, cad_values::Seg2::Line { .. })), "freeform display must reach the exact span extractor");
         let proj = projection(&h.app, h.app.viewport.rect.unwrap());
         let path = curve_sample(&h.app, sid, 0, &ss.plane, &proj);
         assert_eq!(path.quality, SamplingQuality::Complete, "{command}");
@@ -206,7 +207,7 @@ fn pixel_curve_second_nested_rotated_occurrence_uses_its_world_plane() {
     let tilt = 35.0f64.to_radians();
     assert!(ss.plane.x.dist(Vec3::X) < 1e-8);
     assert!(
-        ss.plane.y.dist(Vec3::new(0.0, tilt.cos(), tilt.sin())) < 1e-8,
+        ss.plane.y.dist(Vec3::new(0.0, tilt.det_cos(), tilt.det_sin())) < 1e-8,
         "independent expected occurrence rotation must tilt the actual sketch plane"
     );
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
@@ -356,4 +357,49 @@ fn zoomed_in_ring_fill_fits_the_hover_highlight_budget() {
         assert!((39.9..=45.1).contains(&r), "fill triangle outside the ring: r = {r}");
     }
     assert_eq!(h.app.session.doc.to_json(), baseline);
+}
+
+/// T-5058: a curve's exact pieces are cut once per model state. Another view samples the curve
+/// again but keeps its pieces, the dash pattern drawn from them is the one cut on the spot, and a
+/// new state cuts them again. Cutting a projected 500-point rim on every frame the view moved
+/// took most of each frame of a sketch on a rounded spline's top face.
+#[test]
+fn a_curves_exact_pieces_are_cut_once_per_model_state() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Wave"})).unwrap();
+    let points: Vec<[f64; 2]> = (0..60).map(|i| [f64::from(i) * 2.0, (f64::from(i) * 0.7).det_sin() * 10.0]).collect();
+    h.app.run("sketch.spline.fit_point", json!({ "points": points })).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let index = (0..ss.sketch.curves.len()).find(|&i| ss.sketch.curves[i].kind.is_freeform()).unwrap();
+    let cuts = |h: &Harness| h.app.viewport.display.lock().unwrap().cut;
+    let mut seen = Vec::new();
+    for view in ["top", "iso", "front", "fit"] {
+        h.step(&json!({"call":"ui.view","params":{"view":view}})).unwrap();
+        h.settle();
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let sampled = curve_sample(&h.app, sid, index, &ss.plane, &proj);
+        assert!(!sampled.parts.is_empty(), "{view}");
+        for part in &sampled.parts {
+            assert_eq!(
+                crate::sketch_display::stroke_pattern_drawn(&h.app, sid, &ss.sketch, index, &ss.plane, part),
+                crate::sketch_display::stroke_pattern(&ss.sketch, index, &ss.plane, part),
+                "{view}"
+            );
+        }
+        seen.push((projection_key(&proj, h.app.viewport.pixels_per_point()), cuts(&h)));
+    }
+    assert!(seen.windows(2).any(|w| w[0].0 != w[1].0), "the views must differ: {seen:?}");
+    let first = seen[0].1;
+    assert!(seen.iter().all(|&(_, cut)| cut == first), "a new view cut the pieces again: {seen:?}");
+    h.app.run("sketch.line", json!({"points":[[0,-20],[40,-20]]})).unwrap();
+    h.settle();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let _ = curve_sample(&h.app, sid, index, &ss.plane, &proj);
+    assert!(cuts(&h) > first, "a new model state keeps the last one's pieces");
 }

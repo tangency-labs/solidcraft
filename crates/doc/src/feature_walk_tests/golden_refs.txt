@@ -1,6 +1,8 @@
 newer_file_feature
 frame_end_cap
   remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
+frame_end_plate
+  remap_refs: ends[0].member.feature, ends[0].plane.base.base.feature
 frame_member_turn
   remap_refs: member.feature
 form
@@ -46,6 +48,8 @@ cylinder_references
 sphere
 torus
 cone
+cone_references
+wedge
 combine
   remap_bodies: target, tools[0]
 finger_joint
@@ -78,6 +82,7 @@ hole_countersink
 hole_references
 hole_hardware
 thread
+thread_with_clearance
 shaft_spline
 loft
   sketches: [4, 5, 6, 7]
@@ -131,9 +136,10 @@ pipe
   sketches: [1]
   remap_refs: path_sketch
   remap_bodies: targets[0]
+cable_body
 frame_member
   sketches: [1]
-  remap_refs: pairs[0].a.name, path_sketch
+  remap_refs: pairs[0].a.feature, path_sketch
 frame_member_sketch
   sketches: [1, 2]
   remap_refs: path_sketch, profile.sketch
@@ -173,6 +179,8 @@ sheet_contour
   sketches: [1]
   remap_refs: sketch
 sheet_flange
+  sketches: [2]
+  remap_refs: profile
   remap_bodies: body
 sheet_flange_with_corners
   remap_refs: corners[0].covered, corners[0].covering, corners[1].covering
@@ -192,6 +200,10 @@ sheet_fold
   remap_bodies: body
 sheet_path
   sketches: [1]
+  remap_refs: sketch
+  remap_bodies: body
+sheet_jog
+  sketches: [7]
   remap_refs: sketch
   remap_bodies: body
 sheet_tab

@@ -4,6 +4,9 @@
 //! sets. With nothing set, components draw with the built-in dark tokens. It holds no data files and knows no theme
 //! file format: a host's theme system resolves its own palettes and hands them over ([`set_custom`],
 //! [`scoped_panel_tokens`], [`set_published`]).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::Cell;
 
@@ -15,7 +18,7 @@ pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// Expanded Wide hosts compose controls and content in one total row below
 /// this logical height. Independent of pixel density and user UI scaling.
@@ -1026,6 +1029,13 @@ pub fn srgb(c: [f32; 3]) -> Color32 {
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
 }
 
+/// The Surface Types view's colour for the kind of face at `index` in the kernel's `FaceKind::ALL`
+/// order, for drawing in the UI; `None` where the face keeps the body's colour (a plane).
+#[must_use]
+pub fn kernel_kind(colors: &KernelKindColors, index: usize) -> Option<Color32> {
+    colors.of(index).map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 /// Colours for native viewport markers and the agent pointer. Command artwork uses the SVG palette.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconColors {
@@ -1235,6 +1245,9 @@ pub struct Tokens {
     /// A hovered edge in Fillet and Chamfer, whose edge input also takes faces (Preferences ›
     /// Graphics): a colour none of the model's edges have, so the edge a click takes stands out.
     pub hover_edge_lit: Color32,
+    /// The outline of the feature that made the face under the pointer, with nothing running
+    /// (Preferences › Graphics, #10912).
+    pub hover_feature_edge: Color32,
     /// How much lighter a hovered face is (grey levels).
     pub hover_face_lift: u8,
     /// Selected profile fill and outline.
@@ -1256,6 +1269,11 @@ pub struct Tokens {
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
+    /// The principal axes of inertia the Properties window draws from the centre of mass, in the
+    /// order it lists them: colours of their own, so they never read as X, Y and Z (#24488).
+    pub principal_axis_1: Color32,
+    pub principal_axis_2: Color32,
+    pub principal_axis_3: Color32,
     /// Construction planes.
     pub construction_plane: Color32,
     /// Construction axes and points.
@@ -1420,6 +1438,8 @@ pub struct Tokens {
     pub sketch_lost: Color32,
     pub sketch_construction: Color32,
     pub sketch_centerline: Color32,
+    /// The curves of a sketch group and its axis while the group is not fully constrained.
+    pub sketch_group: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
@@ -1452,6 +1472,9 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
+    /// The Surface Types view (`inspect.surface_types`): each kind of face by the surface label the
+    /// kernel stores it on, in the component colours' palette.
+    pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between
     /// them show the bar).
@@ -1479,6 +1502,11 @@ impl Tokens {
     /// The X, Y and Z axis colours, in that order.
     pub const fn axes(&self) -> [Color32; 3] {
         [self.axis_x, self.axis_y, self.axis_z]
+    }
+
+    /// The principal axis colours, first to third.
+    pub const fn principal_axes(&self) -> [Color32; 3] {
+        [self.principal_axis_1, self.principal_axis_2, self.principal_axis_3]
     }
 
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
@@ -1650,6 +1678,7 @@ impl Tokens {
             hover_edge: view.hover_edge,
             hover_edge_halo: view.hover_edge_halo,
             hover_edge_lit: view.hover_edge_lit,
+            hover_feature_edge: view.hover_feature_edge,
             hover_face_lift: view.hover_face_lift,
             sel_profile: view.sel_profile,
             sel_profile_edge: view.sel_profile_edge,
@@ -1663,6 +1692,9 @@ impl Tokens {
             axis_x: view.axis_x,
             axis_y: view.axis_y,
             axis_z: view.axis_z,
+            principal_axis_1: view.principal_axis_1,
+            principal_axis_2: view.principal_axis_2,
+            principal_axis_3: view.principal_axis_3,
             construction_plane: view.construction_plane,
             construction_geom: view.construction_geom,
             body: view.body,
@@ -1706,6 +1738,7 @@ impl Tokens {
             sketch_lost: view.sketch_lost,
             sketch_construction: view.sketch_construction,
             sketch_centerline: view.sketch_centerline,
+            sketch_group: view.sketch_group,
             bend_up: view.bend_up,
             bend_down: view.bend_down,
             interference: view.interference,
@@ -1713,6 +1746,7 @@ impl Tokens {
             comb_teeth: view.comb_teeth,
             continuity: view.continuity,
             analysis: view.analysis,
+            kernel_kinds: view.kernel_kinds,
             ..self
         }
     }
@@ -2332,6 +2366,7 @@ mod tests {
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
+                assert_eq!(t.kernel_kinds, v.kernel_kinds);
                 // The window's: panels, text, accents, dialogs, and the chips over the view with
                 // their borders and icons.
                 assert_eq!(

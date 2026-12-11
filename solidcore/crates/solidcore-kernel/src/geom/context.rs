@@ -457,6 +457,14 @@ impl Drop for MetadataCheckpoint {
     }
 }
 
+/// The observer calls held back for one candidate edit ([`Context::open_candidate`]); a scope
+/// dropped without [`Context::close_candidate`] leaves its calls held in the context.
+#[must_use]
+pub(crate) struct CandidateScope {
+    outer: Option<Vec<CallbackEvent>>,
+    checkpoint: Option<MetadataCheckpoint>,
+}
+
 /// Restores only the optional relay after all inner notification leases restore.
 struct MetadataRelayScope<'a> {
     kernel: &'a mut Kernel,
@@ -737,7 +745,7 @@ impl Context {
     ///
     /// `InvalidInput` once the domain has issued every geometry key, or while a crate
     /// edit has lent the context's callbacks ([`Context::lend_notify`]).
-    pub(crate) fn geometry_key(&mut self, slot: &mut IdentitySlot) -> Result<ObjectKey> {
+    pub fn geometry_key(&mut self, slot: &mut IdentitySlot) -> Result<ObjectKey> {
         self.check_not_lent()?;
         if let Some(i) = &slot.0 {
             if Arc::ptr_eq(&i.domain, &self.identities.token) {
@@ -788,7 +796,7 @@ impl Context {
     ///
     /// `InvalidInput` once the domain has issued every serial, or while a crate edit
     /// has lent the context's callbacks ([`Context::lend_notify`]).
-    pub(crate) fn brep_serial(&mut self, slot: &mut IdentitySlot) -> Result<u64> {
+    pub fn brep_serial(&mut self, slot: &mut IdentitySlot) -> Result<u64> {
         self.check_not_lent()?;
         if let Some(serial) = self.issued_brep_serial(slot) {
             return Ok(serial);
@@ -802,7 +810,7 @@ impl Context {
     }
 
     /// The serial this context's domain issued the B-rep owning `slot`, if it did.
-    pub(crate) fn issued_brep_serial(&self, slot: &IdentitySlot) -> Option<u64> {
+    pub fn issued_brep_serial(&self, slot: &IdentitySlot) -> Option<u64> {
         slot.0
             .as_ref()
             .filter(|i| Arc::ptr_eq(&i.domain, &self.identities.token))
@@ -830,7 +838,7 @@ impl Context {
     ///
     /// `InvalidInput`, before anything moves, when they are already lent (a nested
     /// lend would notify nobody, in another domain).
-    pub(crate) fn with_notification_context<T>(
+    pub fn with_notification_context<T>(
         k: &mut Kernel,
         action: impl FnOnce(&mut Kernel, &mut Context) -> T,
     ) -> Result<T> {
@@ -857,7 +865,7 @@ impl Context {
     /// unwinds: upstream has one context, so an edit nested in the lend notifies
     /// and names through it like any other. With no stand-in, or a kernel context
     /// that is not lent, `action` runs as is.
-    pub(crate) fn with_lease_returned<T>(
+    pub fn with_lease_returned<T>(
         k: &mut Kernel,
         lent: Option<&mut Self>,
         action: impl FnOnce(&mut Kernel) -> T,
@@ -1054,10 +1062,37 @@ impl Context {
         }
     }
 
+    /// Starts holding back this context's observer calls for one candidate edit that may still
+    /// be refused after it ran (a heal's trial edit, rolled back by a snapshot): the calls wait
+    /// until [`Context::close_candidate`] delivers them for a kept candidate or drops them for
+    /// a refused one ([`Context::with_committed_notifications`] for a caller that holds this
+    /// context only through the edit's notification environment).
+    pub(crate) fn open_candidate(&mut self) -> CandidateScope {
+        CandidateScope {
+            outer: self.pending_notifications.replace(Vec::new()),
+            checkpoint: self.metadata_relay.clone().map(MetadataCheckpoint::new),
+        }
+    }
+
+    /// Ends `scope` ([`Context::open_candidate`]): with `keep`, its observer calls are
+    /// delivered in order (or passed to the enclosing scope); without, they are dropped.
+    pub(crate) fn close_candidate(&mut self, scope: CandidateScope, keep: bool) {
+        let CandidateScope { outer, checkpoint } = scope;
+        let events = std::mem::replace(&mut self.pending_notifications, outer);
+        if keep {
+            for event in events.into_iter().flatten() {
+                self.deliver_observers(event);
+            }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.commit();
+            }
+        }
+    }
+
     /// Run an atomic edit with its usual identity domain, topology records and attributes.
     /// Publish its observer calls in order only after it commits. A refused or unwound
     /// edit discards its calls and returns the enclosing notification scope, if any.
-    pub(crate) fn with_committed_notifications<T>(
+    pub fn with_committed_notifications<T>(
         k: &mut Kernel,
         edit: impl FnOnce(&mut Kernel) -> Result<T>,
     ) -> Result<T> {
@@ -1145,7 +1180,7 @@ impl Context {
     /// [`Context::restore_notify_lease`] without the lent check: a crate lending helper
     /// installing a lease on its stand-in, or giving a lease back to the context that
     /// lent it (which ends the lend).
-    pub(crate) fn install_lease(&mut self, lease: NotifyLease) {
+    pub fn install_lease(&mut self, lease: NotifyLease) {
         self.user_notify_callback = lease.user;
         self.sys_notify_callback = lease.sys;
         self.pending_notifications = lease.pending;
@@ -1161,7 +1196,7 @@ impl Context {
     ///
     /// `InvalidInput` when they are already lent (a nested edit), before anything
     /// moves.
-    pub(crate) fn lend_notify(&mut self) -> Result<NotifyLease> {
+    pub fn lend_notify(&mut self) -> Result<NotifyLease> {
         self.check_not_lent()?;
         let lease = self.take_lease();
         self.identities.lent = true;

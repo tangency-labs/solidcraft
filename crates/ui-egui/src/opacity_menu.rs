@@ -44,10 +44,7 @@ impl Targets {
 
     /// The percentage they all have, if they have one.
     fn percent(&self, app: &SolveApp) -> Option<u8> {
-        let set = &app.session.visibility.opacity;
-        let mut all = self.bodies.iter().map(|b| set.body(b)).chain(self.paths.iter().map(|p| set.placement(p)));
-        let first = all.next()?;
-        all.all(|percent| percent == first).then_some(first)
+        solidcraft_engine::cmd::state::common_opacity(&app.session, &self.bodies, &self.paths)
     }
 
     /// The command's parameters for them, without the percentage.
@@ -76,15 +73,15 @@ impl Targets {
 pub fn menu(app: &SolveApp, targets: &Targets) -> Item {
     let enabled = !targets.is_empty();
     let current = targets.percent(app);
-    let mark = |on: bool| if on { "current" } else { "" };
     let mut menu = act("ui.opacity", "Opacity", "style_translucent").on(enabled);
     let custom = current.is_some_and(|percent| percent % STEP != 0);
     menu.children =
-        vec![act("ui.customOpacity", "Custom Opacity", "style_translucent").with(targets.params()).key(mark(custom)).on(enabled), Item::sep()];
+        vec![act("ui.customOpacity", "Custom Opacity", "style_translucent").with(targets.params()).checked(custom).on(enabled), Item::sep()];
     menu.children.extend((0..=100u8).step_by(usize::from(STEP)).map(|percent| {
         let mut p = targets.params();
         p["percent"] = json!(percent);
-        act("browser.opacity", &format!("{percent}%"), "style_translucent").with(p).key(mark(current == Some(percent))).on(enabled)
+        let item = act("browser.opacity", &format!("{percent}%"), "style_translucent").with(p).on(enabled);
+        crate::context_menu::checked_choice(app, item, &json!(current))
     }));
     menu
 }

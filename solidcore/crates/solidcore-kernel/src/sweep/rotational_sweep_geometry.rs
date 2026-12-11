@@ -241,7 +241,7 @@ fn start_and_other(b: &Brep, e: EdgeId, op: &'static str) -> Result<(VertexId, V
 /// that zone accepts only while `r` is under about `zone / sqrt(2)`, so the band
 /// is `zone * sqrt(2)`. A plain revolve does not use this.
 #[must_use]
-pub(crate) fn omitted_corner_band(feature_scale: f64) -> f64 {
+pub fn omitted_corner_band(feature_scale: f64) -> f64 {
     size_estimate_to_zone_tol_3d(feature_scale) * (2.0_f64).sqrt()
 }
 
@@ -265,7 +265,7 @@ pub(crate) fn chord_cover_tolerance(k: &Kernel, dist: f64, angle: f64) -> f64 {
 /// # Errors
 ///
 /// Those of the vertex queries.
-pub(crate) fn cover_axis_chords(
+pub fn cover_axis_chords(
     k: &Kernel,
     b: &mut Brep,
     centre: Point3,
@@ -966,14 +966,16 @@ impl RotationalSweepGeometry {
         // (status not checked upstream; the fork passes it on, c8f6a31)
         a2p.set_canonical(rot_center, x_vect, y_vect)?;
 
-        // degree 2
-        let circle = BSplineCurve::create_circle_segment(
+        // degree 2 (use `CONIC_ANGLE_TOL_DEG` rather than `DEFAULT_ANGLE_TOL` = 0.01 deg so
+        // near-full partial turns in (359.99, 359.99999) deg keep their end vertex open, #30054)
+        let circle = BSplineCurve::create_circle_segment_tol(
             3,
             &a2p,
             rad,
             0.0,
             self.angle,
             NurbCircleParam::Quadratic,
+            crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
         )?;
 
         Ok(Some((Curve::from(circle), orig_vertex_tolerance)))

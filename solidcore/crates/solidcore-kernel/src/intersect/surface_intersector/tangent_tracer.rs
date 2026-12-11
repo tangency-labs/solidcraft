@@ -41,7 +41,9 @@
 //! passes, 24 probe directions); there is no recursion.
 
 use crate::math::det;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::error::{Result, SolidError};
 use crate::geom::certified::next_up;
@@ -60,6 +62,13 @@ const OP: &str = "intersect::surface_intersector::tangent_tracer";
 
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
+
+/// The most surface evaluations a tracer keeps ([`TangentTracer::eval`]); past it the
+/// evaluations it has are still answered and new ones are not kept.
+const EVALS_KEPT: usize = 1 << 16;
+
+/// The surface evaluations a tracer made, by surface and the bits of `(u, v)`.
+type Evals = HashMap<(usize, u64, u64), Option<TcSrfEval>>;
 
 fn oob() -> SolidError {
     SolidError::invalid_input(OP, "index out of range")
@@ -192,6 +201,15 @@ struct ResidualEval {
     e: [TcSrfEval; 2],
 }
 
+/// Not the fork's (T-4885): [`TangentTracer::solve`] stops a solve that cuts its cost by
+/// less than this ratio per step when that rate cannot bring it to an accepted point in the
+/// iterations left (`STALL_MARGIN`), after at least `STALL_MIN_ITS` iterations.
+const STALL_RATIO: f64 = 0.5;
+/// How far above the largest accepted cost the extrapolated cost must stay.
+const STALL_MARGIN: f64 = 1e4;
+/// Iterations a solve always runs before the stall test.
+const STALL_MIN_ITS: usize = 20;
+
 /// The tracer (`TcTracer`) over two surfaces and their domains.
 #[derive(Debug, Clone)]
 pub(crate) struct TangentTracer<'a> {
@@ -209,6 +227,13 @@ pub(crate) struct TangentTracer<'a> {
     pub tangent: bool,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
+    /// Not the fork's: the evaluations [`Self::eval`] made, shared with the tracer's
+    /// copies ([`Self::solve_node`]'s). An evaluation depends only on the surface and the
+    /// point, so a point asked for again (a step's start, the centre of a probe's
+    /// directions, a span's ends on every refinement pass, a solve started where an
+    /// earlier one was) is answered with the same evaluation, bit for bit, without
+    /// evaluating the surface again: a procedural blend's is a station solve.
+    evals: Rc<RefCell<Evals>>,
 }
 
 /// Resets the second held parameter when a step returns (the fork's `TcFix2Guard`).
@@ -234,18 +259,34 @@ impl<'a> TangentTracer<'a> {
             sign: 1.0,
             tangent: true,
             fix2: Cell::new(None),
+            evals: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
     /// `Eval`: surface `s` at `(u, v)` with its second derivatives, unit normal and the
     /// normal's derivatives; at a degenerate point (a pole, a collapsed or folded edge)
     /// the limit normal with zero derivatives. `None` where the surface cannot be
-    /// evaluated.
+    /// evaluated. A point evaluated before is answered with that evaluation (not the
+    /// fork's: the tracer's `evals`); an error is not kept.
     ///
     /// # Errors
     ///
     /// [`SolidError::Unported`] from the evaluations.
     pub fn eval(&self, k: &Kernel, s: usize, u: f64, v: f64) -> Result<Option<TcSrfEval>> {
+        let key = (s, u.to_bits(), v.to_bits());
+        if let Some(&kept) = self.evals.borrow().get(&key) {
+            return Ok(kept);
+        }
+        let e = self.evaluate(k, s, u, v)?;
+        let mut evals = self.evals.borrow_mut();
+        if evals.len() < EVALS_KEPT {
+            evals.insert(key, e);
+        }
+        Ok(e)
+    }
+
+    /// The evaluation [`Self::eval`] answers with, made.
+    fn evaluate(&self, k: &Kernel, s: usize, u: f64, v: f64) -> Result<Option<TcSrfEval>> {
         let srf = *self.surfaces.get(s).ok_or_else(oob)?;
         let uv = Point2::new(u, v);
         let flags = EvaluateFlags {
@@ -579,6 +620,7 @@ impl<'a> TangentTracer<'a> {
             }
             let mut stepped = false;
             let mut converged = false;
+            let mut stalled = false;
             for _tries in 0..12 {
                 let mut bm = a;
                 let mut nb = [0.0_f64; 4];
@@ -606,9 +648,25 @@ impl<'a> TangentTracer<'a> {
                         + (xt[1] - x[1]).abs()
                         + (xt[2] - x[2]).abs()
                         + (xt[3] - x[3]).abs();
+                    let ratio = cost_t / cost;
                     *x = xt;
                     cur = trial;
                     cost = cost_t;
+                    // Not the fork's (T-4885): a solve settling on a minimum where the
+                    // surfaces do not meet cuts the cost by a near-constant ratio per step
+                    // and runs all 200 iterations (about 330 residual evaluations) to be
+                    // refused. Once the cost, cut at this step's ratio for every iteration
+                    // left, still stays above `STALL_MARGIN` times the largest cost a point
+                    // the judge accepts can have, the solve stops.
+                    if ratio > STALL_RATIO && it >= STALL_MIN_ITS {
+                        let left = 200 - it - 1;
+                        let reach =
+                            cost * det::powi(ratio, i32::try_from(left).unwrap_or(i32::MAX));
+                        if reach > STALL_MARGIN * self.accepted_cost(&cur.e, mode, i_fix, d_fix)? {
+                            stalled = true;
+                            break;
+                        }
+                    }
                     lambda = smax(lambda / 4.0, 1e-12);
                     stepped = true;
                     if step < 1e-15 {
@@ -618,7 +676,7 @@ impl<'a> TangentTracer<'a> {
                 }
                 lambda *= 8.0;
             }
-            if !stepped || converged {
+            if !stepped || converged || stalled {
                 break;
             }
             it += 1;
@@ -656,6 +714,44 @@ impl<'a> TangentTracer<'a> {
             gap,
             ang: det::asin(smin(1.0, len(e0.n.cross(e1.n)))),
         }))
+    }
+
+    /// The largest cost [`Self::solve`]'s residual can have at a point its judge accepts:
+    /// a gap of a tenth of the tolerance, normals `1e-8` apart (weighted by `l`), in plane
+    /// mode the first point a tenth of the tolerance off the plane and the second that plus
+    /// the gap, and each held parameter `1e-9` relative off its value, weighted by its
+    /// partial at `e`.
+    ///
+    /// # Errors
+    ///
+    /// An index out of range.
+    fn accepted_cost(
+        &self,
+        e: &[TcSrfEval; 2],
+        mode: SolveMode,
+        i_fix: Option<usize>,
+        d_fix: f64,
+    ) -> Result<f64> {
+        let gap = 0.1 * self.tol;
+        let mut c = gap * gap;
+        if self.tangent {
+            let dn = self.l * 1e-8;
+            c += dn * dn;
+        }
+        if mode.plane() {
+            c += gap * gap + (2.0 * gap) * (2.0 * gap);
+        }
+        let mut fix_cost = |i: usize, d: f64| {
+            let r = smax(len(Self::fix_partial(e, i)), 1e-12) * 1e-9 * (1.0 + d.abs());
+            c += r * r;
+        };
+        if mode.fix() {
+            fix_cost(i_fix.ok_or_else(oob)?, d_fix);
+        }
+        if let Some((i2, d2)) = self.fix2.get() {
+            fix_cost(i2, d2);
+        }
+        Ok(c)
     }
 
     /// `DropDir`: a 3D tangent vector dropped into both parameter spaces; `None` where
@@ -1422,6 +1518,35 @@ mod tests {
                 assert!(dirs[0].y * dirs[1].y < 0.0, "at {c}: {dirs:?}");
             }
         }
+    }
+
+    /// A point asked for again is answered with its first evaluation, bit for bit, by the
+    /// tracer and its copies, without solving the round's station again; the point one
+    /// ulp beside it is evaluated.
+    #[test]
+    fn a_point_asked_for_again_is_not_evaluated_again() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(round);
+        let plane = plane_z(0.0);
+        let doms = [
+            round.natural_uv_domain_with_nurb(&k).unwrap(),
+            plane.natural_uv_domain_with_nurb(&k).unwrap(),
+        ];
+        let tr = TangentTracer::new([&round, &plane], doms, 1e-6, 20.0);
+        let mid = doms[0].evaluate(0.5, 0.5);
+        let evaluations = || k.blend_counts.get().evaluations;
+        let n = evaluations();
+        let first = tr.eval(&k, 0, mid.x, mid.y).unwrap().unwrap();
+        assert_eq!(evaluations(), n + 1);
+        assert_eq!(tr.eval(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(tr.clone().eval(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(evaluations(), n + 1);
+        // what the surface itself gives there
+        assert_eq!(tr.evaluate(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(evaluations(), n + 2);
+        let beside = next_up(mid.x);
+        assert!(tr.eval(&k, 0, beside, mid.y).unwrap().is_some());
+        assert_eq!(evaluations(), n + 3);
     }
 
     /// The parabola tangents of three points, the polyline distance and the near test.

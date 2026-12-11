@@ -61,6 +61,11 @@
 //!   returns whichever is nearer on the surface itself; upstream drops it, so a rational
 //!   surface whose control points are farther apart than its neighbouring parts can
 //!   lose a good guess.
+//! - **Nearer turns (#22991).** A minimise whose answer lies farther than the loose
+//!   tolerance from the point also starts from every other local minimum of the control
+//!   net's distance ([`SurfPtGlobalSolver::net_minimum_guesses`]) and keeps a minimum
+//!   nearer by more than that tolerance: upstream starts from the nearest cell only, which
+//!   on a surface wound tighter than its net (a thread) lies on the next turn.
 //! - The stepper's `IsLocalMin` / `IsLocalMax` are not used upstream and are not
 //!   ported. Debug-only drawing and `SM_ASSERT`s are omitted.
 
@@ -82,7 +87,9 @@ use crate::surface::surface::p2::SurfaceEval;
 use crate::surface::surface::p7::chained;
 use crate::surface::surface::{Surface, SurfaceKind};
 
-use super::p1::{control_point, ErrorNormType, SurfPtGlobalSolver, SurfPtSolveStepper};
+use super::p1::{
+    control_point, ErrorNormType, SurfPtGlobalSolver, SurfPtSolveStepper, MAX_NET_STARTS,
+};
 
 const OP_ROUGH: &str = "surface::surface_point_solve::p2::SurfPtGlobalSolver::find_rough_guess";
 const OP_POLY: &str = "surface::surface_point_solve::p2::SurfPtGlobalSolver::find_polygon_guess";
@@ -1014,6 +1021,16 @@ impl SurfPtGlobalSolver<'_> {
     ) -> Result<SolutionArray<O>> {
         // We have to enable out-of-bounds evaluations.  Otherwise, the evaluators
         // will silently clamp, leading to wrong answers.
+        Ok(self.solve_with_omitted(k, surface_obj)?.0)
+    }
+
+    /// The same solve, also retaining its candidate when the target culls it. A caller
+    /// that requires a certified omission can keep this candidate without solving again.
+    pub(crate) fn solve_with_omitted<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+    ) -> Result<(SolutionArray<O>, Option<Solution<O>>)> {
         with_out_of_bounds_enabled_in_place(self.base.surface(), || self.solve_body(k, surface_obj))
     }
 
@@ -1022,7 +1039,7 @@ impl SurfPtGlobalSolver<'_> {
         &mut self,
         k: &Kernel,
         surface_obj: Option<O>,
-    ) -> Result<SolutionArray<O>> {
+    ) -> Result<(SolutionArray<O>, Option<Solution<O>>)> {
         self.set_dropped_beyond_target(false);
         let mut solutions = SolutionArray::new();
 
@@ -1066,7 +1083,7 @@ impl SurfPtGlobalSolver<'_> {
                     .target_distance()
                     .is_some_and(|target| distance + self.base.loose_tol() < target.abs())
                 {
-                    return Ok(solutions);
+                    return Ok((solutions, None));
                 }
                 let mut sol = Solution::new();
                 sol.solution_type = SolutionType::SingleValue;
@@ -1078,7 +1095,7 @@ impl SurfPtGlobalSolver<'_> {
                 sol.start.solution_value = distance;
                 solutions.add(&sol);
             }
-            return Ok(solutions);
+            return Ok((solutions, None));
         }
 
         // First find a rough guess.
@@ -1268,6 +1285,17 @@ impl SurfPtGlobalSolver<'_> {
             }
         }
 
+        // Not upstream (#22991): a minimum off the surface may be on the wrong turn of a
+        // tightly wound surface, whose nearest control-net cell lies on the next turn.
+        if op == SolverOperation::Minimize && found_answer && sol.start.solution_value > loose_tol {
+            if let Some(nearer) =
+                self.nearer_net_minimum(k, surface_obj, &domain_list, rough.uv, &sol)?
+            {
+                sol = nearer;
+                stat_ok = true;
+            }
+        }
+
         // Not upstream (#20438; `cpdOptTargetDistance` is `NotUsed` there): a target
         // distance bounds the answer as it bounds the tree solve's, which seeds its
         // best answer so far with the target's square (`GlobalPointSolve_0`) and culls
@@ -1279,6 +1307,7 @@ impl SurfPtGlobalSolver<'_> {
         // on it would drop answers the farther candidates honour; the kernel sends
         // a maximise to the tree solve, which bounds every candidate. The tree solve
         // culls only a minimum and a maximum by it.
+        let mut omitted = None;
         if found_answer {
             if let Some(target) = self.base.target_distance() {
                 let value = sol.start.solution_value;
@@ -1291,6 +1320,7 @@ impl SurfPtGlobalSolver<'_> {
                 };
                 if !better && far {
                     found_answer = false;
+                    omitted = Some(sol);
                     self.set_dropped_beyond_target(true);
                 }
             }
@@ -1302,7 +1332,130 @@ impl SurfPtGlobalSolver<'_> {
             solutions = self.check_seams(k, self.base.tight_tol(), &sol, surface_obj)?;
         }
 
-        Ok(solutions)
+        Ok((solutions, omitted))
+    }
+}
+
+impl SurfPtGlobalSolver<'_> {
+    /// A minimum nearer than `found` by more than the loose tolerance, from a start in each
+    /// other local minimum of the control net's distance, nearest first and at most
+    /// [`MAX_NET_STARTS`] ([`Self::net_minimum_guesses`]): refined, seam-checked and solved as
+    /// [`Self::solve`] does its rough guess, and kept only when the local solve finds a
+    /// minimum. Among them the nearest wins, however little nearer than the next: only
+    /// `found` is held to the loose tolerance. A start that fails is skipped and `found`
+    /// stands. `None` when none is nearer.
+    ///
+    /// A `found` on the surface itself (in its natural domain) is replaced only by a minimum on
+    /// it too: past that domain the solve runs on an extension (a fillet's offset extension,
+    /// #24997), not the face, and an extension carried on past a closed surface's seam can
+    /// curve back into the material nearer the point than the face is. A `found` already on
+    /// an extension, or a surface whose natural domain cannot be read, takes any nearer minimum
+    /// in `domains`, as before. Without starts (a surface without B-spline net) the domain is
+    /// not read.
+    fn nearer_net_minimum<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+        domains: &[Extent2d],
+        rough: Point2,
+        found: &Solution<O>,
+    ) -> Result<Option<Solution<O>>> {
+        let loose_tol = self.base.loose_tol();
+        let mut best = found.start.solution_value - loose_tol;
+        let guesses = match NetScope::with_net(k, || self.net_minimum_guesses(best)) {
+            Ok(g) => g,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        if guesses.iter().all(|g| *g == rough) {
+            return Ok(None);
+        }
+        // (read without keeping a NURB made for it on a lazy analytic surface: a seed net
+        // gives guesses on one, and a solver built later tests whether it has a NURB)
+        let on_face = match self.base.surface().stand_in_key_domain(k) {
+            Ok(natural) => {
+                let at = |sol: &Solution<O>| -> Option<Point2> {
+                    Some(Point2::new(
+                        sol.start.param(0).ok()?,
+                        sol.start.param(1).ok()?,
+                    ))
+                };
+                at(found)
+                    .is_some_and(|uv| natural.contains_point(uv, EFF_ZERO_SQRT))
+                    .then_some((natural, at))
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let mut nearer = None;
+        for guess in guesses
+            .into_iter()
+            .filter(|g| *g != rough)
+            .take(MAX_NET_STARTS)
+        {
+            for domain in domains {
+                if !domain.contains_point(guess, EFF_ZERO_SQRT) {
+                    continue;
+                }
+                match self.net_start(k, surface_obj, domain, guess, found, loose_tol) {
+                    Ok(Some(sol))
+                        if sol.start.solution_value < best
+                            && on_face.as_ref().is_none_or(|(natural, at)| {
+                                at(&sol).is_some_and(|uv| natural.contains_point(uv, EFF_ZERO_SQRT))
+                            }) =>
+                    {
+                        best = sol.start.solution_value;
+                        nearer = Some(sol);
+                    }
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Ok(nearer)
+    }
+
+    /// One start of [`Self::nearer_net_minimum`]: its minimum, `None` when the local solve
+    /// finds none or a maximum.
+    fn net_start<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+        domain: &Extent2d,
+        guess: Point2,
+        found: &Solution<O>,
+        loose_tol: f64,
+    ) -> Result<Option<Solution<O>>> {
+        let surface = self.base.surface();
+        let mut uv = guess;
+        if let Err(e) = NetScope::with_net(k, || self.refine_guess(k, &mut uv)) {
+            if e.is_unported_or_cancelled() {
+                return Err(e);
+            }
+        }
+        uv = self.seams_status_ignored(k, uv)?;
+        let (found_answer, mut sol) = local_point_solve(
+            k,
+            surface,
+            surface_obj,
+            domain,
+            SolverOperation::Minimize,
+            self.base.test_point(),
+            uv,
+            found,
+        )?;
+        if !found_answer {
+            return Ok(None);
+        }
+        let mut surf_eval =
+            SurfaceEval::with_uv(k, Some(surface), sol.start.param(0)?, sol.start.param(1)?);
+        if self.is_local_max(&mut surf_eval, loose_tol)? {
+            return Ok(None);
+        }
+        if sol.num_variables == 0 {
+            sol.num_variables = 2;
+        }
+        Ok(Some(sol))
     }
 }
 
@@ -1377,7 +1530,7 @@ pub(crate) fn with_out_of_bounds_enabled(surface: &Surface) -> Result<Option<Sur
 /// # Errors
 ///
 /// Those of [`Surface::check_evaluation_copy_depth`] and of `f`.
-pub(crate) fn with_out_of_bounds_enabled_in_place<R>(
+pub fn with_out_of_bounds_enabled_in_place<R>(
     surface: &Surface,
     f: impl FnOnce() -> Result<R>,
 ) -> Result<R> {
@@ -1746,6 +1899,8 @@ impl SurfPtSolveStepper<'_> {
             // Near singularity, use the surface's own domain. [B50]
             let surface = self.base.surface();
             let srf_domain = surface.natural_uv_domain_with_nurb(k)?;
+            let solver_domain = *self.base.domain();
+            let maximize = op == SolverOperation::Maximize;
 
             // (not upstream: a maximize keeps the farthest drop, or its guess reported
             // unconverged, WR-57)
@@ -1755,9 +1910,61 @@ impl SurfPtSolveStepper<'_> {
                 &srf_domain,
                 prev.uv(),
                 self.base.tight_tol(),
-                op == SolverOperation::Maximize,
+                maximize,
             ) {
-                Ok(inverted) => {
+                Ok(mut inverted) => {
+                    // When the guess lies inside the caller's domain (e.g. a face's UV box) and
+                    // using the full surface natural domain pushes the singular answer outside it,
+                    // retry within the domain overlap and, if needed, clamp onto the caller domain
+                    // when doing so preserves the solved distance within tight_tol.
+                    if solver_domain.contains_point(prev.uv(), 0.0)
+                        && !solver_domain.contains_point(inverted.uv, 0.0)
+                    {
+                        let test_pt = self.base.test_point();
+                        let tight_tol = self.base.tight_tol();
+                        let preserves_distance = |cand_uv: Point2, orig_uv: Point2| -> bool {
+                            let (Ok(p_orig), Ok(p_cand)) = (
+                                surface.evaluate_point(k, orig_uv),
+                                surface.evaluate_point(k, cand_uv),
+                            ) else {
+                                return false;
+                            };
+                            if maximize {
+                                p_cand.distance(test_pt) + tight_tol >= p_orig.distance(test_pt)
+                            } else {
+                                p_cand.distance(test_pt) <= p_orig.distance(test_pt) + tight_tol
+                            }
+                        };
+                        if let Ok(overlap) = solver_domain.intersect(&srf_domain) {
+                            if !overlap.has_negative_area()
+                                && overlap.contains_point(prev.uv(), 0.0)
+                            {
+                                match surface.invert_point_near_singularity_for(
+                                    k,
+                                    test_pt,
+                                    &overlap,
+                                    prev.uv(),
+                                    tight_tol,
+                                    maximize,
+                                ) {
+                                    Ok(in_dom)
+                                        if solver_domain.contains_point(in_dom.uv, 0.0)
+                                            && preserves_distance(in_dom.uv, inverted.uv) =>
+                                    {
+                                        inverted = in_dom;
+                                    }
+                                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                    Ok(_) | Err(_) => {}
+                                }
+                            }
+                        }
+                        if !solver_domain.contains_point(inverted.uv, 0.0) {
+                            let clamped = solver_domain.clamp_point(inverted.uv);
+                            if preserves_distance(clamped, inverted.uv) {
+                                inverted.uv = clamped;
+                            }
+                        }
+                    }
                     self.set_uv(inverted.uv);
                     // end iteration (upstream: always `FoundAnswerConverged`)
                     return Ok(inverted.reason);
@@ -2236,6 +2443,8 @@ mod tests {
     use super::*;
     use crate::geom::global_solver::SolutionRequested;
     use crate::geom::solution_array::ObjectKind;
+    use crate::math::det;
+    use crate::nurbs::math::CPoint;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Srf;
@@ -2672,5 +2881,382 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(!oob(&s));
+    }
+
+    /// A helical band (#22991): a quadratic rail of radius 10, 100 degrees and 0.5 / 3.6 mm of
+    /// rise a control point, and the rail moved 0.125 along the axis; its turns lie closer
+    /// together than its control net's cells are wide.
+    fn helical_band() -> Surface {
+        let rail: Vec<Point3> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                )
+            })
+            .collect();
+        let rows: Vec<Vec<CPoint>> = [0.0, 0.125]
+            .into_iter()
+            .map(|w| {
+                rail.iter()
+                    .map(|p| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let v: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                1,
+                35,
+                1,
+                2,
+                3,
+                v.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_point_on_a_helical_band_drops_onto_its_own_turn() {
+        let k = Kernel::default();
+        let s = helical_band();
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..20 {
+            let v = 15.0 + 3.6 * f64::from(i) / 19.0;
+            let p = s.evaluate_point(&k, Point2::new(0.5, v)).unwrap();
+            let found = s
+                .global_point_solve::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    None,
+                    &domain,
+                    SolverOperation::Minimize,
+                    p,
+                    1e-5,
+                    None,
+                    SolutionRequested::All,
+                )
+                .unwrap();
+            let nearest = found
+                .as_slice()
+                .iter()
+                .map(|x| x.start.solution_value)
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "v {v}: {nearest}");
+        }
+    }
+
+    #[test]
+    fn a_point_on_a_transposed_helical_band_drops_onto_its_own_turn() {
+        let k = Kernel::default();
+        let rows: Vec<Vec<CPoint>> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                let p = Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                );
+                [0.0, 0.125]
+                    .into_iter()
+                    .map(|w| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let u: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        let s = Surface::from(
+            BSplineSurface::from_data(
+                35,
+                1,
+                2,
+                1,
+                u.len() - 1,
+                3,
+                &rows,
+                &u,
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        for i in 0..20 {
+            let u = 15.0 + 3.6 * f64::from(i) / 19.0;
+            let p = s.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            let found = s
+                .global_point_solve::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    None,
+                    &domain,
+                    SolverOperation::Minimize,
+                    p,
+                    1e-5,
+                    None,
+                    SolutionRequested::All,
+                )
+                .unwrap();
+            let nearest = found
+                .as_slice()
+                .iter()
+                .map(|x| x.start.solution_value)
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "u {u}: {nearest}");
+        }
+    }
+
+    /// The outline of #24997's part: a closed clamped cubic of eight Bezier spans (its seam at
+    /// (30, 0)), extruded 25 along z.
+    fn closed_outline_extrusion() -> Surface {
+        let outline: [[f64; 2]; 25] = [
+            [30.0, 0.0],
+            [30.673825483413076, 5.32064353123241],
+            [27.23978185386842, 11.828872446190253],
+            [22.7, 15.1],
+            [16.50571183334128, 19.563277609017522],
+            [8.252855916670642, 18.0],
+            [0.0, 18.0],
+            [-8.252855916670642, 18.0],
+            [-16.50571183334128, 19.563277609017522],
+            [-22.7, 15.1],
+            [-27.23978185386842, 11.828872446190253],
+            [-30.673825483413076, 5.32064353123241],
+            [-30.0, 0.0],
+            [-29.330500117178946, -5.286487834579224],
+            [-24.60570250002315, -9.400588676408523],
+            [-19.7, -13.1],
+            [-13.336278602242025, -17.898909636068662],
+            [-6.668139301121012, -22.0],
+            [0.0, -22.0],
+            [6.668139301121012, -22.0],
+            [13.336278602242025, -17.898909636068662],
+            [19.7, -13.1],
+            [24.60570250002315, -9.400588676408523],
+            [29.330500117178946, -5.286487834579224],
+            [30.0, 0.0],
+        ];
+        let rows: Vec<Vec<CPoint>> = outline
+            .iter()
+            .map(|p| {
+                [0.0, 25.0]
+                    .into_iter()
+                    .map(|z| CPoint::from_point(Point3::new(p[0], p[1], z)))
+                    .collect()
+            })
+            .collect();
+        let inner: [f64; 7] = [
+            1.0,
+            2.3644462148286856,
+            3.7288924296573707,
+            4.72889242965737,
+            5.72247296245332,
+            7.011354564409313,
+            8.300236166365305,
+        ];
+        let u: Vec<f64> = [
+            vec![0.0; 4],
+            inner.iter().flat_map(|&x| [x; 3]).collect(),
+            vec![9.293816699161257; 4],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                24,
+                1,
+                3,
+                1,
+                u.len() - 1,
+                3,
+                &rows,
+                &u,
+                &[0.0, 0.0, 25.0, 25.0],
+            )
+            .unwrap(),
+        )
+    }
+
+    /// #24997: a fillet drops onto its face over the face's domain extended past its ends. Past
+    /// the seam of a closed clamped outline the extension curves back into the material, and a
+    /// point 0.74 inside the rim near the seam lies 0.648 from it there (u -0.223). The net's
+    /// extra starts (#22991) must not trade the face's own foot (u 9.075) for that one.
+    #[test]
+    fn a_drop_onto_a_face_keeps_its_foot_over_a_nearer_extension_past_the_seam() {
+        let k = Kernel::default();
+        let s = closed_outline_extrusion();
+        let natural = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let extended = Extent2d::from_points(
+            natural.min() - Vec2::new(1.0, 5.0),
+            natural.max() + Vec2::new(1.0, 5.0),
+        );
+        let q = Point3::new(28.34122083966302, -3.011142800628438, 12.0);
+        // the extension's minimum is there and nearer than the face
+        let past = Point2::new(-0.223_252_126_830_970_7, 12.0);
+        let on_extension = s.evaluate_point(&k, past).unwrap().distance(q);
+        assert!(on_extension < 0.65, "{on_extension}");
+        let drop = s
+            .drop_point::<crate::surface::surface::p4::NoObject>(
+                &k,
+                q,
+                &extended,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )
+            .unwrap();
+        assert!(drop.success);
+        let uv = drop.result_uv;
+        let d = s.evaluate_point(&k, uv).unwrap().distance(q);
+        assert!(
+            natural.contains_point(uv, 1e-9),
+            "foot {uv:?} off the face, {d} away"
+        );
+        assert!((d - 0.740_083_445).abs() < 1e-6, "foot {uv:?}: {d}");
+    }
+
+    /// A minimise that ends off a lazy analytic surface (a cylinder without its NURB) has no
+    /// net to start from, so its check for a nearer net minimum must not make and keep the
+    /// surface's NURB to read its natural domain: a solver built later tests whether the
+    /// surface has one ([`Surface::stand_in_key_domain`]), and would take another path. (A
+    /// whole [`SurfPtGlobalSolver::solve`] keeps the NURB anyway, from its rough guess, so
+    /// the check is driven on its own.)
+    #[test]
+    fn a_nearer_net_minimum_off_a_lazy_cylinder_keeps_it_lazy() {
+        use crate::geom::vector3d::Vec3;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let s = Surface::from(Cone::new_cylinder_bounded(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            2.0,
+            0.0,
+            360.0,
+            3.0,
+            false,
+            false,
+            false,
+        ));
+        let lazy = |s: &Surface| match s.kind() {
+            SurfaceKind::Cone(c) => c.rev().base().gw_nurb().is_none(),
+            _ => unreachable!(),
+        };
+        assert!(lazy(&s));
+        let domain = s.step_uv_domain();
+        let mut g = SurfPtGlobalSolver::new(
+            &k,
+            &s,
+            &domain,
+            SolverOperation::Minimize,
+            Point3::new(5.0, 0.3, 1.0),
+            1e-6,
+            None,
+            SolutionRequested::Single,
+        )
+        .unwrap();
+        // the solve's minimum, 3.009 off the cylinder
+        let rough = Point2::new(0.131_533_722_591_194_22, 1.0);
+        let mut found: Solution<Srf> = Solution::new();
+        found.num_variables = 2;
+        found.num_objects = 1;
+        found.objects[0] = Some(Srf);
+        found.start.parameters[0] = rough.x;
+        found.start.parameters[1] = rough.y;
+        found.start.solution_value = 3.008_991_914_547_277;
+        let nearer = g
+            .nearer_net_minimum(&k, Some(Srf), &[domain], rough, &found)
+            .unwrap();
+        assert!(nearer.is_none());
+        assert!(lazy(&s), "the check kept a NURB on the cylinder");
+    }
+
+    #[test]
+    fn near_singularity_trimmed_domain_stays_inside_domain() {
+        let k = Kernel::default();
+        // Bilinear surface `p(u, v) = (u, u * v, 0)` whose `u = 0` edge collapses to `(0, 0, 0)`.
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // 1. Collapsed-pole test: guess lies inside `trimmed` near the singular `u = 0` pole while
+        // the test point sits at `(0, -1e-13, 0)` where all `u = 0` values are identical within `tight_tol`.
+        let trimmed = Extent2d::from_bounds(0.0, 0.7, 1.0, 1.0);
+        let prev_uv = Point2::new(1e-9, 0.7001);
+        let test = Point3::new(0.0, -1e-13, 0.0);
+        let mut prev = SurfPtSolveStepper::new(
+            &k,
+            &s,
+            &trimmed,
+            test,
+            prev_uv,
+            1e-12,
+            1e-6,
+            SolverOperation::Minimize,
+        )
+        .unwrap();
+        assert!(prev.is_singular().unwrap().0);
+        let mut this = SurfPtSolveStepper::copy_of(&k, &prev);
+        let _reason = this.step(&k, &mut prev, true).unwrap();
+        assert!(
+            trimmed.contains_point(this.uv(), 0.0),
+            "near-singularity step escaped trimmed domain: {:?}",
+            this.uv()
+        );
+        let d = s.evaluate_point(&k, this.uv()).unwrap().distance(test);
+        assert!(
+            d <= 1e-12,
+            "unexpected pole distance {d}, uv={:?}",
+            this.uv()
+        );
+
+        // 2. Non-pole test: when the true unconstrained closer point `(0.8, 0.56, 0)` lies outside
+        // `trimmed_u = [0, 0.5] x [0.5, 1.0]`, distance-preserving fallback does not distort it beyond `tight_tol`.
+        let trimmed_u = Extent2d::from_bounds(0.0, 0.5, 0.5, 1.0);
+        let test_out = Point3::new(0.8, 0.56, 0.0);
+        let srf_domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let unconstrained = s
+            .invert_point_near_singularity_for(&k, test_out, &srf_domain, prev_uv, 1e-12, false)
+            .unwrap();
+        let unconstrained_d = s
+            .evaluate_point(&k, unconstrained.uv)
+            .unwrap()
+            .distance(test_out);
+        let mut prev_out = SurfPtSolveStepper::new(
+            &k,
+            &s,
+            &trimmed_u,
+            test_out,
+            prev_uv,
+            1e-12,
+            1e-6,
+            SolverOperation::Minimize,
+        )
+        .unwrap();
+        let mut this_out = SurfPtSolveStepper::copy_of(&k, &prev_out);
+        let _ = this_out.step(&k, &mut prev_out, true).unwrap();
+        let d_out = s
+            .evaluate_point(&k, this_out.uv())
+            .unwrap()
+            .distance(test_out);
+        assert!(
+            d_out <= unconstrained_d + 1e-12,
+            "domain fallback distorted distance: {d_out} > {unconstrained_d}"
+        );
     }
 }

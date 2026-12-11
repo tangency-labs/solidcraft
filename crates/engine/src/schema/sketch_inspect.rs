@@ -394,7 +394,3 @@ pub struct SkippedBody {
     pub body: String,
     pub reason: String,
 }
-
-#[cfg(test)]
-#[path = "sketch_inspect_tests.rs"]
-mod tests;
