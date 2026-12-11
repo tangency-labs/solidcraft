@@ -2567,6 +2567,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2633,6 +2634,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2688,6 +2690,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2775,6 +2778,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -2833,6 +2837,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
