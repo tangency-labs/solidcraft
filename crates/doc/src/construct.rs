@@ -516,6 +516,16 @@ pub fn saved_edge(st: &ModelState, at: Vec3, name: &Option<String>) -> Option<(S
     edge_pick(st, at, name).ok().map(|(b, i, _)| (b.name.clone(), i))
 }
 
+/// Pick a curve for a centre or axis; these depend on its support, not its endpoints.
+fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize)> {
+    let Some(name) = name else { return edge_pick(st, at, name).map(|(body, edge, _)| (body, edge)) };
+    bodies(st)
+        .filter_map(|body| crate::name_lookup::locate_supporting_edge(body, name, at).ok().map(|hit| (body, hit)))
+        .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
+        .map(|(body, hit)| (body, hit.edge))
+        .ok_or_else(|| DocError::reselect(name))
+}
+
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
     let mut named = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit)));
     let first = named.next()?;
@@ -945,7 +955,7 @@ fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
 fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name } => {
@@ -1281,7 +1291,7 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
 fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let (b, i) = supporting_edge(ctx.st, *at, name)?;
             kernel::datum::edge_circle(&b.body, i).map(|(c, _, _)| c).map_err(|e| worded(Asked::CentreEdge, e))
         }
         GeoRef::SketchCurve { sketch, curve } => {
@@ -1802,7 +1812,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+                let (b, i) = supporting_edge(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),

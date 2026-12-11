@@ -347,7 +347,7 @@ pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Re
 /// surviving bodies after a join. Align ordinals alone never identify which aligned body was picked.
 pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     locate_edge(b, name, near).or_else(|miss| {
-        recover_numbered_projected_edge(b, name, near)
+        recover_numbered_projected_edge(b, name, near, false)
             .or_else(|| recover_blend_numbered_edge(b, name, near))
             .or_else(|| recover_align_projected_edge(b, saved_body, name, near))
             .or_else(|| recover_misnumbered_side_edge(b, name, near))
@@ -628,12 +628,29 @@ fn recover_blend_numbered_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
-fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+/// Resolve a construction reference that uses the supporting circle or line, not its extent.
+/// A former half-rim may become a full circle; this must never be used by blends or paths.
+pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge(b, name, near).or_else(|miss| recover_numbered_projected_edge(b, name, near, true).ok_or(miss))
+}
+
+fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3, exact_pick: bool) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
     let whole = numbered_edge_whole_faces(name)?;
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
+    let mut hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified)?;
+    if exact_pick {
+        // Construction references verify the saved pick on the B-rep, not its display polyline.
+        let distance = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten()?;
+        if distance > pick_reach(b) || !distance.is_finite() {
+            return None;
+        }
+        hit.point = near;
+        hit.on_point = true;
+    } else if !hit.on_point {
+        return None;
+    }
     // Each face it separates is whole: no other piece of it is left to be the one picked. The
     // edge is verified by that name, so the faces it separates are the `whole` stems.
     whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
