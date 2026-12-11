@@ -5233,3 +5233,27 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
         assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
 }
+
+#[test]
+fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // What the Extrude and Surface Extrude windows send back on OK.
+    let solid = json!({"distance": 4, "taper": 3, "operation": "new"});
+    let surface = json!({"distance": 3, "direction": "positive"});
+    let mut made = solid.clone();
+    made["corner"] = json!("round");
+    run(&mut s, "solid.extrude", made);
+    let pad = s.doc.features.last().unwrap().id;
+    let mut made = surface.clone();
+    made["distance2"] = json!(2);
+    run(&mut s, "surface.extrude", made);
+    let wall = s.doc.features.last().unwrap().id;
+    for (id, command, params) in [(pad, "solid.extrude", solid), (wall, "surface.extrude", surface)] {
+        let before = s.doc.feature(id).unwrap().kind.clone();
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": params}));
+        assert_eq!(s.doc.feature(id).unwrap().kind, before, "{command}");
+    }
+}

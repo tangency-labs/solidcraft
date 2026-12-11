@@ -4205,6 +4205,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
     }
+    // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
+    // Extrude window none for a second side: an edit that names neither keeps the stored ones,
+    // while it still tapers, or still goes the same way by a length.
+    if let FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } = &old.kind
+        && matches!((cid, &old.kind), ("solid.extrude", FeatureKind::Extrude { .. }) | ("surface.extrude", FeatureKind::SurfaceExtrude { .. }))
+        && let Some(parameters) = params.as_object_mut()
+    {
+        if let Some(corner) = &extent.corner
+            && parameters.get("taper").is_some_and(|t| !t.is_null())
+        {
+            parameters.entry("corner").or_insert_with(|| json!(corner));
+        }
+        let same_way = parameters
+            .get("direction")
+            .and_then(Value::as_str)
+            .is_none_or(|d| json!(extent.direction).as_str().is_some_and(|stored| stored.eq_ignore_ascii_case(d)));
+        if cid == "surface.extrude"
+            && same_way
+            && let Some(distance2) = &extent.distance2
+            && !["to", "to_next", "through_all", "distance2"].iter().any(|key| parameters.contains_key(*key))
+        {
+            parameters.insert("distance2".into(), json!(distance2));
+            if let Some(taper2) = &extent.taper2 {
+                parameters.entry("taper2").or_insert_with(|| json!(taper2));
+            }
+        }
+    }
     if let FeatureKind::Extrude { thin: Some(thin), .. } = &old.kind
         && cid == "solid.extrude"
         && let Some(parameters) = params.as_object_mut()
