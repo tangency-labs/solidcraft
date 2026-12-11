@@ -14867,9 +14867,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
-    if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) {
-        auto::for_edit(&mut d);
-    }
+    // A construction plane, axis or point: its tool's Type row (#30164).
+    auto::for_edit(&mut d);
     Some(d)
 }
 
