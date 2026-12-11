@@ -1513,6 +1513,18 @@ fn pass_on(
     turned: &[TurnedSeam],
     names: Option<Names<'_>>,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    // A definite consumed-riser event is constructed jointly, before setting up
+    // independent support-constrained solvers. All section maths is in blend.
+    if let Section::Round(radii) = p.section {
+        if p.setbacks.is_empty() && !p.patches && p.earlier.is_empty() {
+            if let Some(faces) = solidcore::blend::paired_riser::apply(k, b, p.edges, radii)? {
+                return Ok(Ok(Made {
+                    faces,
+                    patches: Vec::new(),
+                }));
+            }
+        }
+    }
     let before = face_set(b);
     let mut fit_edge = None;
     let done = {

@@ -537,6 +537,21 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
 | another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
 
+**A consumed straight riser.** For opposite concavity rounds on a straight step, overlapping bands do not imply
+intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders.
+For two equal circular rounds of a certified straight prism, a consumed riser between
+parallel square treads or concentric circular treads is constructed jointly: each round
+stays tangent to its tread and the rounds touch each other. The concave round keeps
+its ordinary contact with the tread and original riser; the convex centre is placed by
+intersecting its tread offset with the circle of radius 2r about the concave centre.
+Their meeting line may lie off the original riser. Their tread contacts must remain within the original tread extents;
+otherwise the existing band refusal applies. Unequal radii, curved runs, nonuniform
+extrusions and solutions that meet a hole retain the existing refusal. With curved treads the
+rails can instead coincide: concentric radii 11 and 12.5, joined by the line x = 47/16,
+admit opposite unit rounds whose centres are (63/16, sqrt(32895)/16) and
+(31/16, sqrt(32895)/16). The existing coincident-rail stitch joins these cylinders along
+their common tangent line and leaves no riser face; this is contact, not band overlap.
+
 ### 3.1 The tangent end
 
 Where an end face E runs tangent into the rail's face F along a seam T, both normals agree at the
@@ -742,6 +757,7 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
   or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in
