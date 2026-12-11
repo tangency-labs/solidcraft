@@ -372,9 +372,9 @@ fn bridge_env(xdg_data_home: Option<std::ffi::OsString>, control_dir: Option<std
 /// What every session is told about where it is. An agent with no route for it in
 /// [`session_new_params`] doesn't get it.
 pub const SYSTEM_NOTE: &str = "You are running inside SolidCraft, a parametric 3D CAD application, as the user's assistant. \
-The open design is reachable through the `solidcraft-app` MCP server. Your tool list names its tools after the server (in Claude \
-Code `mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on): call each by that full name, never by the \
-short name this note and the server's instructions use. Its tools (find_commands, call_command, batch, inspect_design, measure, \
+The open design is reachable through the `solidcraft-app` MCP server. Call each of its tools by exactly the name your tool list \
+gives it: in Claude Code that is the full name (`mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on), \
+not the short name this note and the server's instructions use; where your list gives the short name, use that. Its tools (find_commands, call_command, batch, inspect_design, measure, \
 body_topology, screenshot, pending, skill_reference) read and change the design the user is looking at; verify with \
 measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
 SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
@@ -1067,15 +1067,19 @@ mod tests {
         assert!(is_bridge_tool(&format!("mcp__{BRIDGE_NAME}__batch"), Some("other")));
     }
 
-    /// #29607: an agent called the bridge's `inspect_design` by its short name, which no tool has.
-    /// The note says to use the full name the agent's tool list gives, and names only tools the
-    /// bridge lists (`solidcraft_mcp::CORE_TOOLS`): Claude Code calls nothing else.
+    /// #29607: a Claude Code agent called the bridge's `inspect_design` by its short name, which
+    /// no tool of its list has. The note says to use exactly the name the agent's tool list gives:
+    /// the full name in Claude Code, the short one where the list has it (an API endpoint's
+    /// conversation gets the same note, and its tools are `inspect_design`, `batch`). It names
+    /// only tools the bridge lists (`solidcraft_mcp::CORE_TOOLS`): Claude Code calls nothing else.
     #[test]
     fn the_note_names_the_bridges_tools_as_the_agent_calls_them() {
         for tool in ["inspect_design", "batch"] {
             assert!(SYSTEM_NOTE.contains(&format!("`mcp__{BRIDGE_NAME}__{tool}`")), "{tool}");
         }
-        assert!(SYSTEM_NOTE.contains("call each by that full name"));
+        assert!(SYSTEM_NOTE.contains("by exactly the name your tool list gives it"));
+        assert!(SYSTEM_NOTE.contains("where your list gives the short name, use that"));
+        assert!(!SYSTEM_NOTE.contains("never by the short name"));
         for tool in
             ["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"]
         {
