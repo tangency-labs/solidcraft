@@ -4439,7 +4439,7 @@ fn a_modelled_threads_groove_turns_with_the_part() {
     }
     // Volume and centre of mass of the M10 shaft (radius 5, 8 long on z), turned 90° about z
     // before the thread (`turn_first`), after it, or not at all.
-    let thread = |turn: Option<bool>, start_on_face: Option<bool>| {
+    let thread = |turn: Option<bool>, start_on_face: Option<bool>, clearance: Option<f64>| {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "operation": "new", "body_name": "T"}));
         let turn_shaft = |s: &mut Session| {
@@ -4452,6 +4452,9 @@ fn a_modelled_threads_groove_turns_with_the_part() {
         }
         if let Some(on) = start_on_face {
             p["start_on_face"] = json!(on);
+        }
+        if let Some(c) = clearance {
+            p["clearance"] = json!(c);
         }
         run(&mut s, "solid.thread", p);
         if turn == Some(false) {
@@ -4466,15 +4469,19 @@ fn a_modelled_threads_groove_turns_with_the_part() {
     let same = |a: &(f64, Vec3, String), b: &(f64, Vec3, String), what: &str| {
         assert!((a.0 - b.0).abs() <= 1e-9 * a.0 && a.1.dist(b.1) <= 1e-8, "{what}: {} {:?} vs {} {:?}", a.0, a.1, b.0, b.1);
     };
-    let after = thread(Some(false), None);
-    let before = thread(Some(true), None);
+    let after = thread(Some(false), None, None);
+    let before = thread(Some(true), None, None);
     // The groove moves the centre of mass off the axis, so equal centres say where it lies.
     assert!(after.1.x.det_hypot(after.1.y) > 1e-3, "{:?}", after.1);
     same(&after, &before, "threaded then turned, and turned then threaded");
     assert_eq!(saved_start_on_face(&after.2), Some(true), "a new thread saves start_on_face");
+    // A clearance (#4087) moves the groove's profile in, not where it starts.
+    let loose = [Some(false), Some(true)].map(|turn| thread(turn, None, Some(0.1)));
+    assert!(loose[0].0 < after.0 - 1.0, "the clearance takes material: {} vs {}", loose[0].0, after.0);
+    same(&loose[0], &loose[1], "with a clearance, threaded then turned, and turned then threaded");
     // An older design's thread: its groove stays on the world axes, whichever way the shaft was turned.
-    let old_turned = thread(Some(true), Some(false));
-    let old_unturned = thread(None, Some(false));
+    let old_turned = thread(Some(true), Some(false), None);
+    let old_unturned = thread(None, Some(false), None);
     same(&old_turned, &old_unturned, "an older thread on a turned shaft and on an unturned one");
     assert_eq!(saved_start_on_face(&old_turned.2), None, "an older thread saves no start_on_face");
 }
