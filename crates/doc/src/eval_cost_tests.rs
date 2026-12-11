@@ -17247,3 +17247,27 @@ fn whole_edges_after_a_body_replacement_follow_the_new_body() {
     let still: Vec<_> = (0..edges).map(|e| table.whole_edge(e)).collect();
     assert_eq!(still, old, "the old table is left as it was");
 }
+
+/// #30729 review: after a `ModelBody`'s `body` is replaced, the table worked out for the new body
+/// is kept in the old one's place, so asking again reuses it: before, every `running_on()` on
+/// the replaced body worked a new table out and dropped it. The table is the new body's, and
+/// the old table, held elsewhere, is untouched.
+#[test]
+fn a_replaced_body_keeps_its_own_edge_table() {
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut b = ModelBody::new("Pin".into(), pin.clone(), 0);
+    let old = b.running_on();
+    b.body = slotted.clone();
+    let edges = b.mesh().edges.len();
+    let first = b.running_on();
+    assert!(b.running_on_ready(), "the replaced body's table is kept");
+    assert!(Arc::ptr_eq(&first, &b.running_on()), "asked again, the one table");
+    assert!(!Arc::ptr_eq(&first, &old), "a table of its own");
+    for e in 0..edges + 2 {
+        assert_eq!(first.whole_edge(e), kernel::whole_edge(&slotted, e), "edge {e} is the new body's");
+    }
+    assert!((0..edges).any(|e| first.whole_edge(e).len() == 2), "the slotted body has an edge in two pieces");
+    assert!(first.complete() && old.complete(), "a solidcore body's table reads everything");
+}

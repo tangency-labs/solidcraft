@@ -52,15 +52,28 @@ struct Held<'a> {
     exact: Vec<OnceCell<Option<FaceExact>>>,
     curves: Vec<OnceCell<Option<EdgeExact>>>,
     points: Vec<OnceCell<Option<Vec3>>>,
+    /// Whether its kernel gave no answer for an item it lists (a surface, curve or point that
+    /// could not be read): what was worked out from these answers may differ once it gives one.
+    missing: std::cell::Cell<bool>,
 }
 
 impl Held<'_> {
     fn exact(&self, f: usize) -> Option<&FaceExact> {
-        self.exact.get(f)?.get_or_init(|| self.body.face_exact(f)).as_ref()
+        let got = self.exact.get(f)?.get_or_init(|| self.body.face_exact(f)).as_ref();
+        self.missing.set(self.missing.get() || got.is_none());
+        got
     }
 
     fn curve(&self, e: usize) -> Option<&EdgeExact> {
-        self.curves.get(e)?.get_or_init(|| self.body.edge_exact(e)).as_ref()
+        let got = self.curves.get(e)?.get_or_init(|| self.body.edge_exact(e)).as_ref();
+        self.missing.set(self.missing.get() || got.is_none());
+        got
+    }
+
+    fn point(&self, v: usize) -> Option<Vec3> {
+        let got = *self.points.get(v)?.get_or_init(|| self.body.vertex_point(v));
+        self.missing.set(self.missing.get() || got.is_none());
+        got
     }
 }
 
@@ -100,9 +113,19 @@ impl<'a> Faces<'a> {
                     exact: (0..topology.faces.len()).map(|_| OnceCell::new()).collect(),
                     curves: (0..topology.edges.len()).map(|_| OnceCell::new()).collect(),
                     points: (0..topology.vertices).map(|_| OnceCell::new()).collect(),
+                    missing: std::cell::Cell::new(false),
                 };
                 Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol, body: b, closings: OnceCell::new() }
             }
+        }
+    }
+
+    /// Whether every item a body another kernel holds was asked for so far was given: false
+    /// once its kernel gave no answer for one. Always true for a record.
+    fn complete(&self) -> bool {
+        match &self.shape {
+            Shape::Record(_) => true,
+            Shape::Held(h) => !h.missing.get(),
         }
     }
 
@@ -163,7 +186,7 @@ impl<'a> Faces<'a> {
     fn point(&self, v: u32) -> Option<Vec3> {
         match &self.shape {
             Shape::Record(r) => r.vertices.get(v as usize).map(|v| Vec3::from(v.point)),
-            Shape::Held(h) => *h.points.get(v as usize)?.get_or_init(|| h.body.vertex_point(v as usize)),
+            Shape::Held(h) => h.point(v as usize),
         }
     }
 
@@ -413,6 +436,8 @@ struct Joins {
     ends: Vec<Option<[u32; 2]>>,
     next: Vec<[Option<usize>; 2]>,
     inside: Vec<u32>,
+    /// Whether every item read for it was given ([`Faces::complete`]).
+    complete: bool,
 }
 
 impl Joins {
@@ -445,7 +470,7 @@ impl Joins {
                 _ => [None, None],
             })
             .collect();
-        let mut joins = Self { gathers, ends, next, inside: Vec::new() };
+        let mut joins = Self { gathers, ends, next, inside: Vec::new(), complete: faces.complete() };
         joins.inside = (0u32..)
             .zip(&at)
             .filter(|(v, edges)| {
@@ -497,6 +522,13 @@ impl RunningOn {
         }
         let ends = |a: usize| self.joins.ends.get(a).copied().flatten();
         walk(edge, ends, |a, v| self.joins.next_at(a, v))
+    }
+
+    /// Whether every surface, curve and point it was worked out from was read: false where a
+    /// body another kernel holds gave no answer for one, so the table may differ once it does
+    /// and is not to be kept (#30729 review).
+    pub fn complete(&self) -> bool {
+        self.joins.complete
     }
 
     /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
