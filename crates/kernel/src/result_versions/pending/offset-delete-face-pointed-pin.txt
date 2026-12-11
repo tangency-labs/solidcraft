@@ -1,0 +1,1 @@
+offset: Delete Face on the top of a chamfered pin runs the chamfer's cone on to its apex, so the pointed pin builds as one cone face and a pin under an overhang is refused (#16449)
