@@ -73,3 +73,5 @@ raised ceiling for larger requests. An `over_ceiling` names host policy; `exhaus
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
+
+Every entry dialog offers **Restore defaults**: it resets schema values and user edits, then refreshes the dialog hook once to apply suggestions without running the entry; live preview updates after the hook completes.
