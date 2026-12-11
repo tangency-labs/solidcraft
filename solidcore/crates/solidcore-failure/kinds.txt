@@ -1,0 +1,74 @@
+# The kinds registry: every code of a solidcore failure kind (`ErrorKind`), one row each.
+#
+# A code is never reused, never renumbered and never changed in meaning. A retired code keeps
+# its row with the status `retired`. Blocks by area: 0 to 99 general and the kernel's own, 100 to
+# 199 blend, 200 to 299 offset; a new area takes the next block of 100.
+#
+# Two allotters, disjoint ranges: block 0 is upstream's alone. In each block from 100 up,
+# upstream allots upward from x00 to x89, and a downstream kernel allots x90 to x99. A downstream
+# kernel registers each code it ships here with a pull request that adds its row (and its kind,
+# once it is in use), keeping its number, and the shared `ErrorKind` then holds every kind either
+# kernel emits.
+#
+# Columns: the code; the kind's name (`ErrorKind::name`); its response (`ErrorKind::response`,
+# `-` while only allotted); the allotter; the SolidCraft release it first shipped in, or
+# `unreleased`; the status: `in_use` (a kind), `allotted` (kept for a kind not built yet) or
+# `retired`. The kind test (`src/kind.rs`) checks the enum against this file both ways.
+
+code  name                               response   allotter  since       status
+1     invalid_input                      unclassed  upstream  0.40.0      in_use
+2     not_found                          unclassed  upstream  0.40.0      in_use
+3     degenerate                         unclassed  upstream  0.40.0      in_use
+4     not_converged                      unclassed  upstream  0.40.0      in_use
+5     unsupported                        unclassed  upstream  0.40.0      in_use
+6     failed                             unclassed  upstream  0.40.0      in_use
+7     missing                            unclassed  upstream  0.40.0      in_use
+8     outside_domain                     unclassed  upstream  0.40.0      in_use
+9     not_within_tolerance               unclassed  upstream  0.40.0      in_use
+90    port_invariant                     defect     upstream  0.40.0      in_use
+91    unported                           unclassed  upstream  0.40.0      in_use
+92    cancelled                          stopped    upstream  0.40.0      in_use
+93    preparation_required               unclassed  upstream  0.40.0      in_use
+94    face_trims_unavailable             unclassed  upstream  0.40.0      in_use
+95    out_of_fuel                        stopped    upstream  0.49.1      in_use
+100   fillet_too_large                   sized      upstream  0.40.0      in_use
+101   ball_does_not_fit                  sized      upstream  0.41.0      in_use
+102   rail_leaves_face                   refusal    upstream  0.41.0      in_use
+103   face_consumed                      sized      upstream  0.41.0      in_use
+104   bands_overlap                      sized      upstream  0.41.0      in_use
+105   balls_fold                         sized      upstream  0.41.0      in_use
+106   chamfer_offset_folds               sized      upstream  0.41.0      in_use
+107   cuts_the_part                      sized      upstream  0.41.0      in_use
+108   breaks_through                     sized      upstream  0.41.0      in_use
+109   ball_offset_collapses              sized      upstream  0.41.0      in_use
+110   corners_take_whole_edge            sized      upstream  0.41.0      in_use
+111   runs_into_material                 sized      upstream  0.41.0      in_use
+112   cliff_overflow_refused             sized      upstream  0.41.0      in_use
+113   cliff_end_face_not_planar          sized      upstream  0.41.0      in_use
+114   cliff_overflow_shape               sized      upstream  0.41.0      in_use
+115   cliff_subtraction_leaves_no_solid  defect     upstream  0.41.0      in_use
+116   crease_across_tangent_edge         sized      upstream  0.41.0      in_use
+117   rail_below_resolution              sized      upstream  0.41.0      in_use
+118   rail_past_axis                     sized      upstream  0.41.0      in_use
+119   join_offsets_differ                sized      upstream  0.41.0      in_use
+120   strip_below_resolution             sized      upstream  0.41.0      in_use
+121   end_past_side_edge                 sized      upstream  0.41.0      in_use
+122   end_overflows_side_edge            sized      upstream  0.41.0      in_use
+123   end_rolls_into_smooth_end          sized      upstream  0.41.0      in_use
+124   end_at_seam_vertex                 sized      upstream  0.41.0      in_use
+125   station_did_not_converge           defect     upstream  0.41.0      in_use
+126   trim_leaks                         defect     upstream  0.41.0      in_use
+127   stage_failed                       defect     upstream  0.41.0      in_use
+128   tangent_continuation_end           refusal    upstream  0.41.0      in_use
+129   overflow_keeps_nothing             sized      upstream  0.42.0      in_use
+130   removal_not_exact                  refusal    upstream  0.43.0      in_use
+131   not_a_removable_fillet             refusal    upstream  0.43.0      in_use
+132   side_edge_degenerate               refusal    upstream  0.48.0      in_use
+133   split_end_not_planar               refusal    upstream  0.48.0      in_use
+134   corner_edges_not_computed          unclassed  upstream  unreleased  in_use
+135   setback_too_short                  -          upstream  -           allotted
+200   offset_folds                       sized      upstream  0.40.0      in_use
+201   offset_walls_touch                 refusal    upstream  0.40.0      in_use
+202   offset_loops_cross                 refusal    upstream  0.40.0      in_use
+203   offset_edge_vanishes               refusal    upstream  0.40.0      in_use
+204   offset_collapses                   sized      upstream  0.40.0      in_use

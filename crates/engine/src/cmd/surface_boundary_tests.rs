@@ -2,6 +2,7 @@
 //! (#763): analytic areas and shapes, G1 and G2 measured across the edge a surface shares with a
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -115,7 +116,7 @@ fn a_network_of_3d_lines_is_a_hyperbolic_paraboloid() {
     let b = line3d(&mut s, [10.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let r = run(&mut s, "surface.boundary", json!({"u": [a, c], "v": [d, b]}));
     let body = first(&r["created_bodies"]);
-    let want = simpson2(|x, y| (1.0 + (x / 10.0).powi(2) + (y / 10.0).powi(2)).sqrt(), 10.0, 200);
+    let want = simpson2(|x, y| (1.0 + (x / 10.0).det_powi(2) + (y / 10.0).det_powi(2)).sqrt(), 10.0, 200);
     let (face, total) = areas(&mut s, &body);
     // The face's own area comes from the coarse reference mesh (a chord of a fiftieth of a per
     // cent of the body); the measuring mesh is refined onto the surface.
@@ -304,7 +305,7 @@ fn hostile_networks_are_refused() {
     let bodies = s.world_state().unwrap().bodies.len();
     let edge = |g: &str| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": g});
     let strong = |strength: Value| json!({"body": sheet, "edges": [[5.0, 10.0, 0.0]], "continuity": "g1", "strength": strength});
-    let many: Vec<Value> = (0..33).map(|_| json!(a)).collect();
+    let many: Vec<Value> = (0..=crate::schema::surface_boundary::MAX_NETWORK_CURVES).map(|_| json!(a)).collect();
     let cases: Vec<(Value, &str)> = vec![
         (json!({"u": "l1"}), "list"),
         (json!({"u": [42, a]}), "curve id"),
@@ -416,7 +417,7 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
     // The issue's back arc: centre (1.5255, 0.9839), through both ends and its point farthest out.
     let (centre, start, end): ([f64; 2], [f64; 2], [f64; 2]) =
         ([1.5254923566139873, 0.9839315653407356], [0.0, -8.888970788629825], [0.0, 10.856833919298804]);
-    let r = (centre[0] - start[0]).hypot(centre[1] - start[1]);
+    let r = (centre[0] - start[0]).det_hypot(centre[1] - start[1]);
     arc("Back", -9.0, start, end, [centre[0] - r, centre[1]]);
     // The two rails in the XZ plane (a sketch point (u, v) is the model point (u, 0, -v)).
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rails"}));
@@ -536,9 +537,9 @@ fn two_curves_meeting_at_a_corner_bound_their_distance_from_the_surface() {
     let q = std::f64::consts::FRAC_PI_2;
     for r in [15.0, 7.3] {
         for t0 in [0.1f64, 0.37, 1.0, 5.5] {
-            let at = |t: f64| [r * t.cos(), r * t.sin()];
-            let corner = [r * t0.cos(), r * t0.sin(), 0.0];
-            let far = [2.0 * r * (t0 - 0.4).cos(), 2.0 * r * (t0 - 0.4).sin(), 3.3 * r];
+            let at = |t: f64| [r * t.det_cos(), r * t.det_sin()];
+            let corner = [r * t0.det_cos(), r * t0.det_sin(), 0.0];
+            let far = [2.0 * r * (t0 - 0.4).det_cos(), 2.0 * r * (t0 - 0.4).det_sin(), 3.3 * r];
             for (start, end) in [(at(t0), at(t0 + q)), (at(t0 + q), at(t0))] {
                 for (a, b) in [(corner, far), (far, corner)] {
                     let mut s = Session::default();
@@ -638,7 +639,7 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     let mut s = Session::default();
     run(&mut s, "sketch.create3d", json!({"name": "Net"}));
     let (xs, ys) = ([0.0, 20.0, 40.0, 60.0, 80.0, 100.0], [0.0, 20.0, 40.0]);
-    let at = |x: f64, y: f64| [x, y, 12.0 * (PI * x / 100.0).sin()];
+    let at = |x: f64, y: f64| [x, y, 12.0 * (PI * x / 100.0).det_sin()];
     let mut spline = |points: Vec<[f64; 3]>| first(&run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"]);
     let across: Vec<String> = ys.iter().map(|&y| spline(xs.iter().map(|&x| at(x, y)).collect())).collect();
     let along: Vec<String> = xs.iter().map(|&x| spline(ys.iter().map(|&y| at(x, y)).collect())).collect();
@@ -649,12 +650,12 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     let (face, total) = areas(&mut s, &body);
     let n = 2000;
     let arch: f64 =
-        (0..n).map(|k| (1.0 + (0.12 * PI * (PI * (f64::from(k) + 0.5) / f64::from(n)).cos()).powi(2)).sqrt() * 100.0 / f64::from(n)).sum();
+        (0..n).map(|k| (1.0 + (0.12 * PI * (PI * (f64::from(k) + 0.5) / f64::from(n)).det_cos()).det_powi(2)).sqrt() * 100.0 / f64::from(n)).sum();
     let want = 40.0 * arch;
     assert!((face - want).abs() < 1e-2 * want && (total - want).abs() < 5e-3 * want, "{face} / {total} vs {want}");
     let st = s.world_state().unwrap();
     let tolerances: Vec<f64> = st.body(&body).map(|b| b.body.record().edges.iter().map(|e| e.tolerance).collect()).unwrap_or_default();
     assert_eq!(tolerances.len(), 4, "four sides: {tolerances:?}");
-    let sag = (20.0_f64 / 24.0).powi(2) * 12.0 * (PI / 100.0).powi(2) / 8.0;
+    let sag = (20.0_f64 / 24.0).det_powi(2) * 12.0 * (PI / 100.0).det_powi(2) / 8.0;
     assert!(tolerances.iter().all(|t| *t < sag), "a side's tolerance is under one sag ({sag}): {tolerances:?}");
 }

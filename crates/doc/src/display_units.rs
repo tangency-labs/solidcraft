@@ -7,6 +7,7 @@
 //! non-finite inputs retain Rust's `NaN`, `inf` and `-inf` text. Callers that require finite
 //! measurements must validate them first.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{Kind, UNITS};
@@ -164,7 +165,7 @@ pub fn format_number(x: f64, decimals: u8, f: &NumberFormat) -> Result<Shown> {
 /// like it, refuses a unit that isn't a mass unit; more than 8 decimals show as 8.
 pub fn mass_number(grams: f64, unit: &str, decimals: u8) -> Result<String> {
     let value = expr::unit_info(unit).map_or(grams, |(_, scale)| grams / scale);
-    let readable = if value != 0.0 && value.abs() < 1.0 { 1.0 - value.abs().log10().floor() } else { 0.0 };
+    let readable = if value != 0.0 && value.abs() < 1.0 { 1.0 - value.abs().det_log10().floor() } else { 0.0 };
     let places = decimals.min(8).max((readable as u8).min(8));
     Ok(format_value(grams, expr::Kind::Mass, unit, places, &NumberFormat::default())?.text)
 }
@@ -257,7 +258,7 @@ impl DegreesMinutes {
 pub fn format_degrees_minutes(radians: f64, decimals: u8, f: &NumberFormat) -> Result<DegreesMinutes> {
     let minute_scale = std::f64::consts::PI / 10_800.0;
     let total_minutes = radians / minute_scale;
-    let resolution = ((minute_scale.log10() + 9.0).ceil().max(0.0) as usize).max(usize::from(decimals) + 3);
+    let resolution = ((minute_scale.det_log10() + 9.0).ceil().max(0.0) as usize).max(usize::from(decimals) + 3);
     // W09b accepts magnitudes up to 1e12 display degrees; there are 60 minutes per degree.
     let (rounded, minutes) = round_decimal_with_limit(total_minutes, decimals, resolution, f.ties, 60e12)?;
     let (whole, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
@@ -301,7 +302,7 @@ pub fn format_number_with_step(x: f64, decimals: u8, step: f64, f: &NumberFormat
 fn format_display(x: f64, scale: f64, decimals: u8, f: &NumberFormat, step: Option<f64>) -> Result<Shown> {
     // The unit table supplies a positive finite scale. Its decimal step must be at most
     // 1e-9 internal units; the precision floor can make the effective tie window narrower.
-    let unit_resolution = (scale.log10() + 9.0).ceil().max(0.0) as usize;
+    let unit_resolution = (scale.det_log10() + 9.0).ceil().max(0.0) as usize;
     let resolution = unit_resolution.max(usize::from(decimals) + 3);
     let (rounded, value) = match step {
         Some(step) => round_decimal_step(x, step, decimals, resolution, f.ties)?,
@@ -888,6 +889,7 @@ mod tests {
 #[cfg(test)]
 mod number_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use expr::Kind::{Angle, Length, Mass, Unitless};
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {
@@ -1236,7 +1238,7 @@ mod number_tests {
             (Length, "km", 15),
         ] {
             let scale = expr::unit_info(unit).unwrap().1;
-            let quantum = 10.0_f64.powi(-resolution);
+            let quantum = 10.0_f64.det_powi(-resolution);
             for (distance, expected) in [(0.4, "1"), (0.6, "0")] {
                 let internal = (0.5 - distance * quantum) * scale;
                 assert_eq!(
@@ -1667,7 +1669,7 @@ mod number_tests {
             if parsed == 0.0 {
                 assert!(!shown.value.is_sign_negative() && !shown.text.starts_with('−'));
             }
-            let step = 10.0_f64.powi(-i32::from(dp));
+            let step = 10.0_f64.det_powi(-i32::from(dp));
             let resolution = if bare { 9 } else { base_resolution }.max(usize::from(dp) + 3);
             assert!(
                 decimal_within_bound(display.unwrap(), &canonical, dp, resolution),

@@ -355,7 +355,7 @@
           5.0
         ]
       },
-      "refused_as": "too large: the largest Radius that fits is 1.99"
+      "refused_as": "too large: it builds at a Radius of 1.99"
     }
   ],
   "case": "17346-drafted-wall-near-miss-r5-over-r2-refused",

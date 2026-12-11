@@ -1,5 +1,7 @@
 //! The snapshot contract: edges, corners and free-form faces.
 
+use cad_geom::det::DetMath;
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -58,7 +60,7 @@ fn edges_are_named_exact_and_traced_by_the_mesh() {
                 assert!((axis.get()[2].abs() - 1.0).abs() < 1e-9 && (angle - 2.0 * PI).abs() < 1e-9, "{}: a full circle", e.name);
                 for v in &e.path {
                     let p = at(b, *v);
-                    assert!(((p[0] - 10.0).hypot(p[1] - 10.0) - 3.0).abs() < 1e-6, "{}", e.name);
+                    assert!(((p[0] - 10.0).det_hypot(p[1] - 10.0) - 3.0).abs() < 1e-6, "{}", e.name);
                 }
             }
             _ => panic!("{}: {:?}", e.name, e.curve),

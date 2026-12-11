@@ -57,7 +57,7 @@ view.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. A component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Sketches folder to show every sketch in it, or to hide them all when all of them show; **Show All Sketches** and **Hide All Sketches** in the folder's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
@@ -136,6 +136,16 @@ view.
   preset turned it off.
   With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
   pans, and the wheel zooms. **Free orbit** remains a separate preference.
+
+  **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
+  its own it pans; with the left or right button held too it turns the view; letting that button
+  go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
+  view again. The drag changes between turning and zooming without being let go of. A middle
+  click brings the point under the pointer to the middle of the view, and orbits turn about that
+  point until Home, Fit or a standard view; zooming and panning keep it. Each view keeps its own
+  point, unless the views' orientations are linked: then they share it. A middle double-click
+  fits. A left or right click pressed while the middle button is held is part of the gesture: it
+  selects nothing and opens no menu, whichever button is let go first.
 
   **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer

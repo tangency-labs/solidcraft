@@ -6,7 +6,7 @@
 use std::f64::consts::PI;
 
 use crate::weld_tolerance::Level;
-use solidcore_record::{Loop2, Vec2};
+use cad_values::{Loop2, Vec2};
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;

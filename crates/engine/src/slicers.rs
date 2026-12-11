@@ -62,14 +62,15 @@ impl IconSource {
     }
 }
 
-/// What a mesh can be sent to. `Slicer` is the only kind there is. It is the extension point for a
-/// later Send to App: a new kind would name programs that are not slicers (a viewer, a CAM tool, a
-/// converter), each with its own accepted formats and way of taking a file, and would send through
-/// the same pipeline as `file.send_to_slicer` (write the file, find the target, start it and wait if
-/// it needs that, hand the file over, report).
+/// What a file can be sent to. `Slicer` is the table below and what `file.slicers` lists. `App` is
+/// Send to App (RFC 0018): a program the user added that is not a slicer (a viewer, a CAM tool, a
+/// converter), with its own accepted formats and argument template (see [`crate::apps`], which
+/// resolves and starts it). Both send through the same pipeline (write the file, find the target,
+/// start it, report).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetKind {
     Slicer,
+    App,
 }
 
 /// How a target takes the file it is sent.
@@ -359,7 +360,8 @@ pub(crate) fn busctl_program() -> String {
 
 /// [`detect`] over the folders in `env`. Every install of a slicer is listed: when there are
 /// several of one, each gets its own id (`prusa#<where it was found>`, the same on every run) and a
-/// name that says which it is (`PrusaSlicer (system)`, `PrusaSlicer (Flatpak, beta)`).
+/// name that says which it is (`PrusaSlicer (system)`, `PrusaSlicer (Flatpak, beta)`, for macOS
+/// bundles their version or folder: `PrusaSlicer 2.9.7`, see [`tell_apart`]).
 pub fn detect_in(env: &Env) -> Vec<Slicer> {
     // (slicer, which program it starts, where it was found)
     let mut found: Vec<(Slicer, String, PathBuf)> = Vec::new();
@@ -408,17 +410,22 @@ pub fn detect_in(env: &Env) -> Vec<Slicer> {
                 id = format!("{}#{slug}-{n}", s.id);
                 n += 1;
             }
-            let mut name = format!("{} ({})", s.name, install_label(env, &s.command, origin));
-            let mut n = 2;
-            while labels.contains(&name) {
-                name = format!("{} ({} {n})", s.name, install_label(env, &s.command, origin));
-                n += 1;
+            slicer.id = id;
+            // Application bundles are told apart by their version or folder below, with any others of the same name.
+            if app_bundle(s).is_none() {
+                let mut name = format!("{} ({})", s.name, install_label(env, &s.command, origin));
+                let mut n = 2;
+                while labels.contains(&name) {
+                    name = format!("{} ({} {n})", s.name, install_label(env, &s.command, origin));
+                    n += 1;
+                }
+                slicer.name = name;
             }
-            (slicer.id, slicer.name) = (id, name);
         }
         labels.push(slicer.name.clone());
         out.push(slicer);
     }
+    tell_apart_in(&mut out, env.home.as_deref());
     let order = |s: &Slicer| (TARGETS.iter().position(|k| k.id == s.base_id()).unwrap_or(usize::MAX), s.name.to_lowercase(), s.id.clone());
     out.sort_by_key(order);
     out
@@ -735,11 +742,136 @@ fn program_folders(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
 
 fn mac_apps(env: &Env, add: &mut impl FnMut(Slicer, &Path)) {
     for dir in &env.app_dirs {
-        for app in entries(dir) {
+        let top = entries(dir);
+        // Some installers put the application one folder down (`Original Prusa Drivers/PrusaSlicer.app`):
+        // a folder that is not itself an application, nor a link to one elsewhere, is looked into once.
+        let folder = |p: &&PathBuf| !file_name(p).ends_with(".app") && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        // By name, so which folders are looked into does not change from one run to the next.
+        let mut folders: Vec<&PathBuf> = top.iter().filter(folder).collect();
+        folders.sort();
+        let nested: Vec<PathBuf> = folders.into_iter().take(MAX_NESTED_FOLDERS).flat_map(|d| entries(d)).collect();
+        for app in top.into_iter().chain(nested) {
             let name = file_name(&app);
             let Some(stem) = name.strip_suffix(".app") else { continue };
             let Some(known) = known_for(stem) else { continue };
             add(known_slicer(known, vec!["open".into(), "-a".into(), s(&app)], mac_icon(&app)), &app);
+        }
+    }
+}
+
+/// Most folders looked into, one level down, in one folder of applications.
+const MAX_NESTED_FOLDERS: usize = 200;
+
+/// Largest `Info.plist` read.
+const MAX_PLIST_BYTES: u64 = 256 * 1024;
+
+/// The version of a `.app` bundle, from `CFBundleShortVersionString` in its `Contents/Info.plist`,
+/// else from `CFBundleVersion`, without the program name in front of it (PrusaSlicer writes
+/// `PrusaSlicer PrusaSlicer-2.9.7` and `PrusaSlicer-2.9.7`; both give `2.9.7`). Read from the file,
+/// never by running the program; `None` when there is no such file, it is not an XML property list,
+/// or neither value has a version in it.
+fn bundle_version(app: &Path) -> Option<String> {
+    use std::io::Read as _;
+    // A link to a pipe or a device says it is empty and never ends, and opening a pipe waits for a
+    // writer: only a file is opened (the link followed), and no more of it is read than a property
+    // list may take.
+    let plist = app.join("Contents/Info.plist");
+    if !std::fs::metadata(&plist).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(plist).ok()?;
+    let mut text = String::new();
+    file.take(MAX_PLIST_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
+    plist_version(&text)
+}
+
+/// [`bundle_version`] of the text of an `Info.plist`.
+fn plist_version(xml: &str) -> Option<String> {
+    ["CFBundleShortVersionString", "CFBundleVersion"].into_iter().find_map(|key| plist_string(xml, key).and_then(version_in))
+}
+
+/// The `<string>` value of `key` in an XML property list: the element right after the key, and
+/// only when it is a string with text in it.
+fn plist_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let tag = format!("<key>{key}</key>");
+    let after_key = xml[xml.find(&tag)? + tag.len()..].trim_start();
+    let value = after_key.strip_prefix("<string>")?;
+    Some(value[..value.find('<')?].trim())
+}
+
+/// The version in a version string, without any names in front of it: from the first digit that
+/// starts the string or follows a space or a hyphen (`PrusaSlicer PrusaSlicer-2.9.7` gives `2.9.7`,
+/// a digit inside a name such as `Slic3r` does not count).
+fn version_in(value: &str) -> Option<String> {
+    let at = value.char_indices().find(|&(i, c)| c.is_ascii_digit() && (i == 0 || value[..i].ends_with(['-', ' '])))?.0;
+    let version = &value[at..];
+    (version.len() <= 40 && !version.contains(['<', '&']) && !version.chars().any(char::is_control)).then(|| version.to_string())
+}
+
+/// The application bundle a slicer's command starts (`open -a <bundle>`), if it is one.
+fn app_bundle(slicer: &Slicer) -> Option<&Path> {
+    match slicer.command.as_slice() {
+        [open, a, app, ..] if open == "open" && a == "-a" => Some(Path::new(app)),
+        _ => None,
+    }
+}
+
+/// The name a program the user added is listed under beside another install of the same slicer:
+/// `name` and its version (`PrusaSlicer 2.9.7`, read from a macOS bundle's `Info.plist`), else the
+/// name of the folder it is in (`PrusaSlicer (bin)`).
+pub fn added_name(slicer: &Slicer, name: &str) -> String {
+    if let Some(version) = app_bundle(slicer).and_then(bundle_version) {
+        return format!("{name} {version}");
+    }
+    match Path::new(slicer.program()).parent().map(file_name).filter(|f| !f.is_empty()) {
+        Some(folder) => format!("{name} ({folder})"),
+        None => name.to_string(),
+    }
+}
+
+/// Give every entry of a list a name of its own, short enough for a narrow list. Entries that read
+/// the same get the version of their application when each has a different one (`PrusaSlicer
+/// 2.9.7`; macOS bundles, read from `Info.plist`), else the name of the folder their program is in
+/// (`PrusaSlicer (Original Prusa Drivers)`), else that whole folder, else the whole program path.
+/// Other entries keep their names.
+pub fn tell_apart(list: &mut [Slicer]) {
+    tell_apart_in(list, Env::current().home.as_deref());
+}
+
+/// [`tell_apart`], with folders in `home` written from `~`.
+fn tell_apart_in(list: &mut [Slicer], home: Option<&Path>) {
+    let program = |s: &Slicer| PathBuf::from(s.program());
+    let folder = |s: &Slicer| program(s).parent().map(Path::to_path_buf).unwrap_or_default();
+    let from_home = |dir: &Path| match home.and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Some(rel) => format!("~/{}", rel.display()),
+        None => dir.display().to_string(),
+    };
+    let last = |dir: &Path| if home.is_some_and(|h| dir == h) { "~".to_string() } else { file_name(dir) };
+    let names: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
+    for name in &names {
+        let group: Vec<usize> = (0..list.len()).filter(|&i| names[i] == *name).collect();
+        if group.len() < 2 || list[group[0]].name != *name {
+            continue;
+        }
+        let distinct = |labels: &[String]| labels.iter().enumerate().all(|(i, l)| !l.is_empty() && !labels[..i].contains(l));
+        let each = |label: &dyn Fn(&Slicer) -> Option<String>| group.iter().map(|&i| label(&list[i]).unwrap_or_default()).collect::<Vec<_>>();
+        let versions = each(&|s| app_bundle(s).and_then(bundle_version));
+        let named: Vec<String> = if distinct(&versions) {
+            versions.iter().map(|v| format!("{name} {v}")).collect()
+        } else {
+            let forms =
+                [each(&|s| Some(last(&folder(s)))), each(&|s| Some(from_home(&folder(s)))), each(&|s| Some(program(s).display().to_string()))];
+            match forms.iter().find(|f| distinct(f)) {
+                Some(labels) => labels.iter().map(|l| format!("{name} ({l})")).collect(),
+                None => continue,
+            }
+        };
+        for (&i, n) in group.iter().zip(named) {
+            list[i].name = n;
         }
     }
 }
@@ -881,6 +1013,15 @@ fn with_file(args: &[String], path: &str) -> Vec<String> {
 }
 
 impl Slicer {
+    /// What this entry starts, as a path to show: the application bundle of an `open -a` command,
+    /// else the command's program.
+    pub fn program(&self) -> &str {
+        match self.command.as_slice() {
+            [open, a, app, ..] if open == "open" && a == "-a" => app,
+            command => command.first().map_or("", String::as_str),
+        }
+    }
+
     /// The id without the `#<where>` that tells installs of one slicer apart: `prusa` for
     /// `prusa#comprusa3dprusaslicer`.
     pub fn base_id(&self) -> &str {
@@ -1101,10 +1242,17 @@ fn bus_list(program: &str, limit: std::time::Duration) -> Bus {
         // blocked reader behind until that process lets go.
         let Some(mut stdout) = child.stdout.take() else { return Bus::Unknown };
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = start_reader(move || {
             let mut text = String::new();
             let _ = tx.send(stdout.read_to_string(&mut text).ok().map(|_| text));
         });
+        // A system out of threads gives no reader, and reading here could wait forever on a pipe a
+        // left-over process holds open: the list can't be had, so `busctl` is ended (#26214).
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Bus::Unknown;
+        }
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -1124,6 +1272,23 @@ fn bus_list(program: &str, limit: std::time::Duration) -> Bus {
             _ => Bus::Unknown,
         }
     }
+}
+
+/// Start the thread that reads `busctl`'s list. An error when the system gives no thread (its
+/// thread limit is reached), which tests can have it do.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn start_reader(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REFUSE_THREADS.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    std::thread::Builder::new().name("busctl reader".into()).spawn(work).map(drop)
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Tests: [`start_reader`] on this thread is refused while set.
+    static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The first column of each line: the bus names.
@@ -1730,6 +1895,30 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// At the system's thread limit there is no thread to read the list on: the bus can't be told,
+    /// and the app goes on instead of ending (#26214). `busctl` is ended, not left running.
+    #[cfg(unix)]
+    #[test]
+    fn a_busctl_whose_reader_thread_is_refused_is_unknown_and_ended() {
+        let root = scratch("busctl-refused");
+        let answers = fake_program(&root, "answers", "echo ':1.5 1 x'");
+        let hang = fake_program(&root, "hang", "exec sleep 30");
+        let refused = |program: &str| {
+            REFUSE_THREADS.with(|r| r.set(true));
+            let started = std::time::Instant::now();
+            let listed = bus_list(program, std::time::Duration::from_secs(10));
+            REFUSE_THREADS.with(|r| r.set(false));
+            (listed, started.elapsed())
+        };
+        assert_eq!(refused(&answers).0, Bus::Unknown);
+        let (listed, took) = refused(&hang);
+        assert_eq!(listed, Bus::Unknown);
+        assert!(took < std::time::Duration::from_secs(5), "ended at once, not waited for: {took:?}");
+        // With a thread the list is read as before.
+        assert!(matches!(bus_list(&answers, std::time::Duration::from_secs(5)), Bus::Names(_)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn mac_installs_are_labelled_by_their_application_not_by_open() {
         let root = scratch("mac-labels");
@@ -1742,9 +1931,149 @@ mod tests {
         let found = detect_in(&env);
         let listed: Vec<(&str, &str)> = found.iter().map(|f| (f.id.as_str(), f.name.as_str())).collect();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|(_, n)| *n == "PrusaSlicer (system)"), "{listed:?}");
+        // No version to read in these bundles, and both folders are called Applications: the whole
+        // folders tell them apart (#29522: both read "system" before).
+        let system_name = format!("PrusaSlicer ({})", root.join("Applications").display());
+        assert!(listed.iter().any(|(_, n)| *n == system_name), "{listed:?}");
         assert!(listed.iter().any(|(_, n)| *n == "PrusaSlicer (~/Applications)"), "{listed:?}");
         assert_ne!(listed[0].0, listed[1].0, "own ids");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An empty `.app` bundle whose `Info.plist` gives `short` as `CFBundleShortVersionString` and
+    /// `version` as `CFBundleVersion`.
+    fn bundle(app: &Path, short: &str, version: &str) {
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>PrusaSlicer</string>\n<key>CFBundleShortVersionString</key>\n\t<string>{short}</string>\n<key>CFBundleVersion</key>\n\t<string>{version}</string>\n</dict></plist>\n"
+        );
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+    }
+
+    /// An `Info.plist` larger than a property list may be is not read, and one that is not a file
+    /// (a folder, or on Unix a pipe nothing writes to) gives no version at once.
+    #[test]
+    fn an_info_plist_too_large_or_not_a_file_gives_no_version() {
+        let root = scratch("plist-limits");
+        let big = root.join("Big.app");
+        bundle(&big, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        assert_eq!(bundle_version(&big).as_deref(), Some("2.9.7"));
+        let mut text = std::fs::read_to_string(big.join("Contents/Info.plist")).unwrap();
+        text.push_str(&" ".repeat(MAX_PLIST_BYTES as usize));
+        std::fs::write(big.join("Contents/Info.plist"), text).unwrap();
+        assert_eq!(bundle_version(&big), None);
+        let folder = root.join("Folder.app");
+        std::fs::create_dir_all(folder.join("Contents/Info.plist")).unwrap();
+        assert_eq!(bundle_version(&folder), None);
+        // A pipe with nothing writing to it: opening it would wait for ever, so it is never opened.
+        #[cfg(unix)]
+        {
+            let pipe = root.join("Pipe.app/Contents/Info.plist");
+            std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let app = root.join("Pipe.app");
+            std::thread::spawn(move || tx.send(bundle_version(&app)));
+            // Only a guard: a hang fails the test instead of stopping it.
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(None), "the pipe was opened");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #29522: the Original Prusa Drivers installer puts PrusaSlicer one folder down in
+    /// `/Applications`, and two installs are told apart by the version in their `Info.plist`.
+    #[test]
+    fn mac_bundles_one_folder_down_are_found_and_named_by_their_version() {
+        let root = scratch("mac-nested");
+        let apps = root.join("Applications");
+        let drivers = apps.join("Original Prusa Drivers");
+        // The two values as PrusaSlicer's own bundles have them.
+        bundle(&apps.join("PrusaSlicer-3.0.0-alpha11.app"), "PrusaSlicer PrusaSlicer-3.0.0-alpha11", "PrusaSlicer-3.0.0-alpha11");
+        bundle(&drivers.join("PrusaSlicer.app"), "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        // Its companion beside it is not a slicer, and a bundle is not looked into.
+        bundle(&drivers.join("PrusaSlicer G-code Viewer.app"), "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        bundle(&apps.join("Safari.app/Contents/OrcaSlicer.app"), "2.3.1", "2.3.1");
+        let env = Env { app_dirs: vec![apps.clone()], ..Env::default() };
+        let found = detect_in(&env);
+        let mut named: Vec<(&str, &str)> = found.iter().map(|f| (f.name.as_str(), f.command[2].as_str())).collect();
+        named.sort();
+        let (v2, v3) = (drivers.join("PrusaSlicer.app"), apps.join("PrusaSlicer-3.0.0-alpha11.app"));
+        assert_eq!(named, [("PrusaSlicer 2.9.7", v2.to_str().unwrap()), ("PrusaSlicer 3.0.0-alpha11", v3.to_str().unwrap())]);
+        assert!(found.iter().all(|f| f.base_id() == "prusa") && found[0].id != found[1].id, "{found:?}");
+        // The same version twice: the names of their folders tell them apart.
+        bundle(&v3, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        let mut names: Vec<String> = detect_in(&env).into_iter().map(|f| f.name).collect();
+        names.sort();
+        assert_eq!(names, ["PrusaSlicer (Applications)", "PrusaSlicer (Original Prusa Drivers)"]);
+        // One install alone keeps the plain name.
+        std::fs::remove_dir_all(&v3).unwrap();
+        assert_eq!(detect_in(&env).into_iter().map(|f| f.name).collect::<Vec<_>>(), ["PrusaSlicer"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_bundle_version_is_read_without_the_program_name() {
+        let plist = |v: &str| {
+            format!("<dict><key>CFBundleName</key><string>PrusaSlicer</string><key>CFBundleShortVersionString</key><string>{v}</string></dict>")
+        };
+        // As PrusaSlicer's own bundles write them.
+        assert_eq!(plist_version(&plist("PrusaSlicer PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
+        assert_eq!(plist_version(&plist("PrusaSlicer PrusaSlicer-2.9.7")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version(&plist("PrusaSlicer-2.9.7")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version(&plist("Slic3r-1.3.0")).as_deref(), Some("1.3.0"));
+        assert_eq!(plist_version(&plist("PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
+        assert_eq!(plist_version(&plist(" 5.9.1 ")).as_deref(), Some("5.9.1"));
+        assert_eq!(plist_version(&plist("Bambu Studio 2.1")).as_deref(), Some("2.1"));
+        // No version in the short string: the bundle version, read the same way.
+        let both = |short: &str, long: &str| {
+            format!("<dict><key>CFBundleShortVersionString</key><string>{short}</string><key>CFBundleVersion</key><string>{long}</string></dict>")
+        };
+        assert_eq!(plist_version(&both("PrusaSlicer", "PrusaSlicer-3.0.0-alpha11")).as_deref(), Some("3.0.0-alpha11"));
+        assert_eq!(plist_version(&both("PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.6")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version(&both("beta", "nightly")), None);
+        assert_eq!(plist_version(&plist("beta")), None);
+        assert_eq!(plist_version(&plist("")), None);
+        assert_eq!(plist_version(&plist(&"1".repeat(41))), None);
+        assert_eq!(plist_version("<dict><key>CFBundleShortVersionString</key></dict>"), None);
+        // Only the key's own value: an empty string or another type is no version, whatever follows.
+        let after =
+            |value: &str| format!("<dict><key>CFBundleShortVersionString</key>{value}<key>CFBundleName</key><string>Tool 9.1</string></dict>");
+        assert_eq!(plist_version(&after("<string/>")), None);
+        assert_eq!(plist_version(&after("<integer>5</integer>")), None);
+        assert_eq!(plist_version(&after("<string></string>")), None);
+        assert_eq!(plist_version(&after("\n\t<string>2.9.7</string>")).as_deref(), Some("2.9.7"));
+        assert_eq!(plist_version("bplist00\u{0}\u{1}"), None);
+        assert_eq!(plist_version(""), None);
+    }
+
+    /// A program the user added and a found one with the same name (#29522), and names that differ.
+    #[test]
+    fn entries_with_the_same_name_get_a_version_else_a_folder_else_their_path() {
+        let root = scratch("tell-apart");
+        let (a, b) = (root.join("a/PrusaSlicer.app"), root.join("b/PrusaSlicer.app"));
+        bundle(&a, "PrusaSlicer PrusaSlicer-2.9.7", "PrusaSlicer-2.9.7");
+        bundle(&b, "PrusaSlicer PrusaSlicer-3.0.0-alpha11", "PrusaSlicer-3.0.0-alpha11");
+        let entry = |id: &str, name: &str, command: Vec<String>| Slicer { id: id.into(), name: name.into(), command, icon: None, prusa_major: None };
+        let app = |p: &Path| vec!["open".to_string(), "-a".into(), p.to_str().unwrap().into()];
+        let names = |mut list: Vec<Slicer>, home: Option<&Path>| {
+            tell_apart_in(&mut list, home);
+            list.into_iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        let orca = entry("orca", "OrcaSlicer", vec!["/usr/bin/orca-slicer".into()]);
+        assert_eq!(
+            names(vec![entry("custom", "PrusaSlicer", app(&a)), orca.clone(), entry("prusa", "PrusaSlicer", app(&b))], None),
+            ["PrusaSlicer 2.9.7", "OrcaSlicer", "PrusaSlicer 3.0.0-alpha11"]
+        );
+        // No version to read (programs, not bundles): the names of their folders.
+        let home = Path::new("/home/me");
+        let program = |path: &str| entry("custom", "Prusa", vec![path.into()]);
+        assert_eq!(names(vec![program("/home/me/bin/prusa"), program("/opt/prusa/prusa")], Some(home)), ["Prusa (bin)", "Prusa (prusa)"]);
+        // Folders of the same name: the whole folder, from `~` in the home folder.
+        assert_eq!(names(vec![program("/home/me/bin/prusa"), program("/usr/bin/prusa")], Some(home)), ["Prusa (~/bin)", "Prusa (/usr/bin)"]);
+        // The same folder: the whole path.
+        assert_eq!(names(vec![program("/opt/prusa"), program("/opt/prusa-old")], None), ["Prusa (/opt/prusa)", "Prusa (/opt/prusa-old)"]);
+        // Names that differ, and a single entry, stay as they are.
+        assert_eq!(names(vec![orca, entry("custom", "PrusaSlicer", app(&a))], None), ["OrcaSlicer", "PrusaSlicer"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

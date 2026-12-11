@@ -377,7 +377,3 @@ pub struct ProfileImportResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "settings_tests.rs"]
-mod tests;

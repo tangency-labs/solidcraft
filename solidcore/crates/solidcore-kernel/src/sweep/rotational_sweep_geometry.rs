@@ -966,14 +966,16 @@ impl RotationalSweepGeometry {
         // (status not checked upstream; the fork passes it on, c8f6a31)
         a2p.set_canonical(rot_center, x_vect, y_vect)?;
 
-        // degree 2
-        let circle = BSplineCurve::create_circle_segment(
+        // degree 2 (use `CONIC_ANGLE_TOL_DEG` rather than `DEFAULT_ANGLE_TOL` = 0.01 deg so
+        // near-full partial turns in (359.99, 359.99999) deg keep their end vertex open, #30054)
+        let circle = BSplineCurve::create_circle_segment_tol(
             3,
             &a2p,
             rad,
             0.0,
             self.angle,
             NurbCircleParam::Quadratic,
+            crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
         )?;
 
         Ok(Some((Curve::from(circle), orig_vertex_tolerance)))

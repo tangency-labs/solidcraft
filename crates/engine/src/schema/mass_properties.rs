@@ -41,7 +41,8 @@ pub struct RigidMass {
     /// Inertia tensor about the centre of mass, world axes, kg·mm², row by row: the moments on
     /// the diagonal (Ixx = ∫ (y² + z²) dm …), the negated products of inertia off it
     /// (−∫ x y dm …), as URDF and most dynamics libraries take it. `null` when a closed body's
-    /// mesh does not close (a warning names it).
+    /// inertia is unknown: a mesh body whose mesh does not close, or a failed exact integration
+    /// (a warning names it).
     pub inertia_world_kg_mm2: Option<[[f64; 3]; 3]>,
     /// The same tensor in the frame's axes, kg·mm². `null` as above, or when the frame is
     /// scaled (its axes are not a rotation).
@@ -96,7 +97,8 @@ pub struct OccurrenceMass {
     pub bodies: Vec<BodyMassEntry>,
     /// Bodies left out because they are not closed solids.
     pub open_bodies_skipped: usize,
-    /// The closed bodies whose mesh does not close (or whose inertia could not be worked out):
+    /// The closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a
+    /// failed exact integration):
     /// they count in `mass`, but their inertia is unknown, which leaves `mass.inertia_*` `null`.
     /// Omitted when every closed body has one. `mass.partial_inertia_*` then holds the tensor
     /// of the others.
@@ -144,7 +146,3 @@ pub struct AssemblyMassResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "mass_properties_tests.rs"]
-mod tests;

@@ -171,8 +171,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ("ui.template_for_new_assembly_drawings", "pref_assembly_drawing_template", &mut p.assembly_drawing_template, true),
                 ] {
                     let file = super::is_template_file(chosen).then(|| chosen.clone());
-                    let mut names: Vec<String> =
-                        template::BUILT_INS.iter().copied().filter(|name| super::is_template_for(name, assembly)).map(str::to_string).collect();
+                    let mut names: Vec<String> = super::templates_for(assembly).into_iter().map(str::to_string).collect();
                     let mut titles: Vec<String> = names.iter().filter_map(|name| template::title(name)).collect();
                     if let Some(file) = &file {
                         let shown = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
@@ -204,7 +203,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
-                    app.pick_open_for(&["scdwg", "json"], move |app, path| {
+                    app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
                         // belongs to nothing any more.
                         if !app.prefs_window.shell.open {

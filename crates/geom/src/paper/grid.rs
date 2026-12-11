@@ -25,7 +25,7 @@ use super::cubic_pieces::cubic_pieces;
 use super::{Clip, Invalid, Item, ObjectKind, Picture, Prepared, Result, arc_pieces, require};
 use crate::Aabb2;
 use crate::prelude::*;
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 /// The largest number put on a grid, in millimetres either way: far past any scene's 2e5.
 const MAX_NUMBER_MM: f64 = 9e9;
@@ -237,7 +237,7 @@ impl Prepared<'_> {
                         items.push(GridItem::Fill { loops });
                     }
                     Item::Picture(picture) => {
-                        let clip = self.clips.get(&group.object).filter(|clip| !clip.holds_all(&picture.rect)).copied();
+                        let clip = picture.clip.or(self.clips.get(&group.object).copied()).filter(|clip| !clip.holds_all(&picture.rect));
                         let shown = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
                         items.push(GridItem::Picture { picture: *picture, clip, visible: picture.rect.intersection(&shown) });
                     }

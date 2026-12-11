@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.wedge": "Wedge"
+  },
+  "ar": {
+    "ui.wedge": "إسفين"
+  },
+  "de": {
+    "ui.wedge": "Keil"
+  },
+  "es": {
+    "ui.wedge": "Cuña"
+  },
+  "fr": {
+    "ui.wedge": "Coin"
+  },
+  "he": {
+    "ui.wedge": "טריז"
+  },
+  "ja": {
+    "ui.wedge": "くさび"
+  },
+  "vi": {
+    "ui.wedge": "Hình nêm"
+  },
+  "zh": {
+    "ui.wedge": "楔形"
+  },
+  "ko": {
+    "ui.wedge": "쐐기"
+  }
+}

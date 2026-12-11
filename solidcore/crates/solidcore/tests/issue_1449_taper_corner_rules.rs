@@ -162,33 +162,109 @@ fn curve_extension_closes_the_strip_into_its_ridge() {
     assert_rel(v, strip_volume(), 1e-9);
 }
 
-/// The strip drafted so that its long walls meet just at the far end: the far end would
-/// pinch to the ridge, so it is still refused where the short wall closes.
+/// The strip drafted so that its long walls meet just at the far end (10 tan(angle) = 1,
+/// the half-width) closes there into its ridge, with no far cap: the 5 faces of the strip's
+/// closed solid, the hip roof's volume at t = 0.1,
+/// b^2 (3 a - b) / (12 t) = 4 * 58 / 1.2 = 580 / 3. It was refused where the short wall
+/// closes.
 #[test]
-fn a_ridge_on_the_far_end_is_still_refused() {
+fn a_ridge_on_the_far_end_closes_there() {
     let mut k = kernel();
-    let curves = strip();
-    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    // 10 tan(angle) = 1, the half-width
     let angle = det::atan(0.1_f64).to_degrees();
-    let TaperExtrude::Refused(refusal) = create_taper_extrude_with_corner(
-        &mut k,
+    let (faces, v) = built(&mut k, &strip(), angle, OffsetCornerType::LinearExtension);
+    assert_eq!(faces, 5);
+    assert_rel(v, 580.0 / 3.0, 1e-9);
+}
+
+/// The taper of a rectangle `a` x `b` with linear corners to `height` at `slope` (the
+/// walls' lean in per unit of height), capped at both ends.
+fn rectangle_taper(k: &mut Kernel, a: f64, b: f64, height: f64, slope: f64) -> TaperExtrude {
+    let curves = polygon(&[p(0.0, 0.0), p(a, 0.0), p(a, b), p(0.0, b)]);
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let angle = det::atan(slope).to_degrees();
+    create_taper_extrude_with_corner(
+        k,
         &refs,
-        10.0,
+        height,
         angle,
         3,
         OffsetCornerType::LinearExtension,
     )
-    .unwrap() else {
-        panic!("built");
+    .unwrap()
+}
+
+/// #29957: a rectangle drafted in so that its walls close exactly at the far end (slope
+/// times height half the narrower side) closes there, with no far cap: 30 x 30 at slope 1
+/// over 15 into the pyramid 30^2 * 15 / 3 = 4500, its apex (15, 15, 15); 30 x 50 at 0.75
+/// over 20 into the hip roof with a ridge 50 - 30 = 20 long at the top,
+/// h b (2 a + ridge) / 6 = 20 * 30 * (100 + 20) / 6 = 12000; and that at a hundredth, 0.3 x
+/// 0.5 at 0.75 over 0.2, 0.2 * 0.3 * (1 + 0.2) / 6 = 0.012. Each was refused, at the
+/// profile's first corner. The square's neighbouring slopes build as before: 0.999 the
+/// frustum to a top 30 - 2 * 15 * 0.999 = 0.03 across, 15 (900 + 0.0009 + 0.9) / 3 =
+/// 4504.5045, 6 faces; 1.001 the pyramid closing at 15 / 1.001, 900 (15 / 1.001) / 3.
+#[test]
+fn walls_closing_exactly_at_the_far_end_close_there() {
+    // a, b, height, slope, volume, faces, the highest vertex's height
+    let cases = [
+        (30.0, 30.0, 15.0, 1.0, 4500.0, 5, 15.0),
+        (30.0, 50.0, 20.0, 0.75, 12_000.0, 5, 20.0),
+        (0.3, 0.5, 0.2, 0.75, 0.012, 5, 0.2),
+        (30.0, 30.0, 15.0, 0.999, 4504.5045, 6, 15.0),
+        (30.0, 30.0, 15.0, 1.001, 4500.0 / 1.001, 5, 15.0 / 1.001),
+    ];
+    for (a, b, height, slope, want, faces, top) in cases {
+        let mut k = kernel();
+        let result = rectangle_taper(&mut k, a, b, height, slope);
+        let TaperExtrude::Solid(mut body) = result else {
+            panic!("{a} x {b} over {height} at {slope}: {result:?}");
+        };
+        assert!(is_manifold_solid(&body).unwrap(), "{a} x {b} at {slope}");
+        assert_eq!(body.face_list().len(), faces, "{a} x {b} at {slope}");
+        let highest = body
+            .vertex_list()
+            .iter()
+            .map(|&v| body.vertex(v).unwrap().point.z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            (highest - top).abs() <= 1e-9 * top,
+            "{a} x {b} at {slope}: {highest}"
+        );
+        assert_rel(volume(&k, &mut body), want, 1e-9);
+    }
+}
+
+/// A 30 x 30 square with its corner (30, 30) cut back 1 along both sides, drafted at
+/// slope 1: the bevel's wall closes where the inset sides x = y = 30 - d meet on its inset
+/// x + y = 59 - d sqrt 2, at d = 1 / (2 - sqrt 2) = 1 + sqrt 2 / 2, while the square is
+/// still 2 (15 - d) across. Tapered to exactly that height the far cap would pinch at
+/// (30 - d, 30 - d): refused there, at the far end (#29957).
+#[test]
+fn a_wall_closing_on_the_far_end_with_the_section_open_is_refused_there() {
+    let mut k = kernel();
+    let d = 1.0 + 0.5 * std::f64::consts::SQRT_2;
+    let curves = polygon(&[
+        p(0.0, 0.0),
+        p(30.0, 0.0),
+        p(30.0, 29.0),
+        p(29.0, 30.0),
+        p(0.0, 30.0),
+    ]);
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let result = create_taper_extrude_with_corner(
+        &mut k,
+        &refs,
+        d,
+        45.0,
+        3,
+        OffsetCornerType::LinearExtension,
+    )
+    .unwrap();
+    let TaperExtrude::Refused(refusal) = result else {
+        panic!("built: {result:?}");
     };
     assert_eq!(refusal.reason, TaperCornerRefusal::WallCloses);
-    // at a corner of a short wall, the walls that close
-    let corners = [p(0.0, 0.0), p(20.0, 0.0), p(20.0, 2.0), p(0.0, 2.0)];
-    assert!(
-        corners.iter().any(|c| c.distance(refusal.corner) <= 1e-12),
-        "{refusal:?}"
-    );
+    let at = Vec3::new(30.0 - d, 30.0 - d, d);
+    assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
 }
 
 /// A 3-4-5 triangle drafted 45 degrees in: every wall's section shrinks to the incentre

@@ -5,9 +5,10 @@
 //! of a fusion seam with an arc tighter than the weld, or between its widest part and the
 //! resistance seam's.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::{Body, SmlibCheck, box_solid, validity};
 
 use super::*;
@@ -53,7 +54,7 @@ fn cap(a: f64, h: f64) -> f64 {
 /// The circular segment `2a` across and `h` high (the cap's cross-section).
 fn segment(a: f64, h: f64) -> f64 {
     let r = (a * a + h * h) / (2.0 * h);
-    r * r * ((r - h) / r).acos() - (r - h) * (2.0 * r * h - h * h).sqrt()
+    r * r * ((r - h) / r).det_acos() - (r - h) * (2.0 * r * h - h * h).sqrt()
 }
 
 /// The zone's radii at the top face and at its bottom.

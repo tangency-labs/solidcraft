@@ -7,6 +7,7 @@
 //! stays when both run the same way. The kept pieces chain into loops: outer loops counter-clockwise,
 //! holes clockwise.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
 
@@ -90,7 +91,7 @@ fn fraction(p: &Prim, x: Vec2) -> f64 {
             if l2 > 0.0 { (x - a).dot(d) / l2 } else { 0.0 }
         }
         Prim::Arc { c, a0, sweep, .. } => {
-            let a = (x.y - c.y).atan2(x.x - c.x);
+            let a = (x.y - c.y).det_atan2(x.x - c.x);
             let along = if sweep >= 0.0 { (a - a0).rem_euclid(std::f64::consts::TAU) } else { (a0 - a).rem_euclid(std::f64::consts::TAU) };
             if sweep == 0.0 { 0.0 } else { along / sweep.abs() }
         }
@@ -126,7 +127,7 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
             let arc = if matches!(a, Prim::Arc { .. }) { a } else { b };
             let (pts, n) = circle_segment_points(c, r, p, q);
             for &x in pts.iter().take(n) {
-                if arc.contains_angle((x.y - c.y).atan2(x.x - c.x), 1e-9) {
+                if arc.contains_angle((x.y - c.y).det_atan2(x.x - c.x), 1e-9) {
                     out.push(x);
                 }
             }
@@ -136,7 +137,7 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
             if d < 1e-12 {
                 if (r1 - r2).abs() < 1e-9 {
                     for (pt, host) in [(b0, a), (b1, a), (a0, b), (a1, b)] {
-                        if host.contains_angle((pt.y - host_center(host).y).atan2(pt.x - host_center(host).x), 1e-9) {
+                        if host.contains_angle((pt.y - host_center(host).y).det_atan2(pt.x - host_center(host).x), 1e-9) {
                             out.push(pt);
                         }
                     }
@@ -148,8 +149,8 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
                 let mid = c1 + u * along;
                 let perp = Vec2::new(-u.y, u.x);
                 for x in [mid + perp * h, mid - perp * h] {
-                    let on_a = a.contains_angle((x.y - c1.y).atan2(x.x - c1.x), 1e-9);
-                    let on_b = b.contains_angle((x.y - c2.y).atan2(x.x - c2.x), 1e-9);
+                    let on_a = a.contains_angle((x.y - c1.y).det_atan2(x.x - c1.x), 1e-9);
+                    let on_b = b.contains_angle((x.y - c2.y).det_atan2(x.x - c2.x), 1e-9);
                     if on_a && on_b && !out.iter().any(|q: &Vec2| q.distance(x) < 1e-9) {
                         out.push(x);
                     }

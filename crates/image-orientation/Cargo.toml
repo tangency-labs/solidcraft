@@ -1,0 +1,13 @@
+[package]
+name = "solidcraft-image-orientation"
+description = "What a PNG or JPEG file's header says: its kind, its stored size and the EXIF orientation it is shown by"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { workspace = true, features = ["jpeg"] }
+png = { workspace = true }

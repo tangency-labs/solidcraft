@@ -1,6 +1,6 @@
 //! References from a feature to the rest of the design: the sketches it is built from (by id),
-//! the features it names (patterned and mirrored features and the construction plane a plane is
-//! built on, by id since #1134; construction axes and points, still by name) and the bodies it
+//! the features it names (patterned and mirrored features and construction planes by id since
+//! #1134, construction axes and points since #28953; frame corner members, still by name) and the bodies it
 //! works on (by name). The walk (`crate::walk`) is behind
 //! `input_sketches`, `remap_refs` and `remap_bodies`.
 
@@ -10,9 +10,9 @@ use crate::walk::Walk;
 use crate::{BodyName, FeatureId, FeatureKind, FeatureName, SketchId};
 
 /// A reference a feature holds: `S` is `&SketchId` or `&mut SketchId`, and so on. `Feature`
-/// carries a feature id (pattern and mirror seeds, construction planes); `FeatureName` carries
-/// a feature name, for the references that are still keyed by name (construction axes and
-/// points).
+/// carries a feature id (pattern and mirror seeds, construction planes, axes and points);
+/// `FeatureName` carries a feature name, for the references that are still keyed by name (frame
+/// corner members).
 pub(crate) enum Ref<S, F, N, B> {
     Sketch(S),
     Feature(F),
@@ -89,28 +89,5 @@ impl FeatureKind {
                 *name = BodyName(n.clone());
             }
         });
-    }
-}
-
-impl crate::Document {
-    /// Rename feature `old` to `new` where the design names it outside the features' own
-    /// references (`remap_refs`): sketch projections of a construction plane (#4353). The
-    /// features are the rename command's to change; feature references inside features are keyed
-    /// by id since #1134 and follow a rename on their own.
-    pub fn rename_feature_keys(&mut self, old: &str, new: &str) {
-        let names = BTreeMap::from([(old.to_string(), new.to_string())]);
-        let (ids, bodies) = (BTreeMap::new(), BTreeMap::new());
-        for f in &mut self.features {
-            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
-                for link in &mut sketch.links {
-                    crate::clipboard::remap_link(&mut link.source, &ids, &names, &bodies, 0);
-                }
-                for constraint in &mut sketch.wire_constraints {
-                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
-                        crate::clipboard::remap_link(&mut plane.source, &ids, &names, &bodies, 0);
-                    }
-                }
-            }
-        }
     }
 }

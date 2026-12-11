@@ -1,6 +1,7 @@
 //! `pulley.insert`: sizes against the belt standards' pitch values, the solid against its area
 //! worked out by hand, and hostile parameters.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -24,8 +25,8 @@ fn volumes(s: &mut Session) -> Vec<f64> {
 
 /// The area two circles share: radii r1 and r2, centres d apart.
 fn lens(r1: f64, r2: f64, d: f64) -> f64 {
-    let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).acos();
-    let a2 = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).acos();
+    let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).det_acos();
+    let a2 = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).det_acos();
     let k = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).sqrt();
     r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * k
 }
@@ -70,7 +71,7 @@ fn the_outline_is_a_closed_loop_of_grooves_and_lands() {
             let next = &arcs[(k + 1) % arcs.len()];
             // Each arc's end is the next one's start (grooves are listed end to start).
             let (end, start) = if k % 2 == 0 { (a.a, next.a) } else { (a.b, next.b) };
-            assert!((end[0] - start[0]).hypot(end[1] - start[1]) < 1e-9, "{id} {teeth}: arc {k}");
+            assert!((end[0] - start[0]).det_hypot(end[1] - start[1]) < 1e-9, "{id} {teeth}: arc {k}");
         }
     }
 }
@@ -83,7 +84,7 @@ fn a_flanged_pulley_with_a_bore_has_the_volume_worked_out_by_hand() {
     assert!((r["outside_diameter"].as_f64().unwrap() - 12.224).abs() < 1e-3, "{r}");
     assert!((r["width"].as_f64().unwrap() - 9.0).abs() < 1e-9, "{r}");
     let p = pulley(json!({"profile": "gt2", "teeth": 20, "bore_diameter": 5}));
-    let flange = PI * (p.flange_diameter() / 2.0).powi(2) * 1.0;
+    let flange = PI * (p.flange_diameter() / 2.0).det_powi(2) * 1.0;
     let hole = PI * 2.5 * 2.5 * p.width();
     let expected = outline_area(&p) * 7.0 + 2.0 * flange - hole;
     let v = volumes(&mut s);
@@ -115,7 +116,7 @@ fn an_offset_bore_is_cut_off_the_axis() {
     run(&mut s, "pulley.insert", json!({"profile": "htd5m", "teeth": 30, "bore_diameter": 8, "bore_offset": 6}));
     let p = pulley(json!({"profile": "htd5m", "teeth": 30, "bore_diameter": 8, "bore_offset": 6}));
     assert_eq!(p.bore, Some((8.0, 6.0)));
-    let flange = PI * (p.flange_diameter() / 2.0).powi(2) * 1.5;
+    let flange = PI * (p.flange_diameter() / 2.0).det_powi(2) * 1.5;
     let expected = outline_area(&p) * 16.0 + 2.0 * flange - PI * 16.0 * p.width();
     let v = volumes(&mut s);
     assert!((v[0] - expected).abs() / expected < 1e-3, "volume {} expected {expected}", v[0]);
