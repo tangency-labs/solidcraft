@@ -451,10 +451,8 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             if let Some(texture) =
                 item.artwork.as_ref().and_then(|a| app.workshop.browser.artwork.get(&a.sha256.to_ascii_lowercase())).and_then(Option::as_ref)
             {
-                ui.add(
-                    egui::Image::new(texture)
-                        .fit_to_exact_size(egui::vec2(ui.available_width(), ui.available_width() * texture.size_vec2().y / texture.size_vec2().x)),
-                );
+                // The image keeps its own aspect ratio; it is only capped at the card's width.
+                ui.add(egui::Image::new(texture).max_width(ui.available_width()));
             }
             ui_kit::text(ui, &item.name, ui_kit::Text::Heading("library_name"));
             ui_kit::text(
