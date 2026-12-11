@@ -917,8 +917,13 @@ jobs:
         run: |
           # Pull requests archive only the affected packages (scripts/ci/affected.py).
           scope=(--workspace)
-          if [ "$FULL" != true ]; then scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done; fi
-          cargo nextest archive "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --archive-file tests.tar.zst
+          # `--lib` only when a selected package has a library: cargo refuses it otherwise.
+          kinds=(--lib --bins --tests)
+          if [ "$FULL" != true ]; then
+            scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
+            flags=$(python3 -I scripts/ci/affected.py --test-targets $PACKAGES); read -ra kinds <<< "$flags"
+          fi
+          cargo nextest archive "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -1068,13 +1073,17 @@ jobs:
           # disk the whole workspace costs only what changed, which is what those packages are.
           # Without a warm disk (a new key, or one Blacksmith evicted) the whole workspace is a cold
           # build, so a pull request then builds only its packages, as before.
+          # With `-p`, `--lib` only when a selected package has a library: cargo refuses it when none
+          # has one (apps/solidcraft alone is binaries only), so the kinds come from cargo metadata.
           scope=(--workspace)
+          kinds=(--lib --bins --tests)
           picked=
           if [ "$FULL" != true ] && [ "$WARM_DISK" = true ]; then
             for p in $PACKAGES; do picked="${picked:+$picked | }package(=$p)"; done
             base="($base) & ($picked)"
           elif [ "$FULL" != true ]; then
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
+            flags=$(python3 -I scripts/ci/affected.py --test-targets $PACKAGES); read -ra kinds <<< "$flags"
           fi
           # The GPU path tracer's tests run in their own job (GPU path tests): one at a time, they
           # took about 36 of this job's 45 minutes.
@@ -1092,7 +1101,7 @@ jobs:
           # Test targets only (--lib --bins --tests): no example has tests, and building the
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
-          cargo nextest run "${scope[@]}" --lib --bins --tests --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
+          cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           # The timings are uploaded from the `ci` profile's place, whichever profile ran.
