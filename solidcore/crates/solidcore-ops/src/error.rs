@@ -954,12 +954,15 @@ pub enum OpenLoop {
         /// Whether they are the second operand's.
         in_other: bool,
     },
-    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
-    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
+    /// face imprint certifies, or give the edge a tolerance that covers its length (the
+    /// kernel's `BooleanFailure::EdgeMergeOverreaches`; validity §8 and invariant 7).
     EdgeOverreaches {
-        /// The tolerance covering the gap would need.
+        /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        /// The certified bound it is past: the two inputs' tolerances summed, or a
+        /// certified upper bound on the edge's covered length (the tolerance that would
+        /// cover it, not its measured length).
         limit: f64,
     },
 }
@@ -1730,18 +1733,7 @@ impl std::fmt::Display for Error {
                 f,
                 "a drafted face would cut through the face at ({x:.3}, {y:.3}, {z:.3}), which reaches {depth:.3} past it and meets no edge of it"
             ),
-            Error::Profile(r) => write!(
-                f,
-                "planar profile refused: {}",
-                match r {
-                    solidcore::prism::profile::ProfileRefusal::Budget =>
-                        "a loop not closed, empty, or past the segment budget",
-                    solidcore::prism::profile::ProfileRefusal::LineOrArc =>
-                        "lines and circular arcs must be finite and of some length",
-                    solidcore::prism::profile::ProfileRefusal::FreeForm =>
-                        "free-form segments must be finite and of some length",
-                }
-            ),
+            Error::Profile(r) => write!(f, "planar profile refused: {r}"),
             Error::Declined { words, .. } => f.write_str(words),
             Error::Degenerate => write!(f, "degenerate geometry where a value is needed"),
             Error::UnsureRegion { region } => {

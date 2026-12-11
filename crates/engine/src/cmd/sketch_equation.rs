@@ -40,6 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              With variable_unit \"range\" it is a length, so a ^ 2 / (4 * t) is a length when a is one: start and end must both be lengths, or one a length and the other a plain number, which is then in the design's unit. \
              Makes a fit point spline through fixed points, or (with z) a drawn 3D curve through fit points, as many as the tolerance needs (up to 500), closed smoothly when it ends where it starts; \
              the points are placed again from the formulas whenever the parameters change. Returns curve, points (how many), closed, deviation (mm)",
+            sketch_target_doc!(),
             created_doc!()
         )),
     CommandSpec::new("sketch.equation_curve.edit", "Edit Equation Curve", crate::checked!("sketch.equation_curve.edit", edit_curve))
@@ -47,11 +48,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EquationEditResult>)
-        .params(
+        .params(concat!(
             "curve: an equation curve's id; x?, y?, z?, explicit?, start?, end?, tolerance?, variable_unit?: as in sketch.equation_curve, each kept when left out (explicit: true drops x and z; false needs x). \
              Giving z makes a 3D curve; z: null (or \"\") drops z and makes the curve a plane one, and explicit: true turns a 3D curve back into a plane curve; such a change makes a new curve, whose id the reply names. \
              Older curves keep their radians convention. The points are chosen again for the new formulas; the curve's start point (and the end point of an open curve) keeps its id, so geometry joined there stays joined. Returns curve, points, closed, deviation",
-        ),
+            sketch_target_doc!(),
+        )),
 ];
 
 /// A formula or range parameter: a string (an expression) or a number.

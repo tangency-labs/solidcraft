@@ -173,8 +173,9 @@ craft-plugin-wasm = { workspace = true, optional = true }
 backtrace = "0.3"
 flate2 = "1"
 rustc-demangle = "0.1"
-# Shared GitHub fetches for plugin installation and desktop updates.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the
+# Windows build use the HKCU proxy settings without changing the environment-first behaviour.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]

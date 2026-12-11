@@ -1845,6 +1845,23 @@ fn already_refreshed_is_guarded_against_pending_and_unsettled_import_checks() {
     assert!(s.already_refreshed());
 }
 
+/// Storing solved sketch points after a refresh replaces the document with the same evaluated
+/// model. The command's end must not evaluate the timeline again for that document.
+#[test]
+fn a_stored_solved_sketch_keeps_the_refresh_current() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    s.refresh();
+    assert!(s.already_refreshed());
+    let before = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let stored = (*s.doc).clone();
+    s.doc = std::sync::Arc::new(stored);
+    assert!(!s.already_refreshed(), "a new document is not the refreshed one");
+    s.model.refingerprint_shared(&s.doc, 0);
+    s.keep_refreshed_doc(before);
+    assert!(s.already_refreshed(), "the model already holds the solved sketch");
+}
+
 /// How a block's component is placed for the placed-copy tests (placed copies).
 #[derive(Clone, Copy, Debug)]
 enum CopyPlace {
@@ -2273,4 +2290,18 @@ fn a_revolve_to_a_plane_object_turns_to_it_in_a_moved_component() {
     let volume = solidcraft_doc::kernel::measure(&state.bodies.last().unwrap().body).unwrap().volume;
     let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
     assert!((volume - quarter).abs() < 1e-3 * quarter, "{volume} against {quarter}");
+}
+
+/// A scale's origin written `{x, y, z}` is taken into a moved part as `[x, y, z]` is.
+#[test]
+fn scale_of_a_moved_part_takes_an_object_origin() {
+    for origin in [json!([37, 0, 0]), json!({"x": 37, "y": 0, "z": 0})] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, 0, 0]}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "origin": origin.clone()}));
+        let (lo, hi) = world_bbox(&s, "Block");
+        assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
+    }
 }
