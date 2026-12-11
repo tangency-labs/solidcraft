@@ -8712,6 +8712,37 @@ mod tests {
         }
     }
 
+    /// A net with an infinite weight gets no control hull, as it gets no enclosure: the
+    /// bilinear net whose homogeneous corner is `(1, 0, 0, ∞)` and whose other corners lie
+    /// at z = 0 with weight 1. Its point there divides to a finite `(0, 0, 0)`, so a hull
+    /// would be finite and would exclude the box from a line at z = 10, where the
+    /// enclosure leaves the box undecided.
+    #[test]
+    fn a_net_with_an_infinite_weight_gets_no_control_hull() {
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let rows = vec![
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, f64::INFINITY),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 0.0, 1.0),
+            ],
+        ];
+        let knots = || vec![0.0, 0.0, 1.0, 1.0];
+        let s = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(rows, 1, 1, knots(), knots()).unwrap(),
+            false,
+        ));
+        let net = LineNet::of(&k, &s).unwrap().unwrap();
+        let whole = Ivl::new(0.0, 1.0);
+        let about = [0.0, 0.0, 10.0];
+        assert_eq!(net.value_over(whole, whole, about), None);
+        assert_eq!(net.control_hull(whole, whole, about), None);
+    }
+
     /// A culled strip that runs out of its budget keeps what it left undecided with its line
     /// parameters: the quarter of the cylinder from u = 0 to π/2 (x and y above 0), whose
     /// feet on the line across the cylinder at y = 0.5 lie in t = (x + 1) / 2, [0.5, 1],
