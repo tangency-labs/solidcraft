@@ -289,6 +289,11 @@ pub(super) fn prefetch_imports(
 /// Whether `kind` is one of the feature kinds that [`Feature::reads`] can isolate for relative
 /// replay (or [`FeatureKind::Import`], which can seed a component's isolated chain).
 fn relative_chain_candidate(kind: &FeatureKind) -> bool {
+    // A through-all extrude with no targets reads every body of the design, which a chain of one
+    // component's does not hold: the timeline would not take its change.
+    if matches!(kind, FeatureKind::Extrude { extent, targets, .. } if targets.is_empty() && (extent.through_all || extent.through_all2)) {
+        return false;
+    }
     matches!(
         kind,
         FeatureKind::Import { .. }
@@ -613,7 +618,7 @@ fn eval_component_chain(
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
-                note_cut_cavity(&state, &next, f, &mut warning);
+                note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
@@ -760,6 +765,7 @@ mod tests {
             }],
             vec![kernel::StepNode {
                 name: name.into(),
+                occurrence: None,
                 transform: crate::IDENTITY,
                 metadata: Default::default(),
                 bodies: vec![0],

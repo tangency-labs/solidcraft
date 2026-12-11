@@ -530,6 +530,9 @@ pub struct ViewportState {
     pub hover_feature: Option<u64>,
     /// Bodies whose browser row is under the cursor: highlighted the same way.
     pub hover_bodies: Vec<String>,
+    /// The preview's plate or frame member under the pointer whose dialog row is lit with it
+    /// (`preview_row_hover`).
+    pub(crate) hover_preview_body: Option<String>,
     /// The origin or construction plane whose browser row is under the cursor: lit as if the
     /// pointer were on it in the view.
     pub hover_plane: Option<String>,
@@ -1350,6 +1353,8 @@ fn scene_key_base(app: &SolveApp) -> u64 {
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The renderer keeps the picture of a closed design, whose addresses another may have.
+    app.session.uid.hash(&mut h);
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
     app.session.surface_types.hash(&mut h);
@@ -7112,8 +7117,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         // A ghosted frame member's vertices are picked, its edges are not.
         let ghosted = frame_ghosted(app, b);
-        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked for edges near the cursor.
-        let running_on = || b.running_on();
+        // Worked out once per body ([`ModelBody::running_on`] keeps it), asked only for an edge
+        // end under the cursor: working it out reads the body's exact faces, so asking for every
+        // edge of every body whose outline covers the cursor froze a first hover over a large
+        // assembly (until a body's edge index is made, every one of its edges is "near").
+        let running_on = std::cell::OnceCell::new();
         let mut body_slack = slack;
         if let Some(bb) = body_box(i, b) {
             // Only bodies whose outline on screen is near the cursor can have an edge under it.
@@ -7141,10 +7149,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in vertex_ends(e, ei, &running_on()).map(|v| at(*v)) {
+                for (end, p) in [e.first(), e.last()].into_iter().enumerate() {
+                    let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) {
+                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
                             bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
                         }
                     }
@@ -8219,6 +8228,109 @@ fn list_hover(app: &mut SolveApp) {
     }
 }
 
+/// The plate or frame member of the preview under the pointer (`ray`), nearest first, when the
+/// open dialog lists a pick for it: it is lit, and so is its row (`Dialog::view_hover`), as the
+/// row's hover lights it. A row a click marked stays lit until another row or item is under the
+/// pointer. True when what is lit changed.
+// ponytail: only the preview's plates and members are tried, so one behind another body still
+// lights; test the model's faces in front of it if that is ever confusing.
+fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
+    // Only the bodies whose box the ray meets are tried, through the view's own raycast
+    // (`pick_index::raycast`) with no index: preview meshes are small and change with every
+    // result, so they stay out of the model's pick indexes and start no index thread.
+    let under = ray.and_then(|(o, d)| {
+        app.preview
+            .row_bodies_boxed()
+            .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
+            .filter_map(|(name, mesh, _)| Some((crate::pick_index::raycast(None, mesh, o, d)?.0, name)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, name)| name.to_string())
+    });
+    let row = under
+        .as_deref()
+        .and_then(|b| crate::dialogs_frame::row_of_body(app, b).map(|(_, sel)| sel).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
+    let body = under.filter(|_| row.is_some());
+    let mut changed = app.viewport.hover_preview_body != body;
+    app.viewport.hover_preview_body = body;
+    // The item under the pointer, read only while a row is marked.
+    let hovered = app
+        .dialog
+        .as_ref()
+        .and_then(|d| d.marked.as_ref())
+        .and(app.viewport.hover.as_ref())
+        .and_then(|hit| candidate(app, std::slice::from_ref(hit)))
+        .map(|(_, sel)| sel);
+    if let Some(d) = app.dialog.as_mut() {
+        let view_hover = row.map(|sel| (0, sel));
+        changed |= d.view_hover != view_hover;
+        // Marked until another row or item is under the pointer, or its pick has gone.
+        let elsewhere = |m: &(usize, Sel)| {
+            [view_hover.as_ref(), d.list_hover.as_ref()].into_iter().flatten().any(|x| x != m)
+                || hovered.as_ref().is_some_and(|h| !crate::selection::same_item(h, &m.1))
+                || !crate::selection::items(&d.inputs, m.0).contains(&m.1)
+        };
+        if d.marked.as_ref().is_some_and(elsewhere) {
+            d.marked = None;
+            changed = true;
+        }
+        d.view_hover = view_hover;
+    }
+    changed
+}
+
+/// A click on a member or plate in the view whose row is lit (`Dialog::view_hover`) stands for
+/// the whole row, a tube between two points too; it is never a pick of the row's item. While
+/// that list's input is the active one a plain click marks the row (`mark_picked_row`), and a
+/// toggle click (Ctrl, or Shift by default) takes the row out as its ✕ does. False when no row is
+/// lit, or another input is active (the click goes on to say what that input takes).
+fn body_row_click(app: &mut SolveApp, toggle: bool) -> bool {
+    // The Path row by its place: two pairs may start at the same point (Endplate Connector's rows
+    // go by their item).
+    let frame_row = app.viewport.hover_preview_body.as_deref().and_then(|b| crate::dialogs_frame::row_of_body(app, b)).map(|(row, _)| row);
+    let Some(d) = app.dialog.as_mut() else { return false };
+    let Some((input, item)) = d.view_hover.clone() else { return false };
+    // Another input active: the click is no pick of it, and that input says so.
+    if d.active != input {
+        return false;
+    }
+    if toggle {
+        let row = if matches!(d.kind, crate::dialogs::Kind::Frame(_)) {
+            frame_row
+        } else {
+            crate::selection::items(&d.inputs, input).iter().position(|x| *x == item)
+        };
+        if let Some(row) = row {
+            d.drag_undo.picked();
+            d.remove_listed(&app.session, input, row, &item);
+        }
+        d.view_hover = None;
+        d.marked = None;
+    } else {
+        d.marked = Some((input, item));
+        d.listed = Some(input);
+    }
+    true
+}
+
+/// A plain click (`toggle` off) on what the Frame Member's Path or the Endplate Connector's Member
+/// Ends already holds keeps it and marks its row, the list opened and scrolled to it. A click that
+/// may toggle (Ctrl, or Shift by default) goes on to take it out, as before. A point of the Path
+/// is picked again: it starts another pair. True when the click marked a row.
+pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bool {
+    if toggle || crate::selection::is_point(sel) {
+        return false;
+    }
+    let Some(d) =
+        app.dialog.as_mut().filter(|d| d.active == 0 && matches!(d.kind, crate::dialogs::Kind::Frame(_) | crate::dialogs::Kind::EndPlate(_)))
+    else {
+        return false;
+    };
+    let Some(item) = crate::selection::items(&d.inputs, 0).iter().find(|x| crate::selection::same_item(x, sel)).cloned() else { return false };
+    d.marked = Some((0, item));
+    d.listed = Some(0);
+    true
+}
+
 /// How far from the pointer (screen points) an edge is still taken by a joint origin input.
 pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
@@ -8644,6 +8756,20 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
 
 /// How much wider a sketch curve's halo is than the curve (#4862): a 1 px rim each side.
 const SKETCH_HALO_WIDTH: f32 = 2.0;
+
+/// The preview bodies lit with a dialog row: an Endplate Connector's plate and a Frame Member's
+/// members of the row under the pointer (or marked by a click), and the one under the pointer in
+/// the view (`preview_row_hover`). Only those the preview shows.
+fn row_lit_bodies(app: &SolveApp) -> Vec<&str> {
+    let hovered = crate::dialogs_end_plate::hovered_plate(app).into_iter().chain(crate::dialogs_frame::hovered_members(app));
+    let mut lit: Vec<&str> = Vec::new();
+    for name in hovered.chain(app.viewport.hover_preview_body.as_deref()) {
+        if !lit.contains(&name) && app.preview.body_mesh(name).is_some() {
+            lit.push(name);
+        }
+    }
+    lit
+}
 
 /// Light the faces of a preview mesh that `lit` takes, as hovered: the body's colour lifted and
 /// the hover edges around them.
@@ -9146,7 +9272,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.key.hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
-    crate::dialogs_end_plate::hovered_plate(app).filter(|name| app.preview.plate(name).is_some()).hash(&mut h);
+    row_lit_bodies(app).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
     crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
@@ -10115,11 +10241,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let faces: std::collections::BTreeSet<usize> = corner.faces.iter().flatten().copied().collect();
         light_preview_faces(&mut feedback, app, &t, &corner.body, &corner.mesh, hover_edge, |face| faces.contains(&face));
     }
-    // The plate of the Endplate Connector's Member Ends row under the pointer, whole.
-    if let Some(name) = crate::dialogs_end_plate::hovered_plate(app)
-        && let Some(mesh) = app.preview.plate(name)
-    {
-        light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
+    // The plate or members of the dialog row under the pointer, whole, and the one under it in the view.
+    for name in row_lit_bodies(app) {
+        if let Some(mesh) = app.preview.body_mesh(name) {
+            light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
+        }
     }
     // Print faces (#8429): tinted towards the colour section views give cut faces, and outlined,
     // so the face a slicer export lays its body on shows at a glance. Drawn before the selection,
@@ -11048,6 +11174,44 @@ impl ViewportState {
         self.drag = None;
         self.scene_world = None;
     }
+
+    /// Let go of the closed design drawn last: its model states, meshes and scenes, gigabytes of a
+    /// large one. The design drawn next replaces those its first frames ask for, but not the others,
+    /// and behind the start page no design is drawn: it stayed in memory.
+    pub(crate) fn forget_design(&mut self) {
+        ViewScenes::default().swap(self);
+        self.lod_patch = None;
+        self.pick_bounds = Default::default();
+        self.body_tree = Default::default();
+        self.lod_bodies = Default::default();
+        self.failed_sketches = Default::default();
+        self.sketch_bounds = Default::default();
+        self.plane_faces = Default::default();
+        self.feature_names = Default::default();
+        self.active_bodies = Default::default();
+        self.sketch_hosts = Default::default();
+        self.blocks = Default::default();
+        self.instanced_tris = Default::default();
+        self.look_parts = Default::default();
+        self.instanced_edges = Default::default();
+        self.simplified_edges = Default::default();
+        self.repeated = Default::default();
+        self.member_ends = Default::default();
+        self.mesh_bounds = Default::default();
+        self.section_index = Default::default();
+        self.pick_index = Default::default();
+        self.cloud_pick_index = Default::default();
+        self.shadow = Default::default();
+        self.display = Default::default();
+        self.hover_block = Default::default();
+        self.joint_handles = None;
+        // Keyed by the document's address, which another's may have once this one is freed.
+        self.appearance = Default::default();
+        // Emptied first: a worker under way has the same map, and would go on with the meshes
+        // waiting in it.
+        self.mesh_lods.retain(&Default::default());
+        self.mesh_lods = Default::default();
+    }
 }
 
 impl ViewportState {
@@ -11330,6 +11494,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::select_other::hover_override(app);
     list_hover(app);
+    let over_preview = hover.filter(|_| inside && !navigating && !skip_picking && !held).map(|p| proj.ray(p));
+    if preview_row_hover(app, over_preview) {
+        ui.ctx().request_repaint();
+    }
     // Surface Types: what the kernel holds for the face under a resting pointer.
     if inside && !navigating && !held {
         crate::surface_types_view::face_tooltip(app, &resp);
@@ -11969,9 +12137,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
-                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) {
+                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
+                        // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
+                        if add
+                            && app.applying.is_none()
+                            && let Some(d) = app.dialog.as_mut()
+                        {
+                            d.add_thread_face(&app.session, &sel);
+                        }
                         dialog_pick(app, &hit, sel);
                     }
+                } else if body_row_click(app, add && allow_toggle) {
+                    // A member or plate with a row in the list: the row is marked, or taken out.
                 } else if let Some(mut dialog) = app.dialog.take() {
                     // A pick field clicked into says what it is for when the click is not one (#10428).
                     if dialog.awaiting_pick {
@@ -12159,6 +12336,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::edit_in_place::double_click_face(app, &body)
         {
             app.edit_feature_of_face(&body, index, point);
+        }
+        // Double-click a construction plane, axis or point: open its editor, as its row in the
+        // History does. The origin planes, axes and points have none. A sketch open in any view keeps it from
+        // opening: the editor would finish that sketch.
+        if resp.double_clicked()
+            && !pen_select
+            && !held
+            && !dim_edit
+            && mods.is_none()
+            && app.tool.is_none()
+            && app.dialog.is_none()
+            && app.session.active_sketch.is_none()
+            && let Some(Hit::Plane { feature: Some(id), .. } | Hit::Axis { feature: Some(id), .. } | Hit::ConstructionPoint { feature: Some(id), .. }) =
+                app.viewport.hover.clone()
+        {
+            app.edit_construction(id);
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.
@@ -15053,7 +15246,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                     false,
                 )
             };
-            app.viewport.layout = Some(layout.beneath(&full));
+            let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+            app.viewport.layout = Some(layout.axis_left_of(beside).beneath(&full));
             if !crate::view_tiles::shown(app) {
                 ease_axis_view(app, ctx);
             }
@@ -17369,6 +17563,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hover reads whether an edge end is a vertex (from the body's exact faces) only for an
+    /// end under the cursor: over an edge's middle, or a face, the body's ends are not worked out.
+    #[test]
+    fn a_hover_works_out_a_bodys_vertices_only_at_an_end_under_the_cursor() {
+        let mut s = solidcraft_engine_app::session();
+        for (name, x) in [("Box0", 0.0), ("Box1", 30.0)] {
+            s.execute(
+                "solid.box",
+                &json!({"length": 10.0, "width": 10.0, "height": 10.0, "center": [x, 0.0, 0.0], "operation": "new", "name": name, "body_name": name}),
+            )
+            .unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.fit_view();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let proj = projection(&app, rect);
+        let ready = |app: &SolveApp, name: &str| interaction_state(app).body(name).unwrap().running_on_ready();
+        let at = |p: Vec3| proj.to_screen(p).unwrap();
+
+        // An edge's middle and a face's centre: the edge or face is picked, no end worked out.
+        let hits = pick(&app, &proj, at(Vec3::new(5.0, 0.0, 5.0)));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Edge { body, .. } if body == "Box0")), "{hits:?}");
+        let hits = pick(&app, &proj, at(Vec3::new(30.0, 0.0, 5.0)));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Face { body, .. } if body == "Box1")), "{hits:?}");
+        assert!(!ready(&app, "Box0") && !ready(&app, "Box1"));
+
+        // A corner: its vertex is picked, and only that body's ends are worked out.
+        let corner = Vec3::new(5.0, 5.0, 5.0);
+        let hits = pick(&app, &proj, at(corner));
+        assert!(hits.iter().any(|h| matches!(h, Hit::Vertex { body, point } if body == "Box0" && point.dist(corner) < 1e-6)), "{hits:?}");
+        assert!(ready(&app, "Box0") && !ready(&app, "Box1"));
     }
 
     /// `pick_hits` accelerated by `BodyTree` returns 100% identical face, edge, and vertex hits

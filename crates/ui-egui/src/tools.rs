@@ -797,6 +797,16 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
+            // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
+            // a click that adds it to the dimension, not one that places the text of a dimension
+            // whose picks are already made, nor one once its value is being typed.
+            if let Some((id, true, _)) = &hit
+                && fresh(&tool, id)
+                && crate::dim_view::live() != Some(true)
+                && let Some(at) = crate::sketch_tools::hit_place(app, &hits, id)
+            {
+                crate::dim_view::note_pick(id, at);
+            }
             // Before a new dimension is under way, a click on an existing one edits its value;
             // the tool stays on for the next dimension. A drag moves it (viewport.rs).
             if crate::dim_view::tool_reaches_existing(app, &tool) && crate::dim_view::tool_click(app, pos, hit.is_some()) {
@@ -1878,6 +1888,23 @@ pub(crate) fn preview_curve(
                 None,
             )
             .ok()?;
+        }
+        // The 3-Point Rectangle's second step previews the whole rectangle about to be made:
+        // the corners a click at the shown point would commit (#29733).
+        ("sketch.rectangle.three_point", [a, b]) => {
+            if a.dist(*b) <= 1e-9 || b.dist(hover) <= 1e-9 {
+                return None;
+            }
+            let corners = solidcraft_engine::kernel::affine::rectangle_three_point(
+                [a.x, a.y],
+                [b.x, b.y],
+                [hover.x, hover.y],
+                crate::sketch_dims::square_rectangle(t),
+            )?;
+            let corners = corners.map(Vec2::from);
+            for i in 0..4 {
+                sk.add_line(corners[i], corners[(i + 1) % 4], None, None, None).ok()?;
+            }
         }
         _ => return None,
     }
