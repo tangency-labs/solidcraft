@@ -1,4 +1,5 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::p21::{Entity, Param};
@@ -657,7 +658,7 @@ fn faces_in_record_order(record: &solidcore_record::brep::Brep, body: &solidcore
         a.loops.iter().zip(&b.loops).all(|(x, y)| {
             let (Some(p), Some(q)) = (corners(record, x), corners(body, y)) else { return false };
             p.len() == q.len()
-                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
+                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).det_powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
         })
     })
 }

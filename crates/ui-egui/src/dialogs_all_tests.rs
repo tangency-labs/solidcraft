@@ -1,4 +1,6 @@
 //! Each ribbon feature form keeps its parameter builder while sharing the dense layout.
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
@@ -1972,6 +1974,11 @@ form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Ope
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
 form_case!(torus, "solid.torus", ["ui.major_radius", "ui.minor_radius", "Operation"]);
 form_case!(cone, "solid.cone", ["ui.diameter", "ui.top_diameter", "ui.height", "Operation"]);
+form_case!(
+    wedge,
+    "solid.wedge",
+    ["ui.length", "ui.width", "ui.height", "ui.wedge_top_x_min", "ui.wedge_top_x_max", "ui.wedge_top_z_min", "ui.wedge_top_z_max", "Operation"]
+);
 form_case!(coil, "solid.coil", ["ui.diameter", "ui.revolutions", "ui.pitch", "ui.section_size", "ui.direction", "Operation"]);
 form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
@@ -2384,6 +2391,39 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
         assert_eq!(h.app.session.doc.features.last().unwrap().id, id);
         assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
     }
+}
+
+/// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
+/// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
+#[test]
+fn fillet_editor_keeps_a_setback_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+    // Three edges meeting at the corner shown at (80, 0, 10), a G2 patch there set back 4 mm.
+    let fillet =
+        json!({"edges": [[65, 0, 10], [80, 10, 10], [80, 0, 5]], "radius": 2, "corner": "g2", "setbacks": [{"vertex": [80, 0, 10], "distance": 4}]});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    h.app.edit_feature(id);
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    let vertex = commands.iter().find_map(|(_, p)| p.pointer("/params/setbacks/0/vertex").or_else(|| p.pointer("/setbacks/0/vertex")).cloned());
+    let vertex: Option<Vec<f64>> = vertex.and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()));
+    assert!(
+        vertex.as_ref().is_some_and(|v| v.len() == 3 && (v[0] - 80.0).abs() < 1e-9 && v[1].abs() < 1e-9 && (v[2] - 10.0).abs() < 1e-9),
+        "{commands:?}"
+    );
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
 }
 
 #[test]
@@ -2961,7 +3001,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, lit: None, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -3651,6 +3691,125 @@ fn coil_edits_keep_the_expressions_of_an_axis_origin() {
     assert_eq!(h.app.session.doc.eval_point(origin).unwrap(), Vec3::new(30.0, 0.0, 0.0));
 }
 
+/// Edit Coil never shows a saved axis as JSON (#29824). A line saved as a point and a direction
+/// (typed as a command, or a straight 3D sketch line picked in the window) and an edge whose body
+/// was deleted have no pick: the Axis row holds them and its tooltip says what they are, there is
+/// no Direction field for them, and OK on the untouched window keeps the coil's axis and body.
+#[test]
+fn coil_edit_describes_a_saved_line_or_a_lost_edge_in_words() {
+    fn shows_json(h: &Harness) -> Vec<String> {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().filter(|t| t.contains("{\"")).map(str::to_owned).collect()
+    }
+    fn measured(h: &mut Harness) -> Value {
+        h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"].clone()
+    }
+    /// Opens Edit Coil on `feature`, checks what the window shows and returns the Axis tooltip.
+    fn edit(h: &mut Harness, feature: u64, case: &str) -> String {
+        h.app.edit_feature(feature);
+        h.frames(4);
+        assert_eq!(shows_json(h), Vec::<String>::new(), "{case}: no JSON in the window");
+        assert!(scenario::handle_at("dialog:ui.direction").is_none(), "{case}: the Axis row holds the axis, no Direction field");
+        assert!(h.widget("Custom Axis").is_some(), "{case}: the Axis row names a custom axis");
+        let d = h.app.dialog.as_ref().unwrap();
+        let unresolved = unresolved_coil_axis(d, &h.app.session);
+        pick_text(d, &h.app.session, h.app.preferences.origin_plane_names, 1, &d.inputs[1], None, unresolved).help
+    }
+    /// The coil as saved and the design's measures, taken before the window opens.
+    fn saved(h: &mut Harness, feature: u64) -> (Value, Value) {
+        (serde_json::to_value(&h.app.session.doc.feature(feature).unwrap().kind).unwrap(), measured(h))
+    }
+    /// OK on the untouched window keeps the saved axis and the body.
+    fn ok_keeps(h: &mut Harness, feature: u64, case: &str, before: (Value, Value)) {
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        let after = saved(h, feature);
+        assert_eq!(after.0, before.0, "{case}: the coil is saved as it was");
+        assert_eq!(after.1, before.1, "{case}: the same body");
+    }
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    // The issue's model: a profile cut as a thread about a line through (0, 60, 0).
+    h.app.run("solid.cylinder", json!({"base":[0,60,0],"radius":10,"height":30,"body_name":"Shaft","name":"Shaft"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"origin":[0,60,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"Section"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[9,4],"p1":[10.5,5.5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let line = json!({"origin":[0,60,0],"dir":[0,0,1]});
+    let thread = h
+        .app
+        .run(
+            "solid.coil",
+            json!({"sketch":"Section","axis":line,"revolutions":3,"pitch":6,"operation":"cut","targets":["Shaft"],"body_name":"Spring","name":"Thread"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = saved(&mut h, thread);
+    let help = edit(&mut h, thread, "profile about a line");
+    assert_eq!(help, "Custom axis\nOrigin: (0 mm, 60 mm, 0 mm)\nDirection: (0, 0, 1)\nClick to select a replacement axis");
+    ok_keeps(&mut h, thread, "profile about a line", before);
+
+    // A coil of its own section about a line.
+    let primitive = h
+        .app
+        .run(
+            "solid.coil",
+            json!({"axis":{"origin":[100,0,0],"dir":[0,0,1]},"diameter":10,"pitch":8,"revolutions":2,"section_size":2,"body_name":"P2"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = saved(&mut h, primitive);
+    let help = edit(&mut h, primitive, "primitive about a line");
+    assert_eq!(help, "Custom axis\nOrigin: (100 mm, 0 mm, 0 mm)\nDirection: (0, 0, 1)\nClick to select a replacement axis");
+    ok_keeps(&mut h, primitive, "primitive about a line", before);
+
+    // A straight 3D sketch line picked in the Coil window is saved as a line.
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let wire = h.app.run("sketch.line3d", json!({"points":[[405,7,3],[405,7,13]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
+    d.active = 1;
+    d.pick(&h.app.session, Sel::SketchCurve { id: wire, sketch: Some(sketch) });
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["axis"]["origin"].is_array(), "{}", commands[0].1);
+    let wound = h.app.run(&commands[0].0, commands[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    let before = saved(&mut h, wound);
+    let help = edit(&mut h, wound, "3D sketch line");
+    assert!(help.starts_with("Custom axis\nOrigin: (405 mm, 7 mm, ") && help.contains("\nDirection: (0, 0, 1)\n"), "{help}");
+    ok_keeps(&mut h, wound, "3D sketch line", before);
+
+    // An edge of a box, then the box deleted: the edge is no longer found.
+    h.app.run("solid.box", json!({"base":[600,0,0],"length":10,"width":10,"height":10,"body_name":"Box","name":"BoxF"})).unwrap();
+    let state = h.app.session.model.state();
+    let body = state.body("Box").unwrap();
+    let names = solidcraft_engine::doc::naming::edge_names(body);
+    let (index, ends) = body
+        .mesh()
+        .edges
+        .iter()
+        .enumerate()
+        .find(|(i, p)| p.len() == 2 && (p[0].x - p[1].x).abs() < 1e-9 && (p[0].y - p[1].y).abs() < 1e-9 && !names[*i].is_empty())
+        .map(|(i, p)| (i, [p[0], p[1]]))
+        .unwrap();
+    let mid = (ends[0] + ends[1]) * 0.5;
+    let edge = json!({"type":"edge","at":[mid.x,mid.y,mid.z],"name":names[index]});
+    let about_edge = h.app.run("solid.coil", json!({"axis":edge,"diameter":40,"section_size":2,"pitch":8,"revolutions":2,"body_name":"P7"})).unwrap()
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("timeline.delete", json!({"feature":"BoxF"})).unwrap();
+    let help = edit(&mut h, about_edge, "edge of a deleted body");
+    let at = [mid.x, mid.y, mid.z].map(|v| crate::length_input::shown(&h.app.session.doc, v)).join(", ");
+    assert_eq!(help, format!("Custom axis\nThe edge or face at ({at})\nClick to select a replacement axis"));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["params"]["axis"], edge, "OK keeps the saved edge for a new pick to replace");
+}
+
 #[test]
 fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
     use solidcraft_engine::doc::naming;
@@ -4005,7 +4164,10 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
 /// The Revolutions field steps by whole turns like the other counts (#7481).
 #[test]
 fn coil_revolutions_arrows_step_whole_turns() {
-    let mut h = fixture();
+    // An empty design. With bodies shown, the window works out its operation by building each
+    // coil it is given beside the design (up to 1500 turns, about 100 s), which the arrows don't
+    // need.
+    let mut h = Harness::new();
     h.app.run("parameters.add", json!({"name":"turns","expression":"3","unit":""})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.coil").unwrap();
     d.preview_enabled = false; // Count arrows exercise command parameters, not preview geometry.

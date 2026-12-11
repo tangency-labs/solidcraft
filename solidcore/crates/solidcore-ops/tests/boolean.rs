@@ -59,6 +59,81 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// A coarse operand can carry a wide tolerance on an edge well away from the join.
+/// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
+/// the third plane while the exact boundary of the box is unchanged.
+#[test]
+fn a_union_keeps_a_carried_edge_within_the_results_tolerance_limit() {
+    use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+    all_fixes();
+    let fine = make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let fine_tolerance = fine.to_record().unwrap().0.tolerance;
+    let (mut coarse, _) = make_box([1.0, 1.0, 1.0], [2.0, 2.0, 2.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    coarse.tolerance = 4.0 * fine_tolerance;
+    for edge in &mut coarse.edges {
+        edge.tolerance = coarse.tolerance;
+    }
+    for vertex in &mut coarse.vertices {
+        vertex.tolerance = coarse.tolerance;
+    }
+    let wide = 2.0 * LARGE_SMALL_SIZE_RATIO * fine_tolerance;
+    let edge = coarse
+        .edges
+        .iter_mut()
+        .find(|edge| {
+            edge.vertices
+                .iter()
+                .all(|&v| coarse.vertices[v as usize].point[0] == 3.0)
+        })
+        .unwrap();
+    edge.tolerance = wide;
+    for v in edge.vertices {
+        coarse.vertices[v as usize].tolerance = wide;
+    }
+    let [displaced, fixed] = edge.vertices.map(|v| v as usize);
+    let fixed = coarse.vertices[fixed].point;
+    for delta in [0.0, 0.001] {
+        let mut operand = coarse.clone();
+        let vertex = &mut operand.vertices[displaced];
+        vertex.point[0] -= delta;
+        let point = vertex.point;
+        let gap = 3.0 - point[0];
+        let (operand, _) = Body::from_record(&operand, true).unwrap();
+        assert!(operand.check(CheckLevel::All).unwrap().is_valid());
+
+        let joined = boolean(fine.copy().unwrap(), operand, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        // The overlap is a unit cube. Both boxes keep all six faces. Two original
+        // corners are interior and six vertices lie on the intersection, so V = 20.
+        // The boundary has one shell of genus zero, so E = V + F - 2 = 30.
+        one_valid_solid_of_volume(&joined, [12, 30, 20], 2.0 * 8.0 - 1.0, 1e-10);
+        let (result, _) = joined.to_record().unwrap();
+        assert_eq!(result.shells.len(), 1);
+        assert_eq!(result.tolerance, fine_tolerance);
+        let kept_edge = result
+            .edges
+            .iter()
+            .find(|edge| {
+                let [a, b] = edge.vertices.map(|v| result.vertices[v as usize].point);
+                [a, b] == [point, fixed] || [b, a] == [point, fixed]
+            })
+            .unwrap();
+        let kept_vertex = result.vertices.iter().find(|v| v.point == point).unwrap();
+        // The vertex check requires twice the gap to x = 3. The record stores twice
+        // that local zone width as its intersection tolerance. The kept edge covers
+        // the vertex bound as well.
+        for width in [kept_edge.tolerance, kept_vertex.tolerance] {
+            assert!(width >= 4.0 * gap, "{width} for gap {gap}");
+            assert!(width < LARGE_SMALL_SIZE_RATIO * fine_tolerance);
+        }
+    }
+}
+
 /// The public repro in solidcraft#20408 joins two swept parts along their matching collars.
 #[test]
 fn a_union_of_overlapping_collars_keeps_both_input_bodies() {
@@ -1090,6 +1165,65 @@ fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
             "{r2}: intersection {} + difference {} against {first}",
             got[0],
             got[1]
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#30000: two equal cylinders 12 r long crossing at their middles,
+/// one along x and one along `axis` in the xy plane, their seams where SolidCraft puts a
+/// cylinder's (0.6131 rad from the frame's x axis, the frame's x being z × the axis). Where
+/// the intersection crosses a seam the intersector solves the vertex onto it to its
+/// rounding at the vertex's size, and at r 2000 the vertex lies 3.65e-9 across the seam:
+/// read as an edge near the seam, a near miss of 1e-9, the check refused what they share
+/// (`SmFace` test 36). It is the Steinmetz solid, 16 r³ / (3 sin) for the axes' sine, at
+/// every size: r 1500 built and r 2000, 3000 and 5000 were refused at a sine of 0.8, and
+/// at 0.6 and 12/13; at right angles and at 45° they built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle) and checks, not ops computing geometry
+fn two_large_crossing_cylinders_keep_what_they_share() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = |axis: [f64; 3], r: f64| {
+        let x = [-axis[1], axis[0], 0.0];
+        let seam = [c * x[0], c * x[1], s];
+        let base = [-6.0 * r * axis[0], -6.0 * r * axis[1], 0.0];
+        let circle = [Curve::Arc {
+            center: base,
+            axis,
+            reference: seam,
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        let body = extrude(&circle, axis, 12.0 * r, 0.0, DraftCorner::Curvature, true).unwrap();
+        round_tripped(&body)
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let rows = [
+        (1500.0, [0.6, 0.8, 0.0]),
+        (2000.0, [0.6, 0.8, 0.0]),
+        (3000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.8, 0.6, 0.0]),
+        (5000.0, [5.0 / 13.0, 12.0 / 13.0, 0.0]),
+        (5000.0, [0.0, 1.0, 0.0]),
+        (5000.0, [half, half, 0.0]),
+    ];
+    for (r, axis) in rows {
+        let out = boolean(
+            cylinder([1.0, 0.0, 0.0], r),
+            cylinder(axis, r),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{r} {axis:?}: {e}"))
+        .unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r} {axis:?}: {}", report.text);
+        let hand = 16.0 * r * r * r / (3.0 * axis[1]);
+        let got = out.volume(1e-12).unwrap();
+        assert!(
+            (got - hand).abs() <= 1e-9 * hand,
+            "{r} {axis:?}: {got} against {hand}"
         );
     }
 }
@@ -3697,6 +3831,33 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(near(removed, 32.675328686804 * 1.7), "{removed}");
     let full_check = cut.check(CheckLevel::All).unwrap();
     assert!(full_check.is_valid(), "{}", full_check.text);
+}
+
+/// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
+/// swept along a helix on its side face, the profile starting on the helix. The path is a
+/// spline fitted to 0.01, so the two bead edges that should lie on the cylinder weave about
+/// it by a few thousandths, crossing it several times; the cylinder cut a chain of slivers
+/// off the bead's faces beside them and the join failed ("the intersection loop is left
+/// open across the cut"). The edges now take those curves. The result is one valid solid;
+/// the bead's round profile straddles the cylinder's surface, so the join adds a part of
+/// the bead's volume that is neither a tenth of it nor nine tenths (loose bounds on purpose:
+/// the overlap has no closed form here), to the cylinder's pi 40^2 6.
+#[test]
+fn a_bead_whose_edges_weave_about_a_cylinder_joins_to_it() {
+    all_fixes();
+    let body = traced_operands("issue_29376_bead_on_cylinder_r40");
+    let (core, bead) = (body("core"), body("bead"));
+    let (core_volume, bead_volume) = (volume(&core), volume(&bead));
+    assert!(near(core_volume, PI * 40.0 * 40.0 * 6.0), "{core_volume}");
+    let joined = boolean(core, bead, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = volume(&joined);
+    assert!(
+        v > core_volume + 0.1 * bead_volume && v < core_volume + 0.9 * bead_volume,
+        "volume {v}, cylinder {core_volume}, bead {bead_volume}"
+    );
 }
 
 /// #16237's cut as SolidCraft passed it: the block less a stadium sketched with its bottom
@@ -10555,5 +10716,250 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
             (v_thin - v_exact) < 0.2 && (v_exact - v_thick) < 0.2,
             "{name} tangent cut must sit continuously between non-grazing neighbours: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
         );
+    }
+}
+
+/// Regression for #30084: cutting a small torus (R=0.2, r=0.056) in half by a plane through
+/// its centre that touches it at two points (normal (0.28, 0, 0.96), intersection = two
+/// crossing Villarceau circles) must build a valid closed solid of volume pi^2 * R * r^2,
+/// matching the same cut at larger scales and non-touching angles.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the test's cutter frame
+fn small_torus_cut_by_bitangent_villarceau_plane_builds() {
+    all_fixes();
+    let cases = [
+        (
+            "1x touching",
+            0.2,
+            0.056,
+            [0.27999999999999997, 0.0, 0.96],
+            0.4,
+        ),
+        (
+            "1x touching reversed normal",
+            0.2,
+            0.056,
+            [-0.27999999999999997, 0.0, -0.96],
+            0.4,
+        ),
+        (
+            "1x touching rotated 90 deg",
+            0.2,
+            0.056,
+            [0.0, 0.27999999999999997, 0.96],
+            0.4,
+        ),
+        (
+            "0.5x touching",
+            0.1,
+            0.028,
+            [0.27999999999999997, 0.0, 0.96],
+            0.2,
+        ),
+        (
+            "1x 0.27",
+            0.2,
+            0.056,
+            [0.27, 0.0, (1.0_f64 - 0.27 * 0.27).sqrt()],
+            0.4,
+        ),
+        (
+            "1x 0.29",
+            0.2,
+            0.056,
+            [0.29, 0.0, (1.0_f64 - 0.29 * 0.29).sqrt()],
+            0.4,
+        ),
+        (
+            "3x touching",
+            0.6,
+            0.168,
+            [0.27999999999999997, 0.0, 0.96],
+            1.2,
+        ),
+        (
+            "10x touching",
+            2.0,
+            0.56,
+            [0.27999999999999997, 0.0, 0.96],
+            4.0,
+        ),
+        (
+            "100x touching",
+            20.0,
+            5.6,
+            [0.27999999999999997, 0.0, 0.96],
+            40.0,
+        ),
+        ("1x thick touching", 0.2, 0.12, [0.6, 0.0, 0.8], 0.4),
+    ];
+    for (label, major, minor, axis, cyl_r) in cases {
+        let torus = round_tripped(&solidcore_ops::make_torus([0.0; 3], major, minor).unwrap());
+        let ax_len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let n = [axis[0] / ax_len, axis[1] / ax_len, axis[2] / ax_len];
+        let reference = if n[0].abs() <= n[1].abs() {
+            [0.0, n[2], -n[1]]
+        } else {
+            [n[2], 0.0, -n[0]]
+        };
+        let ref_len = (reference[0] * reference[0]
+            + reference[1] * reference[1]
+            + reference[2] * reference[2])
+            .sqrt();
+        let reference = [
+            reference[0] / ref_len,
+            reference[1] / ref_len,
+            reference[2] / ref_len,
+        ];
+        let circle = [Curve::Arc {
+            center: [0.0; 3],
+            axis: n,
+            reference,
+            radius: cyl_r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let cutter =
+            round_tripped(&extrude(&circle, n, cyl_r, 0.0, DraftCorner::Curvature, true).unwrap());
+        let body = boolean(torus, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{label}: boolean failed: {e:?}; detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {}", check.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{label}: solid_count");
+        let vol = volume(&body);
+        let want = PI * PI * major * minor * minor;
+        assert!(
+            (vol - want).abs() <= 1e-7 * want,
+            "{label}: vol {vol:.12} != expected {want:.12} (diff={:.3e})",
+            (vol - want).abs()
+        );
+    }
+}
+
+/// A straight-to-arc NURBS wall whose vertical seam at `(10, -5)` meets a tongue's top
+/// face edge within tolerance along `y = -5 + dy` splits two vertex images inside the seam
+/// proto vertex's absorbed ball. Keeping the closed-loop partner's live vertex definition and
+/// combining the two vertex images inside `absorbed_reach` keeps both operands valid across
+/// `Union`, `Subtract`, and `Intersect` in either order.
+#[test]
+fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
+    all_fixes();
+    let r = 4.75_f64;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let cy = -5.0 + r;
+    let nurbs_arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [10.0, -5.0, 0.0, 1.0],
+            [10.0 + r, -5.0, 0.0, w],
+            [10.0 + r, cy, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let make_wall = || {
+        let profile = vec![
+            Curve::Line {
+                start: [-5.0, -5.0, 0.0],
+                end: [10.0, -5.0, 0.0],
+            },
+            nurbs_arc.clone(),
+            Curve::Line {
+                start: [10.0 + r, cy, 0.0],
+                end: [10.0 + r, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [10.0 + r, 5.0, 0.0],
+                end: [-5.0, 5.0, 0.0],
+            },
+            Curve::Line {
+                start: [-5.0, 5.0, 0.0],
+                end: [-5.0, -5.0, 0.0],
+            },
+        ];
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    for dy in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9] {
+        let ys = -5.0 + dy;
+        let make_tongue = || {
+            let profile = vec![
+                Curve::Line {
+                    start: [6.0, ys, 0.5],
+                    end: [12.4, ys, 0.5],
+                },
+                Curve::Line {
+                    start: [12.4, ys, 0.5],
+                    end: [10.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [10.0, ys, 2.4],
+                    end: [6.0, ys, 2.4],
+                },
+                Curve::Line {
+                    start: [6.0, ys, 2.4],
+                    end: [6.0, ys, 0.5],
+                },
+            ];
+            extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                3.0,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+
+        let va = volume(&make_wall());
+        let vb = volume(&make_tongue());
+
+        let check_valid = |label: &str, res: Option<Body>| -> f64 {
+            let body = res.unwrap_or_else(|| panic!("dy={dy:e} {label}: unexpected empty"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "dy={dy:e} {label}: {}", chk.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "dy={dy:e} {label}");
+            volume(&body)
+        };
+
+        let vu_ab = check_valid(
+            "Union(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Union).unwrap(),
+        );
+        let vu_ba = check_valid(
+            "Union(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Union).unwrap(),
+        );
+        let vs_ab = check_valid(
+            "Subtract(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Subtract).unwrap(),
+        );
+        let vs_ba = check_valid(
+            "Subtract(B,A)",
+            boolean(make_tongue(), make_wall(), BooleanOp::Subtract).unwrap(),
+        );
+        let vi = check_valid(
+            "Intersect(A,B)",
+            boolean(make_wall(), make_tongue(), BooleanOp::Intersect).unwrap(),
+        );
+
+        assert!(near(vu_ab, vu_ba), "dy={dy:e}: {vu_ab} vs {vu_ba}");
+        assert!(near(vu_ab + vi, va + vb), "dy={dy:e}: union conservation");
+        assert!(near(vs_ab, va - vi), "dy={dy:e}: sub A-B conservation");
+        assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }

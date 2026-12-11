@@ -1067,22 +1067,34 @@ const OPEN_REBUILD_IDLE: f32 = 1.5;
 
 /// A design that opened as another build's saved model is the user's at once, while this build
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
-/// the window has been idle a moment (no input, no file being read or saved), so it never
-/// competes with what the user does first, and taken on an idle frame too. The running rebuild
-/// asks for no frames: it wakes the window once when it ends, and a body that came out
-/// differently is said on the status line with the feature that made it.
+/// the window has been idle a moment (no input, no file being read or saved, no feature editor
+/// open), so it never competes with what the user does first, and taken on an idle frame too.
+/// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
+/// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
     // written, for OPEN_REBUILD_IDLE since the last of them.
     let (now, active) =
         ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
     let busy = active || app.file_load.busy() || app.saving.is_some();
+    // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
+    // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
+    // then would change it (#29683). The window is not idle while one is open.
+    let editing = app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
-    if busy {
+    if busy || editing {
         ctx.data_mut(|d| d.insert_temp(last, now));
     }
     // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
     if !app.session.rechecking() {
+        return;
+    }
+    if editing {
+        // Looked at again once the editor has closed, without asking for frames meanwhile: the
+        // click or key that closes it asks for the next frame, which waits out the idle time.
         return;
     }
     let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
@@ -2407,6 +2419,7 @@ mod tests {
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             pattern: PatternKind::Path {
                 path_sketch: solidcraft_engine::doc::SketchId(0),
                 path: Vec::new(),
@@ -5391,5 +5404,101 @@ mod tests {
         assert_eq!(cp.component, frame_comp, "CapturePosition belongs to active subcomponent");
         let names = shown(&mut h);
         assert!(names.contains(&"timeline:CapturePosition1".to_string()), "CapturePosition1 visible in active subcomponent timeline: {names:?}");
+    }
+
+    /// The walk behind the features other components made to a component's bodies runs when the
+    /// design or the model changes, not for a selection.
+    mod shared_walk {
+        use super::*;
+        use std::collections::HashSet;
+
+        fn walks() -> usize {
+            crate::timeline_scope::TOUCH_WALKS.with(std::cell::Cell::get)
+        }
+
+        /// The walk done again at every call, as before.
+        fn fresh(app: &crate::SolveApp, within: &HashSet<u64>) -> HashSet<u64> {
+            let doc = &app.session.doc;
+            let by_body = app.session.body_features();
+            let state = app.session.model.state();
+            let owners = doc.model_body_components(&state);
+            let mut out = HashSet::new();
+            for (body, owner) in state.bodies.iter().zip(&owners) {
+                if within.contains(owner) {
+                    for id in by_body.get(&body.name).into_iter().flatten() {
+                        if doc.feature(*id).is_some_and(|f| !within.contains(&f.component)) {
+                            out.insert(*id);
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Does `act`, then asks for B's shared features: the walk runs once if `walked`, else not
+        /// at all, and the answer is the fresh walk's. A second ask walks nothing.
+        fn check(h: &mut Harness, b: u64, what: &str, walked: bool, act: impl FnOnce(&mut Harness)) -> HashSet<u64> {
+            act(h);
+            let within = crate::timeline_scope::components_within(&h.app, b);
+            let before = walks();
+            let kept = crate::timeline_scope::shared_feature_ids(&h.app, &within);
+            assert_eq!(walks() - before, usize::from(walked), "{what}: walks");
+            assert_eq!(kept, fresh(&h.app, &within), "{what}: the shared features");
+            assert_eq!(crate::timeline_scope::shared_feature_ids(&h.app, &within), kept, "{what}: asked again");
+            assert_eq!(walks() - before, usize::from(walked), "{what}: asked again, no walk");
+            kept
+        }
+
+        #[test]
+        fn the_walk_follows_the_design_and_the_model_not_a_selection() {
+            let mut h = Harness::new();
+            let (cut, a) = two_parts_one_cut(&mut h);
+            h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+            let b = h.app.session.doc.components.iter().find(|c| c.name == "B").expect("part B").id;
+            let shared = check(&mut h, b, "first ask", true, |_| {});
+            assert!(shared.contains(&cut), "A's cut shows in B's history");
+
+            let revision = h.app.session.revision;
+            for (what, item) in [("a feature", json!({"type": "feature", "id": cut})), ("a body", json!({"type": "body", "name": "BoxB"}))] {
+                check(&mut h, b, what, false, |h| {
+                    h.app.run("select.set", json!({"items": [item]})).unwrap();
+                });
+            }
+            assert!(h.app.session.revision > revision, "a selection does count the session's revision up");
+            let model_revision = h.app.session.model_revision();
+            for visible in [false, true] {
+                check(&mut h, b, "hiding or showing a body", false, |h| {
+                    h.app.run("browser.visibility", json!({"items": ["BoxB"], "visible": visible})).unwrap();
+                });
+            }
+            assert_eq!(h.app.session.model_revision(), model_revision, "visibility leaves the model's revision alone");
+
+            check(&mut h, b, "a new feature", true, |h| {
+                h.app
+                    .run("solid.box", json!({ "corner": [20, 20, 0], "length": 5, "width": 5, "height": 5, "name": "BoxB2", "body_name": "BoxB2" }))
+                    .unwrap();
+            });
+            check(&mut h, b, "the marker moved back", true, |h| {
+                h.app.run("timeline.roll_to", json!({ "position": 1 })).unwrap();
+            });
+            check(&mut h, b, "the marker moved forward", true, |h| {
+                h.app.run("timeline.roll_to", json!({ "position": 4 })).unwrap();
+            });
+            check(&mut h, b, "undo", true, |h| {
+                h.app.run("edit.undo", json!({})).unwrap();
+            });
+            // The first edit copies the shared document; the second changes that copy in place,
+            // at the same address and with the model untouched.
+            check(&mut h, b, "a document edit", true, |h| {
+                h.app.session.doc_mut();
+            });
+            check(&mut h, b, "an edit in place", true, |h| {
+                h.app.session.doc_mut().body_components.insert("BoxB".into(), a);
+            });
+            let mut parked = None;
+            let other = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+            check(&mut h, b, "another tab's design", true, |h| parked = Some(std::mem::replace(&mut h.app.session, other)));
+            check(&mut h, b, "back to the first tab", true, |h| h.app.session = parked.take().expect("the first tab"));
+        }
     }
 }

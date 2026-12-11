@@ -139,6 +139,9 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
+  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
+  module constant, a `deprecated` warning wherever egui is built from this folder.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
@@ -292,6 +295,14 @@ SolidCraft changes:
   jumped back when the drag ended, and one opened on another screen did not come forward with
   its parent (#22313). A window with an explicit parent
   (`WindowAttributes::with_parent_window`) is a child window as in winit.
+- `src/platform_impl/macos/view.rs`: a mouse-moved event that this process posted itself reports
+  where the pointer is (`moved_point`, `posted_by`), not the place the event carries. AppKit posts
+  such an event when menu tracking ends, and a press in the top strip of a full-screen window ends
+  the hidden menu bar's. It gives the event the press's place in the window as a place on the
+  screen, which is off by the window's origin: nothing on the main screen in full screen, but on
+  any other screen the pointer jumped far away between the press and its release, so egui saw no
+  click and the application bar's tabs, their close buttons and its other buttons did nothing
+  there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
