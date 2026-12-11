@@ -761,6 +761,14 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     ctrl || !result
 }
 
+/// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
+/// the other view changes do. The direction, target, zoom and projection stay.
+pub(crate) fn level(app: &mut SolveApp) {
+    // From where a glide in flight is going, as the arrow steps turn.
+    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let _ = app.run("view.navigate", json!({"camera": from, "action": "level"}));
+}
+
 /// Each frame an arrow turning the view is held past a tap: turn at a steady rate by the frame's
 /// time, with no animation of its own. Ends when the key is released or the keyboard goes
 /// elsewhere.
@@ -3556,6 +3564,19 @@ mod tests {
             orbit(&mut app, rect, 5.0, -3.0, None);
             assert_eq!((app.cam.yaw, app.cam.pitch, app.cam.roll), (expected.yaw, expected.pitch, expected.roll), "roll {roll}");
         }
+    }
+
+    /// #29141: Level View glides a rolled view upright, from where a glide in flight is going,
+    /// and leaves its direction, target and zoom.
+    #[test]
+    fn level_view_glides_a_rolled_view_upright() {
+        use super::*;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let cam = Camera { yaw: 0.4, pitch: 0.5, roll: 1.1, distance: 80.0, ..Default::default() };
+        app.cam = cam;
+        app.run("view.level", json!({})).unwrap();
+        let to = app.cam_anim.map_or(app.cam, |a| a.to);
+        assert_eq!((to.roll, to.yaw, to.pitch, to.distance, to.target), (0.0, cam.yaw, cam.pitch, cam.distance, cam.target));
     }
 
     /// The upright orbit on a rolled view (#12458): the model turns the way the pointer goes on
