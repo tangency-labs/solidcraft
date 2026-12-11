@@ -578,6 +578,50 @@ pub struct ExportParams {
     /// for the other formats.
     #[serde(default)]
     pub stamp: Option<bool>,
+    /// The cosmetic threads to write as modelled threads in the file only (#24613): `none`, `all`,
+    /// or a list of thread and hole feature names. The design keeps them cosmetic; a thread that
+    /// cannot be modelled stays cosmetic in the file, with a warning. Refused for design JSON,
+    /// which writes the design as it is. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "model_threads_schema")]
+    pub model_threads: Option<ModelThreads>,
+}
+
+/// Which cosmetic threads `file.export` writes modelled ([`ExportParams::model_threads`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelThreads {
+    /// Every cosmetic thread and tapped hole.
+    All,
+    /// The thread and hole features of these names.
+    Named(Vec<String>),
+}
+
+fn model_threads_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [{"type": "null"}, {"enum": ["none", "all"]}, {"type": "array", "items": {"type": "string", "minLength": 1}}]})
+}
+
+/// `model_threads` as `file.export` reads it: `null` and `none` are left out.
+pub(crate) fn model_threads(value: Option<&Value>, format: Option<Format>) -> Result<Option<ModelThreads>, String> {
+    let which = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(v)) if v == "none" => return Ok(None),
+        Some(Value::String(v)) if v == "all" => ModelThreads::All,
+        Some(Value::Array(items)) => {
+            let mut names = Vec::new();
+            for item in items {
+                match item.as_str().map(str::trim) {
+                    Some(n) if !n.is_empty() => names.push(n.to_string()),
+                    _ => return Err("`model_threads` lists thread or hole feature names, each a non-empty string".into()),
+                }
+            }
+            ModelThreads::Named(names)
+        }
+        Some(v) => return Err(format!("`model_threads` must be none, all or a list of thread feature names, not {v}")),
+    };
+    if format == Some(Format::Design) {
+        return Err("`model_threads` writes threads into a mesh or shape file; design JSON keeps the design as it is".into());
+    }
+    Ok(Some(which))
 }
 
 /// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
@@ -734,6 +778,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             expand_linked: None,
             pose: None,
             stamp: None,
+            model_threads: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -754,6 +799,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
+        out.model_threads = model_threads(m.get("model_threads"), Some(format)).map_err(refuse::<D::Error>)?;
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,

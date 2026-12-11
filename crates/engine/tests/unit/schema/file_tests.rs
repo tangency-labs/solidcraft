@@ -44,6 +44,7 @@ fn schemas_and_the_key_check_agree() {
             "lay_on_print_faces",
             "mesh_prefix",
             "mimic",
+            "model_threads",
             "model_uris",
             "name",
             "objects",
