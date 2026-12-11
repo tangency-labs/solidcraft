@@ -818,3 +818,25 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
     assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
     assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");
 }
+
+// Refs #11763: two separately drawn rectangles share the axis and the step.
+#[test]
+fn stacked_rectangles_revolve_with_one_annular_step_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Stack"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,5],[0,5]],"closed":true}));
+    run(&mut s, "sketch.line", json!({"points":[[0,5],[5,5],[5,15],[0,15]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Stack","axis":"Z","angle":"360 deg","operation":"new"}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // Two cylindrical walls, two end discs and one annulus at the step.
+    assert_eq!(body.face_count(), 5);
+    assert_eq!((0..body.face_count()).filter(|&f| body.planar_face(f).is_some()).count(), 3);
+    // R10 x 5 plus R5 x 10: pi * (100*5 + 25*10) = 750*pi mm³.
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - 750.0 * PI).abs() < 0.01, "{volume}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
+}
