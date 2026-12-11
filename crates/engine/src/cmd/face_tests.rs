@@ -1086,12 +1086,21 @@ fn offset_face_half_torus_flat_face_outward_inward_and_past_minor_radius() {
 
 /// #29694: the flat face of a half torus (R 30, r 8) with a Ø1.9 notch 4 deep across its outer rim
 /// (centre (0, 38), the rim at r 38): where the flat face, the torus and the notch's wall meet, a
-/// torus at a corner had no bound, so every move was refused. Moved by `d` the face is at z = -d
+/// torus at a corner had no bound, so every move was refused. From 1.9 on, the torus and the notch's
+/// wall, extended to meet the moved face, meet in a closed loop whose seam lies on the notch's edge:
+/// the edge was not trimmed across it and was refused as a gap. Moved by `d` the face is at z = -d
 /// and the notch reaches it: the torus above z = -d, 4 pi R int sqrt(r² - z²) dz, less the notch
 /// from z = -d to 4 within the tube, integrated in the radius about the axis (by hand, tanh-sinh).
 #[test]
 fn offset_face_moves_a_half_torus_flat_face_with_a_notch_across_its_rim() {
-    for (d, want) in [(1.0, 21953.028073539), (0.5, 20452.624125403), (-0.5, 17440.060047098), (-2.0, 12980.421143167)] {
+    for (d, want) in [
+        (1.0, 21953.028073539),
+        (0.5, 20452.624125403),
+        (-0.5, 17440.060047098),
+        (-2.0, 12980.421143167),
+        (1.9, 24619.864627715),
+        (3.2, 28330.161219330),
+    ] {
         let mut s = Session::default();
         run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": 30, "minor": 8, "operation": "new", "body_name": "Part"}));
         run(
