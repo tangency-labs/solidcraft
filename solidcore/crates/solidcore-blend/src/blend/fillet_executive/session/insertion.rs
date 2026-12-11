@@ -374,22 +374,20 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         self.attributes.users(attribute)
     }
     fn change_face(&self, user: ObjectKey) -> Result<Option<FilletObject>> {
-        for (face, _) in self.target.faces().iter() {
+        // The key names its entity (`topology_entity`), so a live face of the target is found
+        // without scanning every face and edge for each user, which a blend splitting one face
+        // hundreds of times did per split (#6478); a live target edge or any other target
+        // entity is not a face, as before.
+        if let Some(EntityRef::Face(face)) =
+            crate::topology::brep::p3::topology_entity(self.target_serial, user)
+        {
             let actual =
                 crate::topology::brep::p3::topology_ref(self.target_serial, EntityRef::Face(face));
-            if actual.key == user {
+            if self.target.face(face).is_ok() && actual.key == user {
                 return Ok(Some(FilletObject::Topology(
                     FilletBody::Target,
                     EntityRef::Face(face),
                 )));
-            }
-        }
-        for (edge, _) in self.target.edges().iter() {
-            if crate::topology::brep::p3::topology_ref(self.target_serial, EntityRef::Edge(edge))
-                .key
-                == user
-            {
-                return Ok(None);
             }
         }
         // `SM_CAST_PTR(SmFace, sAllObjects[ii])` is NULL for every other kind of

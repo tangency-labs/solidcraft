@@ -829,6 +829,12 @@ pub fn proved_bounding_box(
 /// certified boxes ([`Curve::certified_bounding_box`]) of its edges' curves over their
 /// intervals, grown by the zone tolerance of twice the largest of those tolerances (a region of
 /// a plane lies in the hull of its boundary); any other face: [`proved_bounding_box`]'s.
+///
+/// A plane face with one outer loop takes the curve boxes of that loop's edges only: the
+/// region lies in the hull of its outer boundary, so its inner loops (a plate's hundreds of
+/// holes, split again and again by a blend, #6478) add no point outside it. An inner edge's
+/// curve may lie up to its tolerance off its trim, which lies in the region, so the box grows
+/// by one more of the largest tolerance; every edge's and vertex's tolerance is still read.
 /// `scratch` is that function's copy of `b`; where a face's UV trims are missing they are made
 /// on it, and the tolerances they can raise there are covered too.
 ///
@@ -897,7 +903,24 @@ pub fn proved_face_box(
     let Some(edges) = probe(topology_traverser::face_edges(b, f))? else {
         return Ok(None);
     };
+    // the outer loop's edges, when the face has exactly one outer loop and each of its uses
+    // has an edge; otherwise every edge's curve is boxed, as before
+    let outer: Option<std::collections::BTreeSet<EdgeId>> =
+        match probe(crate::topology::face::p2::outer_loops(b, f))?.as_deref() {
+            Some(&[outer]) => probe(crate::topology::loopuse::loop_edges(b, outer))?
+                .and_then(|edges| edges.into_iter().collect::<Option<_>>()),
+            _ => None,
+        };
     for e in edges {
+        if outer.as_ref().is_some_and(|outer| !outer.contains(&e)) {
+            for on in [b, trims_on] {
+                let Some(t) = probe(edge::tolerance(on, e))? else {
+                    return Ok(None);
+                };
+                tol = tol.max(t);
+            }
+            continue;
+        }
         let (Some(Some(curve)), Some(interval)) =
             (probe(edge::curve(b, e))?, probe(edge::interval(b, e))?)
         else {
@@ -923,6 +946,10 @@ pub fn proved_face_box(
         return Ok(None);
     }
     held.expand_absolute(zone_tol3d(k, 2.0 * tol));
+    if outer.is_some() {
+        // an inner edge's curve, up to its tolerance off its trim in the region
+        held.expand_absolute(tol);
+    }
     Ok(Some(held))
 }
 
