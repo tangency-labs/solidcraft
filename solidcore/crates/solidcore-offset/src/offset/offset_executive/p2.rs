@@ -1449,6 +1449,16 @@ pub fn offset_brep(
         if let Some(what) = lost_manifold(brep_is_closed_manifold(&result)?, || {
             brep_is_manifold_solid(original)
         })? {
+            if options.extend_convex_edges && options.distance > 0.0 {
+                match executive.separated_mitre_face(kernel, original, options.distance) {
+                    Ok(Some(face)) => {
+                        return Err(Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face })
+                            .into_error());
+                    }
+                    Err(error) if error.is_cancelled() => return Err(error),
+                    _ => {}
+                }
+            }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
     }
@@ -1458,6 +1468,58 @@ pub fn offset_brep(
 }
 
 impl OffsetExecutive {
+    /// Name the planar face of an unmated plane/cylinder edge when the outward offset
+    /// supports are disjoint around that edge. The merge can remove an unmated edge
+    /// from a sound result, so this diagnosis runs only after the manifold check fails.
+    fn separated_mitre_face(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        distance: f64,
+    ) -> Result<Option<FaceId>> {
+        use crate::surface::surface::SurfaceKind;
+
+        let shifted = |face| {
+            let use_id = select_offset_faceuse(original, face, true, false, OP_OFFSET)?;
+            faceuse_offset(kernel, original, use_id, distance, original.tolerance())
+        };
+        for &edgeuse in &self.unmated_edgeuses {
+            kernel.check_cancelled(OP_OFFSET)?;
+            let Some(radial) = eu::radial(original, edgeuse)? else {
+                continue;
+            };
+            let (Some(a), Some(b), Some(edge)) = (
+                eu::face(original, edgeuse)?,
+                eu::face(original, radial)?,
+                eu::edge(original, edgeuse)?,
+            ) else {
+                continue;
+            };
+            let (plane, cylinder) = match (
+                face::surface(original, a)?.map(|s| s.kind()),
+                face::surface(original, b)?.map(|s| s.kind()),
+            ) {
+                (Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(c))) if c.cylinder => (a, b),
+                (Some(SurfaceKind::Cone(c)), Some(SurfaceKind::Plane(_))) if c.cylinder => (b, a),
+                _ => continue,
+            };
+            let (Some(offset_plane), Some(offset_cylinder)) = (shifted(plane)?, shifted(cylinder)?)
+            else {
+                continue;
+            };
+            if super::reach::plane_cylinder_apart_near_edge(
+                kernel,
+                original,
+                edge,
+                &offset_plane,
+                &offset_cylinder,
+            )? {
+                return Ok(Some(plane));
+            }
+        }
+        Ok(None)
+    }
+
     /// Ownership-reporting static shell entry point (the thin overload needs no
     /// separate Rust method). `faces` are ids in the owned input, not in a copy.
     ///

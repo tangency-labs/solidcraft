@@ -633,6 +633,45 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
     }
 }
 
+/// Whether the offset plane and cylinder cannot meet in a ball that contains the
+/// entire original edge and its tolerance. The separation and the edge's reach
+/// from the ball centre are both enclosed, so an empty intersection search alone
+/// never identifies a pair as apart.
+pub(super) fn plane_cylinder_apart_near_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: crate::topology::EdgeId,
+    plane: &Surface,
+    cylinder: &Surface,
+) -> Result<bool> {
+    let tolerance = b.edge(edge)?.tolerance.max(b.tolerance());
+    let (Some(Exact::Plane(plane)), Some(Exact::Quadric(cylinder))) = (
+        exact_class(k, plane, tolerance)?,
+        exact_class(k, cylinder, tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(vertex) = edge::start_vertex(b, edge)? else {
+        return Ok(false);
+    };
+    let centre = b.vertex(vertex)?.point;
+    let distance = |point| {
+        let measure = certified::distance(point, centre);
+        round_up(measure.value + measure.bound)
+    };
+    Ok(
+        edge_maximum(b, edge, &distance, tolerance)?.is_some_and(|reach| {
+            quadric::plane_cylinder_apart_in_ball(
+                plane.point,
+                plane.raw,
+                &cylinder,
+                centre,
+                round_up(reach + tolerance),
+            )
+        }),
+    )
+}
+
 /// A certified upper bound on the distance from `x` to the surface of class `c` at a point
 /// (a moved surface's move at a vertex); `None` for a net, whose move is bounded by the
 /// meetings on it, and for a torus, which is not bounded moved.
