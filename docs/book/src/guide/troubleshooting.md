@@ -152,7 +152,8 @@ Things to try:
 
   `SOLIDCRAFT_GPU_PROBE=always` tests the graphics driver again instead of using a failed result
   kept from an earlier launch. Opening SolidCraft from Finder or the Dock doesn't pass these
-  settings on, so use the command each time.
+  settings on, so use the command each time. If SolidCraft is installed somewhere else, such as
+  `~/Applications`, change the path in the command to match.
 
 ## "There was no valid format for the surface at all" on a 10-bit Linux display
 
