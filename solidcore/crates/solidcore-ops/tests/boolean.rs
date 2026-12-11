@@ -11514,3 +11514,94 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
     );
     assert!(result_both.is_manifold_solid().unwrap());
 }
+
+/// #30924: Cylinder A (r = 5, h = 20, Z, base (0, 0, -10)) cut by Torus B (centre (5, 0, 0),
+/// major 7.5, minor 2.5), whose outer equator touches A's wall internally at (-5, 0, 0). The
+/// intersection forms a figure-eight of two closed loops meeting tangentially at (-5, 0, 0);
+/// `boolean_post_process` previously classified that pinch vertex as topological and half-joined
+/// the two closed edges before `squeeze_edge` refused with `ClosedEdge`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form numerical oracle in test
+fn cylinder_cut_by_internally_tangent_torus_satisfies_volume_identities() {
+    use solidcore_ops::{make_cylinder, make_torus};
+    use std::f64::consts::FRAC_PI_2;
+
+    // Exact analytic volumes:
+    //   V(A) = pi * 5^2 * 20
+    //   V(B) = 2 * pi^2 * 7.5 * 2.5^2
+    // Exact 1D smooth integral for V(A cap B) in polar coordinates (rho, psi) about (5, 0):
+    //   x^2 + y^2 <= 25 <=> cos(psi) <= -rho / 10, arc angle = 2 * arccos(rho / 10),
+    //   torus height = 2 * sqrt(2.5^2 - (rho - 7.5)^2), rho = 7.5 + 2.5 * sin(theta).
+    let v_a = PI * 25.0 * 20.0;
+    let v_b = 2.0 * PI * PI * 7.5 * 6.25;
+    let n = 20_000usize;
+    let dtheta = PI / n as f64;
+    let v_inter_exact: f64 = (0..n)
+        .map(|i| {
+            let theta = -FRAC_PI_2 + (i as f64 + 0.5) * dtheta;
+            let rho = 7.5 + 2.5 * theta.sin();
+            let c = 2.5 * theta.cos();
+            4.0 * c * c * (rho / 10.0).acos() * rho * dtheta
+        })
+        .sum();
+    let v_cut_exact = v_a - v_inter_exact;
+    let v_union_exact = v_a + v_b - v_inter_exact;
+
+    for fixes_on in [false, true] {
+        if fixes_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let make_a = || make_cylinder([0.0, 0.0, -10.0], 5.0, 20.0).unwrap();
+        let make_b = || make_torus([5.0, 0.0, 0.0], 7.5, 2.5).unwrap();
+
+        let cut = boolean(make_a(), make_b(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let inter = boolean(make_a(), make_b(), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let uni = boolean(make_a(), make_b(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+
+        for (label, body) in [("cut", &cut), ("intersect", &inter), ("union", &uni)] {
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "fixes={fixes_on} {label}: not a manifold solid"
+            );
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(
+                chk.is_valid(),
+                "fixes={fixes_on} {label}: CheckLevel::All failed:\n{}",
+                chk.text
+            );
+        }
+
+        let v_cut = cut.volume(1e-6).unwrap();
+        let v_inter = inter.volume(1e-6).unwrap();
+        let v_uni = uni.volume(1e-6).unwrap();
+
+        assert!(
+            (v_cut - v_cut_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A-B)={v_cut:.6} vs exact {v_cut_exact:.6}"
+        );
+        assert!(
+            (v_inter - v_inter_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∩B)={v_inter:.6} vs exact {v_inter_exact:.6}"
+        );
+        assert!(
+            (v_uni - v_union_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∪B)={v_uni:.6} vs exact {v_union_exact:.6}"
+        );
+        assert!(
+            ((v_cut + v_inter) - v_a).abs() < 1e-3,
+            "fixes={fixes_on}: V(A-B)+V(A∩B) != V(A)"
+        );
+        assert!(
+            ((v_uni + v_inter) - (v_a + v_b)).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∪B)+V(A∩B) != V(A)+V(B)"
+        );
+    }
+}
