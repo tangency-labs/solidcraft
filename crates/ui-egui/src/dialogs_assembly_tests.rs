@@ -5253,6 +5253,33 @@ fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
     assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
 }
 
+/// #29708: with Between Two Faces on both sides, each face pick goes on to the next face; the
+/// optional snaps are left for the user to click, and a pick there stays where it is asked for.
+#[test]
+fn joint_between_two_faces_picks_go_face_to_face_past_the_optional_snaps() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        let was = f.between_faces;
+        f.between_faces = [true, true];
+        sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
+    }
+    let label = |d: &Dialog| d.inputs[d.active].label;
+    assert_eq!(label(&d), "joint.side_1_face_1");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_1_face_2");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_2_face_1", "the snap is skipped");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_2_face_2");
+    // A snap is still taken when its field is chosen.
+    d.active = d.inputs.iter().position(|i| i.label == "joint.side_1_snap").unwrap();
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+    assert_eq!(d.inputs.iter().find(|i| i.label == "joint.side_1_snap").map(|i| i.items.len()), Some(1));
+    assert_eq!(label(&d), "joint.side_2_face_2", "on to the face still empty");
+}
+
 /// A 20 mm cube jointed face to face onto a grounded 100 x 100 x 10 plate (the case in #23822).
 fn cube_on_plate() -> SolveApp {
     let mut s = solidcraft_engine_app::session();
