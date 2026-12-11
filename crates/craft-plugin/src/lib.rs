@@ -797,6 +797,10 @@ pub struct Entry {
     /// Whether this entry appears in the Model tab's default Plugins group. None follows slot placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<bool>,
+    /// Commands only: the confirm button of the entry's dialog ("Save", "Create"), 1..24 printable
+    /// characters (#23389). Empty: **Run**.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submit_label: String,
 }
 
 impl Entry {
@@ -861,6 +865,8 @@ struct DeclaredEntry {
     job: bool,
     #[serde(default)]
     model_group: Option<bool>,
+    #[serde(default)]
+    submit_label: String,
 }
 impl From<EntryDeclaration> for Entry {
     fn from(value: EntryDeclaration) -> Self {
@@ -880,6 +886,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: Vec::new(),
                 job: false,
                 model_group: None,
+                submit_label: String::new(),
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
@@ -908,6 +915,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: value.slots,
                 job: value.job,
                 model_group: value.model_group,
+                submit_label: value.submit_label.trim().to_string(),
             },
         }
     }
@@ -1251,6 +1259,15 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
     if entry.file_first && entry.kind != EntryKind::Importer {
         return Err(invalid(format!("{field}.file_first"), "only an importer chooses its file first"));
     }
+    if !entry.submit_label.is_empty() && entry.kind != EntryKind::Command {
+        return Err(invalid(
+            format!("{field}.submit_label"),
+            "only a command names its dialog's button; an import confirms with Open and an export with Export",
+        ));
+    }
+    if !entry.submit_label.is_empty() && !plain(&entry.submit_label, 24) {
+        return Err(invalid(format!("{field}.submit_label"), "a button's label is 1..24 printable characters"));
+    }
     match entry.kind {
         EntryKind::Command if !entry.extensions.is_empty() || !entry.label.is_empty() => {
             Err(invalid(format!("{field}.extensions"), "only an import or export slot claims file extensions and has a label"))
@@ -1474,8 +1491,12 @@ pub fn valid_id(id: &str) -> bool {
 fn valid_command_name(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
+/// Text that fits on one line: not blank, at most `max` characters, and nothing that breaks a line.
+/// Rust keeps U+2028 and U+2029 out of `is_control`, so the two Unicode line separators are named
+/// here: a button's label or a field key is one line (#23537). Ordinary letters, including non-ASCII
+/// ones, and trailing whitespace are left alone.
 fn plain(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
