@@ -483,6 +483,7 @@ impl Session {
 fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.center_of_mass";
     let names = string_list(cmd, p, "bodies")?;
+    let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
     let mut out = Vec::new();
@@ -498,10 +499,14 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
-        let measured = if b.has_cached_measure() {
-            b.measure().map(|m| (m.volume, m.centroid))
+        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
+        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
+        let measured = if perforated {
+            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
+        } else if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else {
-            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         };
         let (volume, centroid) = match measured {
             Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
