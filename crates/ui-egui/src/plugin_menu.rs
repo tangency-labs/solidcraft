@@ -2712,6 +2712,10 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
+    // Wait for the reset/edit hook before previewing its suggested values.
+    if dialog.hook.as_ref().is_some_and(|hook| hook.pending.is_some() || hook.submitted != Some(hook.generation)) {
+        return None;
+    }
     let params = dialog.ready(app).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
@@ -3272,20 +3276,26 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     .target("plugin_dialog:replace")],
             );
         }
-        if dialog.opens.is_some() && dialog.fields.is_some() {
+        if dialog.fields.is_some() {
             let mut reset = false;
             render(
                 ui,
-                [
-                    ToolField::action("restore_defaults", tr!(app, "ui.plugin_importer_restore_defaults"), !running, &mut reset)
-                        .target("plugin_dialog:defaults"),
-                    ToolField::toggle("remember_settings", tr!(app, "ui.plugin_importer_remember"), &mut dialog.remember)
-                        .enabled(!running)
-                        .target("plugin_dialog:remember"),
-                ],
+                [ToolField::action("restore_defaults", tr!(app, "ui.plugin_importer_restore_defaults"), !running, &mut reset)
+                    .target("plugin_dialog:defaults")],
             );
+            if dialog.opens.is_some() {
+                render(
+                    ui,
+                    [ToolField::toggle("remember_settings", tr!(app, "ui.plugin_importer_remember"), &mut dialog.remember)
+                        .enabled(!running)
+                        .target("plugin_dialog:remember")],
+                );
+            }
             if reset {
                 restore_defaults(dialog);
+                if let Some(picker) = &mut picker {
+                    picker.inputs = dialog.selection_inputs();
+                }
             }
         }
     };
@@ -3355,8 +3365,22 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
 /// dialog that has chosen its file reads that file's defaults again.
 fn restore_defaults(dialog: &mut EntryDialog) {
     let Some(entry) = dialog.plugin.entries.iter().find(|entry| entry.name == dialog.entry) else { return };
-    dialog.fields = form(&entry.input_schema);
+    let mut defaults = form(&entry.input_schema);
+    // Keep declared order and the active picker's field indices stable.
+    if let (Some(fields), Some(defaults)) = (&dialog.fields, &mut defaults) {
+        defaults.sort_by_key(|(field, _)| fields.iter().position(|(old, _)| old.key == field.key).unwrap_or(usize::MAX));
+    }
+    dialog.fields = defaults;
     dialog.error = None;
+    dialog.prefill_extra = None;
+    if let Some(hook) = &mut dialog.hook {
+        hook.generation = hook.generation.wrapping_add(1);
+        hook.submitted = None;
+        // Keep an older worker until it completes; its generation is now stale.
+        hook.note = false;
+        hook.observed = dialog.fields.iter().flatten().map(|(_, input)| input.clone()).collect();
+        hook.changed_at = crate::now_ms() - 120.0;
+    }
     if dialog.source.is_some() {
         dialog.file_generation = dialog.file_generation.saturating_add(1);
         dialog.file = None;
@@ -3364,11 +3388,6 @@ fn restore_defaults(dialog: &mut EntryDialog) {
         dialog.file_failed = false;
         dialog.has_hook = false;
         dialog.hook_values = None;
-        if let Some(hook) = &mut dialog.hook {
-            hook.generation = hook.generation.wrapping_add(1);
-            hook.submitted = None;
-            hook.note = false;
-        }
     }
 }
 
