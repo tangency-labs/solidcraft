@@ -49,6 +49,10 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
+    "Alt+Left",
+    "Alt+Right",
+    "Alt+Shift+Left",
+    "Alt+Shift+Right",
     "Ctrl+8",
     // Keyboard zoom (`navigation::view_key`, #717).
     "PageUp",

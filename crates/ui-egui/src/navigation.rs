@@ -685,7 +685,8 @@ fn zoom_key(key: egui::Key) -> Option<bool> {
 
 /// View keys (#1541): the arrows turn the view 15° (with Shift a quarter turn, as the navigation
 /// navigator's arrows), Ctrl+arrows pan it a tenth of the view, and Ctrl+8 looks straight at the
-/// selected face, plane or sketch. PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
+/// selected face, plane or sketch. Alt+← → roll the view 15° about the line of sight (with Shift
+/// a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
 /// an arrow keeps turning the view at a steady rate (`step_key_hold`); the operating system's key
 /// repeat does nothing. Not while a menu, the command box or a focused widget has the keys.
 /// Returns whether the key was used.
@@ -693,8 +694,11 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     use egui::Key;
     let menu_open = view_keys_blocked(app, ctx, None);
     let ctrl = mods.command || mods.ctrl;
-    if mods.alt || menu_open {
+    if menu_open {
         return false;
+    }
+    if mods.alt {
+        return roll_key(app, key, mods, ctrl, repeat);
     }
     // The Browser has the keyboard (its last click was on a row): plain arrows move through its
     // tree instead of turning the view (#17931).
@@ -759,6 +763,27 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
     }
     ctrl || !result
+}
+
+/// Alt+← and Alt+→ (`view_key`): roll the view 15° counterclockwise or clockwise about the line
+/// of sight, a quarter turn with Shift. One step a press, animated as the arrows' steps are; the
+/// operating system's key repeat does nothing. Not with Ctrl, nor over a rendered result.
+fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: bool, repeat: bool) -> bool {
+    let action = match key {
+        egui::Key::ArrowLeft => "counterclockwise",
+        egui::Key::ArrowRight => "clockwise",
+        _ => return false,
+    };
+    if ctrl || crate::render_workspace::result_active(app) {
+        return false;
+    }
+    if !repeat {
+        let degrees = if mods.shift { 90.0 } else { 15.0 };
+        // From where a step in flight is going, so taps add up.
+        let from = app.cam_anim.map_or(app.cam, |a| a.to);
+        let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
+    }
+    true
 }
 
 /// Each frame an arrow turning the view is held past a tap: turn at a steady rate by the frame's
@@ -7555,6 +7580,30 @@ mod view_key_tests {
             let proj = projection(&h.app, rect);
             let on_screen = proj.to_screen(Vec3::ZERO);
             assert!(on_screen.is_some() || d < 1.0 || h.app.cam.target.dist(Vec3::ZERO) < 40.0, "step {i}: the model left the frustum");
+        }
+    }
+
+    /// Alt+← → roll the view 15° about the line of sight, a quarter turn with Shift; the keys are
+    /// reserved like the arrows.
+    #[test]
+    fn alt_arrows_roll_the_view() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let turned = |from: f64, to: f64| (to - from).rem_euclid(std::f64::consts::TAU).to_degrees();
+        let start = h.app.cam.roll;
+        let look = h.app.cam.back();
+        h.step(&json!({"key": "ArrowRight", "alt": true})).unwrap();
+        h.frames(2);
+        assert!((turned(start, h.app.cam.roll) - 15.0).abs() < 1e-6, "Alt+→ rolls 15° clockwise: {}", h.app.cam.roll);
+        assert!(h.app.cam.back().dist(look) < 1e-9, "the line of sight stays");
+        let rolled = h.app.cam.roll;
+        h.step(&json!({"key": "ArrowLeft", "alt": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert!((turned(rolled, h.app.cam.roll) - 270.0).abs() < 1e-6, "Alt+Shift+← a quarter turn back: {}", h.app.cam.roll);
+        for key in ["Alt+Left", "Alt+Right", "Alt+Shift+Left", "Alt+Shift+Right"] {
+            assert!(crate::keymap::reserved_for("solid.fillet", key), "{key} is the window's");
         }
     }
 
