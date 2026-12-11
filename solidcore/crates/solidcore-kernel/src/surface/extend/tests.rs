@@ -662,6 +662,117 @@ fn a_far_mirror_is_met_within_the_caps_or_refused_naming_a_distance_that_works()
     assert!(e.extension < 1e-9, "{}", e.extension);
 }
 
+/// A straight side whose weight grows from 1 to 2 over `x` in `[0, 1]`: the homogeneous row is
+/// `(0, 1) + t (2, 1)`, so its mirror is the same line and `x = 2 t / (1 + t)` at every `t`,
+/// which tends to 2. `degree` 1, or the same row elevated to 2 (its middle point the mean).
+fn growing_weight(degree: usize) -> Surface {
+    let rows = [[0.0, 1.0], [1.0, 1.5], [2.0, 2.0]]
+        .iter()
+        .step_by(3 - degree)
+        .map(|&[x, w]| vec![[x, 0.0, 0.0, w], [x, 0.0, w, w]])
+        .collect::<Vec<_>>();
+    let mut u = vec![0.0; degree + 1];
+    u.extend(std::iter::repeat_n(1.0, degree + 1));
+    spline(&rows, degree, 1, &u, &[0.0, 0.0, 1.0, 1.0], true)
+}
+
+/// [`growing_weight`] of degree 2: past the side at `x = 1`, no parameter gives a length of 1.
+/// A distance of 1 or more is refused naming one that works, within the net's size budget
+/// (each ask is longer than the one before and each mirror step doubles the net, so without the
+/// budget the net grows until memory runs out); a distance short of 1 is met.
+#[test]
+fn a_tangent_length_that_saturates_is_refused_within_the_net_s_budget() {
+    let s = growing_weight(2);
+    let by = |d: f64| s.extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Tangent, d);
+    for d in [1.0, 2.0, 100.0] {
+        let named = not_exact_naming(by(d).unwrap_err())
+            .unwrap_or_else(|| panic!("{d}: no distance named"));
+        assert!(named > 0.0 && named < 1.0, "{d}: {named}");
+        meets(&by(named).unwrap().expect("extended"), named);
+    }
+    meets(&by(0.5).unwrap().expect("extended"), 0.5);
+
+    // the budget itself: a million ranges would be a net of two million points
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let source = Local::of(&net, BoxSide::UMax).unwrap();
+    let far = 1e6 * source.range().unwrap();
+    let refused = source.extended(Continuity::Tangent, far).err();
+    assert_eq!(not_exact_naming(refused.expect("past the budget")), None);
+}
+
+/// [`growing_weight`] of degree 1: the side is a straight line, which has no end at `x = 2`. At
+/// every `v` a Tangent extension by any `d` stays on the line the source has there, past its
+/// end; in the middle, where the distance is measured, it is `d` long. The second sheet's two
+/// rows have different weight ratios (2 and 4), as a chamfer's face has beside a cone: its lines
+/// at `v` between 0 and 1 lean in z.
+#[test]
+fn a_straight_side_extends_past_the_limit_of_its_growing_weights() {
+    let uneven = spline(
+        &[
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+            vec![[2.0, 0.0, 0.0, 2.0], [4.0, 0.0, 4.0, 4.0]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    for (name, s) in [("even", growing_weight(1)), ("uneven", uneven)] {
+        for d in [0.1, 1.0, 2.0, 100.0] {
+            let e = s
+                .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Tangent, d)
+                .unwrap_or_else(|e| panic!("{name} {d}: {e:?}"))
+                .expect("extended");
+            let end = dom(&e.surface).max().x;
+            for v in [0.0, 0.25, 0.5, 1.0] {
+                let at = |s: &Surface, u: f64| s.evaluate_point(&k(), Vec2::new(u, v)).unwrap();
+                let (from, joint, to) = (at(&s, 0.0), at(&s, 1.0), at(&e.surface, end));
+                let (line, run) = (joint - from, to - joint);
+                let off = line.cross(run).length() / line.length();
+                assert!(off < 1e-9 * d, "{name} {d} {v}: {off} off the line");
+                assert!(line.dot(run) > 0.0, "{name} {d} {v}: {to:?}");
+                if v == 0.5 {
+                    assert!((run.length() - d).abs() < 1e-6 * d, "{name} {d}: {to:?}");
+                }
+            }
+            assert!(e.source < 1e-12, "{name} {d}: {}", e.source);
+        }
+    }
+}
+
+/// The budget counts the points an extension adds, not its source's: a flat sheet of more points
+/// than the budget's half still extends by a short distance, which adds one span.
+#[test]
+fn a_source_net_past_the_budget_s_half_still_extends() {
+    let n = MAX_MIRROR_POINTS / 4 + 2;
+    let line = |y: f64| -> Vec<H> { (0..n).map(|i| [i as f64, y, 0.0, 1.0]).collect() };
+    let end = (n - 1) as f64;
+    let mut knots = vec![0.0];
+    knots.extend((0..n).map(|i| i as f64));
+    knots.push(end);
+    let s = spline(
+        &[line(0.0), line(1.0)],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &knots,
+        false,
+    );
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let source = Local::of(&net, BoxSide::VMax).unwrap();
+    assert!(source.points() > MAX_MIRROR_POINTS / 2);
+    let g = source.extended(Continuity::Tangent, 0.5).unwrap().unwrap();
+    assert_eq!(g.points(), source.points() + 2);
+    assert_eq!(g.end().unwrap(), end + 0.5);
+}
+
 /// Curvature is continuous in the extension parameter: across a knot of the mirror the
 /// length runs on, so every distance in the range is met (REVIEW2 finding 2: before one span a
 /// step, 9 fell in a gap between 8.98 and 9.53).
