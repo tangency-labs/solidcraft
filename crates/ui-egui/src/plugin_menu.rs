@@ -49,9 +49,17 @@ pub(crate) const RIBBON_GROUP_PREFIX: &str = "plugin_group:";
 const PREVIEW_WORKING_MS: f64 = 500.0;
 
 /// The menu's state, and the open entry dialog.
+type AssociationInstall = (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>);
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) open: bool,
+    chooser: Option<ImportChooser>,
+    chooser_waiting: std::collections::VecDeque<ImportChooser>,
+    pub(crate) association_disabled: std::collections::BTreeSet<String>,
+    pub(crate) association_approved: std::collections::BTreeSet<String>,
+    pub(crate) association_drafts: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub(crate) association_installs: std::collections::BTreeMap<String, AssociationInstall>,
     /// The pass the menu opened on: that click is not a click elsewhere.
     opened_pass: u64,
     /// The left edge of the Plugins button, where the menu opens.
@@ -149,6 +157,66 @@ pub(crate) fn start_panel_picking(
     app.plugin_menu.panel_pick =
         Some(PanelPick { id, session: app.session.uid, document: app.session.doc.clone(), plugin, approval, entry, event, previous: None });
     app.dialog = Some(picker);
+}
+
+#[derive(Clone)]
+struct ImportChooser {
+    path: String,
+    extension: String,
+    candidates: Vec<solidcraft_engine::plugin::Importer>,
+    selected: usize,
+    always: bool,
+}
+fn selected_import(app: &mut SolveApp, path: &str, importer: solidcraft_engine::plugin::Importer, explicit: bool) -> bool {
+    refresh(app);
+    let Some(p) = app.plugin_menu.listed.iter().position(|p| p.id == importer.plugin_id) else { return false };
+    let Some(e) = app.plugin_menu.listed.get(p).and_then(|p| p.entries.iter().position(|e| e.name == importer.entry)) else { return false };
+    let asks = app.plugin_menu.listed.get(p).and_then(|p| p.entries.get(e)).is_some_and(|entry| {
+        entry.file_first || (remembered(app, &importer.plugin_id, &importer.entry).is_some() && form(&entry.input_schema).is_some())
+    });
+    if asks {
+        open_entry_at(app, p, e, Some(path.into()));
+        return true;
+    }
+    if explicit {
+        app.open_path_async_with_options(path, json!({"format": importer.id}));
+        return true;
+    }
+    false
+}
+fn show_import_chooser(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut chooser) = app.plugin_menu.chooser.take() else { return };
+    let (closed, action) =
+        crate::ui_kit::Window::new(egui::Id::unique("plugin_import_chooser"), "import", tr!("ui.plugin_import_chooser")).show(ctx, true, |ui| {
+            for (index, candidate) in chooser.candidates.iter().enumerate() {
+                ui.radio_value(
+                    &mut chooser.selected,
+                    index,
+                    if candidate.label.trim().is_empty() || candidate.label == candidate.name {
+                        candidate.name.clone()
+                    } else {
+                        format!("{} ({})", candidate.name, candidate.label)
+                    },
+                );
+            }
+            crate::ui_kit::checkbox(ui, &tr!("ui.plugin_import_always", extension = &chooser.extension), &mut chooser.always);
+        });
+    match action {
+        crate::ui_kit::Action::Ok => {
+            if let Some(importer) = chooser.candidates.get(chooser.selected).cloned() {
+                if chooser.always {
+                    app.preferences.plugin_importer_choice.insert(chooser.extension, importer.id.clone());
+                }
+                selected_import(app, &chooser.path, importer, true);
+            }
+        }
+        crate::ui_kit::Action::Cancel => (),
+        _ if closed => (),
+        _ => app.plugin_menu.chooser = Some(chooser),
+    }
+    if app.plugin_menu.chooser.is_none() {
+        app.plugin_menu.chooser = app.plugin_menu.chooser_waiting.pop_front();
+    }
 }
 
 /// One property of an entry's input schema, as a field of the dialog.
@@ -1819,28 +1887,26 @@ pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &json!({"path":path})) {
         return false;
     }
-    let importer = match solidcraft_engine::plugin::importer_for(&app.session, path, None) {
-        Ok(Some(importer)) => importer,
-        Ok(None) => return false,
-        Err(error) => {
-            app.set_status(error.to_string(), true);
-            return true;
+    let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let candidates: Vec<_> = solidcraft_engine::plugin::importers(&app.session)
+        .into_iter()
+        .filter(|i| i.extensions.iter().any(|e| e.eq_ignore_ascii_case(&extension)))
+        .collect();
+    if candidates.len() > 1 {
+        if let Some(importer) = app.preferences.plugin_importer_choice.get(&extension).and_then(|id| candidates.iter().find(|i| &i.id == id)).cloned()
+        {
+            return selected_import(app, path, importer, true);
         }
-    };
-    refresh(app);
-    let Some(p) = app.plugin_menu.listed.iter().position(|p| p.id == importer.plugin_id) else { return false };
-    let Some(e) = app.plugin_menu.listed.get(p).and_then(|p| p.entries.iter().position(|e| e.name == importer.entry)) else { return false };
-    // An importer whose manifest says `file_first` asks for the file before its options. Any other
-    // importer entry does so only when its **Remember these options** box is on and the form can
-    // draw its schema; otherwise the file opens directly, as before.
-    let asks = app.plugin_menu.listed.get(p).and_then(|p| p.entries.get(e)).is_some_and(|entry| {
-        entry.file_first || (remembered(app, &importer.plugin_id, &importer.entry).is_some() && form(&entry.input_schema).is_some())
-    });
-    if !asks {
-        return false;
+        let chooser = ImportChooser { path: path.into(), extension, candidates, selected: 0, always: false };
+        if app.plugin_menu.chooser.is_some() {
+            app.plugin_menu.chooser_waiting.push_back(chooser);
+        } else {
+            app.plugin_menu.chooser = Some(chooser);
+        }
+        return true;
     }
-    open_entry_at(app, p, e, Some(path.into()));
-    true
+    let Some(importer) = candidates.into_iter().next() else { return false };
+    selected_import(app, path, importer, false)
 }
 
 fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>) {
@@ -3152,6 +3218,8 @@ fn open_requested_forms(app: &mut SolveApp, reply: &Value, source_guard: Option<
 
 /// Draw every open entry dialog, each in its own window.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    crate::plugin_associations::tick(app);
+    show_import_chooser(app, ctx);
     poll(app);
     sync_picks(app);
     poll_hooks(app, ctx);

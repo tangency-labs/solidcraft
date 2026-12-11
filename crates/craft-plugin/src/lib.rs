@@ -220,6 +220,7 @@ fn exhausted(limit: &str, allowed: u64) -> String {
 /// a plugin names in its manifest's `capabilities` list. While a major version is 0, a minor
 /// version may break the one before it, so 0.x matches only the same minor.
 pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
+    ("associations", (0, 1)),
     ("commands", (0, 2)),
     ("design", (0, 1)),
     ("dialog", (0, 1)),
@@ -1159,6 +1160,9 @@ impl RuntimeManifest {
         }
         if self.commands.len() > 128 || self.commands.iter().any(|id| !valid_command_name(id)) {
             return Err(invalid("runtime.commands", "requires at most 128 exact command names"));
+        }
+        if self.commands.iter().any(|id| matches!(id.as_str(), "plugin.associations" | "plugin.set_associations")) {
+            return Err(invalid("runtime.commands", "file associations are host-only; plugins cannot request association commands"));
         }
         if let Some(ui) = &self.ui {
             if self.is_importer() {

@@ -741,3 +741,27 @@ pub struct ScreenRunResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssociationsParams {
+    pub plugin: String,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetAssociationsParams {
+    pub plugin: String,
+    pub extensions: std::collections::BTreeSet<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssociationExtension {
+    pub extension: String,
+    pub added: bool,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssociationsResult {
+    pub plugin: String,
+    pub extensions: Vec<AssociationExtension>,
+    pub supported: bool,
+    pub warnings: Vec<String>,
+}

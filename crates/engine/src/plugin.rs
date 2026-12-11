@@ -1050,6 +1050,7 @@ fn run_package(
     }
 }
 
+pub mod associations;
 pub mod check;
 mod events;
 mod export;
@@ -1248,6 +1249,9 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        if matches!(name, "plugin.associations" | "plugin.set_associations") {
+            return Err(HostError::PermissionDenied { permission: format!("{name} is host-only") });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {

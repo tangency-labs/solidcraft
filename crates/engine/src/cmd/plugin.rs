@@ -20,6 +20,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.mesh", "Read Body Mesh", checked!("model.mesh", mesh)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<MeshParams>::new()).output(output_schema_for::<MeshResult>)
         .params("body, tolerance?: finite positive chord tolerance in mm (default 0.05); evaluated component-local mesh, corners at the same point shared, at most 8192 vertices and 16384 triangles; no files or model changes"),
+    CommandSpec::new("plugin.associations", "Plugin File Associations", checked!("plugin.associations", associations)).icon("inspect").noundo().read_only().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::AssociationsParams>::new()).output(output_schema_for::<crate::schema::plugin::AssociationsResult>)
+        .params("plugin: installed plugin id; reports claimed extensions and per-user Open with registrations; host-only, no dialog"),
     CommandSpec::new("plugin.check", "Check Plugin", checked!("plugin.check", check)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<CheckParams>::new()).output(output_schema_for::<crate::schema::plugin::CheckResult>)
         .params("path: plugin package folder or .zip; checks it as Install and a call would (manifest, size limits, permissions, the component's WIT world and version) and lists each problem with how to fix it; runs no plugin code and installs nothing"),
@@ -62,6 +65,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.screens", "List Plugin Screens", checked!("plugin.screens", screens)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<crate::schema::plugin::ScreensParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreensResult>)
         .params("No parameters → {screens: [{plugin, body, face, status: set | lost, problem?}]}: the faces live-screen plugins draw on (plugin.screen); lost: the face was cut away or its body removed. Read-only"),
+    CommandSpec::new("plugin.set_associations", "Set Plugin File Associations", checked!("plugin.set_associations", set_associations)).icon("inspect").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::SetAssociationsParams>::new()).output(output_schema_for::<crate::schema::plugin::AssociationsResult>)
+        .params("plugin, extensions: claimed extensions to add to Open with; empty removes all; requires user settings, host-only, no dialog"),
     CommandSpec::new("plugin.tools", "List Plugin Tools", checked!("plugin.tools", tools)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<ToolsParams>::new()).output(output_schema_for::<ToolsResult>)
         .params("name?: one tool, <plugin>.<entry>; every installed, enabled plugin's entries as tools for agents: name, kind (command, exporter or importer), the plugin's name, version and description, effect and strict input schema, and with name a command entry's approval hash; no plugin code runs"),
@@ -601,4 +607,20 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))
     }
+}
+
+fn associations(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::plugin::AssociationsParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.associations", e.to_string()))?;
+    serde_json::to_value(plugin::associations::status(s, &p.plugin)?).map_err(|e| bad("plugin.associations", e.to_string()))
+}
+fn set_associations(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::plugin::SetAssociationsParams =
+        serde_json::from_value(p.clone()).map_err(|e| bad("plugin.set_associations", e.to_string()))?;
+    if !plugin::valid_id(&p.plugin) || p.extensions.len() > 128 {
+        return Err(bad("plugin.set_associations", "invalid plugin or too many extensions"));
+    }
+    let warnings = plugin::associations::set(s, &p.plugin, p.extensions)?;
+    let mut result = plugin::associations::status(s, &p.plugin)?;
+    result.warnings = warnings;
+    serde_json::to_value(result).map_err(|e| bad("plugin.set_associations", e.to_string()))
 }

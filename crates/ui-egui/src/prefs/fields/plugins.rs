@@ -18,6 +18,13 @@ macro_rules! plugins_preferences {
             /// A plugin's shader for see-through panels' backgrounds, `plugin-id/shader-id` (`shaders@0.2`);
             /// empty for none.
             panel_shader: String = String::new(), PAGE_PLUGINS;
+            /// Extensions already offered for each plugin; declined offers are remembered too.
+            plugin_association_offers: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default(), PAGE_PLUGINS;
+            /// Allow per-user operating-system file association offers; explicit opt-in.
+            /// Like other settings, `ui.prefs` reads and sets this through `Prefs` serialization.
+            plugin_file_associations: bool = false, PAGE_PLUGINS;
+            /// Interactive importer choice by extension. Programmatic imports ignore this map.
+            plugin_importer_choice: std::collections::BTreeMap<String, String> = Default::default(), PAGE_PLUGINS;
             /// Show the global fuel and memory controls on Preferences > Plugins (#18764).
             /// Off keeps advanced controls folded; on exposes the prior always-visible controls.
             plugin_limits_expanded: bool = false, PAGE_PLUGINS;

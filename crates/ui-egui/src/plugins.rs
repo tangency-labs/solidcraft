@@ -527,6 +527,7 @@ pub(crate) enum PackageAction {
     Describe { path: String },
     Install,
     Remove,
+    Associations,
     Control { request: crate::control::ControlRequest, level: Option<solidcraft_engine::schema::ParamCheck> },
 }
 
@@ -783,8 +784,16 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
             reply["param_check"] = serde_json::json!(level.name());
         }
         let _ = request.reply.send(reply);
-    } else if let Err(error) = result {
-        app.set_status(error, true);
+    } else if let Err(error) = &result {
+        app.set_status(error.clone(), true);
+    } else if matches!(job.action, PackageAction::Associations)
+        && let Ok(reply) = result
+        && let Some(warnings) = reply.get("warnings").and_then(|v| v.as_array())
+    {
+        let text = warnings.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ");
+        if !text.is_empty() {
+            app.set_status(text, false);
+        }
     }
     ctx.request_repaint();
 }
@@ -800,8 +809,9 @@ pub(crate) fn offload_control(
         return Some(request);
     }
     let Ok(execute) = crate::control_params::parse::<crate::control_params::Execute>(&request.params) else { return Some(request) };
-    let Some(command) =
-        solidcraft_engine::find_command(&execute.command).map(|spec| spec.id).filter(|id| matches!(*id, "plugin.install" | "plugin.remove"))
+    let Some(command) = solidcraft_engine::find_command(&execute.command)
+        .map(|spec| spec.id)
+        .filter(|id| matches!(*id, "plugin.install" | "plugin.remove" | "plugin.set_associations"))
     else {
         return Some(request);
     };
@@ -1022,6 +1032,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             }
         }
         ui.add_space(8.0);
+        let associations = crate::ui_kit::checkbox(ui, tr!("ui.plugin_associations_enabled"), &mut app.preferences.plugin_file_associations);
+        crate::scenario::publish_target("prefs:plugins:file_associations", associations.rect);
         let was_expanded = app.preferences.plugin_limits_expanded;
         let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
         crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
@@ -1153,9 +1165,11 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         if on {
             app.preferences.disabled_plugins.remove(&plugin.id);
         } else if app.preferences.disabled_plugins.len() < MAX_DISABLED {
+            crate::plugin_associations::apply(app, &plugin.id, Default::default());
             app.preferences.disabled_plugins.insert(plugin.id.clone());
         }
     }
+    crate::plugin_associations::card(app, ui, plugin);
     if let Some(update) = update {
         crate::scenario::publish_target(&format!("prefs:plugin:{}:update", plugin.id), update.rect);
         if update.clicked() {
@@ -1988,6 +2002,44 @@ mod tests {
 
     /// A new user's Plugins page leads with installation help. Resource controls remain
     /// available under Advanced, and the saved preference restores their earlier layout (#18764).
+    #[test]
+    fn plugin_file_associations_control_round_trips_and_respects_cancel() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["plugin_file_associations"], false);
+        let reply = h.call("ui.prefs", json!({"open":"Plugins", "plugin_file_associations":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["plugin_file_associations"], true);
+        assert!(h.app.preferences.plugin_file_associations);
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(!h.app.preferences.plugin_file_associations);
+        for bad in [json!("true"), json!(1), json!(null)] {
+            assert_eq!(h.call("ui.prefs", json!({"plugin_file_associations":bad}))["ok"], false);
+            assert!(!h.app.preferences.plugin_file_associations);
+        }
+        h.call("ui.prefs", json!({"open":"Plugins", "plugin_file_associations":true, "button":"apply"}));
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert_eq!(h.call("ui.prefs", json!({}))["result"]["plugin_file_associations"], true);
+        assert_eq!(h.call("ui.prefs", json!({"plugin_file_associations":false}))["result"]["plugin_file_associations"], false);
+    }
+
+    #[test]
+    fn plugin_file_associations_preferences_switch_is_opt_in() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("plugins");
+        let ctx = crate::fonts::test_context();
+        assert!(!h.app.preferences.plugin_file_associations);
+        for _ in 0..3 {
+            page_frame(&mut h.app, &ctx, &dir, vec![]);
+        }
+        assert!(crate::scenario::rect_of("prefs:plugins:file_associations").is_some());
+        capture_page(&mut h.app, &dir, "plugin-file-associations-preferences.png");
+        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:file_associations");
+        assert!(h.app.preferences.plugin_file_associations);
+        let restored: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&h.app.preferences).unwrap()).unwrap();
+        assert!(restored.plugin_file_associations);
+    }
+
     #[test]
     fn empty_plugins_page_leads_with_install_help_and_folds_advanced_limits() {
         let mut h = crate::scenario::Harness::new();

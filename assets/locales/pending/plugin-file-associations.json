@@ -1,0 +1,80 @@
+{
+  "en": {
+    "cmd.plugin.associations": "Plugin File Associations",
+    "cmd.plugin.set_associations": "Set Plugin File Associations",
+    "ui.plugin_associations_add": "Add to Open with",
+    "ui.plugin_associations_enabled": "Let plugins offer their file types to the operating system",
+    "ui.plugin_associations_heading": "Open with SolidCraft",
+    "ui.plugin_associations_not_now": "Not now",
+    "ui.plugin_associations_offer": "Add these file types to Open with? SolidCraft does not become their default program.",
+    "ui.plugin_associations_unavailable": "File associations are not available here. Use File > Open.",
+    "ui.plugin_import_always": "Always use this for .{extension}",
+    "ui.plugin_import_chooser": "Choose an importer",
+    "ui.plugin_import_clear": "Clear remembered choice"
+  },
+  "ar": {
+    "cmd.plugin.associations": "اقترانات ملفات الإضافات",
+    "cmd.plugin.set_associations": "تعيين اقترانات ملفات الإضافات",
+    "ui.plugin_associations_add": "إضافة إلى «فتح باستخدام»",
+    "ui.plugin_associations_enabled": "السماح للإضافات بعرض أنواع ملفاتها على نظام التشغيل",
+    "ui.plugin_associations_heading": "الفتح باستخدام SolidCraft",
+    "ui.plugin_associations_not_now": "ليس الآن",
+    "ui.plugin_associations_offer": "هل تريد إضافة أنواع الملفات هذه إلى «فتح باستخدام»؟ لن يصبح SolidCraft البرنامج الافتراضي لها.",
+    "ui.plugin_associations_unavailable": "اقترانات الملفات غير متاحة هنا. استخدم ملف > فتح.",
+    "ui.plugin_import_always": "استخدم هذا دائمًا لملفات ‎.{extension}",
+    "ui.plugin_import_chooser": "اختر أداة استيراد",
+    "ui.plugin_import_clear": "مسح الاختيار المحفوظ"
+  },
+  "he": {
+    "cmd.plugin.associations": "שיוכי קבצים של תוספים",
+    "cmd.plugin.set_associations": "הגדרת שיוכי קבצים של תוספים",
+    "ui.plugin_associations_add": "הוספה ל\"פתיחה באמצעות\"",
+    "ui.plugin_associations_enabled": "לאפשר לתוספים להציע את סוגי הקבצים שלהם למערכת ההפעלה",
+    "ui.plugin_associations_heading": "פתיחה באמצעות SolidCraft",
+    "ui.plugin_associations_not_now": "לא עכשיו",
+    "ui.plugin_associations_offer": "להוסיף את סוגי הקבצים האלה ל\"פתיחה באמצעות\"? SolidCraft לא יהפוך לתוכנית ברירת המחדל שלהם.",
+    "ui.plugin_associations_unavailable": "שיוכי קבצים אינם זמינים כאן. יש להשתמש בקובץ > פתיחה.",
+    "ui.plugin_import_always": "תמיד להשתמש בזה עבור ‎.{extension}",
+    "ui.plugin_import_chooser": "בחירת מייבא",
+    "ui.plugin_import_clear": "ניקוי הבחירה השמורה"
+  },
+  "ja": {
+    "cmd.plugin.associations": "プラグインのファイル関連付け",
+    "cmd.plugin.set_associations": "プラグインのファイル関連付けを設定",
+    "ui.plugin_associations_add": "「プログラムから開く」に追加",
+    "ui.plugin_associations_enabled": "プラグインがファイルの種類をオペレーティングシステムに登録できるようにする",
+    "ui.plugin_associations_heading": "SolidCraft で開く",
+    "ui.plugin_associations_not_now": "後で",
+    "ui.plugin_associations_offer": "これらのファイルの種類を「プログラムから開く」に追加しますか？SolidCraft は既定のプログラムにはなりません。",
+    "ui.plugin_associations_unavailable": "ここではファイルの関連付けを使用できません。ファイル > 開く を使用してください。",
+    "ui.plugin_import_always": ".{extension} には常にこれを使用",
+    "ui.plugin_import_chooser": "インポーターを選択",
+    "ui.plugin_import_clear": "記憶した選択を消去"
+  },
+  "vi": {
+    "cmd.plugin.associations": "Liên kết tệp của plugin",
+    "cmd.plugin.set_associations": "Đặt liên kết tệp của plugin",
+    "ui.plugin_associations_add": "Thêm vào Mở bằng",
+    "ui.plugin_associations_enabled": "Cho phép plugin đề xuất loại tệp của chúng cho hệ điều hành",
+    "ui.plugin_associations_heading": "Mở bằng SolidCraft",
+    "ui.plugin_associations_not_now": "Để sau",
+    "ui.plugin_associations_offer": "Thêm các loại tệp này vào Mở bằng? SolidCraft sẽ không trở thành chương trình mặc định của chúng.",
+    "ui.plugin_associations_unavailable": "Liên kết tệp không khả dụng ở đây. Hãy dùng Tệp > Mở.",
+    "ui.plugin_import_always": "Luôn dùng mục này cho .{extension}",
+    "ui.plugin_import_chooser": "Chọn trình nhập",
+    "ui.plugin_import_clear": "Xóa lựa chọn đã nhớ"
+  },
+  "zh": {
+    "cmd.plugin.associations": "插件文件关联",
+    "cmd.plugin.set_associations": "设置插件文件关联",
+    "ui.plugin_associations_add": "添加到“打开方式”",
+    "ui.plugin_associations_enabled": "允许插件向操作系统提供其文件类型",
+    "ui.plugin_associations_heading": "用 SolidCraft 打开",
+    "ui.plugin_associations_not_now": "以后再说",
+    "ui.plugin_associations_offer": "将这些文件类型添加到“打开方式”吗？SolidCraft 不会成为它们的默认程序。",
+    "ui.plugin_associations_unavailable": "此处无法使用文件关联。请使用 文件 > 打开。",
+    "ui.plugin_import_always": "对 .{extension} 始终使用此项",
+    "ui.plugin_import_chooser": "选择导入器",
+    "ui.plugin_import_clear": "清除记住的选择"
+  }
+}

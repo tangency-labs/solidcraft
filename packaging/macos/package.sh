@@ -246,6 +246,8 @@ done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$APP/Contents/Info.plist"
+# Generate Alternate document declarations from the release's known importer claims.
+python3 "$SCRIPT_DIR/document-types.py" "$SCRIPT_DIR/plugin-importer-extensions.txt" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 # The Quick Look extensions: macOS registers them from Contents/PlugIns when the app is installed.

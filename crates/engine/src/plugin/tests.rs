@@ -5620,6 +5620,19 @@ mod importers {
     }
 
     #[test]
+    fn associations_commands_report_without_dialogs_and_require_settings() {
+        let (mut s, root) = installed("association-status", &[("smp", &["smp", "asm"], false)]);
+        s.plugin_state.user.user_settings_dir = Some(root.join("settings"));
+        let status = s.execute("plugin.associations", &json!({"plugin":"smp"})).unwrap();
+        assert_eq!(status["extensions"], json!([{"extension":"asm","added":false},{"extension":"smp","added":false}]));
+        assert!(s.execute("plugin.set_associations", &json!({"plugin":"smp","extensions":["unclaimed"]})).is_err());
+        s.plugin_state.user.user_settings_dir = Some(std::path::PathBuf::from("relative"));
+        let refusal = s.execute("plugin.set_associations", &json!({"plugin":"smp","extensions":[]})).unwrap_err().to_string();
+        assert!(refusal.contains("user settings"), "{refusal}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn importer_deadline_keeps_its_existing_ceiling_and_can_be_raised() {
         let (mut s, root) = installed("deadline-ceiling", &[("smp", &["smp"], false)]);
         let path = root.join("plugins/smp");
