@@ -1178,9 +1178,9 @@ fn riser_rounds_on_concentric_treads_meet_without_a_connecting_face() {
     assert!((mid.x - d).abs() < 1e-10 && (mid.y - t).abs() < 1e-10 && (mid.z - 5.0).abs() < 1e-10, "{mid:?}");
 }
 
-/// The coupled construction abandons tangency to the consumed riser. Its
-/// common line stays on that riser, and the two equal rounds share one edge.
-fn assert_consumed_riser(s: &mut Session, body_name: &str, radius: f64, seam: [f64; 3], expected: f64, face_count: usize) {
+/// The convex round abandons tangency to the consumed riser; the
+/// concave round keeps its ordinary tread contact; the rounds share one edge.
+fn assert_consumed_riser(s: &mut Session, body_name: &str, radius: f64, seam: [f64; 3], riser_x: f64, expected: f64, face_count: usize) {
     let actual = valid_volume(s, body_name);
     assert!((actual - expected).abs() <= 1e-9 * expected, "{actual} vs {expected}");
     let measured = run(s, "inspect.measure", json!({}));
@@ -1207,7 +1207,7 @@ fn assert_consumed_riser(s: &mut Session, body_name: &str, radius: f64, seam: [f
     for f in faces.iter().filter(|f| f["surface_type"] == "plane") {
         let n = f["plane_normal"].as_array().unwrap();
         let point = f["point"].as_array().unwrap();
-        assert!(n[0].as_f64().unwrap().abs() < 0.5 || (point[0].as_f64().unwrap() - seam[0]).abs() > 1e-9, "the riser survived: {f}");
+        assert!(n[0].as_f64().unwrap().abs() < 0.5 || (point[0].as_f64().unwrap() - riser_x).abs() > 1e-9, "the riser survived: {f}");
     }
     let ids: Vec<_> = rounds.iter().map(|f| f["index"].as_u64().unwrap() as usize).collect();
     let state = s.model.state();
@@ -1244,35 +1244,90 @@ fn riser_rounds_on_radial_concentric_treads_consume_the_riser() {
         // Reverse pick order as well: placement must not depend on edge order.
         let edges = if radius == 1.0 { json!([[0, 12.5, 5], [0, 11, 5]]) } else { json!([[0, 11, 5], [0, 12.5, 5]]) };
         run(&mut s, "solid.fillet", json!({"edges":edges,"radius":radius,"tangent_chain":false}));
-        // |C1|=11+r, |C2|=12.5-r, C1=(w,t+k), C2=(-w,t-k).
-        // |C1-C2|=2r and midpoint T=(0,t) fix t,k,w in closed form.
+        // Anchor the ordinary concave centre C1=(r,sqrt((11+r)^2-r^2)).
+        // C2 is the intersection of |C2|=12.5-r and |C2-C1|=2r,
+        // choosing the original convex side. This closed form is independent
+        // of the kernel's output; T=(C1+C2)/2 need not lie on the riser.
         let a = 11.0 + radius;
         let b = 12.5 - radius;
-        let t = ((a * a + b * b) / 2.0 - radius * radius).sqrt();
-        let k = (a * a - b * b) / (4.0 * t);
-        let w = (radius * radius - k * k).sqrt();
-        let alpha = (t + k).det_atan2(w);
-        let beta = (t - k).det_atan2(-w);
-        // Green's theorem for the four oriented arcs. The contact angles
-        // cancel; the translated round-centre terms sum to C1 cross C2=2wt.
-        let area = ((121.0 - radius * radius) * alpha + (radius * radius - 156.25) * beta + 156.25 * std::f64::consts::PI + 2.0 * w * t) / 2.0;
+        let c1 = [radius, (a * a - radius * radius).sqrt()];
+        let along = (a * a + b * b - 4.0 * radius * radius) / (2.0 * a);
+        let across = ((b - along) * (b + along)).sqrt();
+        let c2 = [(along * c1[0] - across * c1[1]) / a, (along * c1[1] + across * c1[0]) / a];
+        let t = [(c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0];
+        let alpha = c1[1].det_atan2(c1[0]);
+        let beta = c2[1].det_atan2(c2[0]);
+        // Green's theorem: contact angles cancel; centre terms sum to C1 cross C2.
+        let cross = c1[0] * c2[1] - c1[1] * c2[0];
+        let area = ((121.0 - radius * radius) * alpha + (radius * radius - 156.25) * beta + 156.25 * std::f64::consts::PI + cross) / 2.0;
         let hole_volume = if hole { 40.0 * std::f64::consts::PI } else { 0.0 };
-        assert_consumed_riser(&mut s, "RadialStep", radius, [0.0, t, 5.0], area * 10.0 - hole_volume, if hole { 8 } else { 7 });
+        assert_consumed_riser(&mut s, "RadialStep", radius, [t[0], t[1], 5.0], 0.0, area * 10.0 - hole_volume, if hole { 8 } else { 7 });
+        if radius == 1.0 {
+            assert_fixed_concave_contact_angles(&mut s);
+        }
     }
 }
 
-/// Parallel treads also admit a coupled pair. With T=(12,3.75), its centres
-/// are (12+sqrt(15)/4,4) and (12-sqrt(15)/4,3.5). Central symmetry makes
-/// the added and removed profile areas cancel, leaving 78*10 mm³.
+/// Angles are read from the actual shared tread/blend edges and blend/blend
+/// edge, not inferred solely from their cylindrical surface centres.
+fn assert_fixed_concave_contact_angles(s: &mut Session) {
+    let listed = run(s, "model.faces", json!({"body":"RadialStep"}));
+    let faces = listed["faces"].as_array().unwrap();
+    let cylinders = |radius: f64| -> Vec<usize> {
+        faces
+            .iter()
+            .filter(|f| f["surface_type"] == "cylinder" && f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - radius).abs() <= 1e-12))
+            .map(|f| f["index"].as_u64().unwrap() as usize)
+            .collect()
+    };
+    let rounds = cylinders(1.0);
+    let lower = cylinders(11.0);
+    let upper = cylinders(12.5);
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(lower.len(), 1);
+    assert_eq!(upper.len(), 1);
+    let state = s.model.state();
+    let body = &state.body("RadialStep").unwrap().body;
+    let query = solidcraft_kernel::query::Query::of(body);
+    let angle_between = |a: &[usize], b: &[usize]| {
+        let edges: Vec<_> = (0..body.edge_count())
+            .filter(|&e| {
+                let on = query.edge_faces(e);
+                on.len() == 2 && a.iter().any(|f| on.contains(f)) && b.iter().any(|f| on.contains(f))
+            })
+            .collect();
+        assert_eq!(edges.len(), 1);
+        assert!(query.edge_is_line(edges[0]));
+        let iv = query.edge_interval(edges[0]).unwrap();
+        let p = query.edge_at(edges[0], (iv[0] + iv[1]) / 2.0).unwrap().0;
+        -p.x.det_atan2(p.y) * 180.0 / std::f64::consts::PI
+    };
+    for (actual, expected) in [
+        (angle_between(&lower, &rounds), -4.780191847),
+        (angle_between(&upper, &rounds), 4.675464520),
+        (angle_between(&rounds[..1], &rounds[1..]), -0.153184580),
+    ] {
+        assert!((actual - expected).abs() <= 1e-9, "contact angle {actual} vs {expected} degrees");
+    }
+}
+
+/// The concave flat-tread round stays centred at (13,4). Its partner is
+/// (13-sqrt(15)/2,3.5), with midpoint (13-sqrt(15)/4,3.75).
+/// Relative to the symmetric S this shifts a height-1.5 boundary by
+/// delta=1-sqrt(15)/4, adding 1.5*delta to the profile area.
 #[test]
 fn riser_rounds_on_planar_treads_consume_the_riser() {
-    for radius in [0.75, 1.0] {
+    for radius in [0.75_f64, 1.0] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Step"}));
         run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,3],[12,3],[12,4.5],[0,4.5]],"closed":true}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
         run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,4.5,5]],"radius":radius,"tangent_chain":false}));
-        assert_consumed_riser(&mut s, "Step", radius, [12.0, 3.75, 5.0], 780.0, 9);
+        let h = 1.5;
+        let w = (radius * radius - (radius - h / 2.0).powi(2)).sqrt();
+        let delta = radius - w;
+        let expected = (78.0 + h * delta) * 10.0;
+        assert_consumed_riser(&mut s, "Step", radius, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
     }
 }

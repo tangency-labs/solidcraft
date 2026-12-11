@@ -120,10 +120,11 @@ struct Pair {
     rounds: [Seg2; 2],
 }
 
-/// Placement policy: the common rail lies on the original riser. In section,
-/// T is the midpoint of the two centres and lies on the line A + t y.
-/// This is deliberately the only place that selects a member of the S family.
-fn place_on_riser(
+/// Placement policy: keep the concave round tangent to its original tread
+/// and riser. Intersect the convex tread's offset with the circle of radius
+/// 2r about that fixed centre. The midpoint of the centres is the common rail;
+/// it need not lie on the old riser. This alone selects the S family's placement.
+fn place_with_fixed_concave_round(
     before: Seg2,
     after: Seg2,
     a: Point2,
@@ -159,14 +160,19 @@ fn place_on_riser(
                 return None;
             }
             let w = w2.sqrt();
-            let c1 = world(Point2::new(w, r));
-            let c2 = world(Point2::new(-w, h - r));
+            // The concave centre remains (r,r); the convex centre lies on
+            // y=h-r and |C2-C1|=2r. Its left root stays on the original side.
+            if r - 2.0 * w >= -precision {
+                return None;
+            }
+            let c1 = world(Point2::new(r, r));
+            let c2 = world(Point2::new(r - 2.0 * w, h - r));
             (
                 c1,
                 c2,
                 c1 - y * r,
                 c2 + y * r,
-                world(Point2::new(0.0, h / 2.0)),
+                world(Point2::new(r - w, h / 2.0)),
             )
         }
         (
@@ -203,36 +209,30 @@ fn place_on_riser(
             if q1.sqrt() < ra_off / 2.0 || q2.sqrt() < rb_off / 2.0 || u - v <= precision {
                 return None;
             }
-            // |T-O|²=S; (T-O).n=D; |n|=1. Intersect the line of
-            // possible midpoints with the circle of radius sqrt(S), then the
-            // unit circle with n.v=D (the two-circle intersection in its frame).
-            let s = (ra_off * ra_off + rb_off * rb_off) / 2.0 - r * r;
-            let t2 = s - o.x * o.x;
-            if s <= 0.0 || t2 <= precision * ra_off {
+            // C1 is its ordinary circle/riser centre (x=r, y=u). For
+            // |C2-O|=R2 and |C2-C1|=2r, subtract the squared equations:
+            // C2=O+along*e +/- across*perp(e), e=(C1-O)/R1,
+            // along=(R1²+R2²-4r²)/(2R1), across²=R2²-along².
+            // Factoring the last subtraction avoids squaring a near-equal root.
+            let c1_local = Point2::new(r, u);
+            let e = (c1_local - o) / ra_off;
+            let along = (ra_off * ra_off + rb_off * rb_off - 4.0 * r * r) / (2.0 * ra_off);
+            let across2 = (rb_off - along) * (rb_off + along);
+            if across2 <= precision * rb_off {
                 return None;
             }
-            let t = o.y + t2.sqrt();
-            if t <= precision || t >= h - precision {
+            let perp = Vec2::new(-e.y, e.x);
+            let c2_local = o + e * along + perp * across2.sqrt();
+            if c2_local.x >= -precision {
                 return None;
             }
-            let v = Vec2::new(-o.x, t - o.y);
-            let d = (ra_off * ra_off - rb_off * rb_off) / (4.0 * r);
-            let n2 = s - d * d;
-            if n2 <= precision * ra_off {
+            let midpoint = (c1_local + c2_local) / 2.0;
+            if midpoint.y <= precision || midpoint.y >= h - precision {
                 return None;
             }
-            let q = Vec2::new(v.y, -v.x);
-            let mut n = (v * d + q * n2.sqrt()) / s;
-            if n.x <= 0.0 {
-                n = (v * d - q * n2.sqrt()) / s;
-            }
-            if n.x <= 0.0 {
-                return None;
-            }
-            let t = world(Point2::new(0.0, t));
-            let direction = x * n.x + y * n.y;
-            let c1 = t + direction * r;
-            let c2 = t - direction * r;
+            let c1 = world(c1_local);
+            let c2 = world(c2_local);
+            let t = world(midpoint);
             let p1 = o1 + (c1 - o1) * (ra / ra_off);
             let p2 = o2 + (c2 - o2) * (rb / rb_off);
             (c1, c2, p1, p2, t)
@@ -433,7 +433,8 @@ pub fn apply(
             else {
                 continue;
             };
-            let Some(pair) = place_on_riser(before, after, a, b, *r1, precision) else {
+            let Some(pair) = place_with_fixed_concave_round(before, after, a, b, *r1, precision)
+            else {
                 continue;
             };
             let old = [before, Seg2::Line { a, b }, after];
