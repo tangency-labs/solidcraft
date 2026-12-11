@@ -275,19 +275,19 @@ impl LinkSource {
 
 /// Does `link` read the same reference as `source` read at the occurrence path `placement`, for
 /// Intersect's check of the points a sketch already holds. For a pick through a placement, only a
-/// link on the same bodies through the same placement: two placements of one part share their
+/// link through the same placement with the same source: two placements of one part share their
 /// bodies' and sketches' names, a link with no placement (one made while the part was placed
-/// once, or of a root body) is another reference, and a source with no body matches no link. For
-/// a pick with no placement, a source with no body (a plane, an axis, a sketch curve, a
+/// once, or of a root body) is another reference, and two edges of one body are two references.
+/// For a pick with no placement, a source with no body (a plane, an axis, a sketch curve, a
 /// construction feature) matches any link at that spot, and a source on bodies matches links on
 /// the same bodies (another pick of the same edge has another `at`), whatever their placement.
 fn same_reference(link: &Link, source: &LinkSource, placement: Option<&[u64]>) -> bool {
-    let bodies = source.bodies();
     match placement {
-        Some(placement) => {
-            !bodies.is_empty() && link.placement.as_ref().map(|p| p.source.as_slice()) == Some(placement) && link.source.bodies() == bodies
+        Some(placement) => link.placement.as_ref().map(|p| p.source.as_slice()) == Some(placement) && link.source == *source,
+        None => {
+            let bodies = source.bodies();
+            bodies.is_empty() || link.source.bodies() == bodies
         }
-        None => bodies.is_empty() || link.source.bodies() == bodies,
     }
 }
 

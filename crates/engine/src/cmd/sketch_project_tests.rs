@@ -3269,6 +3269,47 @@ fn intersecting_two_sketch_lines_through_one_placement_gives_two_points() {
     assert_eq!(points, 2);
 }
 
+/// The same sketch line of a part placed twice, picked twice through one placement: the same
+/// reference, so the second is refused and no second point goes in.
+#[test]
+fn intersecting_a_sketch_line_twice_through_one_placement_is_refused() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    let source = run(&mut s, "sketch.create", json!({"plane":"XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[20,-20],[20,20]],"ids":["post"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[50,0,0]}));
+    let first = s.doc.occurrences[0].id;
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let refs = json!({"refs":[{"sketch":source,"curve":"post","path":[first]}],"strict_occurrence_references":true});
+    run(&mut s, "sketch.intersect", refs.clone());
+    let points = |s: &mut Session| inspect(s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
+    assert_eq!(points(&mut s), 1);
+    let e = s.execute("sketch.intersect", &refs).map_err(|e| e.to_string());
+    assert!(e.as_ref().is_err_and(|e| e.contains("already intersected into this sketch")), "{e:?}");
+    assert_eq!(points(&mut s), 1);
+}
+
+/// Two edges of one body of a part placed twice meet at a corner on the sketch plane, which holds
+/// no other edge of the corner. Read through one placement, each edge is a reference of its own and
+/// gives its own point.
+#[test]
+fn intersecting_two_edges_meeting_at_a_corner_through_one_placement_gives_two_points() {
+    let (mut s, first, _) = part_placed_twice();
+    // Through the corner (20, 0, 10), square to (1, 1, 1): it meets the corner's three edges only
+    // there.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[20,0,10],"x_dir":[1,-1,0],"y_dir":[1,1,-2]}}));
+    for at in [[20.0, 0.0, 5.0], [10.0, 0.0, 10.0]] {
+        let r = s
+            .execute("sketch.intersect", &json!({"refs":[{"body":"Block","path":[first],"edge":at}],"strict_occurrence_references":true}))
+            .map_err(|e| e.to_string());
+        assert!(r.is_ok(), "{at:?}: {r:?}");
+    }
+    let points = inspect(&mut s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
+    assert_eq!(points, 2);
+}
+
 /// The border of the face a sketch sits on names no placement, and still counts for a pick of the
 /// same copy's body through its placement: Intersect of that body there is refused, with no lines
 /// over the border.
