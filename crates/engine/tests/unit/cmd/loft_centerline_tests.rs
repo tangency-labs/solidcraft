@@ -186,7 +186,10 @@ fn equal_circles_loft_along_a_fit_point_spline() {
     assert!((got - want).abs() < 1e-3 * want, "{got} vs {want}");
     let world = s.world_state().unwrap();
     let check = solidcraft_kernel::validity(&world.body("Bent").unwrap().body);
-    assert!(check.record.is_ok(), "{check:?}");
+    assert!(check.ok(), "{check:?}");
+    assert!(world.body("Bent").unwrap().body.is_manifold_solid().unwrap());
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert_eq!(solidcraft_kernel::measure(&world.body("Bent").unwrap().body).unwrap().shells, 1);
 }
 
 #[test]

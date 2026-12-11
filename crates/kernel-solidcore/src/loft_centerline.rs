@@ -20,7 +20,7 @@ use crate::build::PathSeg;
 use crate::{KernelError, Result};
 
 /// A centerline segment as solidcore's path piece: a line, or an arc turning the positive way
-/// about its axis. Splines wait for the kernel's frame along a spline.
+/// about its axis, or an exact rational spline.
 fn piece(seg: &PathSeg) -> Result<Piece> {
     match *seg {
         PathSeg::Line { a, b } => Ok(Piece::Line { a: a.into(), b: b.into() }),
@@ -29,7 +29,12 @@ fn piece(seg: &PathSeg) -> Result<Piece> {
             Ok(Piece::Arc { centre: center.into(), axis: axis.into(), start: a.into(), angle })
         }
         PathSeg::Curve { .. } | PathSeg::Bezier(_) => {
-            Err(KernelError::Invalid("not supported yet: a spline in a loft's centerline (it takes lines and arcs)".into()))
+            use solidcore_ops::sweep::Curve;
+            match crate::smlib_sweeps::path_curve(seg)? {
+                Curve::Nurbs { degree, points, knots } => Ok(Piece::Spline { degree, points, knots }),
+                Curve::Line { start, end } => Ok(Piece::Line { a: start, b: end }),
+                _ => Err(KernelError::Invalid("a centerline curve needs a line, arc or rational spline representation".into())),
+            }
         }
     }
 }
@@ -42,12 +47,19 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
     if centerline.is_empty() || centerline.len() > 1000 {
         return Err(KernelError::Invalid("a loft's centerline needs 1…1000 curves".into()));
     }
+    let context = |e: String| {
+        if centerline.iter().any(|s| matches!(s, PathSeg::Curve { .. } | PathSeg::Bezier(_))) {
+            KernelError::Invalid(format!("a spline in a loft's centerline: {e}"))
+        } else {
+            KernelError::Invalid(e)
+        }
+    };
     let pieces = centerline.iter().map(piece).collect::<Result<Vec<_>>>()?;
     let planes: Vec<Plane> = sections.iter().map(|(p, _)| *p).collect();
     // A section is at the crossing of its plane nearest its middle (the two ends of a U bend
     // lie in one plane).
     let middles: Vec<[f64; 3]> = sections.iter().map(|(p, l)| p.to_world(l.centroid()).into()).collect();
-    let straight = straightened_planes(&pieces, &planes, &middles).map_err(|e| KernelError::Invalid(e.to_string()))?;
+    let straight = straightened_planes(&pieces, &planes, &middles).map_err(|e| context(e.to_string()))?;
     if straight.len() != sections.len() {
         return Err(KernelError::Invalid("loft sections".into()));
     }

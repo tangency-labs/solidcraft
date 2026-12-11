@@ -160,8 +160,10 @@ fn unit(v: Vec3, why: &'static str) -> Result<Vec3> {
 }
 
 /// One piece of a sweep's path.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
+    /// An exact rational B-spline path.
+    Spline(NurbCurve),
     /// From `a` to `b`.
     Line {
         /// Its start.
@@ -201,7 +203,7 @@ impl Piece {
     /// The piece's radius vector at its start (square to the axis), its unit axis and rise.
     fn screw(&self) -> Option<(Point3, Vec3, Vec3, f64, f64)> {
         let (centre, axis, start, angle, rise) = match *self {
-            Piece::Line { .. } => return None,
+            Piece::Line { .. } | Piece::Spline(_) => return None,
             Piece::Arc {
                 centre,
                 axis,
@@ -227,6 +229,7 @@ impl Piece {
 
     fn check(&self) -> Result<()> {
         match *self {
+            Piece::Spline(ref curve) => check_spline(curve)?,
             Piece::Line { a, b } => {
                 let ends_finite = finite(a) && finite(b);
                 if !ends_finite || a.distance(b) <= 1e-9 * (1.0 + a.length()) {
@@ -257,19 +260,26 @@ impl Piece {
     }
 
     /// The piece's arc length.
-    fn length(&self) -> f64 {
-        if let Piece::Line { a, b } = *self {
+    fn length(&self) -> Result<f64> {
+        if let Piece::Spline(curve) = self {
+            let (a, b) = curve.param_bounds();
+            return spline_length(curve, a, b);
+        }
+        Ok(if let Piece::Line { a, b } = *self {
             a.distance(b)
         } else {
             self.screw().map_or(0.0, |(_, _, radial, angle, rise)| {
                 angle * det::hypot(radial.length(), rise)
             })
-        }
+        })
     }
 
     /// The point, unit tangent and the rotation-minimizing transport from the piece's start, at
     /// the fraction `f` of the piece's length.
     fn at(&self, f: f64) -> Result<(Point3, Vec3, Map)> {
+        if let Piece::Spline(curve) = self {
+            return spline_at(curve, f);
+        }
         if let Piece::Line { a, b } = *self {
             let t = unit(b - a, "a line piece with no length")?;
             return Ok((a + (b - a) * f, t, IDENTITY));
@@ -294,14 +304,21 @@ impl Piece {
 
     /// How far the piece's tangent turns along it (radians): 0 on a line, the angle run on an
     /// arc, `angle a / sqrt(a^2 + b^2)` on a helix (its curvature times its length).
-    fn tangent_turn(&self) -> f64 {
-        match self.screw() {
+    fn tangent_turn(&self) -> Result<f64> {
+        if let Piece::Spline(curve) = self {
+            let (a, b) = curve.param_bounds();
+            return spline_integral(curve, a, b, |span, u| {
+                let (v, d) = spline_derivatives(span, u)?;
+                Ok(v.cross(d).length() / v.length_squared())
+            });
+        }
+        Ok(match self.screw() {
             None => 0.0,
             Some((_, _, radial, angle, rise)) => {
                 let a = radial.length();
                 angle * a / det::hypot(a, rise)
             }
-        }
+        })
     }
 
     /// The unit tangents at the piece's start and end.
@@ -397,8 +414,8 @@ impl Path {
                     corner(t_end, t0)?
                 }
             };
-            let len = piece.length();
-            out.push((*piece, run, len, c));
+            let len = piece.length()?;
+            out.push((piece.clone(), run, len, c));
             run += len;
             last = Some((p1, t1));
         }
@@ -506,6 +523,18 @@ impl Path {
             let (on0, on1) = (on(p0), on(p1));
             let mut local: Vec<f64> = Vec::new();
             match *piece {
+                Piece::Spline(ref curve) => {
+                    for t in spline_plane_roots(curve, origin, n)? {
+                        let (a, _) = curve.param_bounds();
+                        let f = spline_length(curve, a, t)? / len;
+                        let point = curve.eval(t, crate::nurbs::knots::Side::Right)?;
+                        let near_start = on0 && point.distance(p0) <= 1e-9 * (1.0 + p0.length());
+                        let near_end = on1 && point.distance(p1) <= 1e-9 * (1.0 + p1.length());
+                        if f > 0.0 && f < 1.0 && !near_start && !near_end {
+                            local.push(f);
+                        }
+                    }
+                }
                 Piece::Line { a, b } => {
                     if on0 && on1 {
                         return Err(invalid("a path piece lying in the plane"));
@@ -744,7 +773,7 @@ pub fn fractions(path: &Path, laws: &Laws<'_>) -> Result<Vec<f64>> {
     let m = path.measure()?;
     let mut turn = laws.twist.abs();
     for (i, (piece, _, _, c)) in m.pieces.iter().enumerate() {
-        turn += piece.tangent_turn();
+        turn += piece.tangent_turn()?;
         if i > 0 {
             if let Some((_, s)) = c.mitre {
                 // the corner's angle back from its mitre factor 1 / cos(theta / 2)
@@ -1139,4 +1168,268 @@ fn railed(
         });
     }
     Ok(out)
+}
+
+// Reserve at most 1/16 of the existing G1 angular budget across MAX_PIECES.
+// The same relative budget controls length integration and inversion; neither sets a new
+// geometric coincidence tolerance. All integrands evaluate the exact rational curve.
+const SPLINE_ACCURACY: f64 = G1_TANGENTS / (16.0 * MAX_PIECES as f64);
+
+fn spline_derivatives(c: &NurbCurve, u: f64) -> Result<(Vec3, Vec3)> {
+    use crate::nurbs::knots::Side;
+    let d = c.derivs(u, Side::Right, 2)?;
+    match (d.get(1), d.get(2)) {
+        (Some(v), Some(a)) if finite(*v) && finite(*a) && v.length() > 0.0 => Ok((*v, *a)),
+        _ => Err(invalid(
+            "a degenerate spline centerline: zero or non-finite derivative",
+        )),
+    }
+}
+
+fn spline_integral(
+    c: &NurbCurve,
+    a: f64,
+    b: f64,
+    mut f: impl FnMut(&NurbCurve, f64) -> Result<f64>,
+) -> Result<f64> {
+    let mut sum = 0.0;
+    // Integrate separately over knot spans: derivative jumps never straddle a quadrature step.
+    for span in c.decompose_bez()? {
+        let (lo, hi) = span.param_bounds();
+        let (lo, hi) = (lo.max(a), hi.min(b));
+        if lo < hi {
+            sum += solidcore_kernel::mass::integrator::integrate(lo, hi, SPLINE_ACCURACY, |u| {
+                f(&span, u)
+            })?;
+        }
+    }
+    Ok(sum)
+}
+
+fn spline_length(c: &NurbCurve, a: f64, b: f64) -> Result<f64> {
+    spline_integral(c, a, b, |span, u| {
+        Ok(spline_derivatives(span, u)?.0.length())
+    })
+}
+
+fn spline_plane_roots(c: &NurbCurve, origin: Point3, n: Vec3) -> Result<Vec<f64>> {
+    let mut roots = Vec::new();
+    for span in c.decompose_bez()? {
+        let (a, b) = span.param_bounds();
+        let coeff: Vec<f64> = span
+            .cpts()
+            .iter()
+            .map(|p| {
+                let w = if p.w == NOW { 1.0 } else { p.w };
+                let d = (p.x - origin.x * w) * n.x
+                    + (p.y - origin.y * w) * n.y
+                    + (p.z - origin.z * w) * n.z;
+                let size = (p.x.abs() + origin.x.abs() * w) * n.x.abs()
+                    + (p.y.abs() + origin.y.abs() * w) * n.y.abs()
+                    + (p.z.abs() + origin.z.abs() * w) * n.z.abs();
+                if d.abs() <= gamma(5) * size * (1.0 + gamma(6)) {
+                    0.0
+                } else {
+                    d
+                }
+            })
+            .collect();
+        if coeff.iter().all(|x| *x == 0.0) {
+            return Err(invalid(
+                "a spline centerline piece lying in the section plane",
+            ));
+        }
+        let mut found = Vec::new();
+        let mut work = MAX_SUBDIVISIONS;
+        if !bernstein_roots(&coeff, 0.0, 1.0, MAX_DEPTH, &mut work, &mut found) {
+            return Err(invalid(
+                "a spline centerline plane crossing could not be isolated",
+            ));
+        }
+        for t in found {
+            roots.push(if t == 0.0 {
+                a
+            } else if t == 1.0 {
+                b
+            } else {
+                a + (b - a) * t
+            });
+        }
+    }
+    roots.sort_by(f64::total_cmp);
+    roots.dedup();
+    Ok(roots)
+}
+
+fn check_spline(c: &NurbCurve) -> Result<()> {
+    use crate::nurbs::knots::Side;
+    c.counts_are_valid()?;
+    if c.cpts()
+        .iter()
+        .any(|p| ![p.x, p.y, p.z, p.w].iter().all(|x| x.is_finite()))
+    {
+        return Err(invalid(
+            "a spline centerline with non-finite control points",
+        ));
+    }
+    if let Some(first) = c.cpts().first() {
+        if c.cpts()
+            .iter()
+            .all(|p| p.x == first.x && p.y == first.y && p.z == first.z && p.w == first.w)
+        {
+            return Err(invalid("a degenerate spline centerline: stationary span"));
+        }
+    }
+    c.weights_are_valid()?;
+    c.knot_vector()?;
+    let (a, b) = c.param_bounds();
+    if !(a.is_finite() && b.is_finite() && a < b) {
+        return Err(invalid("a degenerate spline centerline domain"));
+    }
+    let derivative = c.rat_first_deriv()?;
+    // Positive-weight rational Bezier curves lie in their control hull. Certify
+    // that the derivative hull excludes zero in at least one coordinate. Subdivision
+    // resolves rotating tangents without mistaking a zero of one coordinate for a cusp.
+    let mut pending: Vec<_> = derivative
+        .decompose_bez()?
+        .into_iter()
+        .map(|span| (span, MAX_DEPTH))
+        .collect();
+    let mut work = MAX_SUBDIVISIONS;
+    while let Some((span, depth)) = pending.pop() {
+        let excludes_zero = (0..3).any(|axis| {
+            let values = || {
+                span.cpts().iter().map(move |p| match axis {
+                    0 => p.x,
+                    1 => p.y,
+                    _ => p.z,
+                })
+            };
+            values().all(|v| v > 0.0) || values().all(|v| v < 0.0)
+        });
+        if excludes_zero {
+            continue;
+        }
+        let (lo, hi) = span.param_bounds();
+        for u in [lo, hi] {
+            unit(
+                span.eval(u, Side::Right)?,
+                "a degenerate spline centerline: stationary point or span",
+            )?;
+        }
+        if depth == 0 || work == 0 {
+            return Err(invalid(
+                "spline centerline regularity could not be certified near a stationary point",
+            ));
+        }
+        work -= 1;
+        let (left, right) = span.split(lo + (hi - lo) * 0.5)?;
+        pending.push((right, depth - 1));
+        pending.push((left, depth - 1));
+    }
+    for &u in c.knots() {
+        if u > a && u < b {
+            let left = c.eval_tangent(u, Side::Left)?;
+            let right = c.eval_tangent(u, Side::Right)?;
+            if left.0.distance(right.0) > 1e-9 * (1.0 + left.0.length())
+                || (unit(left.1, "a degenerate spline centerline tangent")?
+                    - unit(right.1, "a degenerate spline centerline tangent")?)
+                .length()
+                    > G1_TANGENTS
+            {
+                return Err(invalid(
+                    "a non-G1 spline centerline: its knot tangents do not meet",
+                ));
+            }
+        }
+    }
+    spline_derivatives(c, a)?;
+    spline_derivatives(c, b)?;
+    Ok(())
+}
+
+fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
+    use crate::nurbs::knots::Side;
+    use solidcore_kernel::mass::integrator::{OdeIntegrator, OdeOptions};
+    let (a, b) = c.param_bounds();
+    let total = spline_length(c, a, b)?;
+    let target = total * f;
+    let (mut lo, mut hi) = (a, b);
+    let mut u = if f == 0.0 { a } else { b };
+    if f > 0.0 && f < 1.0 {
+        for _ in 0..64 {
+            u = lo + (hi - lo) * 0.5;
+            let length = spline_length(c, a, u)?;
+            if (length - target).abs() <= SPLINE_ACCURACY * total {
+                break;
+            }
+            if length < target {
+                lo = u;
+            } else {
+                hi = u;
+            }
+        }
+    }
+    // Bishop transport: R' = [T x T'] R. This is the differential form of the
+    // rotation-minimizing transport used in closed form by the line and arc pieces.
+    // Integrate R-I because the existing integrator starts its unknown at zero.
+    let mut delta = [0.0; 9];
+    for span in c.decompose_bez()? {
+        let (from, to) = span.param_bounds();
+        let to = to.min(u);
+        if from >= to {
+            continue;
+        }
+        let initial = delta;
+        OdeIntegrator::default().integrate(
+            &mut delta,
+            from,
+            to,
+            OdeOptions {
+                accuracy: SPLINE_ACCURACY,
+                initial_step: to - from,
+                minimum_step: 0.0,
+                scale: Some(&[1.0; 9]),
+                quadrature: false,
+                rounding: None,
+                rate: None,
+            },
+            |t, y, dy| {
+                let (v, d) = spline_derivatives(&span, t)?;
+                let omega = v.cross(d) / v.length_squared();
+                for (j, (values, out)) in y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
+                {
+                    let offset = j * 3;
+                    let get = |k| {
+                        values.get(k).copied().unwrap_or(0.0)
+                            + initial.get(offset + k).copied().unwrap_or(0.0)
+                            + if j == k { 1.0 } else { 0.0 }
+                    };
+                    let rate = omega.cross(Vec3::new(get(0), get(1), get(2)));
+                    for (dst, src) in out.iter_mut().zip([rate.x, rate.y, rate.z]) {
+                        *dst = src;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        for (value, prior) in delta.iter_mut().zip(initial) {
+            *value += prior;
+        }
+    }
+    let mut map = IDENTITY;
+    for (axis, d) in map.iter_mut().zip(delta.chunks_exact(3)) {
+        let [x, y, z] = d else {
+            return Err(invalid("spline frame dimensions"));
+        };
+        *axis += Vec3::new(*x, *y, *z);
+    }
+    Ok((
+        Point3::ZERO + c.eval(u, Side::Right)?,
+        unit(
+            spline_derivatives(c, u)?.0,
+            "a degenerate spline centerline tangent",
+        )?,
+        map,
+    ))
 }

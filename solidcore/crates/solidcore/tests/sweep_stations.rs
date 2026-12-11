@@ -610,7 +610,7 @@ fn the_frames_turn_about_no_axis_along_the_path() {
         },
     ];
     for piece in pieces {
-        let w = worst(piece, &plain);
+        let w = worst(piece.clone(), &plain);
         assert!(w < 1e-9, "{piece:?}: {w}");
     }
     let turning = Laws {
