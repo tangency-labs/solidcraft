@@ -961,6 +961,34 @@ fn a_linked_design_names_its_file_by_its_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #30666: a design linked twice, each in another configuration row, replays with both rows,
+/// though its two components share a name.
+#[test]
+fn a_design_linked_twice_replays_each_links_configuration() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-rows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("wheel.sc");
+    let mut u = Session::default();
+    run(&mut u, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+    run(&mut u, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "operation": "new", "body_name": "Wheel"}));
+    run(&mut u, "config.configure", json!({"params": ["diameter"]}));
+    run(&mut u, "config.row", json!({"name": "Default", "rename": "Small"}));
+    run(&mut u, "config.row", json!({"name": "Large", "values": {"param:diameter": "60 mm"}}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let path = source.to_string_lossy();
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Large"}));
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Small", "translate": [100, 0, 0]}));
+    let rows = |s: &Session| s.doc.links.values().map(|l| l.configuration).collect::<Vec<_>>();
+
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&r["script"]);
+    assert_eq!(rows(&t), rows(&s));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same design read through the places its items sit in: a replay gives
 /// components, occurrences and joints fresh ids wherever deleted steps left
 /// gaps, so identity compares by place and every reference by the place it

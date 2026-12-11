@@ -709,6 +709,12 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                     let mut o = Map::new();
                     o.insert("path".into(), json!(file.to_string_lossy()));
                     o.insert("name".into(), json!(c.name));
+                    if let Some(row) = link.configuration {
+                        o.insert("configuration".into(), json!(row));
+                    }
+                    if !link.parameters.is_empty() {
+                        o.insert("parameters".into(), json!(link.parameters));
+                    }
                     out.push(step("component.insert_design", Value::Object(o)));
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
@@ -732,7 +738,14 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 }
                 place_occurrence(doc, c.id.saturating_add(1), &name, &mut out);
                 let (metadata, odd) = component_metadata_step(c)?;
-                if let Some(step) = metadata {
+                if let Some(mut step) = metadata {
+                    // A name two components share names neither: the replay's id does (#30666).
+                    if doc.components.iter().filter(|other| other.name == c.name).count() > 1
+                        && let Some(id) = comp_map.get(&c.id)
+                        && let Some(target) = step.pointer_mut("/params/component")
+                    {
+                        *target = json!(id);
+                    }
                     out.push(step);
                 }
                 if !odd.is_empty() {
