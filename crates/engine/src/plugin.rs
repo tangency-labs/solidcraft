@@ -1214,7 +1214,11 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
         let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
-        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || s.execute(command, args)).unwrap_or_else(|e| json!({"error": e.to_string()})))
+        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
+            let _frame = crate::frames::host_call();
+            s.execute(command, args)
+        })
+        .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
         self.evaluation = None;
@@ -1314,7 +1318,10 @@ impl PluginHost for SolidCraftHost {
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
         let link_scope = scope.clone();
-        let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
+        let reply = solidcraft_io::vfs::scoped(Some(scope), || {
+            let _frame = crate::frames::host_call();
+            s.execute(name, params)
+        });
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
