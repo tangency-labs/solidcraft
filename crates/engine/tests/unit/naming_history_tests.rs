@@ -2477,3 +2477,57 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+#[test]
+fn numbered_face_projection_recovers_one_of_two_edges_between_whole_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 8, "body_name": "Half"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -20, -1], "length": 20, "width": 40, "height": 10, "operation": "cut"}));
+    let pick = Vec3::new(0., -10., 4.);
+    let original = {
+        let state = s.model.state();
+        let body = state.body("Half").unwrap();
+        let names = solidcraft_doc::naming::edge_name_index(body);
+        let mut edges = (0..body.body.topology().edge_count())
+            .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|distance| distance < 1e-8));
+        let edge = edges.next().unwrap();
+        assert!(edges.next().is_none());
+        names.names[edge].clone()
+    };
+    assert!(original.contains('~'), "{original}");
+    let whole = original.rsplit_once('~').unwrap().0;
+    let (left, right) = whole.split_once('|').unwrap();
+    let legacy = format!("{left}#1|{right}");
+    let profile = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Half", "edge": [0, -10, 4]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+    sketch.links[0].edge_name = Some(legacy.clone());
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(error(&cold, "Projection"), None);
+    let state = cold.model.state();
+    let projected = &state.sketch(profile).unwrap().sketch;
+    assert!(!projected.links[0].lost);
+    assert_eq!(projected.links[0].edge_name.as_deref(), Some(legacy.as_str()));
+    let hit = solidcraft_doc::naming::locate_edge(state.body("Half").unwrap(), &original, pick).unwrap();
+    assert!(hit.on_point);
+    assert_eq!(
+        serde_json::to_value(&projected.curves).unwrap(),
+        serde_json::to_value(&s.model.state().sketch(profile).unwrap().sketch.curves).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&projected.points).unwrap(),
+        serde_json::to_value(&s.model.state().sketch(profile).unwrap().sketch.points).unwrap()
+    );
+    // A radius-10 half-disc extruded 8 mm: (pi * 10² / 2) * 8.
+    assert!(has_volume(&cold, "Half", 400. * std::f64::consts::PI));
+
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+    sketch.links[0].source = solidcraft_sketch::LinkSource::Edge { body: "Half".into(), at: Vec3::new(0., 0., 4.) };
+    let mut missing = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    missing.refresh();
+    assert!(error(&missing, "Projection").is_some(), "a point inside the planar face identifies neither rim");
+}
