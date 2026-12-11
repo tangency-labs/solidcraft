@@ -4598,7 +4598,7 @@ fn pixel_floor_preserves_native_dash_gaps_within_an_octave_and_at_hidpi() {
         let original = stroke.points.as_ptr();
         // 1.1 and 1.2 physical px/mm have the same flattening octave; switching
         // only device scale must still update the exact cap-width cache.
-        assert_eq!((0.2_f64 / 1.1).log2().floor(), (0.2_f64 / 1.2).log2().floor());
+        assert_eq!((0.2_f64 / 1.1).det_log2().floor(), (0.2_f64 / 1.2).det_log2().floor());
         for (scale, ppp) in [(1.2, 1.0_f32), (1.1, 1.0), (0.6, 2.0), (1.2, 2.0), (10.0, 1.0)] {
             let at = OnScreen { centre: pos2(20.0, 900.0), target: Vec2::ZERO, scale };
             let visible = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
