@@ -633,7 +633,7 @@ impl MeshGeom for Mesh {
         // rounding far from the origin. An open mesh's volume depends on the point it is measured
         // from, so it keeps the coordinate origin: one that measures inside out from there still
         // does, and its mass stays unknown.
-        if let Some((volume, centroid)) = cad_geom::mass::closed_surface_volume(&self.positions, &self.triangles) {
+        if let Some((volume, centroid)) = cad_geom::mass::closed_surface_volume(&self.positions, self.triangle_indices()) {
             let centroid = centroid.map_or_else(|| self.bounds().center(), Vec3::from);
             return MeshMeasure { volume, area, centroid };
         }
