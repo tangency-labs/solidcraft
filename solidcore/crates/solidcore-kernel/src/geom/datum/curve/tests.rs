@@ -183,6 +183,50 @@ fn quarter_ellipse_nurbs(radius_x: f64, radius_y: f64) -> eval::Curve {
 }
 
 #[test]
+fn large_sketch_ellipse_has_certified_path_stations() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    for (a, b) in [(10_000.0, 5_000.0), (4_000.0, 4_000.0)] {
+        // A sketch represents an ellipse by four rational quadratic quarter arcs.
+        let axes = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b], [a, 0.0]];
+        let arcs = axes.windows(2).map(|ends| {
+            let ([x0, y0], [x1, y1]) = (ends[0], ends[1]);
+            eval::Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [x0, y0, 0.0, 1.0],
+                    [(x0 + x1) * w, (y0 + y1) * w, 0.0, w],
+                    [x1, y1, 0.0, 1.0],
+                ],
+            }
+        });
+        let arcs: Vec<_> = arcs.collect();
+        let path: Vec<_> = arcs.iter().map(|arc| (arc, [0.0, 1.0])).collect();
+        // Reflection makes all four quarters equally long. At half length the ellipse
+        // reaches its opposite vertex, travelling down. The circle also has linear angle.
+        let mut stations = vec![(0.5, Point3::new(-a, 0.0, 0.0), -Vec3::Y)];
+        if a == b {
+            stations.push((0.125, Point3::new(a * w, a * w, 0.0), Vec3::new(-w, w, 0.0)));
+        }
+        for (fraction, point, tangent) in stations {
+            let along = point_at_fraction_of_chain(&k, &path, fraction, &tol)
+                .unwrap_or_else(|e| panic!("ellipse {a} x {b}, fraction {fraction}: {e}"));
+            assert!((along.point - point).length() <= along.bound, "{along:?}");
+            assert!(along.bound <= tol.linear, "{along:?}");
+            // The maximum curvature is a/b², so the tangent rotates by at most
+            // that times the length error. Allow rounding of the test's unit vector.
+            let tangent_bound = a / (b * b) * along.bound + gamma(32);
+            assert!(
+                (along.tangent - tangent).length() <= tangent_bound,
+                "{along:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rational_ellipse_is_not_circular() {
     let refusal = circle_of(&quarter_ellipse_nurbs(5.0, 3.0))
         .err()
