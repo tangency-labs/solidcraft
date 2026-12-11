@@ -2433,29 +2433,37 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{target}` is longer than {MAX_BODY_NAME} characters; choose a shorter name")));
     }
     // Each rename reads the model (a feature's other bodies, the bodies named after this one),
-    // so the model follows each one before the next, as it follows a `body.rename` of one body;
+    // so the model follows each one before the next, as it follows a `body.rename` of one body
+    // (where it can't and the design must be evaluated, that waits for the last one);
     // so do the selection and the hidden and locked bodies (#9737). With one body that changes
     // its name the session follows it after the command, as for `body`, unless a removed body
     // moved aside first: that is a second change the session can't tell from this one.
     let changes = olds.iter().zip(&targets).filter(|(old, target)| old != target).count();
     let selection = s.selection.clone();
     let mut renamed = Vec::new();
+    let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
+        // A removed body of that name moves aside in the design as evaluated.
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+            s.finish_renames(&mut owed);
+        }
         let before = s.doc.clone();
         let one = match rename_one(s, cmd, old, target, true) {
             Ok(one) => one,
             Err(e) => {
                 // The session puts the design and the visibility back; the selection is this
                 // command's to put back.
+                s.finish_renames(&mut owed);
                 s.selection = selection;
                 return Err(e);
             }
         };
         if (changes > 1 || moved) && !std::sync::Arc::ptr_eq(&before, &s.doc) {
-            s.refresh_from(&before, false);
+            s.refresh_renamed(&before, &mut owed);
         }
         renamed.push(RenamedBody { body: one.body, name: one.name });
     }
+    s.finish_renames(&mut owed);
     let (body, name) = renamed.first().map(|r| (r.body.clone(), r.name.clone())).unwrap_or_default();
     reply(cmd, BodyRenamed { body, name, renamed, param_warnings: Vec::new() })
 }
