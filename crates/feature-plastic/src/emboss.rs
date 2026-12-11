@@ -41,6 +41,10 @@ fn fail(s: &str) -> KernelError {
 }
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
+/// Why a wall whose boundary has a curve the wrap cannot follow is refused: its outline is read
+/// only as boxes round such curves, and a profile reaches one.
+const REACHES_CURVED_CUT: &str =
+    "a profile reaches a curved cut on the wall that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)";
 const NOT_FITTING: &str = "the text is not fitting the selected target face. Either scale the face up or the text down";
 /// The start of every refusal of an emboss onto a picked face ([`refuse`]).
 const REFUSED: &str = "emboss: ";
@@ -580,16 +584,20 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     if let Err(why) = &read {
                         unread.insert(fi, why.clone());
                     }
-                    if let Ok(loops) = read
-                        && let Some(turn) = probes.iter().find_map(|p| holds(&loops, on_wall_of(*p), r))
-                    {
-                        let shift = turn * std::f64::consts::TAU * r;
-                        let outline: Vec<WallLoop> = loops.iter().map(|l| l.shifted(shift)).collect();
-                        let xs = outline.iter().flat_map(|l| l.edges.iter().map(|e| e.start().x));
-                        let (xlo, xhi) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
-                        outlines.insert(fi, outline);
-                        candidates.push((fi, o, a, r, convex, radial, tangent, xlo / r, xhi / r));
-                        continue;
+                    if let Ok(loops) = read {
+                        if let Some(turn) = probes.iter().find_map(|p| holds(&loops, on_wall_of(*p), r, tol)) {
+                            let shift = turn * std::f64::consts::TAU * r;
+                            let outline: Vec<WallLoop> = loops.iter().map(|l| l.shifted(shift)).collect();
+                            let xs = outline.iter().flat_map(|l| l.edges.iter().map(WallEdge::bounds));
+                            let (xlo, xhi) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (bl, bh)| (l.min(bl.x), h.max(bh.x)));
+                            outlines.insert(fi, outline);
+                            candidates.push((fi, o, a, r, convex, radial, tangent, xlo / r, xhi / r));
+                            continue;
+                        }
+                        // A probe in the box round a curve the wrap cannot follow cannot be placed.
+                        if probes.iter().any(|p| undecided(&loops, on_wall_of(*p), r, tol)) {
+                            unread.insert(fi, REACHES_CURVED_CUT.to_string());
+                        }
                     }
                     match wall_angles(body, fi, o, a, radial, tangent) {
                         Some(angles) => angles,
@@ -773,11 +781,22 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 for s in &lp.segs {
                     // The whole curve, not only its ends, stays clear of the seam and endcaps.
                     let (xlo, xhi) = (strip_lo + tol, strip_hi - tol);
+                    // Whether the edge met is a curve the wrap cannot follow, known only by its box.
+                    let mut curved = false;
                     let clear = match &outline {
                         // Clear of every edge of the face, a cut's as well as a seam's or an endcap's.
-                        Some(edges) => !edges.iter().flat_map(|l| &l.edges).any(|edge| edge.meets(*s, tol, &mut 256)),
+                        Some(edges) => match edges.iter().flat_map(|l| &l.edges).find(|edge| edge.meets(*s, tol, &mut 256)) {
+                            Some(edge) => {
+                                curved = matches!(edge, WallEdge::Hull { .. });
+                                false
+                            }
+                            None => true,
+                        },
                         None => clear_within(*s, Vec2::new(xlo, lo + tol), Vec2::new(xhi, hi - tol), tol, &mut 256),
                     };
+                    if curved {
+                        return Err(fail(REACHES_CURVED_CUT));
+                    }
                     if !clear {
                         if whole.is_some()
                             && outline.is_none()
@@ -805,10 +824,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 }
             }
             // Every profile, not only the first, lies on this face.
-            if let Some(edges) = &outline
-                && !std::iter::once(region.interior_point()).chain(region.outer.segs.iter().map(Seg2::start)).any(|p| on_face(edges, p))
-            {
-                return Err(fail(NOT_ON_FACE));
+            if let Some(edges) = &outline {
+                let found: Vec<Option<bool>> = std::iter::once(region.interior_point())
+                    .chain(region.outer.segs.iter().map(Seg2::start))
+                    .map(|p| on_face(edges, p, tol))
+                    .collect();
+                if !found.contains(&Some(true)) {
+                    return Err(fail(if found.contains(&None) { REACHES_CURVED_CUT } else { NOT_ON_FACE }));
+                }
             }
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
@@ -1370,8 +1393,8 @@ fn wrap_angle(x: f64) -> f64 {
 }
 
 /// One edge of a wall's boundary in wall coordinates (arc length `x` round the wall, height `y`
-/// along the axis). All of them are graphs over `x`, or stand along `y`, so a point's side of
-/// any is decided by comparing heights at its `x`.
+/// along the axis). Lines and waves are graphs over `x`, or stand along `y`, so a point's side of
+/// any is decided by comparing heights at its `x`; a hull is known only by its box.
 #[derive(Clone, Copy, Debug)]
 enum WallEdge {
     /// A line along the axis (`a.x == b.x`) or a circle about it (constant height).
@@ -1379,33 +1402,35 @@ enum WallEdge {
     /// The cut of a plane across the wall, an ellipse arc, which unrolls to
     /// `y = zc + p cos(x / r) + q sin(x / r)` from `xa` to `xb` (either order).
     Wave { xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64 },
+    /// Any other curve (a round's edge, another cylinder's cut) from `a` to `b`, which the wrap
+    /// cannot follow: only the box from `lo` to `hi` that holds it, and its ends, are known. A
+    /// point outside the box is on the same side of it as of the chord from `a` to `b`, so it is
+    /// placed by that chord; a profile that reaches the box is refused.
+    Hull { a: Vec2, b: Vec2, lo: Vec2, hi: Vec2 },
 }
 
 impl WallEdge {
+    /// The height at `x`: a hull's chord's, which places only points outside its box.
     fn height(&self, x: f64) -> f64 {
         match *self {
-            Self::Line(a, b) => a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x),
+            Self::Line(a, b) | Self::Hull { a, b, .. } => a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x),
             Self::Wave { r, zc, p, q, .. } => zc + p * (x / r).det_cos() + q * (x / r).det_sin(),
-        }
-    }
-    fn start(&self) -> Vec2 {
-        match *self {
-            Self::Line(a, _) => a,
-            Self::Wave { xa, .. } => Vec2::new(xa, self.height(xa)),
         }
     }
     fn xs(&self) -> (f64, f64) {
         let (a, b) = match *self {
-            Self::Line(a, b) => (a.x, b.x),
+            Self::Line(a, b) | Self::Hull { a, b, .. } => (a.x, b.x),
             Self::Wave { xa, xb, .. } => (xa, xb),
         };
         (a.min(b), a.max(b))
     }
     fn shifted(&self, dx: f64) -> Self {
+        let d = Vec2::new(dx, 0.0);
         match *self {
-            Self::Line(a, b) => Self::Line(Vec2::new(a.x + dx, a.y), Vec2::new(b.x + dx, b.y)),
+            Self::Line(a, b) => Self::Line(a + d, b + d),
             // The height repeats every turn, so only the ends move.
             Self::Wave { xa, xb, r, zc, p, q } => Self::Wave { xa: xa + dx, xb: xb + dx, r, zc, p, q },
+            Self::Hull { a, b, lo, hi } => Self::Hull { a: a + d, b: b + d, lo: lo + d, hi: hi + d },
         }
     }
     /// A box round the edge, exact: a wave's extremes are where its derivative is zero.
@@ -1416,9 +1441,15 @@ impl WallEdge {
                 let [lo, hi, zl, zh] = wall::wave_bounds(xa, xb, r, zc, p, q);
                 (Vec2::new(lo, zl), Vec2::new(hi, zh))
             }
+            Self::Hull { lo, hi, .. } => (lo, hi),
         }
     }
-    /// The edge cut in two at the middle of its `x`.
+    /// Whether `p` is in the edge's box, to `tol`: true only for a hull, whose side `p` is on
+    /// is then not known.
+    fn boxes(&self, p: Vec2, tol: f64) -> bool {
+        matches!(*self, Self::Hull { lo, hi, .. } if p.x >= lo.x - tol && p.x <= hi.x + tol && p.y >= lo.y - tol && p.y <= hi.y + tol)
+    }
+    /// The edge cut in two at the middle of its `x`; a hull, known only by its box, is not cut.
     fn halves(&self) -> (Self, Self) {
         match *self {
             Self::Line(a, b) => {
@@ -1429,14 +1460,17 @@ impl WallEdge {
                 let m = (xa + xb) / 2.0;
                 (Self::Wave { xa, xb: m, r, zc, p, q }, Self::Wave { xa: m, xb, r, zc, p, q })
             }
+            Self::Hull { .. } => (*self, *self),
         }
     }
     /// Whether segment `s` crosses the edge or comes within `tol` of it: boxes halved, as
     /// [`segs_meet`] does, so the answer is exact to `tol` and out of `budget` halvings it is
-    /// "meets".
+    /// "meets". For a hull, whether `s` comes within `tol` of its box.
     fn meets(&self, s: Seg2, tol: f64, budget: &mut usize) -> bool {
-        if let Self::Line(a, b) = *self {
-            return segs_meet(s, Seg2::Line { a, b }, tol, budget);
+        match *self {
+            Self::Line(a, b) => return segs_meet(s, Seg2::Line { a, b }, tol, budget),
+            Self::Hull { lo, hi, .. } => return reaches_box(s, lo, hi, tol, budget),
+            Self::Wave { .. } => {}
         }
         let ((sl, sh), (el, eh)) = (seg_box(&s), self.bounds());
         if sl.x > eh.x + tol || el.x > sh.x + tol || sl.y > eh.y + tol || el.y > sh.y + tol {
@@ -1470,26 +1504,51 @@ impl WallLoop {
     fn shifted(&self, dx: f64) -> Self {
         Self { edges: self.edges.iter().map(|e| e.shifted(dx)).collect() }
     }
-    /// Whether `p` is inside: a vertical ray up from it crosses an odd number of edges.
-    fn contains(&self, p: Vec2) -> bool {
-        self.edges
+    /// Whether `p` is inside: a vertical ray up from it crosses an odd number of edges. `None`
+    /// when `p` is in the box of a hull (to `tol`), which the ray may cross any number of times.
+    /// Outside its box the ray crosses a hull an odd number of times exactly when it crosses its
+    /// chord: above the box not at all, beside it not at all, and below it when its ends lie
+    /// either side of the ray.
+    fn contains(&self, p: Vec2, tol: f64) -> Option<bool> {
+        if self.edges.iter().any(|e| e.boxes(p, tol)) {
+            return None;
+        }
+        let crossed = self
+            .edges
             .iter()
             .filter(|e| {
                 let (lo, hi) = e.xs();
                 lo <= p.x && p.x < hi && e.height(p.x) > p.y
             })
-            .count()
-            % 2
-            == 1
+            .count();
+        Some(crossed % 2 == 1)
     }
+}
+
+/// Whether segment `s` comes within `tol` of the box from `lo` to `hi`: its [`seg_box`] does, and
+/// is under `tol` across or inside the box, or a half of it does (halved exactly, as in
+/// [`segs_meet`]). Out of `budget` halvings it answers that it does, which refuses the profile.
+fn reaches_box(s: Seg2, lo: Vec2, hi: Vec2, tol: f64, budget: &mut usize) -> bool {
+    let (sl, sh) = seg_box(&s);
+    if sl.x > hi.x + tol || sh.x < lo.x - tol || sl.y > hi.y + tol || sh.y < lo.y - tol {
+        return false;
+    }
+    let inside = sl.x >= lo.x - tol && sh.x <= hi.x + tol && sl.y >= lo.y - tol && sh.y <= hi.y + tol;
+    if inside || (sh - sl).len() <= tol || *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
+    let (a, b) = s.split_half();
+    reaches_box(a, lo, hi, tol, budget) || reaches_box(b, lo, hi, tol, budget)
 }
 
 /// Face `face`'s boundary in wall coordinates (arc length round the wall from `radial` towards
 /// `tangent`, height along the axis from `o`), one loop per loop with the angle followed
 /// continuously round it, so a seam used twice closes it. Exact for the edges a cut leaves on a
 /// wall: a line along the axis, a circle about it, and the ellipse of a plane across it (kept as
-/// the cosine it unrolls to, not as chords). Any other edge, or a boundary that winds round the
-/// axis, is refused with the reason.
+/// the cosine it unrolls to, not as chords). Any other spline or polyline is kept as a box that
+/// holds it, in pieces ([`hull_pieces`]), so a profile clear of the box can still be wrapped. Any other
+/// edge, or a boundary that winds round the axis, is refused with the reason.
 #[allow(clippy::too_many_arguments)]
 fn wall_outline(
     body: &Body,
@@ -1513,6 +1572,8 @@ fn wall_outline(
         let mut points: Vec<Vec2> = Vec::new();
         // For each point, the cosine its edge to the next unrolls to, if it is not a line.
         let mut waves: Vec<Option<[f64; 3]>> = Vec::new();
+        // For each point, the box round its edge to the next, if that edge is kept only as a box.
+        let mut hulls: Vec<Option<(Vec2, Vec2)>> = Vec::new();
         let mut first = None;
         let mut running: Option<f64> = None;
         for &(edge, forward) in edges {
@@ -1537,7 +1598,15 @@ fn wall_outline(
                 Curve::Circle { .. } | Curve::Ellipse { .. } => {
                     match &e.curve {
                         Curve::Circle { frame, radius } => {
-                            if !wall::circle_round_axis(Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis), *radius, o, axis, r) {
+                            if !wall::circle_round_axis(
+                                Vec3::from(frame.origin),
+                                Vec3::from(frame.x_axis),
+                                Vec3::from(frame.y_axis),
+                                *radius,
+                                o,
+                                axis,
+                                r,
+                            ) {
                                 return Err("the wall is bounded by an edge that is neither along the axis nor round it".into());
                             }
                         }
@@ -1558,13 +1627,35 @@ fn wall_outline(
                     }
                     if forward { sum } else { -sum }
                 }
-                _ => return Err("the wall is bounded by a curved cut that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)".into()),
+                curve => {
+                    let [t0, t1] = solidcraft_kernel::curves::curve_interval(curve, e.form.as_ref(), e.interval).ok_or("edge interval")?;
+                    let pieces = hull_pieces(curve, [t0, t1], forward, [pa, pb], o, axis, radial, tangent)?;
+                    if pieces.len() + points.len() > 4096 {
+                        return Err("the wall's boundary is too detailed".into());
+                    }
+                    if first.is_none() {
+                        first = Some(start);
+                    }
+                    let mut at = start;
+                    for Piece { from, to, hull } in &pieces {
+                        let [alo, ahi, hlo, hhi] = wall::hull_round_axis(hull, o, axis, radial, tangent, at).ok_or("edge hull")?;
+                        points.push(Vec2::new(at * r, height(*from)));
+                        waves.push(None);
+                        hulls.push(Some((Vec2::new(alo * r, hlo), Vec2::new(ahi * r, hhi))));
+                        // The piece stays in its wedge, under a half turn wide and holding `at`, so
+                        // it turns by exactly where its end is in that wedge.
+                        at += wrap_angle(angle(*to, o, axis, radial, tangent) - at);
+                    }
+                    running = Some(at);
+                    continue;
+                }
             };
             if first.is_none() {
                 first = Some(start);
             }
             points.push(Vec2::new(start * r, height(pa)));
             waves.push(wave);
+            hulls.push(None);
             running = Some(start + sweep);
         }
         let (Some(f0), Some(end)) = (first, running) else { return Err("an empty loop".into()) };
@@ -1575,6 +1666,11 @@ fn wall_outline(
         let mut edges = Vec::new();
         for i in 0..n {
             let (Some(&a), Some(&c)) = (points.get(i), points.get((i + 1) % n)) else { continue };
+            if let Some((lo, hi)) = hulls.get(i).copied().flatten() {
+                // Kept even with both ends at one point: a closed curve may be one piece.
+                edges.push(WallEdge::Hull { a, b: c, lo, hi });
+                continue;
+            }
             match waves.get(i).copied().flatten() {
                 Some([zc, p, q]) => {
                     let edge = WallEdge::Wave { xa: a.x, xb: c.x, r, zc, p, q };
@@ -1591,10 +1687,105 @@ fn wall_outline(
                 None => {}
             }
         }
-        if edges.len() < 3 {
+        // Lines and waves close a loop with three edges at least; a curve kept as a box may alone.
+        if edges.len() < 3 && !edges.iter().any(|e| matches!(e, WallEdge::Hull { .. })) {
             return Err("a degenerate wall boundary".into());
         }
         out.push(WallLoop { edges });
+    }
+    Ok(out)
+}
+
+/// One piece of an edge the wrap cannot follow, from `from` to `to` (curve points, the edge's
+/// own ends at its ends), with points whose convex hull holds it.
+struct Piece {
+    from: Vec3,
+    to: Vec3,
+    hull: Vec<Vec3>,
+}
+
+/// The most pieces [`hull_pieces`] cuts one edge into.
+const MAX_HULL_PIECES: usize = 4096;
+
+/// The edge on `curve` over `span` of its parameter, run `forward` or back from `ends[0]` to
+/// `ends[1]`, cut into pieces each held by the hull of its control points and less than a half
+/// turn round the axis ([`wall::hull_round_axis`]): the curve's Bézier pieces (a polyline's
+/// segments, a B-spline's or a NURBS's spans), trimmed to `span` and halved (de Casteljau)
+/// where one still turns too far. A Bézier curve with positive weights lies in the hull of its
+/// control points. Refused, with the reason, for any other curve (the leader of an intersection
+/// is only near it) or a piece that does not get narrow enough.
+#[allow(clippy::too_many_arguments)]
+fn hull_pieces(
+    curve: &Curve,
+    span: [f64; 2],
+    forward: bool,
+    ends: [Vec3; 2],
+    o: Vec3,
+    axis: Vec3,
+    radial: Vec3,
+    tangent: Vec3,
+) -> std::result::Result<Vec<Piece>, String> {
+    use solidcraft_geom::bspline::{HPoint, NurbsCurve, bezier_segment};
+    let cannot = || {
+        "the wall is bounded by a curved cut that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)"
+            .to_string()
+    };
+    let (knots, ctrl): (Vec<f64>, Vec<HPoint>) = match curve {
+        // A polyline is the B-spline of degree one through its points.
+        Curve::Polyline { points } => {
+            let n = points.len();
+            let knots = std::iter::once(0.0).chain((0..n).map(|i| i as f64)).chain(std::iter::once(n.saturating_sub(1) as f64)).collect();
+            (knots, points.iter().map(|&p| HPoint::weighted(Vec3::from(p), 1.0)).collect())
+        }
+        Curve::Spline { knots, points } => (knots.clone(), points.iter().map(|&p| HPoint::weighted(Vec3::from(p), 1.0)).collect()),
+        Curve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }).collect()),
+        _ => return Err(cannot()),
+    };
+    let degree = knots.len().checked_sub(ctrl.len() + 1).ok_or_else(cannot)?;
+    let nurbs = NurbsCurve::from_homogeneous(degree, knots, &ctrl).map_err(|_| cannot())?;
+    let [t0, t1] = span;
+    let mut beziers: Vec<Vec<HPoint>> = Vec::new();
+    for piece in nurbs.pieces().map_err(|_| cannot())? {
+        let [a, b] = piece.span();
+        let (lo, hi) = (a.max(t0), b.min(t1));
+        if !(lo < hi) {
+            continue;
+        }
+        let ctrl: Vec<HPoint> = piece.ctrl().collect();
+        beziers.push(if lo > a || hi < b { bezier_segment(&ctrl, (lo - a) / (b - a), (hi - a) / (b - a)).map_err(|_| cannot())? } else { ctrl });
+    }
+    if beziers.is_empty() {
+        return Err(cannot());
+    }
+    if !forward {
+        beziers.reverse();
+        beziers.iter_mut().for_each(|c| c.reverse());
+    }
+    let mut out: Vec<Piece> = Vec::new();
+    // Each Bézier piece and the halves it is cut into, last first so they come out in order.
+    let mut todo: Vec<(Vec<HPoint>, u32)> = beziers.into_iter().rev().map(|c| (c, 0)).collect();
+    while let Some((c, depth)) = todo.pop() {
+        if out.len() + todo.len() >= MAX_HULL_PIECES {
+            return Err("the wall's boundary is too detailed".into());
+        }
+        let hull: Vec<Vec3> = c.iter().map(|h| h.project()).collect::<Option<_>>().ok_or_else(cannot)?;
+        let (Some(&first), Some(&last)) = (hull.first(), hull.last()) else { return Err(cannot()) };
+        let from = if out.is_empty() { ends[0] } else { first };
+        let to = if todo.is_empty() { ends[1] } else { last };
+        // The edge's own ends join the next edges; their gap to the curve is in the hull too.
+        let mut held = hull;
+        held.extend([from, to]);
+        let near = angle(from, o, axis, radial, tangent);
+        if wall::hull_round_axis(&held, o, axis, radial, tangent, near).is_some() {
+            out.push(Piece { from, to, hull: held });
+            continue;
+        }
+        if depth >= 16 {
+            return Err(cannot());
+        }
+        let (left, right) = cad_geom::bezier::split(&c, 0.5);
+        todo.push((right, depth + 1));
+        todo.push((left, depth + 1));
     }
     Ok(out)
 }
@@ -1618,15 +1809,38 @@ fn ellipse_on_wall(
         .ok_or_else(|| "the wall is bounded by an ellipse that is not a plane's cut across it".to_string())
 }
 
-/// Whether wall point `p` is on the face whose loops are `loops` (the first the outer loop).
-fn on_face(loops: &[WallLoop], p: Vec2) -> bool {
-    loops.first().is_some_and(|o| o.contains(p)) && !loops.iter().skip(1).any(|h| h.contains(p))
+/// Whether wall point `p` is on the face whose loops are `loops` (the first the outer loop):
+/// `None` when that turns on a loop's side `p` is in the box of a curve of (see
+/// [`WallLoop::contains`]).
+fn on_face(loops: &[WallLoop], p: Vec2, tol: f64) -> Option<bool> {
+    let (outer, holes) = loops.split_first()?;
+    if !outer.contains(p, tol)? {
+        return Some(false);
+    }
+    let mut decided = Some(true);
+    for h in holes {
+        match h.contains(p, tol) {
+            Some(true) => return Some(false),
+            Some(false) => {}
+            None => decided = None,
+        }
+    }
+    decided
 }
 
+/// The turns of the wall tried for a point, as whole turns: the wall repeats every `tau r` round.
+const TURNS: [f64; 5] = [0.0, -1.0, 1.0, -2.0, 2.0];
+
 /// The whole turns of the wall (as a number) to move the face's polygons by so `p` is on it, if
-/// any: the wall repeats every `tau r` round.
-fn holds(loops: &[WallLoop], p: Vec2, r: f64) -> Option<f64> {
-    [0.0, -1.0, 1.0, -2.0, 2.0].into_iter().find(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y)))
+/// any.
+fn holds(loops: &[WallLoop], p: Vec2, r: f64, tol: f64) -> Option<f64> {
+    TURNS.into_iter().find(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y), tol) == Some(true))
+}
+
+/// Whether, on some turn of the wall, `p` is in the box of a curve of the face's boundary that
+/// decides whether it is on the face.
+fn undecided(loops: &[WallLoop], p: Vec2, r: f64, tol: f64) -> bool {
+    TURNS.into_iter().any(|k| on_face(loops, Vec2::new(p.x - k * std::f64::consts::TAU * r, p.y), tol).is_none())
 }
 
 /// Whether wall face `face` is a rectangle in angle and height: one loop of four uses, two arcs
@@ -3698,6 +3912,51 @@ mod tests {
                 assert!(joined.validity().is_empty(), "{r} {depth}");
             }
         }
+    }
+
+    /// A wall bounded somewhere by a curve the wrap cannot follow (another cylinder's cut, a
+    /// round's edge) is still wrapped where the profile is clear of it (#29571), changing by the
+    /// region's exact volume, `area (rr^2 - r^2) / 2r`; a profile that reaches such a curve is
+    /// still refused.
+    #[test]
+    fn a_curved_cut_away_from_the_profile_does_not_refuse_the_wrap() {
+        let post = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 60.).unwrap();
+        // A cross hole of radius 5 along x at height 45: its edges on the wall are splines.
+        let cross = solidcraft_kernel::cylinder(Vec3::new(-30., 0., 45.), Vec3::X, 5., 60.).unwrap();
+        let drilled = solidcraft_kernel::boolean(&post, &cross, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        // A slanted top, its edge on the wall rounded: the round meets the wall in a NURBS curve.
+        let up = Vec3::new(1., 0., 0.2).normalized().unwrap();
+        let slant = Plane::new(Vec3::new(0., 0., 30.), up, Vec3::Y).unwrap();
+        let above = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-40., -40.), Vec2::new(40., -40.), Vec2::new(40., 40.), Vec2::new(-40., 40.)]),
+            holes: vec![],
+        };
+        let cutter = solidcraft_kernel::extrude(&slant, &[above], 0., 40.).unwrap().remove(0);
+        let short = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 40.).unwrap();
+        let cut = solidcraft_kernel::boolean(&short, &cutter, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let rounded = solidcraft_kernel::fillet(&cut, &[Vec3::new(0., -20., 30.)], 0.5).unwrap();
+        let (r, area) = (20., 25. * std::f64::consts::PI);
+        let low = Plane::new(Vec3::new(0., -20., 15.), Vec3::X, Vec3::Z).unwrap();
+        let disc = |c: Vec2, radius: f64| Region2 { outer: Loop2::circle(c, radius), holes: vec![] };
+        for (body, depth, region) in [
+            (&drilled, -1., disc(Vec2::ZERO, 5.)),
+            (&drilled, 1., disc(Vec2::ZERO, 5.)),
+            (&rounded, -0.2, disc(Vec2::ZERO, 5.)),
+            (&rounded, 0.2, disc(Vec2::ZERO, 5.)),
+        ] {
+            let rr: f64 = r + depth;
+            let result = emboss_cylinder(body, &low, std::slice::from_ref(&region), depth).unwrap();
+            assert_eq!(result.shell_count(), 1);
+            assert!(result.validity().is_empty());
+            let want = depth.signum() * area * (rr * rr - r * r).abs() / (2. * r);
+            let change = volume(&result) - volume(body);
+            assert!((change - want).abs() < 1e-6 * area, "depth {depth}: {change} vs {want}");
+        }
+        // On the side the hole comes out of, a disc across its lower edge (the hole's lowest point
+        // there is at height 40) is refused.
+        let side = Plane::new(Vec3::new(-20., 0., 45.), -Vec3::Y, Vec3::Z).unwrap();
+        let e = emboss_cylinder(&drilled, &side, &[disc(Vec2::new(0., -5.5), 1.)], -1.).unwrap_err();
+        assert!(e.to_string().contains("curved cut"), "{e}");
     }
 
     /// A wall face of any body is wrapped, bounded by that face (#12029): a half tube, the
