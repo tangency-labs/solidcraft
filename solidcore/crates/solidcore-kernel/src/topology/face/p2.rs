@@ -3755,7 +3755,13 @@ const KEEP_COVERED_PIECES: usize = 64;
 ///
 /// The trim before the edit is bounded only where the edited one would raise: on a dense
 /// net a trim just within its tolerance costs a deep bisection each time (the
-/// `crashes/2992` rig case bounds over a thousand such trims, all still covered).
+/// `crashes/2992` rig case bounds over a thousand such trims, all still covered). But where
+/// the trim before the edit is seen past its tolerance
+/// ([`trim_seen_past`](crate::topology::edgeuse::p3::trim_seen_past)), it is asked about first:
+/// it was most likely not covered, and then nothing is raised, whatever the edited trim's bound.
+/// That bound is past the tolerance as well, so it is cut as far as the bisection goes (an
+/// imported part whose trims lie 2.5e-4 from their edges, which cover them by less, bisected
+/// each of a few hundred trims into some two thousand pieces for nothing).
 ///
 /// The edited trim's bound has a budget of [`KEEP_COVERED_PIECES`] pieces, which holds only
 /// while the bound may still show the trim within its tolerance: a trim lying within 2% of
@@ -3774,6 +3780,19 @@ fn keep_trim_covered(
     eu: EdgeuseId,
     holder: EdgeuseId,
     before: Option<TrimBefore>,
+) -> Result<()> {
+    keep_trim_covered_asking(k, b, eu, holder, before, true)
+}
+
+/// [`keep_trim_covered`], asking first whether a trim seen past its tolerance was covered
+/// (`seen_first`) or bounding the edited trim first whatever is seen: the same answer.
+fn keep_trim_covered_asking(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    holder: EdgeuseId,
+    before: Option<TrimBefore>,
+    seen_first: bool,
 ) -> Result<()> {
     let Some(before) = before else {
         return Ok(());
@@ -3803,6 +3822,22 @@ fn keep_trim_covered(
         }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
+    // (whether the tolerance before the edit provably covered the trim before it)
+    let was_covered = |b: &Brep| {
+        crate::topology::edgeuse::p3::trim_deviation_within(
+            k,
+            b,
+            eu,
+            &before.trim,
+            before.fit,
+            before.tolerance,
+        )
+    };
+    let seen_past = seen_first
+        && crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, &before.trim, before.tolerance);
+    if seen_past && !was_covered(b)? {
+        return Ok(());
+    }
     let bound = {
         let trim = held_curve(b, holder)?;
         // (a bound within the tolerance raises nothing)
@@ -3822,19 +3857,8 @@ fn keep_trim_covered(
     if !(bound.is_finite() && bound > tolerance) {
         return Ok(());
     }
-    // (whether the tolerance before the edit provably covered the trim before it)
-    let covered = matches!(
-        crate::topology::edgeuse::p3::trim_deviation_bound(
-            k,
-            b,
-            eu,
-            &before.trim,
-            before.fit,
-            [before.tolerance; 2],
-            None,
-        )?,
-        Some(was) if was <= before.tolerance
-    );
+    // (a trim seen past its tolerance was found covered above)
+    let covered = seen_past || was_covered(b)?;
     // UNPROVED fallback (#18166): a bound the B-rep check refuses as an edge tolerance is the
     // enclosure's limit; the tolerance stays, as `trim_raise_distance` keeps upstream's raise
     // there, and the edge is not proved to cover the edited trim.
@@ -4705,6 +4729,73 @@ mod tests {
         assert!(fixed);
         let after = held_curve(&b, eu).unwrap().clone();
         (before, after, same, at_vertex)
+    }
+
+    /// A box's first self-holding UV trim, bowed off its edge by `bow` at its middle, its end at
+    /// its vertex then moved by `miss`: the edge's tolerance after
+    /// [`keep_trim_covered_asking`] with `seen_first`, the pieces its bounds bisected and how
+    /// many trims it bounded.
+    fn kept_covered(bow: f64, miss: f64, seen_first: bool) -> (u64, u64, u64) {
+        use crate::nurbs::math::CPoint;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+            .unwrap();
+        let ivl = held_curve(&b, eu).unwrap().natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let start = held_curve(&b, eu).unwrap().evaluate_point(k, t0).unwrap();
+        let end = held_curve(&b, eu).unwrap().evaluate_point(k, t1).unwrap();
+        let along = (end - start) * (1.0 / end.distance(start));
+        let aside = Point3::new(-along.y, along.x, 0.0);
+        let trim = |miss: f64| {
+            let ends = [start + along * miss, end];
+            let middle = (start + end) * 0.5 + aside * (2.0 * bow);
+            let pw: Vec<CPoint> = [ends[0], middle, ends[1]]
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
+            let u = [t0, t0, t0, t1, t1, t1];
+            Curve::from(BSplineCurve::from_data(2, 2, 5, 2, &pw, &u).unwrap())
+        };
+        *held_curve_mut(&mut b, eu).unwrap() = trim(0.0);
+        let before = trim_before(k, &mut b, eu, eu).unwrap();
+        *held_curve_mut(&mut b, eu).unwrap() = trim(miss);
+        let bounds = k.work_counters.trim_deviation_bounds();
+        keep_trim_covered_asking(k, &mut b, eu, eu, before, seen_first).unwrap();
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        (
+            b.edge(e).unwrap().tolerance.to_bits(),
+            k.work_counters.trim_bisection_pieces(),
+            k.work_counters.trim_deviation_bounds() - bounds,
+        )
+    }
+
+    /// A trim seen past its edge's tolerance before its end is moved is asked about first, and
+    /// as it was not covered the moved trim is not bounded at all: the tolerance is the one
+    /// bounding it first leaves. So is every other trim's, covered before or not.
+    #[test]
+    fn a_trim_not_covered_before_its_end_moves_is_not_bounded_after() {
+        for (bow, miss) in [(2e-3, 1e-3), (1e-3, 1e-7), (2e-3, 0.5)] {
+            let (first, pieces_first, bounds_first) = kept_covered(bow, miss, false);
+            let (seen, pieces, bounds) = kept_covered(bow, miss, true);
+            assert_eq!(seen, first, "{bow:e} {miss:e}");
+            assert_eq!((bounds_first, bounds), (2, 1), "{bow:e} {miss:e}");
+            assert!(
+                pieces < pieces_first,
+                "{bow:e} {miss:e}: {pieces} {pieces_first}"
+            );
+        }
+        // covered before: bounded as ever, raised or not
+        let untouched = kept_covered(0.0, 0.0, true).0;
+        for (bow, miss, raised) in [(0.0, 1e-3, true), (1e-7, 1e-3, true), (1e-7, 1e-7, false)] {
+            let first = kept_covered(bow, miss, false);
+            assert_eq!(kept_covered(bow, miss, true), first, "{bow:e} {miss:e}");
+            assert_eq!(first.0 != untouched, raised, "{bow:e} {miss:e}");
+        }
     }
 
     /// With "Certify geometry" off, a trim's sampled distance from its edge is what the trim
