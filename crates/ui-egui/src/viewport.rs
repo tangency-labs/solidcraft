@@ -3093,12 +3093,12 @@ const VERTEX_MARKER_PX: f32 = 4.0;
 /// Where `mesh`'s vertices are: the ends of the edges a vertex can be picked from, each once,
 /// but not where one piece of an edge runs on into the next (`running_on`), as a pick finds no
 /// vertex there. A mesh body's outlines (no B-rep edges) have none; ends of tangent edges the
-/// shaded view leaves out are kept, as they can still be picked, and so are the ends of a seam.
+/// shaded view leaves out are kept, as they can still be picked, and so are the ends of an open seam.
 fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh, running_on: &solidcraft_engine::kernel::RunningOn) -> Vec<Vec3> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (ei, e) in mesh.edges.iter().enumerate() {
-        if !mesh.edge_pickable(ei) && (mesh.display_only_edges || !mesh.seams.get(ei).copied().unwrap_or(false)) {
+        if !mesh.edge_pickable(ei) && !seam_ends_are_vertices(mesh, ei) {
             continue;
         }
         for p in vertex_ends(e, ei, running_on) {
@@ -3108,6 +3108,14 @@ fn vertex_markers(mesh: &solidcraft_engine::geom::Mesh, running_on: &solidcraft_
         }
     }
     out
+}
+
+/// Are the ends of edge `ei`, a seam that is not drawn or picked, vertices a pick can find? An open
+/// one's are (a cone's tip has no other edge); a closed one's are only where the surface starts.
+pub(crate) fn seam_ends_are_vertices(mesh: &solidcraft_engine::geom::Mesh, ei: usize) -> bool {
+    !mesh.display_only_edges
+        && mesh.seams.get(ei).copied().unwrap_or(false)
+        && mesh.edges.get(ei).is_some_and(|e| matches!((e.first(), e.last()), (Some(a), Some(b)) if a.dist(*b) > 1e-9))
 }
 
 /// The ends of display edge `ei` (polyline `e`) that are vertices: not one where it runs on into
@@ -7205,9 +7213,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let mut last_edge = None;
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
-            // A seam is not drawn or picked, but its ends are vertices: a cone's tip has no other edge.
             let pickable = edge_pickable(app, &m, ei);
-            if !pickable && (m.display_only_edges || !m.seams.get(ei).copied().unwrap_or(false)) {
+            if !pickable && !seam_ends_are_vertices(&m, ei) {
                 continue;
             }
             if last_edge != Some(ei) {
@@ -17631,6 +17638,10 @@ mod tests {
         let tip = Vec3::new(0.0, 0.0, 20.0);
         let hits = pick(&app, &proj, proj.to_screen(tip).unwrap());
         assert!(hits.iter().any(|h| matches!(h, Hit::Vertex { body, point } if body == "Cone" && point.dist(tip) < 1e-6)), "{hits:?}");
+        let st = interaction_state(&app);
+        let mesh = st.body("Cone").unwrap().mesh();
+        let markers = vertex_markers(&mesh, &st.body("Cone").unwrap().running_on());
+        assert!(markers.iter().any(|p| p.dist(tip) < 1e-6), "{markers:?}");
     }
 
     /// `pick_hits` accelerated by `BodyTree` returns 100% identical face, edge, and vertex hits
