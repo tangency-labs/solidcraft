@@ -1157,7 +1157,8 @@ fn with_open_filters(mut dialog: rfd::AsyncFileDialog, filters: &[solidcraft_ui_
     // Installed importer plugins read more kinds of file: they join "everything" and add
     // a group of their own, named after the plugin.
     let plugins = io::formats::plugin_open_filters();
-    let mut everything: Vec<&str> = io::formats::open_extensions(true);
+    let converter_extensions = solidcraft_engine::converters::open_extensions();
+    let mut everything: Vec<&str> = converter_extensions.iter().map(String::as_str).collect();
     for (_, exts) in &plugins {
         everything.extend(exts.iter().map(String::as_str).filter(|e| !io::formats::open_extensions(true).contains(e)));
     }

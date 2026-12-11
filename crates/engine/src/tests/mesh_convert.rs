@@ -1741,7 +1741,7 @@ fn converters_open_unsaved_and_bound_untrusted_processes() {
     let _reset = Reset;
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
-    let input = root.join("input.unknowncad");
+    let input = root.join("input.fakecad");
     std::fs::write(&input, b"input").unwrap();
     let source = root.join("source.sc");
     let mut original = Session::default();
@@ -1766,10 +1766,16 @@ esac
 shift 2
 done
 cp "$source" "$output"
-printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}' > "$report""#,
+printf '%s' '{"format":"solidcraft.converter-report/1","warnings":["Some metadata was omitted"],"losses":["No history"]}' > "$report""#,
     );
-    let mut c =
-        Converter { name: "Local converter".into(), program, args: vec![source.to_str().unwrap().into()], extensions: vec!["unknowncad".into()] };
+    let mut c = Converter {
+        name: "Local converter".into(),
+        program,
+        args: vec![source.to_str().unwrap().into()],
+        extensions: vec!["fakecad".into()],
+        version: "1".into(),
+        identity: None,
+    };
     converters::set_approved(&[]);
     assert_eq!(converters::run(&c, &input, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::Unapproved);
     let manifests = root.join("manifests");
@@ -1778,9 +1784,10 @@ printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}'
     assert_eq!(converters::discover_in(&[manifests.clone()], &[]), vec![c.clone()]);
     assert_eq!(converters::discover_in(&[], &[c.clone()]), vec![c.clone()]);
     assert!(!converters::is_approved(&c), "a manifest never grants consent");
-    converters::set_approved(&[c.clone()]);
+    converters::set_approved(&[converters::approve(&c).unwrap()]);
     let converted = converters::run(&c, &input, Duration::from_secs(5), || false).unwrap();
-    assert_eq!(converted.warnings, ["Some metadata was omitted", "No history"]);
+    assert_eq!(converted.warnings, ["Some metadata was omitted"]);
+    assert_eq!(converted.losses, ["No history"]);
     let output = converted.path.clone();
     drop(converted);
     assert!(!output.exists(), "the output belongs to the conversion lifetime");
@@ -1791,10 +1798,10 @@ printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}'
     assert_eq!(opened.model.state().bodies.len(), 1);
     // A rectangular solid has volume 2 * 3 * 4 = 24 mm³.
     assert!((volume(&mut opened) - 24.0).abs() < 1e-8);
-    for path in [std::path::PathBuf::from("relative.unknowncad"), root.join("../input.unknowncad")] {
+    for path in [std::path::PathBuf::from("relative.fakecad"), root.join("../input.fakecad")] {
         assert_eq!(converters::run(&c, &path, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::InvalidPath);
     }
-    let link = root.join("linked.unknowncad");
+    let link = root.join("linked.fakecad");
     std::os::unix::fs::symlink(&input, &link).unwrap();
     assert_eq!(converters::run(&c, &link, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::InvalidPath);
     use std::os::unix::ffi::OsStringExt;
@@ -1806,7 +1813,7 @@ printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}'
         ("symlink", "ln -s \"$1\" \"$5\"", FailureKind::Output),
     ] {
         c.program = script(name, body);
-        converters::set_approved(&[c.clone()]);
+        converters::set_approved(&[converters::approve(&c).unwrap()]);
         let failure = converters::run(&c, &input, Duration::from_secs(5), || false).err().unwrap();
         assert_eq!(failure.kind, expected);
         if name == "failed" {
@@ -1816,7 +1823,7 @@ printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}'
     let pid = root.join("pid");
     c.program = script("hang", "echo $$ > \"$1\"; while :; do :; done");
     c.args = vec![pid.to_str().unwrap().into()];
-    converters::set_approved(&[c.clone()]);
+    converters::set_approved(&[converters::approve(&c).unwrap()]);
     let e = converters::run(&c, &input, Duration::from_millis(100), || false).err().unwrap();
     assert_eq!(e.kind, FailureKind::Timeout);
     // Cancellation is driven by the peer's readiness file, without a timing-dependent sleep.
@@ -1828,4 +1835,86 @@ printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}'
         let id = std::fs::read_to_string(&pid).unwrap();
         assert!(!std::path::Path::new("/proc").join(id.trim()).exists(), "cancel waits for the child to be reaped");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn converter_versions_and_partial_reports_require_explicit_contracts() {
+    use crate::converters::{self, Converter, FailureKind};
+    use std::os::unix::fs::PermissionsExt;
+    let _turn = crate::apps::TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            converters::set_approved(&[]);
+        }
+    }
+    let _reset = Reset;
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let input = root.join("part.fakecad");
+    let source = root.join("part.sc");
+    let program = root.join("convert");
+    std::fs::write(&input, b"fake").unwrap();
+    let mut design = Session::default();
+    run(&mut design, "solid.box", json!({"length":2,"width":3,"height":4}));
+    run(&mut design, "file.save_as", json!({"path":source}));
+    let body = |format: &str, exit: i32| {
+        format!("#!/bin/sh\ncp \"$1\" \"$5\"\nprintf '%s' '{{\"format\":\"{format}\",\"losses\":[\"No history\"]}}' > \"$7\"\nexit {exit}\n")
+    };
+    std::fs::write(&program, body("solidcraft.converter-report/1", 2)).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = Converter {
+        name: "Local converter".into(),
+        program: program.to_str().unwrap().into(),
+        args: vec![source.to_str().unwrap().into()],
+        extensions: vec!["fakecad".into()],
+        version: "1".into(),
+        identity: None,
+    };
+    converters::set_approved(&[converters::approve(&c).unwrap()]);
+    let mut opened = Session::default();
+    let r = run(&mut opened, "doc.open", json!({"path":input}));
+    assert_eq!(r["partial"], true);
+    assert_eq!(r["losses"], json!(["No history"]));
+    assert!(opened.path.is_none());
+    assert!((volume(&mut opened) - 24.0).abs() < 1e-8);
+    c.version = "2".into();
+    assert!(!converters::is_approved(&c));
+    let manifests = root.join("manifests");
+    std::fs::create_dir(&manifests).unwrap();
+    std::fs::write(manifests.join("local.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+    let discovered = converters::discover_in(&[manifests], &converters::approved());
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].version, "2");
+    assert!(!converters::is_approved(&discovered[0]));
+    std::fs::write(program.with_extension("converter.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+    assert_eq!(converters::custom_declaration(&c.program).unwrap().extensions, vec!["fakecad"]);
+    c.version = "1".into();
+    let stamp = std::fs::metadata(&program).unwrap();
+    std::fs::write(&program, body("solidcraft.converter-report/2", 0)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&program)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stamp.modified().unwrap()))
+        .unwrap();
+    assert_eq!(std::fs::metadata(&program).unwrap().len(), stamp.len());
+    assert!(!converters::is_approved(&c), "replacement at the same path invalidates approval");
+    converters::set_approved(&[converters::approve(&c).unwrap()]);
+    let before = opened.doc.to_json();
+    let error = opened.execute("doc.open", &json!({"path":input})).unwrap_err();
+    assert!(matches!(error, crate::EngineError::Converter(ref e) if e.kind == FailureKind::Report));
+    assert_eq!(opened.doc.to_json(), before);
+}
+
+/// This test uses only APIs present on main, so it can be replayed there alone.
+#[test]
+fn converter_missing_extension_explains_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("part.fakecad");
+    std::fs::write(&input, b"fake").unwrap();
+    let mut s = Session::default();
+    let error = s.execute("doc.open", &json!({"path":input})).unwrap_err().to_string();
+    assert!(error.contains("converter") && error.contains("Preferences"), "{error}");
 }

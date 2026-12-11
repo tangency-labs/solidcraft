@@ -541,6 +541,9 @@ fn update_running_summary(file_load: &FileLoad) {
 }
 
 pub struct FileLoad {
+    converter_pending: VecDeque<(solidcraft_engine::converters::Converter, Option<Request>, bool)>,
+    converter_identity: Option<(Option<Request>, Receiver<Result<solidcraft_engine::converters::Converter, String>>, bool)>,
+    converter_losses: Vec<String>,
     converter_question: Option<(Request, solidcraft_engine::converters::Converter)>,
     summary_id: u64,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
@@ -573,6 +576,9 @@ pub struct FileLoad {
 impl Default for FileLoad {
     fn default() -> Self {
         Self {
+            converter_pending: VecDeque::new(),
+            converter_identity: None,
+            converter_losses: Vec::new(),
             converter_question: None,
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
@@ -642,11 +648,18 @@ impl FileLoad {
     }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
-        self.converter_question.is_none() && self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
+        self.converter_pending.is_empty()
+            && self.converter_identity.is_none()
+            && self.converter_question.is_none()
+            && self.running.is_none()
+            && self.waiting.is_empty()
+            && self.queued.is_empty()
     }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
         self.converter_question = None;
+        self.converter_identity = None;
+        self.converter_pending.clear();
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
             w.request.answer(Err("file operation cancelled".into()));
@@ -907,15 +920,12 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
     solidcraft_engine::converters::set_approved(&app.preferences.approved_converters);
     if interactive_import_prompt(&request) && !request.plugin_import && !request.options.contains_key("converter") {
-        let extension = std::path::Path::new(&request.path).extension().and_then(|e| e.to_str()).unwrap_or_default();
-        let native = solidcraft_engine::io::formats::open_extensions(true).iter().any(|e| e.eq_ignore_ascii_case(extension))
-            || extension.eq_ignore_ascii_case("json")
-            || solidcraft_engine::io::is_design_ext(extension);
-        if !native {
-            if let Some(c) = solidcraft_engine::converters::discover().into_iter().find(|c| c.accepts(&request.path)) {
-                app.file_load.converter_question = Some((request, c));
+        match solidcraft_engine::converters::route(&request.path) {
+            solidcraft_engine::converters::OpenRoute::Converter(c) => {
+                converter_identity(app, c, Some(request), true);
                 return Ok(());
             }
+            _ => {}
         }
     }
     // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
@@ -2477,7 +2487,9 @@ fn provisional_tab(app: &SolveApp, r: &Running) -> Option<u64> {
 
 /// The app's shared message card, with plugin-controlled content rendered as plain text.
 pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
+    poll_converter_identity(app, ctx);
     show_converter_question(app, ctx);
+    show_converter_losses(app, ctx);
     show_import_question(app, ctx);
 
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
@@ -2500,14 +2512,95 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// Hash executable identity on a worker, never on the window thread. No program runs here.
+pub(crate) fn converter_identity(app: &mut SolveApp, c: solidcraft_engine::converters::Converter, request: Option<Request>, check: bool) {
+    if app.file_load.converter_identity.is_some() || app.file_load.converter_question.is_some() {
+        app.file_load.converter_pending.push_back((c, request, check));
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("converter-identity".into()).spawn(move || {
+        let result = if check {
+            let mut candidate = c.clone();
+            if !solidcraft_engine::converters::is_approved(&c) {
+                candidate.identity = None;
+            }
+            Ok(candidate)
+        } else {
+            (if c.extensions.is_empty() { solidcraft_engine::converters::custom_declaration(&c.program) } else { Ok(c) })
+                .and_then(|c| solidcraft_engine::converters::approve(&c))
+                .map_err(|e| e.to_string())
+        };
+        let _ = tx.send(result);
+    });
+    if let Err(e) = spawned {
+        app.set_localized_status(e.to_string(), true);
+        return;
+    }
+    app.file_load.converter_identity = Some((request, rx, check));
+}
+fn poll_converter_identity(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.file_load.converter_identity.is_none() && app.file_load.converter_question.is_none() {
+        if let Some((c, request, check)) = app.file_load.converter_pending.pop_front() {
+            converter_identity(app, c, request, check);
+        }
+    }
+
+    let Some((_, rx, _)) = &app.file_load.converter_identity else { return };
+    let result = match rx.try_recv() {
+        Ok(r) => r,
+        Err(TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            return;
+        }
+        Err(TryRecvError::Disconnected) => Err("converter identity worker stopped".into()),
+    };
+    let Some((request, _, check)) = app.file_load.converter_identity.take() else { return };
+    match result {
+        Err(e) => app.set_localized_status(e, true),
+        Ok(c) if check => {
+            if let Some(r) = request {
+                app.file_load.converter_question = Some((r, c));
+            }
+        }
+        Ok(c) => {
+            app.preferences.approved_converters.retain(|old| old.program != c.program);
+            app.preferences.approved_converters.push(c);
+            solidcraft_engine::converters::set_approved(&app.preferences.approved_converters);
+            if let Some(r) = request {
+                if let Err(e) = begin_request(app, r) {
+                    app.set_localized_status(e, true);
+                }
+            }
+        }
+    }
+}
+fn show_converter_losses(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.file_load.converter_losses.is_empty() {
+        return;
+    }
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("converter_losses"), "status_warning", tr!(app, "converter.losses"))
+        .tone(ui_kit::Tone::Warning)
+        .actions(tr!(app, "ui.heading_ok"), "", None)
+        .show(ctx, true, |ui| {
+            for loss in &app.file_load.converter_losses {
+                ui.label(loss);
+            }
+        });
+    if closed || action != ui_kit::Action::None {
+        app.file_load.converter_losses.clear();
+    }
+}
+
 fn show_converter_question(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((_, c)) = app.file_load.converter_question.as_ref() else { return };
-    let title = tr!(app, "converter.offer", name = &c.name);
+    let title = if c.identity.is_some() { tr!(app, "converter.offer", name = &c.name) } else { tr!(app, "converter.approve", name = &c.name) };
     let detail = tr!(app, "converter.consent");
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_converter"), "status_warning", &title)
         .actions(tr!(app, "converter.convert"), tr!(app, "ui.cancel"), None)
         .show(ctx, true, |ui| {
             ui.label(detail);
+            ui.label(&c.version);
             ui.label(solidcraft_engine::apps::command_text(&std::iter::once(c.program.clone()).chain(c.args.clone()).collect::<Vec<_>>()));
         });
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
@@ -2515,14 +2608,12 @@ fn show_converter_question(app: &mut SolveApp, ctx: &egui::Context) {
         app.file_load.converter_question = None;
     } else if action == ui_kit::Action::Ok {
         if let Some((mut request, c)) = app.file_load.converter_question.take() {
-            if !app.preferences.approved_converters.contains(&c) {
-                app.preferences.approved_converters.push(c.clone());
-            }
-            solidcraft_engine::converters::set_approved(&app.preferences.approved_converters);
             request.new_tab = true;
             request.options.clear();
             request.options.insert("converter".into(), json!(c.name));
-            if let Err(e) = begin_request(app, request) {
+            if c.identity.is_none() {
+                converter_identity(app, c, Some(request), false);
+            } else if let Err(e) = begin_request(app, request) {
                 app.set_localized_status(e, true);
             }
         }
@@ -2935,6 +3026,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 None => crate::documents::adopt(app, made.session),
                             })
                         };
+                        if let Some(losses) = made.result.get("losses").and_then(Value::as_array) {
+                            app.file_load.converter_losses.extend(losses.iter().filter_map(Value::as_str).map(str::to_string));
+                        }
                         app.docs.quiet_open = false;
                         app.docs.keep_saved_links_on_open = false;
                         app.docs.opening_scope = None;
@@ -5618,10 +5712,10 @@ M30
 #[cfg(test)]
 #[test]
 fn converter_requests_use_the_file_worker_contract() {
-    let mut request = Request::new("/designs/input.unknowncad", Kind::Open);
+    let mut request = Request::new("/designs/input.fakecad", Kind::Open);
     request.options.insert("converter".into(), json!("Local converter"));
     let (command, params) = request.command();
     assert_eq!(command, "file.open_with_converter");
-    assert_eq!(params, json!({"path": "/designs/input.unknowncad", "converter": "Local converter"}));
+    assert_eq!(params, json!({"path": "/designs/input.fakecad", "converter": "Local converter"}));
     assert!(request.opens_own_tab() == request.new_tab);
 }

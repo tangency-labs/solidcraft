@@ -2396,6 +2396,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
     let path = path_arg(p, "doc.open")?;
+    if str_(p, "format").is_none() && !reads_natively(path) {
+        match crate::converters::route(path) {
+            crate::converters::OpenRoute::Converter(c) => return open_with_converter(s, &json!({"path": path, "converter": c.name})),
+            _ if crate::plugin::importer_for(s, path, None)?.is_none() => return Err(bad("doc.open", crate::converters::NEEDS_CONVERTER)),
+            _ => {}
+        }
+    }
     if p.get("body_index").is_some_and(|v| !v.is_null())
         && (!solidcraft_io::StepReader::SolidCraft.supports_body_selection(path) || str_(p, "format").is_some())
     {
@@ -10833,7 +10840,12 @@ fn open_with_converter(s: &mut Session, p: &Value) -> Result<Value> {
     s.disk = None;
     s.source_path = None;
     s.opened_from_import();
-    s.log.extend(output.warnings.iter().cloned());
-    serde_json::to_value(crate::schema::converters::OpenConverterResult { opened: true, warnings: output.warnings.clone() })
-        .map_err(|e| bad("file.open_with_converter", e.to_string()))
+    s.log.extend(output.warnings.iter().chain(&output.losses).cloned());
+    serde_json::to_value(crate::schema::converters::OpenConverterResult {
+        opened: true,
+        warnings: output.warnings.iter().chain(&output.losses).cloned().collect(),
+        losses: output.losses.clone(),
+        partial: output.partial,
+    })
+    .map_err(|e| bad("file.open_with_converter", e.to_string()))
 }

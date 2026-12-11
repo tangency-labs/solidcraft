@@ -18,4 +18,6 @@ pub struct OpenConverterParams {
 pub struct OpenConverterResult {
     pub opened: bool,
     pub warnings: Vec<String>,
+    pub losses: Vec<String>,
+    pub partial: bool,
 }

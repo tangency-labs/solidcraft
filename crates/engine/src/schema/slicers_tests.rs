@@ -116,12 +116,13 @@ fn converter_commands_have_typed_contracts() {
     assert_keys(input_schema_for::<ConvertersParams>(), &[]);
     assert_keys(input_schema_for::<OpenConverterParams>(), &["converter", "path"]);
     assert!(issues("file.converters", &json!({})).is_empty());
-    assert!(issues("file.open_with_converter", &json!({"path": "/parts/a.unknowncad", "converter": "Local converter"})).is_empty());
+    assert!(issues("file.open_with_converter", &json!({"path": "/parts/a.fakecad", "converter": "Local converter"})).is_empty());
     assert!(!issues("file.open_with_converter", &json!({"path": 12, "converter": false})).is_empty());
     let output = serde_json::to_value(ConvertersResult { converters: vec![] }).unwrap();
     let schema = output_schema_for::<ConvertersResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &output));
-    let output = serde_json::to_value(OpenConverterResult { opened: true, warnings: vec!["No history".into()] }).unwrap();
+    let output =
+        serde_json::to_value(OpenConverterResult { opened: true, warnings: vec!["No history".into()], losses: vec![], partial: false }).unwrap();
     let schema = output_schema_for::<OpenConverterResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &output));
 }

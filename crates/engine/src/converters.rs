@@ -14,12 +14,61 @@ pub struct Converter {
     #[serde(default)]
     pub args: Vec<String>,
     pub extensions: Vec<String>,
+    #[serde(default)]
+    pub version: String,
+    /// Host-recorded executable identity. Manifest values never grant approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Identity {
+    pub size: u64,
+    pub modified_ns: u128,
+    pub sha256: String,
+}
+/// Reads the executable, never executes it. Used only on explicit approval and before launch.
+pub fn approve(c: &Converter) -> Result<Converter, Failure> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if !c.check() {
+        return Err(failure(FailureKind::InvalidPath, "invalid converter declaration"));
+    }
+    let mut file = std::fs::File::open(&c.program).map_err(|e| failure(FailureKind::Unavailable, e))?;
+    let before = file.metadata().map_err(|e| failure(FailureKind::Unavailable, e))?;
+    let modified = before.modified().map_err(|e| failure(FailureKind::Unavailable, e))?;
+    let mut hash = Sha256::new();
+    let mut chunk = [0; 65536];
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| failure(FailureKind::Unavailable, e))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+    }
+    let after = file.metadata().map_err(|e| failure(FailureKind::Unavailable, e))?;
+    if before.len() != after.len() || after.modified().ok() != Some(modified) {
+        return Err(failure(FailureKind::Unapproved, "program changed while reading; approve again"));
+    }
+    let mut chosen = c.clone();
+    chosen.identity = Some(Identity {
+        size: before.len(),
+        modified_ns: modified.duration_since(std::time::UNIX_EPOCH).map_err(|e| failure(FailureKind::Unavailable, e))?.as_nanos(),
+        sha256: format!("{:x}", hash.finalize()),
+    });
+    Ok(chosen)
+}
+fn declaration(c: &Converter) -> Converter {
+    let mut c = c.clone();
+    c.identity = None;
+    c
 }
 impl Converter {
     pub fn check(&self) -> bool {
         !self.name.trim().is_empty()
             && self.name.len() <= 80
+            && self.version.len() <= 128
             && safe_path(Path::new(&self.program))
+            && Path::new(&self.program).is_file()
             && self.args.len() <= 32
             && self.args.iter().all(|a| a.len() <= 1024 && !a.contains('\0'))
             && !self.extensions.is_empty()
@@ -39,7 +88,8 @@ pub fn approved() -> Vec<Converter> {
     APPROVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 pub fn is_approved(c: &Converter) -> bool {
-    approved().contains(c)
+    let Ok(current) = approve(c) else { return false };
+    approved().iter().any(|a| a.identity.is_some() && *a == current)
 }
 fn safe_path(p: &Path) -> bool {
     p.is_absolute()
@@ -73,8 +123,10 @@ pub fn discover_in(dirs: &[PathBuf], chosen: &[Converter]) -> Vec<Converter> {
                 if p.extension().is_none_or(|e| e != "json") {
                     continue;
                 }
-                if let Some(c) = read_bounded(&p).ok().and_then(|b| serde_json::from_slice::<Converter>(&b).ok()).filter(Converter::check) {
-                    if !out.contains(&c) && out.len() < 128 {
+                if let Some(mut c) = read_bounded(&p).ok().and_then(|b| serde_json::from_slice::<Converter>(&b).ok()).filter(Converter::check) {
+                    c.identity = None;
+                    out.retain(|a| a.program != c.program || declaration(a) == c);
+                    if !out.iter().any(|a| declaration(a) == c) && out.len() < 128 {
                         out.push(c);
                     }
                 }
@@ -144,6 +196,7 @@ fn failure(kind: FailureKind, detail: impl ToString) -> Failure {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
+    format: String,
     #[serde(default)]
     warnings: Vec<String>,
     #[serde(default)]
@@ -153,6 +206,8 @@ struct Report {
 pub struct Converted {
     pub path: PathBuf,
     pub warnings: Vec<String>,
+    pub losses: Vec<String>,
+    pub partial: bool,
     dir: PathBuf,
 }
 impl Drop for Converted {
@@ -192,7 +247,7 @@ pub fn run(c: &Converter, input: &Path, limit: std::time::Duration, cancelled: i
         }
         match builder.create(&dir) {
             Ok(()) => {
-                converted = Some(Converted { path: dir.join("design.sc"), warnings: Vec::new(), dir });
+                converted = Some(Converted { path: dir.join("design.sc"), warnings: Vec::new(), losses: Vec::new(), partial: false, dir });
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -246,7 +301,13 @@ pub fn run(c: &Converter, input: &Path, limit: std::time::Duration, cancelled: i
             break Err(failure(FailureKind::Timeout, "time limit exceeded"));
         }
         match child.try_wait() {
-            Ok(Some(status)) => break if status.success() { Ok(()) } else { Err(failure(FailureKind::Exit, status)) },
+            Ok(Some(status)) => {
+                break match status.code() {
+                    Some(0) => Ok(false),
+                    Some(2) => Ok(true),
+                    _ => Err(failure(FailureKind::Exit, status)),
+                };
+            }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
             Err(e) => break Err(failure(FailureKind::Exit, e)),
         }
@@ -257,11 +318,11 @@ pub fn run(c: &Converter, input: &Path, limit: std::time::Duration, cancelled: i
     }
     let _ = done_rx.recv_timeout(std::time::Duration::from_millis(100));
     let stderr = || String::from_utf8_lossy(&tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
-    result.map_err(|mut e| {
+    converted.partial = result.map_err(|mut e| {
         e.stderr = stderr();
         e
     })?;
-    let validate = || -> Result<Vec<String>, Failure> {
+    let validate = || -> Result<(Vec<String>, Vec<String>), Failure> {
         if !safe_path(&converted.path) || !converted.path.is_file() {
             return Err(failure(FailureKind::Output, "missing or unsafe design.sc"));
         }
@@ -269,20 +330,70 @@ pub fn run(c: &Converter, input: &Path, limit: std::time::Duration, cancelled: i
         if std::fs::symlink_metadata(&report).is_ok() {
             let bytes = read_bounded(&report).map_err(|e| failure(FailureKind::Report, e))?;
             let r: Report = serde_json::from_slice(&bytes).map_err(|e| failure(FailureKind::Report, e))?;
+            if r.format != "solidcraft.converter-report/1" {
+                return Err(failure(FailureKind::Report, "unknown converter report format; expected solidcraft.converter-report/1"));
+            }
+            if converted.partial && r.losses.is_empty() {
+                return Err(failure(FailureKind::Report, "partial conversion requires a report describing losses"));
+            }
             if r.warnings.len() + r.losses.len() > 128 {
                 return Err(failure(FailureKind::Report, "too many messages"));
             }
-            return Ok(r.warnings.into_iter().chain(r.losses).collect());
+            return Ok((r.warnings, r.losses));
         }
-        Ok(Vec::new())
+        if converted.partial {
+            return Err(failure(FailureKind::Report, "partial conversion requires a versioned loss report"));
+        }
+        Ok((Vec::new(), Vec::new()))
     };
-    converted.warnings = validate().map_err(|mut e| {
+    let (warnings, losses) = validate().map_err(|mut e| {
         e.stderr = stderr();
         e
     })?;
+    converted.warnings = warnings;
+    converted.losses = losses;
     Ok(converted)
 }
 #[cfg(target_arch = "wasm32")]
 pub fn run(_: &Converter, _: &Path, _: std::time::Duration, _: impl Fn() -> bool) -> Result<Converted, Failure> {
     Err(failure(FailureKind::Unavailable, "converters need the desktop app; browsers cannot start local programs"))
+}
+
+/// Shared policy for file dialogs, drop, startup, Recent, and engine opens.
+#[derive(Clone, Debug)]
+pub enum OpenRoute {
+    Native,
+    Converter(Converter),
+    NeedsConverter,
+}
+pub fn route(path: &str) -> OpenRoute {
+    if crate::cmd::reads_natively(path) {
+        return OpenRoute::Native;
+    }
+    match discover().into_iter().find(|c| c.accepts(path)) {
+        Some(c) => OpenRoute::Converter(c),
+        None => OpenRoute::NeedsConverter,
+    }
+}
+pub fn open_extensions() -> Vec<String> {
+    let mut exts: Vec<String> = crate::io::formats::open_extensions(true).into_iter().map(str::to_string).collect();
+    for c in discover() {
+        exts.extend(c.extensions);
+    }
+    exts.sort();
+    exts.dedup();
+    exts
+}
+pub const NEEDS_CONVERTER: &str = "This file needs an installed converter. Add and approve a converter for its extension in Preferences > General > Installed converters. Converters require the desktop app.";
+
+/// A custom program supplies its own declaration next to the executable.
+pub fn custom_declaration(program: &str) -> Result<Converter, Failure> {
+    let path = Path::new(program).with_extension("converter.json");
+    let bytes = read_bounded(&path).map_err(|e| failure(FailureKind::Unavailable, e))?;
+    let mut c: Converter = serde_json::from_slice(&bytes).map_err(|e| failure(FailureKind::Report, e))?;
+    c.identity = None;
+    if c.program != program || !c.check() {
+        return Err(failure(FailureKind::InvalidPath, "custom declaration must name the chosen program and its input extensions"));
+    }
+    Ok(c)
 }
