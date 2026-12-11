@@ -1012,6 +1012,20 @@ fn deleted_timeline_group_ids_are_not_reused_after_reopening() {
     assert!(s.execute("timeline.rename_group", &json!({"group": first, "name": "Stale reference"})).is_err());
 }
 
+/// A new folder's automatic name skips the names folders have: once the first of two folders went,
+/// the next new folder was a second `Folder2`.
+#[test]
+fn automatic_folder_names_skip_names_in_use() {
+    let mut s = Session::default();
+    let first = run(&mut s, "timeline.group", json!({}))["group"].as_u64().unwrap();
+    run(&mut s, "timeline.group", json!({}));
+    run(&mut s, "timeline.ungroup", json!({"group": first}));
+    assert_eq!(run(&mut s, "timeline.group", json!({}))["name"], "Folder3");
+    let made = super::new_folder(&mut s, "", Vec::new(), Vec::new(), None, "timeline.group").unwrap();
+    let name = s.doc.timeline_groups.iter().find(|folder| folder.id == made).map(|folder| folder.name.clone());
+    assert_eq!(name.as_deref(), Some("Folder4"));
+}
+
 #[test]
 fn timeline_move_many_is_atomic_and_one_undo_step() {
     let mut s = Session::default();

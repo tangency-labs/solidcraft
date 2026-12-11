@@ -10,13 +10,13 @@ use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus}
 use solidcore_record::Vec3 as P;
 use solidcore_record::brep;
 
-use crate::{Mesh, MeshSpec, PlanStats, TessError, TessPlan, WeldedMesh};
+use crate::{Mesh, MeshSpec, PlanStats, PlanarFaces, TessError, TessPlan, WeldedMesh};
 
 use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -770,7 +770,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
@@ -790,7 +790,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     match plan {
@@ -949,7 +949,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
     let face = poles::Face::new(s.clone(), 0.0);
     let rules = size::Rules::new(3.6e-3, 18.0, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
     for (before, after) in [(true, false), (false, true), (true, true)] {
         let l = cusp_loop(&s, 0.0, before, after);
         let mut stats = PlanStats::default();
@@ -999,7 +999,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let sliver = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
@@ -1026,7 +1026,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let tiny = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1048,7 +1048,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let thin = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1253,4 +1253,136 @@ fn a_plan_through_its_plain_data_is_the_same_plan() {
         assert_eq!(plan.clone().into_data(), data);
     }
     assert!(kinds[0] > 0 && kinds[1] + kinds[2] > 0, "surface kinds covered: {kinds:?}");
+}
+
+/// The volume a closed welded mesh encloses (the divergence theorem over its triangles).
+fn enclosed_volume(w: &WeldedMesh) -> f64 {
+    w.triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| w.positions[i as usize]);
+            dot([a.x, a.y, a.z], cross([b.x, b.y, b.z], [c.x, c.y, c.z])) / 6.0
+        })
+        .sum()
+}
+
+/// #24520: a box on the mesh path with its planar faces compact is the 12 triangles of its six
+/// rectangles (each face two triangles on its four corners, no interior point, no node past an
+/// edge's ends), closed and of its exact volume. The default path keeps its shaped faces: more
+/// triangles, the same volume.
+#[test]
+fn a_box_with_compact_planar_faces_is_twelve_triangles() {
+    let b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (plan, stats) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    // each face is counted once, by the fill that meshed it (#29115 review: it was counted twice)
+    assert_eq!((stats.planar, stats.structured, stats.delaunay), (6, 0, 0));
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!((w.triangles.len(), w.positions.len()), (12, 8));
+    assert_closed(&w, "compact box");
+    assert!((enclosed_volume(&w) - 1000.0).abs() < 1e-9, "{}", enclosed_volume(&w));
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let (w, _) = shaped.welded().expect("welded");
+    assert!(w.triangles.len() > 12, "the default path shapes the faces: {}", w.triangles.len());
+    assert!((enclosed_volume(&w) - 1000.0).abs() < 1e-9);
+}
+
+/// #24520: a compact cap is its boundary's nodes alone. A cylinder's two discs, their rims
+/// sampled finely, are fanned without one interior point (the flat fill's refinement towards 15
+/// degrees would add some to such slivers): every node of a disc lies on its rim, and each disc
+/// has two triangles fewer than its rim has nodes.
+#[test]
+fn a_compact_disc_is_its_rims_nodes_alone() {
+    let b = record(&make_cylinder([0.0; 3], 10.0, 5.0).expect("cylinder"));
+    let size = (det::powi(20f64, 2) + det::powi(20f64, 2) + det::powi(5f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 1e-5);
+    let (plan, _) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "compact cylinder");
+    let discs: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
+    assert_eq!(discs.len(), 2);
+    for f in discs {
+        let mut nodes = std::collections::BTreeSet::new();
+        let mut triangles = 0;
+        for (t, face) in w.triangles.iter().zip(&w.tri_face) {
+            if *face != f {
+                continue;
+            }
+            triangles += 1;
+            for &i in t {
+                let p = w.positions[i as usize];
+                let r = (p.x * p.x + p.y * p.y).sqrt();
+                assert!((r - 10.0).abs() < 1e-6, "disc {f}: a node at radius {r}");
+                nodes.insert(i);
+            }
+        }
+        assert!(nodes.len() > 16, "disc {f}: {} rim nodes", nodes.len());
+        assert_eq!(triangles + 2, nodes.len(), "disc {f}");
+    }
+}
+
+/// #24520: a flat face that is a spline, not a plane, is shaped in compact mode as every curved
+/// face is, at the side every such face takes: the box with its top face a bilinear spline on the
+/// same plane meshes closed, of its exact volume, and no face is reported short of its shape for
+/// lack of seeds (an infinite side gave the shaped fill no lattice, and the face was named
+/// stopped at `ShapeLimit::Seeds`).
+#[test]
+fn a_flat_spline_face_is_shaped_in_compact_mode_as_a_curved_face() {
+    let mut b = record(&make_box([0.0; 3], [20.0, 10.0, 5.0]).expect("box"));
+    let top = b
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, brep::Surface::Plane { origin, .. } if origin[2] == 5.0))
+        .expect("the top face");
+    let brep::Surface::Plane { origin, u_axis, v_axis } = b.faces[top].surface.clone() else { unreachable!() };
+    // linear in each parameter over [-100, 100]: the plane's own (u, v), so the trims still fit
+    let at = |u: f64, v: f64| [0, 1, 2].map(|i| origin[i] + u * u_axis[i] + v * v_axis[i]);
+    b.faces[top].surface = brep::Surface::Spline {
+        u_knots: vec![-100.0, -100.0, 100.0, 100.0],
+        v_knots: vec![-100.0, -100.0, 100.0, 100.0],
+        points: vec![vec![at(-100.0, -100.0), at(-100.0, 100.0)], vec![at(100.0, -100.0), at(100.0, 100.0)]],
+    };
+    let size = (det::powi(20f64, 2) + det::powi(10f64, 2) + det::powi(5f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (plan, stats) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    assert!(!stats.unshaped.iter().any(|u| u.limits.contains(&crate::ShapeLimit::Seeds)), "{:?}", stats.unshaped);
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&w, "box with a spline top");
+    assert!((enclosed_volume(&w) - 1000.0).abs() < 1e-6, "{}", enclosed_volume(&w));
+}
+
+/// #24520: compact planar faces beside curved ones: the plate with a ball sunk into it. The
+/// curved faces are meshed as on the default path (the same triangles, face by face), the plate's
+/// faces take fewer, and the mesh is closed: the edges the ball shares with the plate keep the
+/// ball's nodes.
+#[test]
+fn compact_planar_faces_beside_a_curved_one_keep_the_mesh_closed() {
+    let (b, size) = sunk_ball();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (compact, _) = crate::mesh_with_planar(&b, &spec, PlanarFaces::Compact, size, None).expect("compact");
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let (wc, refused) = compact.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&wc, "compact sunk ball");
+    let (ws, _) = shaped.welded().expect("welded");
+    let per_face = |w: &WeldedMesh| {
+        let mut n: BTreeMap<u32, usize> = BTreeMap::new();
+        for f in &w.tri_face {
+            *n.entry(*f).or_default() += 1;
+        }
+        n
+    };
+    let (nc, ns) = (per_face(&wc), per_face(&ws));
+    let curved: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| !matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
+    assert!(!curved.is_empty());
+    for f in &curved {
+        assert_eq!(nc.get(f), ns.get(f), "curved face {f}");
+    }
+    assert!(wc.triangles.len() < ws.triangles.len(), "{} against {}", wc.triangles.len(), ws.triangles.len());
+    let (vc, vs) = (enclosed_volume(&wc), enclosed_volume(&ws));
+    assert!((vc - vs).abs() < 1e-6 * vs, "{vc} against {vs}");
 }

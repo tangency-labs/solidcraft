@@ -1,0 +1,1 @@
+boolean: a nearly straight arc's extruded NURBS form is recognised as its cylinder, so a cut that was refused builds (#14685)
