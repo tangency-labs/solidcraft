@@ -654,7 +654,8 @@ fn admission(scene: &ProductScene, request: &ImageRequest, options: JobOptions) 
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffer_binding_size = image_pages::TARGET_BUFFER_BYTES;
     limits.max_buffer_size = image_pages::TARGET_BUFFER_BYTES;
-    admission_with_device_limits(scene, request, options, &limits)
+    let scene = scene::see_through(scene, options.see_through)?;
+    admission_with_device_limits(scene.as_ref(), request, options, &limits)
 }
 
 fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, options: JobOptions, limits: &wgpu::Limits) -> Result<Admission> {
@@ -737,12 +738,8 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
     if let Some(caustics) = options.caustics.filter(|caustics| caustics.refresh_per_pass) {
         admission.caustic_work = caustics.refresh_work(options.preview_target()?)?;
     }
-    if scene
-        .meshes
-        .iter()
-        .any(|m| (m.opacity != 1.0 && m.transmission.is_none()) || m.faces.iter().any(|f| f.opacity != 1.0 && f.transmission.is_none()))
-    {
-        return Err(JobError::new(ErrorCode::InvalidScene, "gpu-path requires explicit transmission for nonopaque preview appearances"));
+    if let Some(refusal) = scene::see_through_without_glass(scene) {
+        return Err(JobError::new(ErrorCode::InvalidScene, refusal));
     }
     // Peak preparation: f64 triangles + nodes + serialized upload. After preparation:
     // serialized + device geometry + accumulation/readback/RGBA/PNG. These phases don't overlap.
@@ -968,6 +965,8 @@ impl ImageExecutor for Executor {
     }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
         self.context.ensure_available()?;
+        let resolved = scene::see_through(scene, options.see_through)?;
+        let scene = &*resolved;
         let a = admission_with_device_limits(scene, request, options, &self.context.device.limits())?;
         let trace = trace_request(request, options)?;
         let request = &trace;
@@ -977,6 +976,8 @@ impl ImageExecutor for Executor {
     fn validate_prepared(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions, cancel: &CancelToken) -> Result<()> {
         self.context.ensure_available()?;
         cancel.check()?;
+        let resolved = scene::see_through(scene, options.see_through)?;
+        let scene = &*resolved;
         validate_punctual_origin(options, request.camera.target)?;
         options.aging.gpu_layers([request.camera.target.x, request.camera.target.y, request.camera.target.z])?;
         if let Some(volume) = options.volume.filter(|volume| volume.active()) {
@@ -1158,6 +1159,9 @@ impl Task {
     ) -> Result<Self> {
         cancel.check()?;
         options.validate()?;
+        // What a see-through look without glass settings renders as is decided once, here and in
+        // admission, so the cache key, the pipeline choice and the upload all see the same scene.
+        let scene = scene::see_through(&scene, options.see_through)?.into_owned();
         let output_request = ImageRequest { environment: None, textures: None, ..request.clone() };
         request = trace_request(&request, options)?;
         validate_punctual_origin(options, request.camera.target)?;

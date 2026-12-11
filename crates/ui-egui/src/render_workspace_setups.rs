@@ -170,6 +170,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     seed: view.seed,
                     aging: studio.aging.clone(),
                     nested_media: studio.nested_media,
+                    see_through: studio.see_through,
                     volume: studio.volume,
                     adaptive: studio.adaptive,
                     transmission_samples: studio.transmission_samples,
@@ -415,6 +416,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             view.studio.texture_filtering = options.texture_filtering;
             view.studio.metal_energy_compensation = options.metal_energy_compensation;
             view.studio.nested_media = options.nested_media;
+            view.studio.see_through = options.see_through;
             view.studio.volume = options.volume;
             view.studio.adaptive = options.adaptive;
             view.studio.transmission_samples = options.transmission_samples;
@@ -654,6 +656,7 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
         cpu.samples,
         studio.aging,
         studio.nested_media,
+        studio.see_through,
         studio.texture_filtering,
         studio.metal_energy_compensation,
         studio.caustics,

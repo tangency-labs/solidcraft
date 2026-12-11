@@ -52,6 +52,15 @@ struct OwnedJob {
     generation: u64,
     revision: u64,
     target: u32,
+    /// What the start said about see-through looks without glass settings (its `see_through_looks`),
+    /// for the status line. Kept as data: the capture thread has no language to write the note in.
+    see_through_looks: Option<serde_json::Value>,
+}
+impl OwnedJob {
+    /// The note for the status line, in the language of the thread that asks.
+    fn see_through_note(&self) -> Option<String> {
+        self.see_through_looks.as_ref().and_then(super::transport::see_through_looks_note)
+    }
 }
 struct Pending {
     receiver: mpsc::Receiver<Result<OwnedJob, String>>,
@@ -87,6 +96,9 @@ pub(crate) struct State {
     suspended: bool,
     draining: Vec<JobHandle>,
     final_request: Option<ribbon::PendingFinal>,
+    /// The see-through note last put in the status line, so a live image that restarts as the
+    /// camera moves says it once, not on every restart.
+    see_through_announced: Option<String>,
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -114,6 +126,7 @@ impl State {
         self.attempted = false;
         self.picture = None;
         self.error = None;
+        self.see_through_announced = None;
     }
     fn observe(&mut self, identity: Identity, now: f64) {
         if self.identity.as_ref().is_some_and(|old| old.same(&identity)) {
@@ -372,7 +385,7 @@ fn capture(app: &SolveApp, identity: &Identity, generation: u64) -> Result<Pendi
                 }
                 // The UI must keep this handle until work_released, even if cancellation
                 // raced submission. A terminal/cancelled status alone does not release work.
-                Ok(OwnedJob { _owner: owner, handle, generation, revision, target })
+                Ok(OwnedJob { _owner: owner, handle, generation, revision, target, see_through_looks: reply.get("see_through_looks").cloned() })
             });
             let _ = sender.send(result);
         })
@@ -455,6 +468,21 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
     }
     state.suspended = false;
     state.poll_capture();
+    if let Some(note) = state.running.as_ref().map(OwnedJob::see_through_note)
+        && note != state.see_through_announced
+    {
+        match &note {
+            // Not an error: the live image is being made.
+            Some(note) => app.set_localized_status(note.clone(), false),
+            // A scene that no longer has such a look takes the note away, if it is still the one shown.
+            None => {
+                if app.status.as_ref().map(|(text, _, _)| text) == state.see_through_announced.as_ref() {
+                    app.status = None;
+                }
+            }
+        }
+        state.see_through_announced = note;
+    }
     if let Err(error) = request {
         state.error = Some(error);
         state.attempted = true;
@@ -673,6 +701,10 @@ pub(crate) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.render_workspace.live.picture.as_ref().is_some_and(|picture| picture.adaptive.is_some()) {
         help.push_str("\n\n");
         help.push_str(tr!(app, "render.adaptive.preview_help"));
+    }
+    if let Some(note) = app.render_workspace.live.running.as_ref().and_then(OwnedJob::see_through_note) {
+        help.push_str("\n\n");
+        help.push_str(&note);
     }
     let note = ui_kit::StageBar::note_bounded(ui, &status, max_width).backing_on_hover_text(help);
     crate::scenario::publish_target("render:live:status", note.rect);

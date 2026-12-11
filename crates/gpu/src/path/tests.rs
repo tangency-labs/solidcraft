@@ -2,6 +2,7 @@ use super::*;
 use solidcraft_geom::MeshGeom;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_render::ProductMesh;
+use solidcraft_render::see_through::SeeThrough;
 use solidcraft_viewport::{Camera, StandardView, surface::OpaqueSurface};
 
 fn executor() -> Option<Executor> {
@@ -2542,10 +2543,275 @@ fn admission_rejects_hostile_parameters_and_transparency() {
         assert!(admission(&scene, &r, JobOptions { exposure_ev: ev, ..Default::default() }).is_err());
     }
     scene.meshes[0].opacity = 0.5;
-    assert!(admission(&scene, &r, JobOptions::default()).is_err());
+    assert!(admission(&scene, &r, JobOptions { see_through: SeeThrough::Refuse, ..Default::default() }).is_err());
     scene.meshes[0].opacity = 1.0;
     Arc::make_mut(&mut scene.meshes[0].mesh).triangles[0][0] = u32::MAX;
     assert!(scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).is_err());
+}
+
+/// Three unit spheres 3 mm apart, each of one face: an opaque plate, a cover and a lid.
+fn plate_cover_and_lid() -> ProductScene {
+    let mut scene = sphere(white());
+    scene.meshes[0].name = "Plate".into();
+    for (name, x) in [("Cover", 3.0), ("Lid", 6.0)] {
+        let mut body = scene.meshes[0].clone();
+        body.name = name.into();
+        // A library look has a colour and an opacity only.
+        body.surface = None;
+        let mesh = Arc::make_mut(&mut body.mesh);
+        mesh.positions.iter_mut().for_each(|p| p.x += x);
+        scene.bounds = scene.bounds.union(&mesh.bounds());
+        scene.meshes.push(body);
+    }
+    scene
+}
+
+/// With `see_through: refuse`, a see-through look (opacity below 1, as the library's Glass - Clear
+/// at 0.25) with no glass settings is refused by the body's name, with the ways out, at admission.
+/// The upload refuses the same look when nothing has decided what it renders as. Each way out the
+/// refusal names is then admitted.
+#[test]
+fn refusing_see_through_looks_names_the_body_and_the_ways_out() {
+    let mut scene = plate_cover_and_lid();
+    let refuse = JobOptions { see_through: SeeThrough::Refuse, ..Default::default() };
+    let refusal = |scene: &ProductScene| {
+        let admitted = admission(scene, &request(16), refuse).unwrap_err();
+        let uploaded = scene::flatten(scene, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+        assert_eq!(admitted, uploaded);
+        assert_eq!(admitted.code, ErrorCode::InvalidScene);
+        for part in ["Glass and absorption", "render.optics.bind", "set the look's opacity to 1", "See-through looks", "see_through"] {
+            assert!(admitted.message.contains(part), "{part:?} is missing from {:?}", admitted.message);
+        }
+        assert!(!admitted.message.contains("Plate"), "{:?}", admitted.message);
+        admitted.message
+    };
+    let admitted = |scene: &ProductScene| {
+        admission(scene, &request(16), refuse).unwrap();
+        scene::flatten(scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+    };
+    admitted(&scene);
+
+    scene.meshes[1].opacity = 0.25;
+    assert!(refusal(&scene).starts_with("body \"Cover\" has a see-through look (opacity 0.25) but no glass settings. "));
+    // A see-through look painted on one face of an opaque body counts that body.
+    let face = scene.meshes[2].mesh.tri_face[0];
+    scene.meshes[2].faces.push(solidcraft_render::FaceAppearance { face, color: [90, 96, 104], opacity: 0.45, surface: None, transmission: None });
+    assert!(refusal(&scene).starts_with("body \"Cover\" has a see-through look (opacity 0.25) but no glass settings (so does 1 other body). "));
+
+    // One way out, glass settings on the body: the look keeps its opacity for the raster previews.
+    scene.meshes[1].surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    scene.meshes[1].transmission = Some(clear_glass());
+    assert!(refusal(&scene).starts_with("a face of body \"Lid\" has a see-through look (opacity 0.45) but no glass settings. "));
+    // Another, an opaque look. An opacity that two decimals would show as opaque is shown in full.
+    scene.meshes[2].faces[0].opacity = 0.999;
+    assert!(refusal(&scene).starts_with("a face of body \"Lid\" has a see-through look (opacity 0.999) "));
+    scene.meshes[2].faces[0].opacity = 1.0;
+    admitted(&scene);
+}
+
+/// The thin glass of a see-through look with only the red and blue channels full, at opacity 0.5:
+/// sRGB 0 and 255 are linear 0 and 1, so T = 1 - 0.5 * (1 - c) is 1, 0.5 and 1, and the absorption
+/// of the 1 mm sheet is 0, ln 2 and 0 per mm.
+const HALF_MAGENTA: ([u8; 3], f64) = ([255, 0, 255], 0.5);
+fn half_magenta_glass() -> (OpaqueSurface, solidcraft_render::transmission::Transmission) {
+    (
+        OpaqueSurface::new(Vec3::new(1.0, 0.0, 1.0), 0.0, 0.5, 1.5).unwrap(),
+        solidcraft_render::transmission::Transmission::for_look(Vec3::new(0.0, std::f64::consts::LN_2, 0.0), 1.0).unwrap(),
+    )
+}
+/// [`plate_cover_and_lid`] with that look on the cover, and on one of two faces of the lid, whose
+/// other face keeps the lid's own opaque look.
+fn half_magenta_cover_and_lid_face() -> ProductScene {
+    let mut scene = plate_cover_and_lid();
+    (scene.meshes[1].color, scene.meshes[1].opacity) = HALF_MAGENTA;
+    let lid = &mut scene.meshes[2];
+    let mesh = Arc::make_mut(&mut lid.mesh);
+    let half = mesh.tri_face.len() / 2;
+    mesh.tri_face[half..].fill(1);
+    lid.color = [200, 180, 120];
+    lid.faces.push(solidcraft_render::FaceAppearance { face: 1, color: HALF_MAGENTA.0, opacity: HALF_MAGENTA.1, surface: None, transmission: None });
+    scene
+}
+
+/// A body's own see-through look that no triangle shows, because every face has a look of its
+/// own, is not drawn: it is neither refused nor reported as thin glass. One triangle back on the
+/// body's look and it counts again.
+#[test]
+fn a_see_through_body_look_that_every_face_replaces_is_not_drawn() {
+    use solidcraft_render::see_through::{renderings, without_glass};
+    let mut scene = half_magenta_cover_and_lid_face();
+    // The cover keeps its see-through look, under an opaque look on its one face; the lid's face look turns opaque.
+    scene.meshes[1].faces.push(solidcraft_render::FaceAppearance { face: 0, color: [10, 20, 30], opacity: 1.0, surface: None, transmission: None });
+    scene.meshes[2].faces[0].opacity = 1.0;
+    assert_eq!(without_glass(&scene), None);
+    assert_eq!(renderings(&scene, SeeThrough::ThinGlass), (false, false));
+    assert!(matches!(scene::see_through(&scene, SeeThrough::ThinGlass).unwrap(), std::borrow::Cow::Borrowed(_)));
+    admission(&scene, &request(16), JobOptions { see_through: SeeThrough::Refuse, ..Default::default() }).unwrap();
+    scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+
+    Arc::make_mut(&mut scene.meshes[1].mesh).tri_face[0] = 7;
+    let found = without_glass(&scene).unwrap();
+    assert_eq!((found.first, found.on_face, found.opacity, found.others), ("Cover", false, HALF_MAGENTA.1, 0));
+    assert_eq!(renderings(&scene, SeeThrough::ThinGlass), (true, false));
+    assert!(admission(&scene, &request(16), JobOptions { see_through: SeeThrough::Refuse, ..Default::default() }).is_err());
+}
+
+/// By default a see-through look without glass settings is traced as a thin sheet of glass made
+/// from its colour and opacity, on the body or on the one face that has it; `opaque` traces its
+/// colour instead. Glass settings win over both.
+#[test]
+fn a_see_through_look_without_glass_settings_is_traced_as_thin_glass_or_opaque() {
+    let scene = half_magenta_cover_and_lid_face();
+    let (surface, glass) = half_magenta_glass();
+    let upload = |scene: &ProductScene| scene::flatten(scene, Vec3::ZERO, &CancelToken::default()).unwrap().geometry;
+    let key = |scene: &ProductScene| scene::PreparedKey::from_scene(scene, Vec3::ZERO, false, &CancelToken::default()).unwrap();
+
+    // The default: what is traced is the scene with that glass written out by hand.
+    assert_eq!(JobOptions::default().see_through, SeeThrough::ThinGlass);
+    admission(&scene, &request(16), JobOptions::default()).unwrap();
+    let traced = scene::see_through(&scene, SeeThrough::ThinGlass).unwrap();
+    let mut by_hand = scene.clone();
+    (by_hand.meshes[1].surface, by_hand.meshes[1].transmission) = (Some(surface), Some(glass));
+    (by_hand.meshes[2].faces[0].surface, by_hand.meshes[2].faces[0].transmission) = (Some(surface), Some(glass));
+    assert_eq!(traced.meshes[1].transmission, Some(glass));
+    assert_eq!(traced.meshes[1].surface, Some(surface));
+    assert_eq!(traced.meshes[2].faces, by_hand.meshes[2].faces);
+    // The lid's other face, and the plate, stay opaque: the look of one face does not reach the body.
+    assert_eq!((traced.meshes[2].transmission, traced.meshes[2].surface, traced.meshes[2].opacity), (None, None, 1.0));
+    assert_eq!((traced.meshes[0].transmission, traced.meshes[0].surface, traced.meshes[0].opacity), (None, Some(white()), 1.0));
+    assert_eq!(upload(&traced), upload(&by_hand));
+    assert_eq!(key(&traced), key(&by_hand));
+    assert!(!use_opaque_pipeline(&traced, JobOptions::default()));
+
+    // Opaque: the same scene with both looks at opacity 1, and nothing in it is glass.
+    let opaque = JobOptions { see_through: SeeThrough::Opaque, ..Default::default() };
+    admission(&scene, &request(16), opaque).unwrap();
+    let traced_opaque = scene::see_through(&scene, SeeThrough::Opaque).unwrap();
+    let mut by_hand = scene.clone();
+    by_hand.meshes[1].opacity = 1.0;
+    by_hand.meshes[2].faces[0].opacity = 1.0;
+    assert_eq!(upload(&traced_opaque), upload(&by_hand));
+    assert_eq!(key(&traced_opaque), key(&by_hand));
+    assert!(!traced_opaque.has_transmission() && use_opaque_pipeline(&traced_opaque, opaque));
+    assert_ne!(key(&traced_opaque), key(&traced), "the device's prepared scene is not shared between the two");
+
+    // Glass settings win: a see-through look that has them is traced as authored, in every mode.
+    let mut authored = plate_cover_and_lid();
+    authored.meshes[1].opacity = 0.25;
+    authored.meshes[1].surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    authored.meshes[1].transmission = Some(clear_glass());
+    for mode in [SeeThrough::ThinGlass, SeeThrough::Opaque, SeeThrough::Refuse] {
+        let traced = scene::see_through(&authored, mode).unwrap();
+        assert!(matches!(traced, std::borrow::Cow::Borrowed(_)), "{mode:?} copies a scene it has nothing to change in");
+        admission(&authored, &request(16), JobOptions { see_through: mode, ..Default::default() }).unwrap();
+    }
+    // The same body with a see-through face that has no glass settings: only that face is given glass.
+    Arc::make_mut(&mut authored.meshes[1].mesh).tri_face[0] = 1;
+    authored.meshes[1].faces.push(solidcraft_render::FaceAppearance {
+        face: 1,
+        color: HALF_MAGENTA.0,
+        opacity: HALF_MAGENTA.1,
+        surface: None,
+        transmission: None,
+    });
+    let traced = scene::see_through(&authored, SeeThrough::ThinGlass).unwrap();
+    assert_eq!((traced.meshes[1].transmission, traced.meshes[1].opacity), (Some(clear_glass()), 0.25));
+    assert_eq!(traced.meshes[1].faces[0].transmission, Some(glass));
+
+    // A look that hides more than half (a solder mask at 0.83) is traced as its colour by default too.
+    let mut mask = scene.clone();
+    mask.meshes[1].opacity = 0.83;
+    mask.meshes[2].faces[0].opacity = 0.83;
+    let traced_mask = scene::see_through(&mask, SeeThrough::ThinGlass).unwrap();
+    assert_eq!(upload(&traced_mask), upload(&by_hand), "as with the look at opacity 1");
+    assert!(!traced_mask.has_transmission());
+
+    // The sheet of a look is traced as the mesh gives it. Two see-through covers that cross each
+    // other are admitted, where the same two as authored thin glass are refused as boundaries in contact.
+    let mut crossing = scene.clone();
+    let lid = &mut crossing.meshes[2];
+    (lid.color, lid.opacity) = HALF_MAGENTA;
+    lid.faces.clear();
+    Arc::make_mut(&mut lid.mesh).positions.iter_mut().for_each(|p| p.x -= 2.5);
+    admission(&crossing, &request(16), JobOptions::default()).unwrap();
+    upload(&scene::see_through(&crossing, SeeThrough::ThinGlass).unwrap());
+    let sheet = solidcraft_render::transmission::Transmission::new(glass.extinction(), glass.thin_wall_thickness_mm()).unwrap();
+    for body in &mut crossing.meshes[1..] {
+        (body.surface, body.transmission) = (Some(surface), Some(sheet));
+    }
+    let error = scene::flatten(&crossing, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+    assert!(error.message.starts_with("glass boundaries intersect, touch, overlap or self-intersect"), "{error:?}");
+
+    // Refuse leaves the scene as it is, for the refusal. An opacity that is no opacity is an error in the others.
+    assert!(matches!(scene::see_through(&scene, SeeThrough::Refuse).unwrap(), std::borrow::Cow::Borrowed(_)));
+    let mut broken = scene.clone();
+    for opacity in [-0.5, 1.5, f64::NAN] {
+        broken.meshes[1].opacity = opacity;
+        for mode in [SeeThrough::ThinGlass, SeeThrough::Opaque] {
+            let error = admission(&broken, &request(16), JobOptions { see_through: mode, ..Default::default() }).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidScene);
+            assert!(error.message.contains("\"Cover\"") && error.message.contains("opacity is 0 to 1"), "{error:?}");
+        }
+    }
+}
+
+/// On a device, the default render of a see-through look is, byte for byte, the render of the
+/// same scene with its thin glass written out as glass settings, and `opaque` that of the scene
+/// with the looks at opacity 1.
+#[test]
+fn gpu_see_through_look_renders_as_its_thin_glass_or_opaque() {
+    let Some(executor) = executor() else {
+        return;
+    };
+    let options = JobOptions {
+        samples: 16,
+        seed: 29,
+        max_depth: 6,
+        lighting: Some(solidcraft_render::job::StudioLighting {
+            punctual_lights: Default::default(),
+            directional_lights: Default::default(),
+            environment: [2.0; 3],
+            sun: None,
+            area_lights: Default::default(),
+        }),
+        ..Default::default()
+    };
+    let mut view = request(32);
+    view.camera.target = Vec3::new(3.0, 0.0, 0.0);
+    view.camera.distance = 12.0;
+    let render = |scene: &ProductScene, options: JobOptions| {
+        let mut task = Task::new(executor.context.clone(), scene.clone(), view.clone(), options, CancelToken::default()).unwrap();
+        for _ in 0..5000 {
+            if let TaskPoll::Complete(png) = task.step(16384).unwrap() {
+                return png;
+            }
+        }
+        panic!("bounded see-through fixture did not finish")
+    };
+    let scene = half_magenta_cover_and_lid_face();
+    let (surface, glass) = half_magenta_glass();
+
+    let mut by_hand = scene.clone();
+    (by_hand.meshes[1].surface, by_hand.meshes[1].transmission) = (Some(surface), Some(glass));
+    (by_hand.meshes[2].faces[0].surface, by_hand.meshes[2].faces[0].transmission) = (Some(surface), Some(glass));
+    let thin_glass = render(&scene, options);
+    assert_eq!(thin_glass, render(&by_hand, options));
+
+    let mut by_hand = scene.clone();
+    by_hand.meshes[1].opacity = 1.0;
+    by_hand.meshes[2].faces[0].opacity = 1.0;
+    let opaque = render(&scene, JobOptions { see_through: SeeThrough::Opaque, ..options });
+    assert_eq!(opaque, render(&by_hand, options));
+    assert_ne!(thin_glass, opaque);
+
+    let refused = Task::new(
+        executor.context.clone(),
+        scene.clone(),
+        view.clone(),
+        JobOptions { see_through: SeeThrough::Refuse, ..options },
+        CancelToken::default(),
+    );
+    assert!(refused.err().is_some_and(|error| error.message.starts_with("body \"Cover\" has a see-through look (opacity 0.50) ")));
 }
 
 #[test]

@@ -4279,6 +4279,7 @@ fn clicked_setup_save_reload_and_switch_keep_gpu_numeric_intent_without_a_host()
                 caustics: None,
                 aging: Default::default(),
                 nested_media: true,
+                see_through: solidcraft_engine::render::see_through::SeeThrough::Opaque,
                 volume: Some(solidcraft_engine::render::job::volume::HomogeneousVolume { extinction_per_mm: 0.0, ..Default::default() }),
                 adaptive: Some(solidcraft_engine::render::job::adaptive::AdaptiveSampling {
                     pilot_samples: 16,
@@ -10131,6 +10132,80 @@ fn gpu_sample_editor_keeps_exact_requested_pass_count_and_saved_intent() {
         assert_eq!(h.app.render_workspace.view.samples, expected);
         assert_eq!(image_request(&h.app).unwrap(), request);
     }
+}
+
+/// Glass transport's See-through looks choice: thin glass unless changed, and each choice is kept
+/// by the request, saved in the shot's setup and brought back by loading it.
+#[test]
+fn gpu_see_through_looks_choice_is_thin_glass_by_default_and_survives_save_and_reload() {
+    use solidcraft_engine::render::see_through::SeeThrough;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
+    enter(&mut h.app, true).unwrap();
+    h.app.render_workspace.view.live_paused = true;
+    select_image_method(&mut h.app, ImageMethod::GpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    assert_eq!(h.app.render_workspace.view.studio.see_through, SeeThrough::ThinGlass);
+    assert!(image_request(&h.app).unwrap()["settings"]["job"]["options"].get("see_through").is_none(), "the default is not written");
+    inspector::select_editor(&mut h.app, inspector::Editor::Sampling);
+    h.frames(3);
+    if crate::scenario::rect_of("render:see-through").is_none() {
+        h.step(&json!({"click":{"handle":"dialog:section:Glass transport"}})).unwrap();
+        h.frames(3);
+    }
+    for (label, choice, wire) in
+        [("Opaque", SeeThrough::Opaque, Some("opaque")), ("Refuse", SeeThrough::Refuse, Some("refuse")), ("Thin glass", SeeThrough::ThinGlass, None)]
+    {
+        h.step(&json!({"click":{"handle":"render:see-through"}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:See-through looks:{label}")}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.render_workspace.view.studio.see_through, choice);
+        let request = image_request(&h.app).unwrap();
+        assert_eq!(request["settings"]["job"]["options"].get("see_through").and_then(serde_json::Value::as_str), wire);
+        // As the editor's other numerical choices, it is saved in the shot when it is made.
+        assert!(!h.app.render_workspace.view.dirty, "{label} is saved with the shot");
+        let name = h.app.render_workspace.view.name.clone();
+        let Some(solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options, .. }) = &h.app.session.doc.render.setups[&name].job else {
+            panic!("the saved setup is a GPU path one")
+        };
+        assert_eq!(options.see_through, choice);
+        // Loading the saved setup brings the choice back over whatever the view held.
+        h.app.render_workspace.view.studio.see_through = if choice == SeeThrough::Refuse { SeeThrough::Opaque } else { SeeThrough::Refuse };
+        setups::load(&mut h.app);
+        assert_eq!(h.app.render_workspace.view.studio.see_through, choice);
+        assert_eq!(image_request(&h.app).unwrap(), request);
+        h.frames(3);
+    }
+}
+
+/// What the status line says when a started job reports see-through looks rendered as thin glass
+/// or opaque: the first body, how many more, and where glass settings are.
+#[test]
+fn started_job_note_names_the_see_through_bodies_and_the_glass_settings() {
+    // The harness installs the message catalogs the note is written from.
+    let mut h = Harness::new();
+    let note = |looks: serde_json::Value| transport::see_through_note(&json!({"job": 1, "see_through_looks": looks}));
+    assert_eq!(transport::see_through_note(&json!({"job": 1})), None);
+    let one = note(json!({"rendered_as":"thin_glass","body":"Cover","others":0})).unwrap();
+    assert!(one.starts_with("\"Cover\" has a see-through look and no glass settings: rendered as thin glass."), "{one}");
+    let more = note(json!({"rendered_as":"thin_glass","body":"Cover","others":2})).unwrap();
+    assert!(more.starts_with("\"Cover\" and 2 more have a see-through look and no glass settings: rendered as thin glass."), "{more}");
+    let opaque = note(json!({"rendered_as":"opaque","body":"Cover","others":1})).unwrap();
+    assert!(opaque.starts_with("\"Cover\" and 1 more have a see-through look and no glass settings: rendered opaque."), "{opaque}");
+    let both = note(json!({"rendered_as":"thin_glass_and_opaque","body":"Cover","others":1})).unwrap();
+    assert!(both.contains("rendered as thin glass, and opaque where the opacity is above 0.5."), "{both}");
+    for text in [&one, &more, &opaque, &both] {
+        assert!(text.contains("Glass and optical absorption"), "{text}");
+    }
+    assert_eq!(note(json!({"rendered_as":"refuse","body":"Cover","others":0})), None);
+
+    // A final render started from the workspace puts it in the status line, not as an error.
+    enter(&mut h.app, true).unwrap();
+    let job = h.app.run("render.start", json!({"settings":{"width":8,"height":8}})).unwrap();
+    let mut reply = job.clone();
+    reply["see_through_looks"] = json!({"rendered_as":"thin_glass","body":"Cover","others":0});
+    ribbon::follow_started(&mut h.app, &reply).unwrap();
+    assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((one.as_str(), false)));
 }
 
 fn frame_lens_edit_keeps_job_draft_unsaved(method: &str) {

@@ -10,6 +10,7 @@ use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductScene,
     job::{CancelToken, ErrorCode, JobError, Result},
+    see_through::{self, SeeThrough},
     transmission::Transmission,
 };
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
@@ -174,7 +175,7 @@ fn hash_option_transmission(hasher: &mut Sha256, transmission: Option<Transmissi
             hasher.update([1u8]);
             hash_vec3(hasher, t.extinction());
             hash_option_f64(hasher, t.thin_wall_thickness_mm());
-            hasher.update([u8::from(t.shadow_transmission())]);
+            hasher.update([u8::from(t.shadow_transmission()), u8::from(t.is_for_look())]);
             match t.model() {
                 None => hasher.update([0u8]),
                 Some(model) => {
@@ -374,6 +375,70 @@ pub(super) struct Upload {
 fn invalid(message: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, message)
 }
+/// Why the path tracer refuses `scene`, when it does for a see-through look: a body, or one of its
+/// faces, whose look has an opacity below 1 and which has no glass settings. Opacity is the raster
+/// previews' alpha blend; tracing a see-through body takes the glass settings that say how it bends
+/// and absorbs light (`docs/render-transmission.md`). [`see_through`] gives such a look its glass,
+/// or makes it opaque, unless the job asks for this refusal, which names the first such body, counts
+/// the others and gives the ways out.
+pub(super) fn see_through_without_glass(scene: &ProductScene) -> Option<String> {
+    let found = see_through::without_glass(scene)?;
+    let owner = if found.on_face { "a face of body" } else { "body" };
+    // Two decimals (an f32 alpha of 0.83 arrives as 0.8299999833106995), unless that would read as opaque or invisible.
+    let mut shown = format!("{:.2}", found.opacity);
+    if shown == "1.00" || (shown == "0.00" && found.opacity != 0.0) {
+        shown = found.opacity.to_string();
+    }
+    let others = match found.others {
+        0 => String::new(),
+        1 => " (so does 1 other body)".into(),
+        n => format!(" (so do {n} other bodies)"),
+    };
+    Some(format!(
+        "{owner} {:?} has a see-through look (opacity {shown}) but no glass settings{others}. The GPU path tracer traces glass, not opacity: \
+         give the body glass settings (Render workspace: pick the body, then Glass and absorption; in a script: render.optics.bind), \
+         set the look's opacity to 1, or let see-through looks render as thin glass or opaque (Render workspace: See-through looks; \
+         in a script: see_through)",
+        found.first
+    ))
+}
+/// The scene the path tracer traces for `scene`: every see-through look without glass settings is
+/// given what `mode` says for its opacity (thin glass, or opacity 1), per body and per face, so a
+/// body with one see-through face keeps its other faces as they are. A look that has glass settings is never touched, and with nothing to
+/// change the scene is borrowed. `Refuse` returns the scene as it is, for the refusal above.
+pub(super) fn see_through(scene: &ProductScene, mode: SeeThrough) -> Result<std::borrow::Cow<'_, ProductScene>> {
+    if mode == SeeThrough::Refuse || see_through::without_glass(scene).is_none() {
+        return Ok(std::borrow::Cow::Borrowed(scene));
+    }
+    type Look<'a> = (&'a mut f64, &'a mut Option<OpaqueSurface>, &'a mut Option<Transmission>);
+    let apply = |name: &str, color: [u8; 3], (opacity, surface, transmission): Look| -> Result<()> {
+        if *opacity == 1.0 || transmission.is_some() {
+            return Ok(());
+        }
+        if !(0.0..=1.0).contains(&*opacity) {
+            return Err(invalid(&format!("the look of body {name:?} has opacity {opacity}; opacity is 0 to 1")));
+        }
+        if mode.rendering(*opacity) == Some(see_through::Rendering::Opaque) {
+            *opacity = 1.0;
+            return Ok(());
+        }
+        // Glass is a plain dielectric: a metallic, coated or flaked finish under the look is not kept.
+        let roughness = surface.map_or(0.5, OpaqueSurface::roughness);
+        let (glass_surface, glass) = see_through::thin_glass(color, *opacity, roughness)
+            .ok_or_else(|| invalid(&format!("the see-through look of body {name:?} cannot be rendered as thin glass")))?;
+        *surface = Some(glass_surface);
+        *transmission = Some(glass);
+        Ok(())
+    };
+    let mut resolved = scene.clone();
+    for body in &mut resolved.meshes {
+        apply(&body.name, body.color, (&mut body.opacity, &mut body.surface, &mut body.transmission))?;
+        for face in &mut body.faces {
+            apply(&body.name, face.color, (&mut face.opacity, &mut face.surface, &mut face.transmission))?;
+        }
+    }
+    Ok(std::borrow::Cow::Owned(resolved))
+}
 pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "path tracer allocation failed"))?;
@@ -385,6 +450,9 @@ pub(super) fn flatten(scene: &ProductScene, origin: Vec3, cancel: &CancelToken) 
     flatten_with_media(scene, origin, cancel, false)
 }
 pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &CancelToken, nested: bool) -> Result<Upload> {
+    if let Some(refusal) = see_through_without_glass(scene) {
+        return Err(invalid(&refusal));
+    }
     let model_bytes = model_bytes_per_triangle(scene) as usize;
     let material_bytes = 80 + model_bytes;
     let mut material_flags = if model_bytes > 0 { 0x80000000 } else { 0 };
@@ -407,6 +475,10 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
     let mut optical_lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut optical_hi = -optical_lo;
     let mut flake_layers = Vec::new();
+    // Authored glass is held to the boundary certificate below. The thin sheet of a see-through
+    // look is not: nobody made its surface to be glass, so it is traced as the mesh gives it, as
+    // an opaque surface is, and a body that has only such sheets is no optical region.
+    let authored = |transmission: Transmission| !transmission.is_for_look();
     for (body_index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
         let body_start = triangles.len();
@@ -439,12 +511,8 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             }
             let face = mesh.tri_face.get(index).copied().ok_or_else(|| invalid("missing triangle face"))?;
             let look = faces.binary_search_by_key(&face, |f| f.face).ok().and_then(|i| faces.get(i));
-            let opacity = look.map_or(body.opacity, |f| f.opacity);
             let transmission = look.map_or(body.transmission, |f| f.transmission);
-            authored_optical |= transmission.is_some();
-            if opacity != 1.0 && transmission.is_none() {
-                return Err(invalid("gpu-path requires explicit transmission for nonopaque preview appearances"));
-            }
+            authored_optical |= transmission.is_some_and(authored);
             let color = look.map_or(body.color, |f| f.color);
             let surface = look
                 .map_or(body.surface, |f| f.surface)
@@ -525,7 +593,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 flakes,
             });
         }
-        if authored_optical && !triangles[body_start..].iter().any(|t| t.transmission.is_some()) {
+        if authored_optical && !triangles[body_start..].iter().any(|t| t.transmission.is_some_and(authored)) {
             return Err(invalid("glass boundary has no nondegenerate optical triangles"));
         }
         validate_medium(&triangles[body_start..], cancel)?;
@@ -536,13 +604,13 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             if index % 1024 == 0 {
                 cancel.check()?;
             }
-            if triangle.transmission.is_some() {
+            if triangle.transmission.is_some_and(authored) {
                 triangle.p = uploaded_optical_positions(triangle.p)?;
             }
         }
         validate_medium(&triangles[body_start..], cancel)?;
         let body_triangles = &triangles[body_start..];
-        if body_triangles.iter().any(|t| t.transmission.is_some()) {
+        if body_triangles.iter().any(|t| t.transmission.is_some_and(authored)) {
             if media_bounds.len() >= solidcraft_render::job::MAX_GPU_DIELECTRICS {
                 return Err(invalid("at most 128 disjoint dielectric bodies are supported"));
             }
@@ -553,7 +621,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 for p in t.p {
                     lo = lo.min(p);
                     hi = hi.max(p);
-                    if t.transmission.is_some() {
+                    if t.transmission.is_some_and(authored) {
                         optical_lo = optical_lo.min(p);
                         optical_hi = optical_hi.max(p);
                     }

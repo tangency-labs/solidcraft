@@ -169,6 +169,9 @@ pub struct JobOptions {
     #[serde(skip_serializing_if = "aging::AgingStack::is_empty")]
     pub aging: aging::AgingStack,
     pub nested_media: bool,
+    /// What a see-through look (opacity below 1) without glass settings renders as. GPU path tracing only.
+    #[serde(skip_serializing_if = "crate::see_through::SeeThrough::is_default")]
+    pub see_through: crate::see_through::SeeThrough,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<volume::HomogeneousVolume>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,6 +220,7 @@ impl Default for JobOptions {
             caustics: None,
             aging: Default::default(),
             nested_media: false,
+            see_through: Default::default(),
             volume: None,
             adaptive: None,
             transmission_samples: 1,
