@@ -949,7 +949,14 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name } => {
-            let (b, fi, _) = face_of(st, *at, name)?;
+            let (b, fi) = if let Some(name) = name {
+                let hit = crate::name_lookup::locate_axis_face(st, name, *at).ok_or_else(|| DocError::reselect(name))?;
+                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
+                (body, hit.face)
+            } else {
+                let (body, face, _) = face_of(st, *at, name)?;
+                (body, face)
+            };
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),

@@ -1744,6 +1744,23 @@ impl EdgeHit {
     }
 }
 
+/// An axis depends on the supporting round surface, not on a former trimmed piece.
+/// Reuse the exact, unique round-face recovery used for threads.
+pub(crate) fn locate_axis_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if let Some(hit) = locate_face(st, name, p) {
+        return Some(hit);
+    }
+    // In the colon spelling the ordinal belongs to the source cylinder side:
+    // F4:inner:F3:side#1. Remove it before parsing the nested name. For an axis
+    // either old half has the same supporting cylinder as the unique whole wall.
+    let normalized = name
+        .rsplit_once('#')
+        .filter(|(stem, _)| crate::persistent_name::in_old_form(stem))
+        .map(|(stem, number)| format!("{}#{number}", crate::persistent_name::written_now(stem)));
+    let name = normalized.as_deref().unwrap_or(name);
+    locate_face_with(st, name, p, true)
+}
+
 /// The face a stored face name finds, on any body: the face with that name, or the named piece
 /// told apart by the faces around it, or a numbered piece of a face that is whole now (see
 /// [`recover_numbered_face_in`]). `None` when no face does, or several do.
