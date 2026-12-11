@@ -225,7 +225,7 @@ impl NameCell {
         {
             let stem = format!("{old}:face:");
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
-            let mut cell = Self::saved(Arc::new(crate::history_names::Names { faces: Arc::new(faces), info: names.info.clone() }), self.saved_depth);
+            let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
             return cell;
         }
