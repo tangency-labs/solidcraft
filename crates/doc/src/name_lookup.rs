@@ -338,6 +338,8 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
 /// ordinals once assigned by Align (see [`recover_align_projected_edge`]). Other edge references
 /// still require the stored name as picked.
 pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    #[cfg(test)]
+    crate::eval::cost_tests::count(|c| c.edge_lookups += 1);
     locate_projected_edge_from(b, &b.name, name, near)
 }
 
@@ -1783,9 +1785,13 @@ fn numbered_face_name(name: &str) -> Option<&str> {
 /// `F3:far:F2:side:l1`), and numbers none, so the stored name names nothing. The stored point
 /// still lies on the face it was: that face, when it is the one face of a sheet body that the same
 /// feature made and the point lies on. A point on no face of that feature, or on two, finds
-/// nothing, as before; so does a name of a feature that still numbers a face of the body.
+/// nothing, as before; so does a name of a feature that still numbers a face of the body. A name
+/// saved with the faces around it (`F2:face:0#[F4:face:4,F4:face:5]`, as builds up to 0.44.1 saved
+/// a hole on a face that earlier holes had cut, #18807) is read the same way: its neighbours are
+/// named by numbers no face has now, so only the saved point decides.
 fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
-    let stem = numbered_face_name(name)?;
+    let whole = name.split_once('#').map_or(name, |(whole, _)| whole);
+    let stem = numbered_face_name(whole)?;
     if !p.is_finite() {
         return None;
     }
@@ -2994,16 +3000,24 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
     // A changed body may keep the same face name while the face absorbs a smaller piece.
     // Projecting that larger face could silently grow a downstream feature's material.
     let producer = stem.strip_prefix('F')?.split_once(':')?.0.parse::<u64>().ok()?;
-    let live_construction = body.names.cached_construction == Some(producer)
-        || body.names.origin.as_ref().is_some_and(|origin| {
+    let mut source = body;
+    // A non-copy rigid move preserves the constructed face. Follow only certified
+    // one-to-one history, never a boolean, shell, copy, or an unproven cached body.
+    // Bound the walk just as naming bounds its ancestry walks.
+    for _ in 0..naming::MAX_DEPTH {
+        let Some(before) = naming::rigid_predecessor(source) else { break };
+        source = before;
+    }
+    let live_construction = source.names.cached_construction == Some(producer)
+        || source.names.origin.as_ref().is_some_and(|origin| {
             producer == origin.feature.id
                 && matches!(
                     &origin.feature.kind,
                     FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
                 )
-                && origin.before.body(&body.name).is_none()
+                && origin.before.body(&source.name).is_none()
         });
-    if producer != body.feature || !live_construction {
+    if producer != source.feature || !live_construction {
         return None;
     }
     on_face(body, face, pick)
@@ -3174,7 +3188,16 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         naming::warm_names(bodies.iter().map(|(_, b)| *b));
     }
     locate_in(bodies.iter().copied(), name, None).map_err(|miss| match miss {
-        Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        Miss::Gone => match st
+            .bodies
+            .iter()
+            .find(|b| b.body.is_mesh() && body.is_none_or(|n| b.name == n) && naming::face_names(b).iter().any(|f| f.as_str() == name))
+        {
+            Some(b) => {
+                format!("`{name}` is a face of mesh body `{}` (a mesh, not a solid): use Convert Mesh to make it a solid first", b.name)
+            }
+            None => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        },
         Miss::Several => {
             format!("`{name}` names more than one face (pieces of a split face, or faces of several bodies): give `body`, or the name of one piece")
         }
@@ -3190,6 +3213,7 @@ mod parse_tests;
 mod tests {
     use super::*;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
+    use cad_geom::det::DetMath;
 
     #[test]
     fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {
@@ -3229,7 +3253,7 @@ mod tests {
 
             let edge = "F1:+x|F2:face:4";
             // Intersect x = 375 and z = 260 with the sphere, on the near side of the box.
-            let edge_pick = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2)).sqrt(), 260.);
+            let edge_pick = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2)).sqrt(), 260.);
             let hit = locate_edge(body, edge, edge_pick).unwrap();
             assert_eq!(edge_name_index(body).names[hit.edge], "F1:+x|F2:side");
             assert!(hit.on_point && !hit.verified);
@@ -3240,7 +3264,7 @@ mod tests {
             assert!(locate_projected_edge(body, "F1:-x|F2:face:4~1", shared).is_err());
 
             let vertex = "F1:+x|F1:+z|F2:face:4";
-            let corner = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2) - 140_f64.powi(2)).sqrt(), 400.);
+            let corner = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2) - 140_f64.det_powi(2)).sqrt(), 400.);
             let hit = locate_projected_vertex(body, vertex, corner).unwrap();
             assert_eq!(vertex_name_index(body).names[hit.vertex], "F1:+x|F1:+z|F2:side");
             assert!(hit.on_point && !hit.verified);

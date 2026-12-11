@@ -52,6 +52,7 @@ mod edge;
 mod face;
 mod loops;
 mod seams;
+pub(crate) use face::assert_test_face34;
 mod shell;
 mod tangent_sections;
 mod vertex;
@@ -510,6 +511,7 @@ pub fn check_brep_local(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -574,6 +576,7 @@ pub(crate) fn edges_read_in_radial_order(
         given: &BTreeSet::new(),
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -665,11 +668,14 @@ fn check_with_keys_counted(
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
+    let may_lack_trims = standing.is_some();
+    let stars = |b: &Brep, salt| {
+        check_memo::Stars::of(b, salt, level.code(), |f| {
+            !may_lack_trims || trims_present(b, f)
+        })
+    };
     if let Some(salt) = salt {
-        check_memo::begin(
-            k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
-        );
+        check_memo::begin(k, stars(standing.as_ref().unwrap_or(b), salt));
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
     let ran = match give_face_trims(k, standing.as_mut()) {
@@ -693,10 +699,7 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (
-                true,
-                written.then(|| check_memo::Stars::of(b, salt, level.code())),
-            )
+            (true, written.then(|| stars(b, salt)))
         }
         _ => (false, None),
     };
@@ -936,6 +939,7 @@ fn assert_valid_with(
         given,
         index,
         edge_sets: edge::EdgeSets::default(),
+        net_gaps: NetGapCache::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -1050,6 +1054,21 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Per-run upper bounds computed via certified B-spline nets during a validate-only
+/// `AssertValid` run, reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so
+/// exact procedural definitions `S` need not be solved when the net triangle inequality
+/// already bounds the check.
+///
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
+/// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
+/// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
+#[derive(Default)]
+pub(super) struct NetGapCache {
+    pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -1060,6 +1079,7 @@ struct Cx<'a> {
     given: &'a BTreeSet<FaceId>,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    net_gaps: NetGapCache,
 }
 
 impl Cx<'_> {

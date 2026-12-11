@@ -103,7 +103,38 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<S
         raw.insert("type".into(), json!(canonical));
     }
     resolve_legacy_names(&mut raw, doc);
+    drop_legacy_reference_point_names(&mut raw);
     raw
+}
+
+/// An extrude step recorded before the point stored with a To or From construction plane or
+/// point stopped naming a face (#8527) holds a name for each set pick. Its reference points'
+/// names are taken out, exactly the way opening a saved design migrates them
+/// (`format::pending::extrude_reference_points_name_no_face`), so the names left still belong
+/// to their picks. A step this build records holds fewer names and is kept as it is.
+fn drop_legacy_reference_point_names(raw: &mut Map<String, Value>) {
+    if !matches!(raw.get("type").and_then(Value::as_str), Some("extrude" | "surface_extrude")) {
+        return;
+    }
+    let Some(extent) = raw.get("extent") else { return };
+    let has = |key: &str| extent.get(key).is_some_and(|x| !x.is_null());
+    let (to, from, to2) = (has("to"), has("from"), has("to2"));
+    // The slots of the face names, in their order: To, then From.
+    let mut gone = Vec::new();
+    if to && has("to_ref") {
+        gone.push(0);
+    }
+    if from && has("from_ref") {
+        gone.push(usize::from(to));
+    }
+    let picks = usize::from(to) + usize::from(from) + usize::from(to2);
+    let Some(Value::Array(names)) = raw.get_mut("face_names") else { return };
+    if gone.is_empty() || names.len() != picks {
+        return;
+    }
+    for i in gone.into_iter().rev() {
+        names.remove(i);
+    }
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction
@@ -678,7 +709,21 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                     let mut o = Map::new();
                     o.insert("path".into(), json!(file.to_string_lossy()));
                     o.insert("name".into(), json!(c.name));
+                    if let Some(row) = link.configuration {
+                        o.insert("configuration".into(), json!(row));
+                        // So the replay refuses a file whose row of that id was replaced.
+                        o.insert("configuration_identity".into(), json!(link.configuration_identity));
+                    }
+                    // One command sets at most 64 parameters; merged edits can leave a link more.
+                    let values: Vec<(&String, &String)> = link.parameters.iter().collect();
+                    let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+                    if let Some(first) = chunks.next() {
+                        o.insert("parameters".into(), json!(first));
+                    }
                     out.push(step("component.insert_design", Value::Object(o)));
+                    for more in chunks {
+                        out.push(step("component.set_link_parameters", json!({"component": c.id, "parameters": more, "merge": true})));
+                    }
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
                     sim_next = c.id.saturating_add(3);
@@ -701,7 +746,14 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 }
                 place_occurrence(doc, c.id.saturating_add(1), &name, &mut out);
                 let (metadata, odd) = component_metadata_step(c)?;
-                if let Some(step) = metadata {
+                if let Some(mut step) = metadata {
+                    // A name two components share names neither: the replay's id does (#30666).
+                    if doc.components.iter().filter(|other| other.name == c.name).count() > 1
+                        && let Some(id) = comp_map.get(&c.id)
+                        && let Some(target) = step.pointer_mut("/params/component")
+                    {
+                        *target = json!(id);
+                    }
                     out.push(step);
                 }
                 if !odd.is_empty() {
@@ -972,8 +1024,9 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 json!({"param": name})
             }
             Column::Suppress(id) => {
-                // `config.column` finds the feature by name, so the name has to pick out this one.
-                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
+                // `config.column` finds the feature by name, and the rows' cells are keyed by it, so
+                // the name has to pick out this one (the key is the name then).
+                let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.config_key(column) == format!("suppress:{n}"));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
             }
             Column::SuppressJoint(id) => {

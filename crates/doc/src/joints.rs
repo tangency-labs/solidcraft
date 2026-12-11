@@ -14,6 +14,8 @@
 //! linkage, a slider-crank) are met by moving the values of the other joints around the loop;
 //! those that still disagree are reported.
 
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -40,8 +42,8 @@ pub const MAX_JOINTS: usize = 10_000;
 #[serde(untagged)]
 pub enum AxisRef {
     Target(AxisTarget),
-    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes, or a construction axis
-    /// feature name.
+    /// Name shorthand: "X", "Y", "Z" for the side's own origin axes. A design saved before
+    /// #28953 could name a construction axis here; it opens as a [`AxisTarget::Construction`].
     Name(String),
 }
 
@@ -51,8 +53,8 @@ pub enum AxisRef {
 pub enum AxisTarget {
     /// An origin axis: "X", "Y", or "Z" (the side's own component's).
     Origin { axis: String },
-    /// A construction axis feature, by name, bound to the component that owns it.
-    Construction { name: String },
+    /// A construction axis feature, by id (#28953), bound to the component that owns it.
+    Construction { feature: crate::FeatureId },
     /// An origin datum of an exact placement (`o:2/3/origin/X`), re-resolved at every solve.
     Datum { datum: DatumRef },
     /// An axis from model or sketch geometry.
@@ -64,8 +66,8 @@ impl AxisRef {
         AxisRef::Target(AxisTarget::Origin { axis: axis.into() })
     }
 
-    pub fn construction(name: impl Into<String>) -> Self {
-        AxisRef::Target(AxisTarget::Construction { name: name.into() })
+    pub fn construction(feature: impl Into<crate::FeatureId>) -> Self {
+        AxisRef::Target(AxisTarget::Construction { feature: feature.into() })
     }
 
     pub fn datum(datum: DatumRef) -> Self {
@@ -83,6 +85,18 @@ impl AxisRef {
     pub fn geo(geo: crate::construct::GeoRef) -> Self {
         AxisRef::Target(AxisTarget::Geo { geo })
     }
+}
+
+/// A between-faces pair in the order its frame is built from, whichever order the walls were
+/// picked in: by face name, then by pick. The second wall gives the frame's z.
+pub(super) fn walls_in_order<'p>(a: &'p FacePick, b: &'p FacePick) -> (&'p FacePick, &'p FacePick) {
+    let order = a
+        .face
+        .cmp(&b.face)
+        .then_with(|| a.pick.x.total_cmp(&b.pick.x))
+        .then_with(|| a.pick.y.total_cmp(&b.pick.y))
+        .then_with(|| a.pick.z.total_cmp(&b.pick.z));
+    if order.is_gt() { (b, a) } else { (a, b) }
 }
 
 /// One face of a between-faces pair: its persistent name and a pick in component coordinates
@@ -944,6 +958,12 @@ pub struct Joint {
     /// Baseline DOF expressions before timeline `CapturePosition` features are applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_exprs: Vec<Option<String>>,
+    /// The `CapturePosition` marker the joint holds from (#26617): the timeline before it builds
+    /// with the joint's parts where they stood before it was made. `None` (older designs, joints
+    /// that moved nothing as they were made) and a marker that is gone or suppressed hold it from
+    /// the start of the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<u64>,
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
@@ -953,6 +973,35 @@ pub struct Joint {
 }
 
 impl Joint {
+    /// The placement whose assembly holds this joint: the deepest occurrence both its sides are
+    /// inside, or 0 for the design itself. A joint between two parts inside a subassembly is the
+    /// subassembly's; one from the design to a part inside it is the design's.
+    ///
+    /// A side's way down from the design is its occurrence's parent placements, each through its
+    /// component's first placement ([`Document::first_path`], as a side is placed), then the
+    /// occurrences the side names ([`JointOrigin::occurrences`]: its own and the copies inside a
+    /// linked subassembly). When the two ways are one, that placement holds both ends on its own
+    /// bodies, and the one above it owns the joint.
+    pub fn owner(&self, doc: &Document) -> u64 {
+        self.owner_path(doc).last().copied().unwrap_or(0)
+    }
+
+    /// The placement path down to [`Joint::owner`]: empty for a joint of the design itself.
+    pub fn owner_path(&self, doc: &Document) -> Vec<u64> {
+        let way = |side: &JointOrigin| -> Vec<u64> {
+            let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
+            path.extend(side.occurrences().filter(|o| *o != 0));
+            path
+        };
+        let (mut a, b) = (way(&self.a), way(&self.b));
+        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if shared == a.len() && shared == b.len() {
+            shared = shared.saturating_sub(1);
+        }
+        a.truncate(shared);
+        a
+    }
+
     /// Whether either side of the joint refers to one of these occurrences.
     pub fn uses_any_occurrence(&self, occurrences: &BTreeSet<u64>) -> bool {
         !occurrences.is_empty() && self.a.occurrences().chain(self.b.occurrences()).any(|o| occurrences.contains(&o))
@@ -1570,15 +1619,15 @@ fn frame_with_x_policy(o: Vec3, z: Vec3, x: Option<Vec3>, strict_x: bool) -> Opt
 }
 
 fn rot_z(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn rot_x(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn rot_y(a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 fn shift(x: f64, y: f64, z: f64) -> Mat {
@@ -1635,6 +1684,16 @@ fn link_of(j: &Joint, q: &[f64]) -> Mat {
 /// Bodies of a component in the model (its own frame).
 fn component_bodies<'a>(doc: &Document, st: &'a ModelState, component: u64) -> Vec<&'a crate::ModelBody> {
     st.bodies.iter().filter(|b| doc.model_body_component(b) == component).collect()
+}
+
+/// [`component_bodies`] of every component at once, in model order: the timeline is looked up
+/// once, not once per body for each side that needs a component's bodies.
+fn bodies_by_component<'a>(doc: &Document, st: &'a ModelState) -> HashMap<u64, Vec<&'a crate::ModelBody>> {
+    let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
+    for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
+        groups.entry(owner).or_default().push(body);
+    }
+    groups
 }
 
 /// The component an occurrence places (0 for the root).
@@ -1722,23 +1781,20 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("X") => Ok((Vec3::ZERO, Vec3::X)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Y") => Ok((Vec3::ZERO, Vec3::Y)),
         AxisRef::Name(axis) if axis.eq_ignore_ascii_case("Z") => Ok((Vec3::ZERO, Vec3::Z)),
-        AxisRef::Target(AxisTarget::Construction { name }) | AxisRef::Name(name) => {
-            let mut match_comp = None;
-            for c in &st.construct {
-                if c.name == *name {
-                    if let ConstructGeom::Axis { origin, dir } = &c.geom {
-                        let feat_comp = doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-                        if feat_comp == comp {
-                            match_comp = Some((*origin, *dir));
-                            break;
-                        }
-                    } else {
-                        return Err(DocError::Invalid(format!("construction `{name}` is not an axis")));
-                    }
-                }
+        AxisRef::Target(AxisTarget::Construction { feature }) => {
+            // Named as the design knows it (#28953): a deleted axis by the name it had.
+            let label = doc.feature_label(feature.0);
+            let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| DocError::Unknown(format!("construction axis `{label}`")))?;
+            let ConstructGeom::Axis { origin, dir } = &c.geom else {
+                return Err(DocError::Invalid(format!("construction `{label}` is not an axis")));
+            };
+            // Only in the component that owns it: no reach into another component.
+            if doc.feature(c.feature).map_or(0, |f| f.component) != comp {
+                return Err(DocError::Unknown(format!("construction axis `{label}` in this component")));
             }
-            match_comp.ok_or_else(|| DocError::Unknown(format!("construction axis `{name}`")))
+            Ok((*origin, *dir))
         }
+        AxisRef::Name(name) => Err(DocError::Unknown(format!("axis `{name}`"))),
         AxisRef::Target(AxisTarget::Datum { datum }) => {
             // Through the core: the datum in the world (its exact placement), then into the
             // side's frame. `resolve_datum_in`'s component mapping is not used here: it goes
@@ -1779,6 +1835,37 @@ fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     bodies_for: &impl Fn(u64) -> B,
 ) -> Result<Mat> {
     origin_frame(doc, st, o, false, bodies_for, &Params::new(doc))
+}
+
+/// [`resolve_origin`] for many origins of one model state, as the solver resolves them: the
+/// bodies grouped by component once (when an origin first needs them) and the parameter values
+/// worked out once, rather than the whole model searched again for every origin.
+pub struct OriginResolver<'a> {
+    doc: &'a Document,
+    st: &'a ModelState,
+    by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    worlds: std::cell::OnceCell<placed::Worlds<'a>>,
+    params: Params<'a>,
+}
+
+impl<'a> OriginResolver<'a> {
+    pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
+        OriginResolver { doc, st, by_component: Default::default(), worlds: Default::default(), params: Params::new(doc) }
+    }
+
+    /// What [`Document::origin_world`] gives for `o`, the placements looked up once for all the
+    /// origins asked.
+    pub fn world(&self, o: &JointOrigin) -> Result<Mat> {
+        let on_part = self.resolve(o)?;
+        let placed = if o.occurrence == 0 { IDENTITY } else { self.worlds.get_or_init(|| placed::Worlds::of(self.doc)).world(o.occurrence) };
+        Ok(mat_mul(&placed, &on_part))
+    }
+
+    /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
+    pub fn resolve(&self, o: &JointOrigin) -> Result<Mat> {
+        let bodies_for = |comp| self.by_component.get_or_init(|| bodies_by_component(self.doc, self.st)).get(&comp).into_iter().flatten().copied();
+        origin_frame(self.doc, self.st, o, false, &bodies_for, &self.params)
+    }
 }
 
 /// What `resolve_origin`, `resolve_origin_as_designed` and `resolve_origin_with` share: the
@@ -1950,13 +2037,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
             let comp = component_of(doc, o.occurrence)?;
             // Use a stable wall as the normal source, including for faces parallel only within
             // tolerance. Reversing the pick order must leave the whole joint frame unchanged.
-            let order = a
-                .face
-                .cmp(&b.face)
-                .then_with(|| a.pick.x.total_cmp(&b.pick.x))
-                .then_with(|| a.pick.y.total_cmp(&b.pick.y))
-                .then_with(|| a.pick.z.total_cmp(&b.pick.z));
-            let (a, b) = if order.is_gt() { (b, a) } else { (a, b) };
+            let (a, b) = walls_in_order(a, b);
             let fa = face::between_face(doc, st, comp, a)?;
             let fb = face::between_face(doc, st, comp, b)?;
             if std::ptr::eq(fa.body, fb.body) && fa.face == fb.face {
@@ -2293,7 +2374,7 @@ fn mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     // angles to rounding.
     let c = |i: usize, k: usize| (0..3).map(|n| a[i][n] * b[k][n]).sum::<f64>();
     let sin2 = Vec3::new(c(1, 2) - c(2, 1), c(2, 0) - c(0, 2), c(0, 1) - c(1, 0)).len();
-    (t, sin2.atan2(c(0, 0) + c(1, 1) + c(2, 2) - 1.0))
+    (t, sin2.det_atan2(c(0, 0) + c(1, 1) + c(2, 2) - 1.0))
 }
 
 /// Passes over the motion links at most: a chain of up to this many links carries its value
@@ -4104,8 +4185,19 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     placed.remove(&0);
     // A placement that is not a rigid motion within range (values that ran off to infinity, say)
-    // is not applied: the joints placing that occurrence report it.
-    let bad: Vec<u64> = placed.iter().filter(|(_, m)| !crate::is_placement(m)).map(|(occ, _)| *occ).collect();
+    // is not applied: the joints placing that occurrence report it. A world placement is the
+    // product of the placements down to it, and a joint takes one from the other side's, so it
+    // carries the rounding of as many placements as the design's deepest nesting holds.
+    // (The nesting is measured only when a placement needs it.)
+    let mut measured = None;
+    let mut deepest = || {
+        *measured.get_or_insert_with(|| {
+            let index = OccurrenceIndex::new(doc);
+            doc.occurrences.iter().map(|o| index.depth(o.id) + 1).max().unwrap_or(1)
+        })
+    };
+    let bad: Vec<u64> =
+        placed.iter().filter(|(_, m)| !crate::is_placement(m) && !crate::is_composed_placement(m, deepest())).map(|(occ, _)| *occ).collect();
     for occ in bad {
         placed.remove(&occ);
         for j in asm.joints.iter().chain(&held_contents).filter(|j| !j.suppressed && (j.a.occurrence == occ || j.b.occurrence == occ)) {
@@ -4213,13 +4305,7 @@ fn build<'a>(
     let mut found: BTreeMap<(u64, String), std::result::Result<Mat, String>> = BTreeMap::new();
     // Only geometry snaps need body identities. Group bodies once per solve, in model order,
     // so checking one joint side does not search the timeline for every unrelated body.
-    let by_component = LazyCell::new(|| {
-        let mut groups: HashMap<u64, Vec<&crate::ModelBody>> = HashMap::new();
-        for (body, owner) in st.bodies.iter().zip(doc.model_body_components(st)) {
-            groups.entry(owner).or_default().push(body);
-        }
-        groups
-    });
+    let by_component = LazyCell::new(|| bodies_by_component(doc, st));
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
     let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
@@ -4287,8 +4373,11 @@ fn build<'a>(
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
     dof.insert(0, 0);
+    // Looked up once: a search of the design for each grounded or held occurrence made a solve
+    // of a large design take seconds.
+    let worlds = LazyCell::new(|| placed::Worlds::of(doc));
     for o in doc.occurrences.iter().filter(|o| o.grounded) {
-        placed.insert(o.id, occurrence_world(doc, o.id));
+        placed.insert(o.id, worlds.world(o.id));
         dof.insert(o.id, 0);
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
@@ -4334,14 +4423,19 @@ fn build<'a>(
         if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
             continue;
         }
+        // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
+        // this one, so the search starts at `from`: starting at the first joint made the groups of
+        // a large design quadratic.
         let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
+                .skip(nth / 2)
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
-                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+                .skip(nth % 2)
+                .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
         if let Some(hold) = hold {
-            placed.insert(hold, occurrence_world(doc, hold));
+            placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
             if !(keep_first && nth == 0) {
                 afloat.insert(hold);
@@ -4590,28 +4684,68 @@ fn build<'a>(
     Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
+/// Where a solution is written: the design itself, or a copy of a design that is shared, made
+/// at the first write (`Cow`), so that a solution that moves nothing copies nothing.
+pub(crate) trait SolutionTarget {
+    fn read(&self) -> &Document;
+    fn write(&mut self) -> &mut Document;
+}
+
+impl SolutionTarget for Document {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self
+    }
+}
+
+impl SolutionTarget for std::borrow::Cow<'_, Document> {
+    fn read(&self) -> &Document {
+        self
+    }
+
+    fn write(&mut self) -> &mut Document {
+        self.to_mut()
+    }
+}
+
 impl Document {
     /// Apply a solution: occurrence transforms (in their parents) for the occurrences it places,
     /// and the values of the joints that moved to close loops. Returns true when something moved.
     pub fn apply_joint_solution(&mut self, sol: &Solution) -> bool {
+        Self::write_joint_solution(self, sol)
+    }
+
+    /// A copy of the design with `sol` applied as [`Self::apply_joint_solution`] applies it, or
+    /// None when that moves nothing. The copy is made at the first write: until then the solution
+    /// reads the design as it is, so one that moves nothing copies nothing (#28896).
+    pub fn with_joint_solution(&self, sol: &Solution) -> Option<Document> {
+        let mut next = std::borrow::Cow::Borrowed(self);
+        Self::write_joint_solution(&mut next, sol).then(|| next.into_owned())
+    }
+
+    fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution) -> bool {
         // Joints and occurrences are indexed once (the first of each id, as a search finds):
         // searching them for each of a large design's thousands of values and occurrences took
         // 20 ms on every change to the design.
         let mut joint_at = std::collections::HashMap::new();
-        for (i, j) in self.assembly.joints.iter().enumerate() {
+        for (i, j) in doc.read().assembly.joints.iter().enumerate() {
             joint_at.entry(j.id).or_insert(i);
         }
         let mut changed = false;
         for (id, q) in &sol.values {
-            if let Some(j) = joint_at.get(id).and_then(|&i| self.assembly.joints.get_mut(i)) {
+            if let Some(j) = joint_at.get(id).and_then(|&i| doc.write().assembly.joints.get_mut(i)) {
                 j.values.clone_from(q);
                 changed = true;
             }
         }
-        let parents: BTreeMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.parent)).collect();
-        let inactive = self.inactive_pattern_occurrences();
+        let design = doc.read();
+        let parents: BTreeMap<u64, u64> = design.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let inactive = design.inactive_pattern_occurrences();
         let (mut occurrence_at, mut first_of) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-        for (i, o) in self.occurrences.iter().enumerate() {
+        for (i, o) in design.occurrences.iter().enumerate() {
             occurrence_at.entry(o.id).or_insert(i);
             if !inactive.contains(&o.id) {
                 first_of.entry(o.component).or_insert(i);
@@ -4625,7 +4759,7 @@ impl Document {
             let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
             while c != 0 && d < 1000 {
                 d += 1;
-                c = first_of.get(&c).and_then(|&i| self.occurrences.get(i)).map_or(0, |o| o.parent);
+                c = first_of.get(&c).and_then(|&i| design.occurrences.get(i)).map_or(0, |o| o.parent);
             }
             d
         };
@@ -4635,23 +4769,24 @@ impl Document {
             let occ = &occ;
             let parent = parents.get(occ).copied().unwrap_or(0);
             // Through the active parent transforms as this loop has left them, as the solver read them.
-            let occurrences = &self.occurrences;
+            let occurrences = &doc.read().occurrences;
             let pw = if parent == 0 {
                 IDENTITY
             } else {
                 crate::assembly::transform_through(parent, |c| first_of.get(&c).and_then(|&i| occurrences.get(i)))
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
-            if let Some(o) = occurrence_at.get(occ).and_then(|&i| self.occurrences.get_mut(i)) {
-                let (dt, da) = mismatch(&o.transform, &local);
-                if dt > 1e-9 || da > 1e-10 {
-                    o.transform = local;
-                    changed = true;
-                }
+            let at = occurrence_at.get(occ).copied();
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| placement_moved(&o.transform, &local));
+            if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
+                // A placement composed of rounded ones is stored as the exact rotation nearest
+                // it, as one placement must be for the design to open again.
+                o.transform = crate::exact_placement(&local).unwrap_or(local);
+                changed = true;
             }
         }
         // After the occurrences: a copy's pose is in the frame of the occurrence it is inside.
-        changed |= self.apply_placed(&sol.placed);
+        changed |= Self::apply_placed(doc, &sol.placed);
         changed
     }
 
@@ -4691,7 +4826,7 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
 #[path = "joints_relations.rs"]
 mod relations;
 
@@ -4747,13 +4882,19 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// that follow an expression keep theirs, the others stay within their limits. None when a side
 /// can't be placed, or for a joint that has no values.
 pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    values_holding_poses_at(doc, st, j, &|occ| occurrence_world(doc, occ))
+}
+
+/// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
+/// does: for many joints, from lookups made once rather than a search of the design for each.
+pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
     let n = j.kind.dofs().len();
     if n == 0 {
         return None;
     }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
-    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);
@@ -4792,6 +4933,19 @@ pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
 /// How far two placements differ: (translation mm, rotation rad).
 pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
+}
+
+/// The largest gap a joint solve leaves in a loop it still keeps closed: `loose_gap` at its
+/// widest. A placement that differs by less than this is the solve's own rounding, not a move.
+pub const SOLVED_PLACEMENT_MM: f64 = CONFLICT_MM / 4.0;
+pub const SOLVED_PLACEMENT_RAD: f64 = CONFLICT_RAD / 4.0;
+
+/// Whether `b` places a part further from where `a` has it than a joint solve's own rounding.
+/// Writing a smaller step back makes the next solve write the same residual, so the refresh
+/// after a solve never settles (#29937). No feature or person reads a placement this close.
+pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
+    let (dt, da) = mismatch(a, b);
+    dt > SOLVED_PLACEMENT_MM || da > SOLVED_PLACEMENT_RAD
 }
 
 /// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
@@ -4863,7 +5017,7 @@ pub fn keep_in_place_params(
         let r = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
         if r.abs() < 1e-12 { 0.0 } else { r }
     };
-    let parallel_err = f64::atan2(f64::hypot(bz.x, bz.y), bz.z.abs());
+    let parallel_err = det::atan2(det::hypot(bz.x, bz.y), bz.z.abs());
     let require_parallel = |what: &str| -> std::result::Result<(), String> {
         if parallel_err > ANG_TOL {
             return Err(format!(
@@ -4878,36 +5032,36 @@ pub fn keep_in_place_params(
         if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
     };
     let zyz_from_rot = |r: &Mat| -> [f64; 3] {
-        let pitch = r[2][2].clamp(-1.0, 1.0).acos();
-        if pitch.sin().abs() > 1e-9 {
-            let yaw = f64::atan2(r[2][1], r[2][0]);
-            let roll = f64::atan2(r[1][2], -r[0][2]);
+        let pitch = r[2][2].clamp(-1.0, 1.0).det_acos();
+        if pitch.det_sin().abs() > 1e-9 {
+            let yaw = det::atan2(r[2][1], r[2][0]);
+            let roll = det::atan2(r[1][2], -r[0][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else if r[2][2] >= 0.0 {
-            let yaw = f64::atan2(r[0][1], r[0][0]);
+            let yaw = det::atan2(r[0][1], r[0][0]);
             [snap_zero(wrap_pi(yaw)), 0.0, 0.0]
         } else {
-            let yaw = f64::atan2(-r[0][1], -r[0][0]);
+            let yaw = det::atan2(-r[0][1], -r[0][0]);
             [snap_zero(wrap_pi(yaw)), std::f64::consts::PI, 0.0]
         }
     };
     let zyx_from_rot = |r: &Mat| -> [f64; 3] {
-        let pitch = (-r[0][2]).clamp(-1.0, 1.0).asin();
-        if pitch.cos().abs() > 1e-9 {
-            let yaw = f64::atan2(r[0][1], r[0][0]);
-            let roll = f64::atan2(r[1][2], r[2][2]);
+        let pitch = (-r[0][2]).clamp(-1.0, 1.0).det_asin();
+        if pitch.det_cos().abs() > 1e-9 {
+            let yaw = det::atan2(r[0][1], r[0][0]);
+            let roll = det::atan2(r[1][2], r[2][2]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), snap_zero(wrap_pi(roll))]
         } else {
-            let yaw = f64::atan2(-r[1][0], r[1][1]);
+            let yaw = det::atan2(-r[1][0], r[1][1]);
             [snap_zero(wrap_pi(yaw)), snap_zero(pitch), 0.0]
         }
     };
 
     let aligned_flip = if bz.z >= 0.0 { !datums } else { datums };
-    let theta = f64::atan2(bx.y, bx.x);
+    let theta = det::atan2(bx.y, bx.x);
     let q = |i: usize| q_cur.get(i).copied().unwrap_or(0.0);
 
-    let (flip, offset_xy, offset, angle, values) = match j.kind {
+    let (flip, mut offset_xy, offset, angle, values) = match j.kind {
         JointKind::Rigid => {
             require_parallel("axes")?;
             (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(theta), Vec::new())
@@ -4977,7 +5131,7 @@ pub fn keep_in_place_params(
             (aligned_flip, [0.0, 0.0], 0.0, angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), q3])
         }
         JointKind::Perpendicular => {
-            let perp_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            let perp_err = det::atan2(bz.z.abs(), det::hypot(bz.x, bz.y));
             if perp_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new origins' axes are not perpendicular (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -4988,21 +5142,21 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
-            let turn = f64::atan2(s_z * bz.x, -s_z * bz.y);
+            let turn = det::atan2(s_z * bz.x, -s_z * bz.y);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, j.angle, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::Angle => {
             let flip = j.flip;
             let f_flip = flip_mat(flip);
             let s_z = if datums == flip { -1.0 } else { 1.0 };
-            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).acos());
-            let turn = if tilt.sin().abs() > 1e-9 { f64::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
+            let tilt = snap_zero((s_z * bz.z).clamp(-1.0, 1.0).det_acos());
+            let turn = if tilt.det_sin().abs() > 1e-9 { det::atan2(s_z * bz.x, -s_z * bz.y) } else { 0.0 };
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_x(tilt));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], 0.0, tilt, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(p.z), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::PointOnPlane => {
@@ -5017,7 +5171,7 @@ pub fn keep_in_place_params(
             let flip = j.flip;
             let angle = j.angle;
             let offset_xy = if forbids_lateral {
-                let lat_err = f64::hypot(p.x, p.y);
+                let lat_err = det::hypot(p.x, p.y);
                 if lat_err > POS_TOL {
                     return Err(format!("{}: the point does not lie on the new axis (off by {:.4} mm)", j.name, lat_err));
                 }
@@ -5038,7 +5192,7 @@ pub fn keep_in_place_params(
             (flip, offset_xy, offset, angle, vec![slide, yaw, pitch, roll])
         }
         JointKind::LineOnPlane => {
-            let plane_err = f64::atan2(bz.z.abs(), f64::hypot(bz.x, bz.y));
+            let plane_err = det::atan2(bz.z.abs(), det::hypot(bz.x, bz.y));
             if plane_err > ANG_TOL {
                 return Err(format!(
                     "{}: the new axis is not parallel to the plane (off by {:.3}°), so keep_in_place cannot hold the parts in place",
@@ -5048,13 +5202,16 @@ pub fn keep_in_place_params(
             }
             let flip = j.flip;
             let f_flip = flip_mat(flip);
-            let turn = f64::atan2(bz.y, bz.x);
+            let turn = det::atan2(bz.y, bz.x);
             let prefix = mat_mul(&mat_mul(&rot_z(turn), &f_flip), &rot_y(std::f64::consts::FRAC_PI_2));
             let r_rem = mat3_transpose_mul(&prefix, &rel);
-            let spin = f64::atan2(r_rem[0][1], r_rem[0][0]);
+            let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
     };
+    if forbids_lateral && offset_xy != [0.0, 0.0] && offset_xy[0].det_hypot(offset_xy[1]) <= POS_TOL {
+        offset_xy = [0.0, 0.0];
+    }
 
     if !offset_xy[0].is_finite()
         || !offset_xy[1].is_finite()
@@ -5091,6 +5248,33 @@ mod tests {
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A joint belongs to the deepest placement both its sides are inside (#10878): one between
+    /// two parts of a subassembly is the subassembly's, one from the design into it the
+    /// design's, and a linked subassembly's own joint (both sides on its placement, down to the
+    /// copies inside it) its placement's.
+    #[test]
+    fn a_joint_belongs_to_the_deepest_placement_holding_both_its_parts() {
+        let mut doc = Document::default();
+        let place = |doc: &mut Document, name: &str, parent: u64| {
+            let component = doc.add_component(Some(name), parent).unwrap();
+            (component, doc.occurrence_of(component).unwrap().id)
+        };
+        let (_, a) = place(&mut doc, "A", 0);
+        let (s_component, s) = place(&mut doc, "S", 0);
+        let (_, p) = place(&mut doc, "P", s_component);
+        let (_, q) = place(&mut doc, "Q", s_component);
+        let side = |occurrence: u64, inside: Vec<u64>| JointOrigin { occurrence, inside, snap: Snap::Point { point: Vec3::ZERO, z: None, x: None } };
+        let template = chain(1, 0.0).joints[0].clone();
+        let joint = |a: JointOrigin, b: JointOrigin| Joint { a, b, ..template.clone() };
+        assert_eq!(joint(side(p, vec![]), side(q, vec![])).owner(&doc), s, "between P and Q: S's");
+        assert_eq!(joint(side(a, vec![]), side(p, vec![])).owner(&doc), 0, "from A into S: the design's");
+        assert_eq!(joint(side(a, vec![]), side(s, vec![])).owner(&doc), 0, "between A and S: the design's");
+        assert_eq!(joint(side(s, vec![p]), side(s, vec![q])).owner(&doc), s, "a linked subassembly's own, on its copies: S's");
+        assert_eq!(joint(side(s, vec![]), side(s, vec![p])).owner(&doc), s, "S's own bodies to a part inside: S's");
+        assert_eq!(joint(side(s, vec![]), side(s, vec![])).owner(&doc), 0, "both on S's own bodies: the design that holds S");
+        assert_eq!(joint(side(0, vec![]), side(p, vec![])).owner(&doc), 0, "the design's own bodies: the design's");
     }
 
     pub(super) fn placement_tree(asm: &Assembly) -> Tree<'_> {
@@ -5269,6 +5453,7 @@ mod tests {
                 captured: None,
                 base_values: None,
                 base_exprs: Vec::new(),
+                starts_at: None,
                 constraint: None,
                 dynamics: Vec::new(),
             })
@@ -5386,6 +5571,11 @@ mod tests {
         assert!((a - 1e-9).abs() < 1e-15, "{a}");
         let (_, a) = mismatch(&rot_z(3.0), &IDENTITY);
         assert!((a - 3.0).abs() < 1e-12, "{a}");
+        // A solve's own rounding is not a move: the gap a loop solve leaves at its widest.
+        assert!(!placement_moved(&IDENTITY, &shift(1e-6, 0.0, 0.0)));
+        assert!(!placement_moved(&IDENTITY, &rot_z(1e-7)));
+        assert!(placement_moved(&IDENTITY, &shift(1e-3, 0.0, 0.0)));
+        assert!(placement_moved(&IDENTITY, &rot_z(1e-6)));
     }
 
     /// Applying a solution stores each occurrence in its parent's frame as the loop has left it:
@@ -5424,6 +5614,10 @@ mod tests {
         let values: Vec<_> = doc.assembly.joints.iter().map(|j| j.values.clone()).collect();
         assert_eq!(values, vec![vec![0.0], vec![0.75]]);
         assert!(!doc.apply_joint_solution(&Solution { world, ..Solution::default() }), "applied twice, nothing moves");
+        // A solve that leaves a part a rounding step away moved nothing: writing it back would
+        // make the next solve write the same residual.
+        let rounding = BTreeMap::from([(10, mat_mul(&w10, &shift(1.2e-7, 0.0, 0.0)))]);
+        assert!(!doc.apply_joint_solution(&Solution { world: rounding, ..Solution::default() }), "a solve's rounding is not a move");
     }
 
     /// A part nested in a component the same solution moves lands where the solution puts it,
@@ -5502,6 +5696,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Copies"),
             )
@@ -5674,7 +5869,7 @@ mod tests {
         assert_eq!(apply_vector(&m_z, Vec3::Z), Vec3::Z);
 
         // 5. Construction axis
-        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::Name("Spine".into())), pick: None, x: None });
+        let o_spine = JointOrigin::new(0, Snap::Axis { axis: Box::new(AxisRef::construction(spine_feature)), pick: None, x: None });
         let m_spine = resolve_origin(&doc, &st, &o_spine).unwrap();
         assert_eq!(apply_point(&m_spine, Vec3::ZERO), Vec3::new(10.0, 5.0, 0.0));
         assert_eq!(apply_vector(&m_spine, Vec3::Z), Vec3::Z);

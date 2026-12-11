@@ -788,6 +788,48 @@ impl Surface {
         Ok(found)
     }
 
+    /// The underlying NURBS net for surfaces backed by a clamped B-spline net (or an analytic
+    /// surface whose NURBS representation is built on demand), so [`Surface::find_singularities`]
+    /// can delegate clamped boundary collapse checks to
+    /// [`crate::nurbs::srf_basic::Surface::clamped_collapsed_side`].
+    fn clamped_boundary_is_exact_pole(
+        &self,
+        k: &Kernel,
+        side_idx: usize,
+        const_uv: f64,
+        exact_tol: f64,
+    ) -> Result<bool> {
+        use crate::nurbs::srf_basic::NetSide;
+
+        let bspline = match self.kind() {
+            SurfaceKind::BSpline(s) => Some(s),
+            SurfaceKind::BallPatch(s) => Some(s.net()),
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => None,
+        };
+        let Some(nurb) = bspline.and_then(|s| s.gw_nurb()) else {
+            return Ok(false);
+        };
+        let side = match side_idx {
+            0 => NetSide::UMin,
+            1 => NetSide::VMin,
+            2 => NetSide::UMax,
+            _ => NetSide::VMax,
+        };
+        Ok(nurb
+            .clamped_collapsed_side(side, Some(const_uv), exact_tol)
+            .is_some())
+    }
+
     /// `GetSingularities`: the search [`Surface::get_singularities`] describes, run in full.
     fn find_singularities(
         &self,
@@ -915,10 +957,12 @@ impl Surface {
             if singular || approx_singular {
                 // make an extra 3d check on the size of the boundary curve
                 let edge_max_length = edge_box.max_length();
+                let exact_tol = EFF_ZERO * (1.0 + size_along);
 
                 approx_singular &= edge_max_length <= approx_tol;
                 if approx_singular {
-                    singular &= edge_max_length <= EFF_ZERO * (1.0 + size_along);
+                    singular &= edge_max_length <= exact_tol
+                        || self.clamped_boundary_is_exact_pole(k, ii, const_uv, exact_tol)?;
                 } else {
                     singular = false;
                 }
@@ -1247,6 +1291,9 @@ impl Surface {
                 big_domain.add_point(plane.project_point_to_uv_domain(corner));
             }
         }
+        // Not upstream (tangency-labs/solidcraft#14418): where the drops' angles lie, for the
+        // seam moves and the clip below; `big_domain` but for a torus's tube ([`cover_window`]).
+        let window = cover_window(k, self, &big_domain)?;
 
         // upstream ignores the status of the point evaluations; the fork passes it on
         let mut max_dist = -1.0;
@@ -1292,14 +1339,7 @@ impl Surface {
                 let at_pole = pole_drops && location == LocationType::Pole;
                 if !at_pole {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1419,14 +1459,7 @@ impl Surface {
                     uv_this = pole_drop(uv_this, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1563,14 +1596,7 @@ impl Surface {
                     drop_uv = pole_drop(drop_uv, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        drop_uv,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, drop_uv, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => drop_uv = moved,
                         None => return Ok(failure),
@@ -1639,7 +1665,9 @@ impl Surface {
         // would happen if the domain is against the seam of a surface of revolution, for
         // example.
         // (status ignored upstream; passed on as the fork does)
-        new_domain = with_pole_v(new_domain.intersect(&big_domain)?, &pole_v);
+        // Not upstream (tangency-labs/solidcraft#14418): a torus's tube angle within its
+        // generator's domain ([`cover_window`]).
+        new_domain = with_pole_v(new_domain.intersect(&window)?, &pole_v);
 
         // Now union the projection of Other surface on our domain with our original
         // domain, and update our domain to it.
@@ -2436,6 +2464,36 @@ fn sweep_turn_window(surface: &Surface) -> Option<Extent1d> {
     (own.length() < 360.0).then(|| Extent1d::from_min_max(own.max() - 360.0, own.min() + 360.0))
 }
 
+/// Not upstream (tangency-labs/solidcraft#14418): the domain `CoverCoincidentSurface` keeps the
+/// covered part within and moves a drop on a seam to. That is `big` (the surface's maximum
+/// analytic domain, `GetMaxAnalyticDomain`), except for the tube angle v of a torus, which is
+/// the generator circle's maximum analytic domain, as for every other surface of revolution
+/// ([`SurfOfRevolution::max_analytic_domain`]). `SmTorus::GetMaxAnalyticDomain` gives v as
+/// `[0, 360]` whatever the circle's interval is. But a torus's drops solve v on that circle
+/// over the circle's own maximum analytic domain (`solve_on_generator`): the circle's interval
+/// when it is a whole turn, `[min, min + 360]` when it runs across 0, `[-360, 0]` below 0. Its
+/// v seam is at that domain's ends too. Off the XY plane, Pipe and Sweep make tori whose tube
+/// starts at -180 or -90 degrees. Clipped to `[0, 360]`, the part of the covered face below 0
+/// was lost (or the clip failed as disjoint), and a seam drop moved to v = 0 or 360, which is
+/// a point on the far side of the tube. Where the circle's domain is `[0, 360]` (a tube from
+/// 0, as for these tori on XY), the window is `big` exactly. The sweep angle u is `big`'s for
+/// every kind.
+///
+/// [`SurfOfRevolution::max_analytic_domain`]:
+///     crate::surface::surf_of_revolution::SurfOfRevolution::max_analytic_domain
+fn cover_window(k: &Kernel, surface: &Surface, big: &Extent2d) -> Result<Extent2d> {
+    let SurfaceKind::Torus(torus) = surface.kind() else {
+        return Ok(*big);
+    };
+    let tube = torus.base().max_analytic_domain(k)?.v_interval();
+    Ok(Extent2d::from_bounds(
+        big.min().x,
+        tube.min(),
+        big.max().x,
+        tube.max(),
+    ))
+}
+
 /// The drop of `point` onto `surface` in `CoverCoincidentSurface`, searching `anal_domain`, the
 /// surface's domain expanded for the cover. Not upstream (#23441): a cone, or a torus or
 /// surface of revolution with a planar generator, inverts in closed form over its own sweep
@@ -2891,6 +2949,128 @@ mod tests {
             this.cover_coincident_surface_deferring_trims(&k, &cone(0.0, 1.0), 1.0e-6, None)?;
         assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
         assert_eq!(this.step_uv_domain(), before);
+        Ok(())
+    }
+
+    /// The torus about z with major radius 10 and minor radius 3, over the sweep `[0, 90]` and
+    /// the tube angles `tube` (solidcraft#14418).
+    fn quarter_torus(k: &Kernel, tube: (f64, f64)) -> Result<Surface> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let domain = Extent2d::from_bounds(0.0, tube.0, 90.0, tube.1);
+        Ok(Surface::from(Torus::create_canonical(
+            k,
+            &Axis2Placement::IDENTITY,
+            10.0,
+            3.0,
+            TorusOptions::default(),
+            Some(&domain),
+        )?))
+    }
+
+    /// `cover_window` (solidcraft#14418): a torus's tube angle v is its generator circle's
+    /// maximum analytic domain. That is the tube itself when the tube is a whole turn
+    /// (`[-180, 180]`, `[-90, 270]`, `[0, 360]`), the turn from its start when it runs across 0
+    /// (`[-90, 90]` gives `[-90, 270]`), `[0, 360]` above 0 and `[-360, 0]` below 0. The sweep
+    /// angle u is `big`'s (here `[-5, 365]`, to tell it from the torus's `[0, 90]` and from
+    /// `[0, 360]`). A plane and a cone get `big` itself.
+    #[test]
+    fn the_cover_window_is_a_torus_generator_turn_in_v_and_big_elsewhere() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let big = Extent2d::from_bounds(-5.0, 0.0, 365.0, 360.0);
+        for (tube, window) in [
+            ((-180.0, 180.0), (-180.0, 180.0)),
+            ((-90.0, 270.0), (-90.0, 270.0)),
+            ((0.0, 360.0), (0.0, 360.0)),
+            ((-90.0, 90.0), (-90.0, 270.0)),
+            ((30.0, 120.0), (0.0, 360.0)),
+            ((-120.0, -30.0), (-360.0, 0.0)),
+        ] {
+            let torus = quarter_torus(&k, tube)?;
+            assert_eq!(
+                cover_window(&k, &torus, &big)?,
+                Extent2d::from_bounds(-5.0, window.0, 365.0, window.1),
+                "tube {tube:?}"
+            );
+        }
+        let plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        assert_eq!(cover_window(&k, &plane, &big)?, big);
+        let cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.5,
+            -270.0,
+            90.0,
+            0.5,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(cover_window(&k, &cone, &big)?, big);
+        Ok(())
+    }
+
+    /// A torus whose tube is a whole turn from -180 to 180 degrees covers the same torus's
+    /// face over the quarter of the tube next to its seam, `[-180, -90]` or `[90, 180]`
+    /// (solidcraft#14418 review). The other face's edge on the seam drops onto this torus's
+    /// seam, where a drop is read at v = -180 or 180 (`check_seam_drop` moves a drop it finds
+    /// on the seam to an end of the window, not to `GetMaxAnalyticDomain`'s 0 or 360, the far
+    /// side of the tube). For `[-180, -90]` the covered v is the drops' `[-180, -90]` widened
+    /// by 2 % of its 90 degrees (1.8) and cut at the seam: `[-180, -88.2]`. Clipped to
+    /// `[0, 360]`, as before, the drops did not meet it and the cover was an error. For
+    /// `[90, 180]` the drops on the seam come back at -180, the boundary walk steps across the
+    /// seam, and the cover keeps the tube's whole turn (WR-599), with or without the window.
+    /// The tube keeps `[-180, 180]` in both.
+    #[test]
+    fn a_torus_tube_from_minus_180_covers_its_own_face_at_the_seam() -> Result<()> {
+        let k = Kernel::default();
+        for (tube, covered_v) in [
+            ((-180.0, -90.0), (-180.0, -88.2)),
+            ((90.0, 180.0), (-180.0, 180.0)),
+        ] {
+            let mut this = quarter_torus(&k, (-180.0, 180.0))?;
+            let other = quarter_torus(&k, tube)?;
+            let covered =
+                this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, None)?;
+            assert!(covered.success, "tube {tube:?}: {covered:?}");
+            let v = covered
+                .covered_step_domain
+                .map_or_else(Extent1d::new, |d| d.v_interval());
+            assert!(
+                (v.min() - covered_v.0).abs() < 1.0e-9 && (v.max() - covered_v.1).abs() < 1.0e-9,
+                "tube {tube:?}: covered v {v:?}"
+            );
+            let own = this.step_uv_domain().v_interval();
+            assert_eq!((own.min(), own.max()), (-180.0, 180.0), "tube {tube:?}");
+        }
+        Ok(())
+    }
+
+    /// A torus whose tube is the half turn `[-90, 90]` covers the same torus's face over
+    /// `[-80, -10]` (solidcraft#14418 review). The drops' v lie in the generator circle's
+    /// `[-90, 270]`, and the covered v is `[-80, -10]` widened by 2 % of its 70 degrees (1.4):
+    /// `[-81.4, -8.6]`. Clipped to `GetMaxAnalyticDomain`'s `[0, 360]`, as before, the drops
+    /// did not meet the clip and the cover was an error. The tube keeps `[-90, 90]`.
+    #[test]
+    fn a_half_tube_across_zero_covers_its_own_face_below_zero() -> Result<()> {
+        let k = Kernel::default();
+        let mut this = quarter_torus(&k, (-90.0, 90.0))?;
+        let other = quarter_torus(&k, (-80.0, -10.0))?;
+        let covered = this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, None)?;
+        assert!(covered.success, "{covered:?}");
+        let v = covered
+            .covered_step_domain
+            .map_or_else(Extent1d::new, |d| d.v_interval());
+        assert!(
+            (v.min() + 81.4).abs() < 1.0e-9 && (v.max() + 8.6).abs() < 1.0e-9,
+            "covered v {v:?}"
+        );
+        let own = this.step_uv_domain().v_interval();
+        assert_eq!((own.min(), own.max()), (-90.0, 90.0));
         Ok(())
     }
 
@@ -3496,5 +3676,163 @@ mod tests {
             |twist: f64| check_shape_match(&mut saddle(1.0), &mut saddle(twist), 1e-6, 1e-6).ok();
         assert_eq!(matches(1.0), Some(true));
         assert_eq!(matches(f64::NAN), Some(false));
+    }
+
+    /// #29999: a rational B-spline surface whose boundary row is an exact pole far from the
+    /// origin (`(100000, -200000, 50000)` or `x = 2^27`) with varying weights carries
+    /// `O(eps * |P|)` evaluation rounding across the pole row; `get_singularities` must
+    /// classify that side as both `singular` and `approx_singular` (no false `Bad Surf Pole
+    /// Approximation`), while genuinely separated boundaries — including the non-rational
+    /// bilinear patch `S(u, v) = (2^27 + 2^-20 u, v, 0)` and its rational weighted version —
+    /// must remain `approx_singular` only.
+    #[test]
+    fn rational_pole_far_from_origin_is_singular_while_split_pole_is_approx_only() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+
+        let k = Kernel::default();
+        let origin = Point3::new(100000.0, -200000.0, 50000.0);
+        let pole = origin + Vec3::new(0.0, 0.0, 8.0);
+        let make_patch = |pole_gap: f64| {
+            // u_degree = 2 (3 control points along u), v_degree = 1 (2 rows along v).
+            // Row j = 0 is the pole row with non-uniform rational weights [1, 0.7071..., 1];
+            // row j = 1 is a quarter-circle arc of radius 8.
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let points = [
+                pole,
+                origin + Vec3::new(8.0, 0.0, 0.0),
+                pole + Vec3::new(pole_gap, 0.0, 0.0),
+                origin + Vec3::new(8.0, 8.0, 0.0),
+                pole,
+                origin + Vec3::new(0.0, 8.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            let knots = [0.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+
+        let exact = make_patch(0.0);
+        let sing_exact = exact.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_exact.singular & SS_VMIN,
+            SS_VMIN,
+            "exact pole far from origin must be singular: {sing_exact:?}"
+        );
+        assert_eq!(
+            sing_exact.approx_singular, sing_exact.singular,
+            "exact pole must not report an un-tightened approx singularity: {sing_exact:?}"
+        );
+
+        let split = make_patch(1e-6);
+        let sing_split = split.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_split.approx_singular & SS_VMIN,
+            SS_VMIN,
+            "1e-6 split pole must still be approx_singular: {sing_split:?}"
+        );
+        assert_eq!(
+            sing_split.singular & SS_VMIN,
+            0,
+            "1e-6 split pole must NOT be classified as an exact pole: {sing_split:?}"
+        );
+
+        // Translated non-rational bilinear patch S(u, v) = (2^27 + 2^-20 u, v, 0): real
+        // boundary length ~9.54e-7 must stay approx_singular only, identical to at the origin.
+        let x_far = f64::from(1_i32 << 27);
+        let gap = 1.0 / f64::from(1_i32 << 20);
+        let bilinear_pts = [
+            Point3::new(x_far, 0.0, 0.0),
+            Point3::new(x_far, 1.0, 0.0),
+            Point3::new(x_far + gap, 0.0, 0.0),
+            Point3::new(x_far + gap, 1.0, 0.0),
+        ];
+        let knots = [0.0, 1.0];
+        let nonrational = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &bilinear_pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &knots,
+                v_knots: &knots,
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let sing_nr = nonrational.get_singularities(&k, false, false).unwrap();
+        assert_eq!(
+            sing_nr.approx_singular,
+            SS_VMIN | SS_VMAX,
+            "translated non-rational strip must stay approx_singular on VMIN/VMAX: {sing_nr:?}"
+        );
+        assert_eq!(
+            sing_nr.singular, SS_NONE,
+            "translated non-rational strip with 2^-20 separation must NOT be singular: {sing_nr:?}"
+        );
+
+        // Same 2^-20 separation at x = 2^27 on a rational patch with non-uniform weights
+        // must also remain approx_singular only, while 0.0 separation IS singular.
+        let make_far_rational = |sep: f64| {
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = [
+                Point3::new(x_far, 0.0, 0.0),
+                Point3::new(x_far, 1.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 0.0, 0.0),
+                Point3::new(x_far + 0.5 * sep, 1.0, 0.0),
+                Point3::new(x_far + sep, 0.0, 0.0),
+                Point3::new(x_far + sep, 1.0, 0.0),
+            ];
+            let weights = [1.0, 1.0, w_mid, w_mid, 1.0, 1.0];
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: &pts,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &knots,
+                    v_knots: &knots,
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: Some(&weights),
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let sing_rat_sep = make_far_rational(gap)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_sep.approx_singular, SS_VMIN | SS_VMAX);
+        assert_eq!(
+            sing_rat_sep.singular, SS_NONE,
+            "translated rational strip with 2^-20 separation must NOT be singular: {sing_rat_sep:?}"
+        );
+        let sing_rat_exact = make_far_rational(0.0)
+            .get_singularities(&k, false, false)
+            .unwrap();
+        assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
+        assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
     }
 }

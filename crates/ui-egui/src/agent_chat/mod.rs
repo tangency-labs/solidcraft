@@ -237,8 +237,8 @@ impl std::fmt::Debug for Picture {
 /// again when the design or the chips change.
 #[derive(Default)]
 pub struct Gone {
-    /// The design (its address) and the chips' version the flags below are for.
-    key: Option<(usize, u64)>,
+    /// The design (its session and address) and the chips' version the flags below are for.
+    key: Option<(u64, usize, u64)>,
     /// Per sent message (its place in the conversation): a flag per chip.
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
@@ -376,7 +376,13 @@ pub struct UndoMark {
 
 impl UndoMark {
     pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        UndoMark { depth: undo.len(), top: undo.last().cloned().map(Box::new) }
+        // Not the model the step goes back to: the history drops that with the step or past its
+        // memory budget, and the chat keeps a mark for every message that changed the design.
+        let top = undo.last().cloned().map(|mut step| {
+            step.evaluated = None;
+            Box::new(step)
+        });
+        UndoMark { depth: undo.len(), top }
     }
 
     /// `undo` as it is now, as the chat keeps it.
@@ -610,8 +616,8 @@ pub struct AgentChat {
     /// Send what is selected in the model with the next message. On unless turned off.
     pub attach_selection: OnByDefault,
     /// How many things the current selection is by clicks, kept while the selection and the design
-    /// stay as they are: (the selection, the design's address, the count).
-    selected_count: Option<(Vec<solidcraft_engine::Sel>, usize, usize)>,
+    /// stay as they are: (the selection, the design's session and address, the count).
+    selected_count: Option<(Vec<solidcraft_engine::Sel>, (u64, usize), usize)>,
     /// What the chip under the pointer stands for, lit up in the model while the pointer is on it.
     pub hover: Vec<solidcraft_engine::Sel>,
     /// The completion card whose changes are shown, and the design revision at the click.
@@ -2128,6 +2134,12 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // A model check still running has an agent of its own.
+    app.agent_chat.pending_model_probes.clear();
+    if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
+        probe.backend.cancel();
+        handles.extend(probe.backend.shutdown_async());
+    }
     // Chats disconnected earlier may still be stopping their helpers: the host waits for those
     // with the rest (#23311).
     handles.extend(process::take_cleanups());
@@ -2697,7 +2709,7 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// Work out again which chips point at things that have left the design, when the design or the
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
-    let key = (Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
+    let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
     if app.agent_chat.gone.key == Some(key) {
         return;
     }
@@ -2770,7 +2782,7 @@ pub(crate) fn lit<'a>(
     use std::hash::{Hash, Hasher};
     let entries: Vec<&context::Entry> = entries.collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
+    (session.uid, Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
     for e in &entries {
         // What it stands for too: two entries that read the same can point at different things
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
@@ -2795,7 +2807,7 @@ pub fn selected_count(app: &mut SolveApp) -> usize {
     if app.session.all_bodies_selected() {
         return app.session.selected_count().unwrap_or(0);
     }
-    let doc = Arc::as_ptr(&app.session.doc) as usize;
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
     if let Some((selection, at, count)) = &app.agent_chat.selected_count
         && *at == doc
         && *selection == app.session.selection
@@ -3981,11 +3993,13 @@ pub(crate) fn merge_undo(
         return 0;
     }
     let steps = undo.len() - first;
+    let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
     undo.truncate(first + 1);
     if let Some(s) = undo.get_mut(first) {
         s.label = label.to_string();
+        s.steps = grouped.max(1);
         s.section = s.section.take().or(section);
     }
     steps
@@ -4188,6 +4202,16 @@ fn pump_tools_for(
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
+        // The agent's tools watch the design from when they start, a message in progress or not
+        // (#29607): the window answers with the design's id and revision, and the connection is
+        // sent a line on each change. It changes nothing and no message counts it.
+        if req.method == "control.subscribe" {
+            match gate::request(&req.method, &req.params, 0) {
+                gate::Verdict::Refuse(e) => refuse(req, e),
+                _ => foreground_held.as_deref_mut().unwrap_or(&mut *out_held).push_back(req),
+            }
+            continue;
+        }
         let review = req.method == "engine.execute"
             && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
         if !review {
@@ -4814,11 +4838,14 @@ pub fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    let looking = crate::worker::spawn("agent discovery", move || {
         let _ = tx.send(discover::detect());
         ctx.request_repaint();
     });
-    app.agent_chat.detecting = Some(rx);
+    // No thread to look on (#26214): nothing is being looked for, so it can be asked for again.
+    if looking.is_ok() {
+        app.agent_chat.detecting = Some(rx);
+    }
 }
 
 /// Choose the model for this chat (the header's model picker): the agent switches to it, and it is
