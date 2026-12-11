@@ -2119,7 +2119,7 @@ mod tests {
         crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
         let key_of = |object| object_info(&b, object).unwrap().0;
         let mut trims = 0;
-        for e in b.edge_list() {
+        for &e in b.edge_list() {
             assert_eq!(
                 edge_of_report_key(&b, key_of(Object::Topology(EntityRef::Edge(e)))),
                 Some(e)
