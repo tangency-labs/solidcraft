@@ -788,7 +788,7 @@ view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
 view.delete                       the view: camera, layout, display
 view.fit                          the view: camera, layout, display
-view.frame                        the view: camera, layout, display
+view.frame                        the view: the design's own FRONT and TOP, no geometry (crates/engine/src/cmd/browser.rs tests)
 view.front                        the view: camera, layout, display
 view.graphics_preset              the view: camera, layout, display
 view.grid                         the view: camera, layout, display
