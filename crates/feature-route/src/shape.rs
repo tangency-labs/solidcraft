@@ -2721,6 +2721,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the bow record, run by hand: a plane wall's resting interval may bow out of the wall's plane (the wall holds its normal only, the bow either way an equilibrium), and across a seeded motion the bow jumps between the two sides and the planar answer - each a valid equilibrium, the shapes the reply carries flipping between them. The display's continuity is the follow-up"]
+    fn the_bow_record_the_interval_jumps_between_equilibria() {
+        // The review's last unverified assumption, turned to a fact: the bow is NOT stable
+        // across a motion. The R20 deep dip swept through deepening walls, each pose seeded
+        // from the last, the interval's middle node's height off the fixture's plane
+        // recorded: +4.3, 0, +3.8, +3.6, -3.3, +3.0, 0, 0 mm - the sign flips, and the
+        // planar answer interleaves.
+        let (anchors, lengths) = r20();
+        let mut seed: Option<Shape> = None;
+        let mut bows = Vec::new();
+        for k in 0..8 {
+            let w = chord_wall(3.0 + k as f64 * 0.25);
+            match shape_with_wall(&anchors, &lengths, seed.as_ref(), &w, ShapeOptions::default()) {
+                Ok(sh) => {
+                    let touch = sh.contact.expect("the interval holds");
+                    let mid = (touch.first + touch.last) / 2;
+                    let bow = sh.shape.spans[touch.span].points[mid].z - 12.0;
+                    bows.push(bow);
+                    seed = Some(sh.shape);
+                }
+                Err(_) => bows.push(f64::NAN),
+            }
+        }
+        eprintln!("bow off-plane across poses: {bows:?}");
+    }
+
+    #[test]
     fn the_stretch_rests_node_by_node_not_two_touches_spanned() {
         // The stretch the reply names is one the cable rests on, every node between its ends
         // on the wall's surface — not two touches with a hovering middle spanned as one
