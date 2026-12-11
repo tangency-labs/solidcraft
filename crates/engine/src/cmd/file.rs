@@ -6180,6 +6180,8 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let saving = crate::recovery::saving(&dir, id);
     recovered.disk = saving.disk;
     recovered.read_only = saving.read_only;
+    // Where each drawing kept in a file of its own is, so a save writes it there again.
+    recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }

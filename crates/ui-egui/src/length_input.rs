@@ -249,10 +249,13 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
-            // An offset not typed (or emptied) stays so: the command leaves it out.
+            // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.
             let mut lengths = vec![length];
             if !options.offset.trim().is_empty() {
                 lengths.push(&mut options.offset);
+            }
+            if !options.clearance.trim().is_empty() {
+                lengths.push(&mut options.clearance);
             }
             lengths
         }
