@@ -26131,6 +26131,29 @@ struct ReplayCutBatch<'a> {
 }
 
 /// The evaluated prefix of the timeline, not the scratch state a copy will modify.
+/// For Delete Face on `mb`: per face of it, the body as it was just before the feature that made
+/// the face, where a feature in the timeline before this one made it (`None` otherwise): what a
+/// round made later is undone by when a face it ends against goes (its corner patch included,
+/// whatever its name says it is).
+fn earlier_bodies(history: &ReplayHistory<'_>, mb: &ModelBody) -> Vec<Option<Body>> {
+    let names = crate::naming::face_names(mb);
+    let mut by_feature: BTreeMap<u64, Option<Body>> = BTreeMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let id = crate::persistent_name::made_by(name)?;
+            by_feature
+                .entry(id)
+                .or_insert_with(|| {
+                    let at = history.results.iter().position(|r| r.id == id)?;
+                    let state = history.results.get(..at)?.iter().rev().find(|r| !r.skipped).map_or(history.empty, |r| &*r.state);
+                    state.body(&mb.name).map(|b| b.body.clone())
+                })
+                .clone()
+        })
+        .collect()
+}
+
 struct ReplayHistory<'a> {
     doc: &'a Document,
     results: &'a [FeatureResult],
@@ -31717,15 +31740,16 @@ fn eval_feature_kind(
             let took: Vec<usize> = all.iter().copied().filter(|fi| !picked.contains(fi)).collect();
             let named = |e| name_faces_taken_along(e, &took);
             st.grown_pick.remove(&f.id);
+            let before = earlier_bodies(history, &mb);
             let left = match (*heal, *grow) {
                 (true, true) => {
-                    let grown = kernel::delete_faces_grown(&mb.body, &all).map_err(named)?;
+                    let grown = kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map_err(named)?;
                     if let Some(growth) = grown.growth.filter(|_| !grown.added.is_empty()) {
                         st.grown_pick.insert(f.id, GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
                     }
                     grown.body
                 }
-                (true, false) => kernel::delete_faces(&mb.body, &all).map_err(named)?,
+                (true, false) => kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map_err(named)?,
                 (false, _) => kernel::remove_faces(&mb.body, &all).map_err(named)?,
             };
             let nb = Traced::step(left, &[&mb.traced()]);
