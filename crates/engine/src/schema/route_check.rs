@@ -441,14 +441,16 @@ pub struct RouteShape {
 pub enum RouteWallSample {
     /// The cable stands clear of the wall: nothing to lean on.
     Free { sample: usize },
-    /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
-    /// centreline where it rests, a cable radius off the wall's own surface — and the cable's
-    /// bend radius there (mm) — a rounded wall props it open, the cable keeping at least the
-    /// wall's own radius plus the cable's. `null` where the cable is straight at the touch (no
-    /// bend to read).
+/// The cable leans on the wall: the stretch it rests on, in world mm at that pose — from
+    /// where the cable first takes the wall to where it leaves it, the cable's centreline, a
+    /// cable radius off the wall's own surface. A touch is a stretch whose ends meet. The
+    /// cable's tightest bend radius along the stretch (mm) follows — a rounded wall props it
+    /// open, the cable keeping at least the wall's own radius plus the cable's. `null` where
+    /// the cable is straight along the stretch (no bend to read).
     Contact {
         sample: usize,
-        at: [f64; 3],
+        from: [f64; 3],
+        to: [f64; 3],
         #[serde(skip_serializing_if = "Option::is_none")]
         bend_mm: Option<f64>,
     },

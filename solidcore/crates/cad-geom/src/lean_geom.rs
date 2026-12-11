@@ -80,6 +80,11 @@ pub fn slid_off(t: Vec3, normal: Vec3, amount: f64) -> Option<Vec3> {
     (t - along * amount).normalized()
 }
 
+/// A direction's share along `normal`: its component towards the wall's own side.
+pub fn normal_share(t: Vec3, normal: Vec3) -> f64 {
+    t.dot(normal)
+}
+
 /// `normal`'s shares on a tangent basis `(u, v)`: a solve's row along the wall, the direction's
 /// own part in the held node's clearance.
 pub fn tangent_shares(u: Vec3, v: Vec3, normal: Vec3) -> [f64; 2] {
