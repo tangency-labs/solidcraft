@@ -23,9 +23,10 @@
 //! quarters as it winds, up to 511 turns ([`wound_quarters`]): it does not close on itself, and a
 //! turn more is four more form parameters.
 //!
-//! The quarter grid, its arcs and the forms of lines, circles and ellipses are `cad-geom`'s
-//! ([`cad_geom::forms`]), the one implementation the kernel interface's forms use too; this
-//! module reads the record's curves into them and builds the faces' forms on the same arcs.
+//! The quarter grid, its arcs, the angles a tolerance reaches, a face's quarter count about its
+//! axis and the forms of lines, circles and ellipses are `cad-geom`'s ([`cad_geom::forms`]), the
+//! one implementation the kernel interface's forms use too; this module reads the record's curves
+//! and surfaces into them and builds the faces' forms on the same arcs.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 #![allow(clippy::type_complexity)] // knots with weighted arc points
@@ -44,10 +45,9 @@ pub use cad_geom::forms::{angle, param};
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
 
-/// The pole tolerance of the check's test #15 (`SM_ZONE_TOL_3D / 10`, `SmBSplineCurve::Assert`):
-/// a span of a curve's form whose control points all lie within it of the span's first is a pole
-/// inside the curve, which the check reports.
-const POLE: f64 = ZONE_TOL_3D / 10.0;
+// The pole tolerance [`turn_quarters`] keeps a face's arcs clear of ([`forms::POLE`]) is the
+// check's test #15's (`SM_ZONE_TOL_3D / 10`, `SmBSplineCurve::Assert`).
+const _: () = assert!(forms::POLE == ZONE_TOL_3D / 10.0);
 
 /// Rounding room on a turn, as a fraction of it: the one [`extent`] and [`face_arcs`] already
 /// use to tell a whole turn from less.
@@ -205,48 +205,38 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
-/// The angles `tolerance` (mm) makes along a face's two directions ([`surface_within`]): on the
-/// widest circle of the face about the axis (over `v`, the height of a cylinder or cone), and on
-/// a sphere's meridian or a torus's tube.
-fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
-    // The angle `tolerance` makes on a circle of `radius`.
-    let reach = |radius: f64| {
-        if tolerance > 0.0 && radius > 0.0 && radius.is_finite() {
-            tolerance / radius
-        } else {
-            0.0
-        }
-    };
-    let across = match s {
-        Surface::Sphere { radius, .. } => reach(radius.abs()),
-        Surface::Torus { minor_radius, .. } => reach(minor_radius.abs()),
-        _ => 0.0,
-    };
-    (reach(widest_radius(s, v)), across)
-}
-
-/// The radius of the widest circle about the axis of a cylinder, cone, sphere or torus face
-/// over `v` (the height of a cylinder or cone); 0 for another surface.
-fn widest_radius(s: &Surface, v: [f64; 2]) -> f64 {
-    match s {
-        Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => radius.abs(),
+/// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
+/// aside); `None` for another surface.
+fn round(s: &Surface) -> Option<forms::Round> {
+    Some(match s {
+        Surface::Cylinder { radius, .. } => forms::Round::Cylinder { radius: *radius },
         Surface::Cone {
             radius_at_origin,
             half_angle,
             ..
-        } => {
-            let slope = det::tan(*half_angle);
-            v.iter()
-                .map(|h| (radius_at_origin + h * slope).abs())
-                .fold(0.0, f64::max)
-        }
+        } => forms::Round::Cone {
+            radius_at_origin: *radius_at_origin,
+            half_angle: *half_angle,
+        },
+        Surface::Sphere { radius, .. } => forms::Round::Sphere { radius: *radius },
         Surface::Torus {
             major_radius,
             minor_radius,
+            tube_start,
             ..
-        } => major_radius.abs() + minor_radius.abs(),
-        _ => 0.0,
-    }
+        } => forms::Round::Torus {
+            major_radius: *major_radius,
+            minor_radius: *minor_radius,
+            tube_start: *tube_start,
+        },
+        _ => return None,
+    })
+}
+
+/// The angles `tolerance` (mm) makes along a face's two directions ([`forms::reaches`]); none on
+/// a surface that is not round.
+fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
+    round(s).map_or((0.0, 0.0), |r| forms::reaches(&r, v, tolerance))
 }
 
 /// A cone face's height range `v` with the end that lies within `tolerance` (mm) of the apex put
@@ -283,67 +273,11 @@ fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool;
 }
 
 /// How many quarters a cylinder, cone, sphere or torus face over `[u, v]` (its box on the label,
-/// as for [`surface_within`]) spans about the axis on its frame's quarter grid: five when the face
-/// does not start on a quarter line and more than three quarters are left to it. A face of less
-/// than one turn then has a form past one turn (a NURBS that covers part of its surface twice); a
-/// whole turn has a form of four quarters from the one it starts in, which ends short of the
-/// face's seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter
-/// line. A whole turn's start is on a quarter line only as its seam circle's is ([`conic`], no
-/// tolerance reach): its seam is a whole-turn circle on the same grid, whose form needs a fifth
-/// quarter whenever it starts off the line, however close.
-///
-/// A face short of a turn on four quarters has a form of a whole turn, which closes on itself:
-/// its first quarter line and its last are one ruling, the form's seam. An end that lies within
-/// the tolerance's reach of that seam and not on it ([`quarters`] puts it on the line) leaves the
-/// face's boundary a sliver from the seam. Beside it (the end inside the four quarters), an edge
-/// lies within the tolerance of the seam and not on it. Across it (the end outside), its arcs,
-/// labelled on the face's frame, have forms of a fifth quarter cut to the arc, whose sliver span
-/// is that end's: when the span's chord on the face's widest circle is within the check's pole
-/// tolerance ([`POLE`]), its control points coincide (a pole inside the curve), on every circle
-/// of the face. Such a face counts five, as one that starts off a quarter line does, and
-/// [`turned`] puts it on four quarters clear of the seam; a wider sliver across the seam keeps
-/// its frame and its arcs' cut forms. An end within rounding ([`SLACK`]) of the line is on it.
-/// `None` for another surface.
-pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
-    if !matches!(
-        s,
-        Surface::Cylinder { .. }
-            | Surface::Cone { .. }
-            | Surface::Sphere { .. }
-            | Surface::Torus { .. }
-    ) {
-        return None;
-    }
-    let whole = u[1] - u[0] >= TAU * (1.0 - TURN_ROUNDING);
-    let reach = if whole {
-        0.0
-    } else {
-        reaches(s, v, tolerance).0
-    };
-    let (q0, n) = quarters(u, reach)?;
-    if whole || n != 4 {
-        return Some(n);
-    }
-    let widest = widest_radius(s, v);
-    // An end put on the form's seam from a sliver off it: `out` is the side past the four
-    // quarters.
-    let off_seam = |a: f64, line: f64, out: f64| {
-        let off = a - line * FRAC_PI_2;
-        if on_quarter_line(a, reach) != line * FRAC_PI_2 || (off / FRAC_PI_2).abs() <= SLACK {
-            false
-        } else if off * out < 0.0 {
-            true
-        } else {
-            2.0 * widest * det::sin(0.5 * off.abs()) <= POLE
-        }
-    };
-    Some(
-        if off_seam(u[0], q0, -1.0) || off_seam(u[1], q0 + 4.0, 1.0) {
-            5
-        } else {
-            4
-        },
-    )
+/// as for [`surface_within`]) spans about the axis on its frame's quarter grid
+/// ([`forms::turn_quarters`]): five when the face's frame is to be turned ([`turned`]) before it
+/// has a form. `None` for another surface.
+pub fn turn_quarters(s: &Surface, domain: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
+    forms::turn_quarters(&round(s)?, domain, tolerance)
 }
 
 /// A cylinder, cone, sphere or torus with its frame turned by `angle` about its own axis (its x
