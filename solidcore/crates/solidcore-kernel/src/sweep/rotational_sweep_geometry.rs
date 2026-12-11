@@ -446,7 +446,10 @@ pub(crate) fn ends_on_axis(
     };
     let mut moved: Option<BSplineCurve> = None;
     let mut snapped = [false; 2];
-    let endpoints = [(ends.start, Some(0)), (ends.end, points.len().checked_sub(1))];
+    let endpoints = [
+        (ends.start, Some(0)),
+        (ends.end, points.len().checked_sub(1)),
+    ];
     for ((end, index), snapped) in endpoints.into_iter().zip(&mut snapped) {
         let (Some(index), Some(foot)) = (index, off_axis(end)) else {
             continue;
@@ -455,9 +458,14 @@ pub(crate) fn ends_on_axis(
             let parameter = line_closest_point(axis_base, axis, end);
             let after = axis_joints.partition_point(|&joint| joint < parameter);
             let before = after.checked_sub(1).and_then(|i| axis_joints.get(i));
-            let joined = before.into_iter().chain(axis_joints.get(after)).any(|&joint| {
-                distance(end, axis_base + joint * axis).at_most(tolerance).is_yes()
-            });
+            let joined = before
+                .into_iter()
+                .chain(axis_joints.get(after))
+                .any(|&joint| {
+                    distance(end, axis_base + joint * axis)
+                        .at_most(tolerance)
+                        .is_yes()
+                });
             if !joined {
                 continue;
             }
@@ -500,7 +508,10 @@ fn circular_profile_has_one_side(
     use cad_geom::interval::Ivl;
 
     let origin = boxed([origin.x, origin.y, origin.z]);
-    let radial = cross(boxed([axis.x, axis.y, axis.z]), boxed([normal.x, normal.y, normal.z]));
+    let radial = cross(
+        boxed([axis.x, axis.y, axis.z]),
+        boxed([normal.x, normal.y, normal.z]),
+    );
     let points = spline.nurb_ref()?.cpts();
     let [start, end] = snapped;
     let mut positive = true;
@@ -513,7 +524,10 @@ fn circular_profile_has_one_side(
         if (start && index == 0) || (end && Some(index) == points.len().checked_sub(1)) {
             continue;
         }
-        let relative = subtract(boxed([point.x, point.y, point.z]), scale(origin, Ivl::from(point.w)));
+        let relative = subtract(
+            boxed([point.x, point.y, point.z]),
+            scale(origin, Ivl::from(point.w)),
+        );
         let side = dot(relative, radial);
         positive &= side.lo >= 0.0;
         negative &= side.hi <= 0.0;
@@ -1183,9 +1197,14 @@ impl RotationalSweepGeometry {
         // matched to below, so the line is kept as it was where a moved end would lie
         // further than `eps` from the vertex its end was at
         if is_line && on_axis.start_on != on_axis.end_on {
-            if let Some(moved) =
-                ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps, &[])?
-            {
+            if let Some(moved) = ends_on_axis(
+                k,
+                &copied_orig_edge_curve,
+                self.base_pt,
+                self.axis,
+                eps,
+                &[],
+            )? {
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
                     if (p - start_pt).length() <= (p - end_pt).length() {
