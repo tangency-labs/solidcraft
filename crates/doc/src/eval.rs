@@ -980,6 +980,15 @@ impl ModelBody {
         mesh.positions.iter().map(|p| Vec2::new(p.dot(ax) + ox, p.dot(ay) + oy)).collect()
     }
 
+    /// Whether [`ModelBody::mesh_in_place`] is made already, so asking for it does not mesh now:
+    /// a placed copy's is its definition's, shared by every copy.
+    pub fn mesh_in_place_made(&self) -> bool {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.definition_cell().get().is_some(),
+            None => self.mesh.get().is_some(),
+        }
+    }
+
     /// Whether [`ModelBody::plan_mesh_in_place_at`] is made already (tried, at least), so asking
     /// for it does not plan now: a placed copy's is its definition's, shared by every copy.
     pub fn plan_mesh_in_place_made(&self, q: crate::display_quality::DisplayQuality) -> bool {
