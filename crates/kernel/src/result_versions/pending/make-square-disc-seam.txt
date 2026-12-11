@@ -1,0 +1,1 @@
+make: move the free seam of a circular screw-sweep section square to the axis away from flat surface corners

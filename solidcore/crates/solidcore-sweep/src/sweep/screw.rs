@@ -1911,6 +1911,59 @@ fn sweep_pieces(
     Ok(faces)
 }
 
+/// A closed circular section square to the axis has a free seam. Put it on the
+/// tangential side of the circle: its profile tangent is radial relative to the centre,
+/// transverse to the screw velocity. At the radial extrema the angle is only atan(pitch / TAU r),
+/// which can fail the surface corner check even though the wall is regular.
+/// Rephase before constructing caps, nets and definitions so they share the seam.
+fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> {
+    use crate::curve::ellipse::Ellipse;
+    use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+    let mut section = profile.to_vec();
+    let [curve] = profile else {
+        return Ok(section);
+    };
+    if bspline_of(curve)?.form() != BSplineCurveForm::CircularArc {
+        return Ok(section);
+    }
+    let Some(circle) = Ellipse::is_nurb_curve_circle(k, curve, None)? else {
+        return Ok(section);
+    };
+    // A closed circular arc has no geometric endpoint; its seam is free.
+    if !curve.is_closed(k, &curve.natural_interval(), 0.0)? {
+        return Ok(section);
+    }
+    let frame = circle.position();
+    let mut normal = frame.z_axis();
+    if circle.inside_out() {
+        normal = -normal;
+    }
+    // Exact parallelism only: no new angular tolerance or change of plane.
+    if normal.cross(m.k).length() > 0.0 {
+        return Ok(section);
+    }
+    let centre = frame.origin();
+    let offset = centre - m.o;
+    let radial = offset - m.k * offset.dot(m.k);
+    let reach = radial.length();
+    if !(reach > 0.0) {
+        return Ok(section);
+    }
+    let x = normal.cross(radial * (1.0 / reach));
+    let placement = Axis2Placement::new(centre, x, normal.cross(x));
+    let rebased = BSplineCurve::create_circle_segment(
+        3,
+        &placement,
+        circle.x_radius(),
+        0.0,
+        360.0,
+        NurbCircleParam::Quadratic,
+    )?;
+    section = vec![Curve::from(rebased)];
+    Ok(section)
+}
+
 /// `screw_sweep` of the fork: both entry points, the motion `m` set but for its radial
 /// direction. Where the turns of the section meet ([`overlap`]), the union is built by
 /// [`sweep_meeting_turns`]; otherwise each wall is built as it always was.
@@ -1924,6 +1977,8 @@ fn sweep(
     if profile.is_empty() {
         return Err(bad("empty profile"));
     }
+    let section = section_seam(k, profile, m)?;
+    let profile = section.as_slice();
     // Each profile curve's wall is built from the motion itself (Stations, screw_wall):
     // turned exactly, lifted within |pitch| / (2 pi) * lift_error(h) of the screw
     // surface, the spans h no wider than that keeps within `tolerance`, nor than an
