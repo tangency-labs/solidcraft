@@ -553,6 +553,78 @@ mod tests {
     fn wall(body: &Body) -> usize {
         face_where(body, |s| matches!(s, Surf::Cylinder { .. }))
     }
+    /// A block 20 along x whose top slopes from z = 15 at y = 0 down to z = 5 at y = 20: its
+    /// outward normal there is (0, 1, 2) / √5.
+    fn wedge() -> Body {
+        let side = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let profile = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(20., 0.), Vec2::new(20., 5.), Vec2::new(0., 15.)]),
+            holes: vec![],
+        };
+        solidcraft_kernel::extrude(&side, &[profile], 0., 20.).unwrap().remove(0)
+    }
+    /// Each edge of the raised part `raised` that runs from the face up to its top (its ends'
+    /// `height` above the face differ by most of `depth`): its middle and its direction.
+    fn rising_edges(raised: &Body, height: impl Fn(Vec3) -> f64, depth: f64) -> Vec<(Vec3, Vec3)> {
+        let rising = raised
+            .edge_ends(1e-4)
+            .unwrap()
+            .into_iter()
+            .filter(|[a, b]| (height(*b) - height(*a)).abs() > 0.5 * depth)
+            .map(|[a, b]| ((a + b) * 0.5, (b - a).normalized().unwrap()))
+            .collect::<Vec<_>>();
+        assert!(rising.len() >= 4, "{rising:?}");
+        rising
+    }
+    fn parallel(a: Vec3, b: Vec3) -> bool {
+        a.dot(b).abs() > 1. - 1e-9
+    }
+
+    #[test]
+    fn normal_to_sketch_raises_walls_along_the_sketch_normal_and_normal_to_face_along_the_face_normal() {
+        // Gabe's case on #25634: a profile in a plane off a cylinder. Normal to sketch is the
+        // profile pushed straight along the sketch's normal (+y here) onto the wall: every wall
+        // of it runs along +y, none converges on the axis. Normal to face wraps it: its walls run
+        // along the radius.
+        let post = post();
+        let profile = rect(-3., 7.5, 3., 12.5);
+        let at = Vec3::new(0., 10., 10.);
+        let radius_out = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt() - 10.;
+        for direction in [EmbossDirection::Sketch, EmbossDirection::Face] {
+            let result = emboss_on_face(&post, wall(&post), at, &facing_y(30.), std::slice::from_ref(&profile), 1., direction, false).unwrap();
+            let raised = solidcraft_kernel::boolean(&result, &post, BoolOp::Cut).unwrap().unwrap();
+            for (mid, along) in rising_edges(&raised, radius_out, 1.) {
+                let want = match direction {
+                    EmbossDirection::Sketch => Vec3::Y,
+                    EmbossDirection::Face => Vec3::new(mid.x, mid.y, 0.).normalized().unwrap(),
+                };
+                assert!(parallel(along, want), "{direction:?}: the wall edge at {mid:?} runs along {along:?}, not {want:?}");
+            }
+            if direction == EmbossDirection::Sketch {
+                // 6 wide square to the sketch at every height, 5 tall, between radius 10 and 11.
+                let b = raised.exact_bounds().unwrap();
+                assert!((b.min.x + 3.).abs() < 1e-6 && (b.max.x - 3.).abs() < 1e-6, "{b:?}");
+                let area = |r: f64| 3. * (r * r - 9.).sqrt() + r * r * cad_geom::det::asin(3. / r);
+                let want = 5. * (area(11.) - area(10.));
+                assert!((volume(&raised) - want).abs() < 1e-6, "{} vs {want}", volume(&raised));
+            }
+        }
+        // On a slope, from a level sketch above it: Normal to sketch stands the walls up along z,
+        // Normal to face along the slope's normal.
+        let wedge = wedge();
+        let slope = face_where(&wedge, |s| matches!(s, Surf::Plane { n, .. } if n.y > 0.1 && n.z > 0.1));
+        let n = Vec3::new(0., 1., 2.).normalized().unwrap();
+        let level = Plane::new(Vec3::new(10., 10., 30.), Vec3::X, Vec3::Y).unwrap();
+        let above = |p: Vec3| (p - Vec3::new(10., 10., 10.)).dot(n);
+        for (direction, want) in [(EmbossDirection::Sketch, Vec3::Z), (EmbossDirection::Face, n)] {
+            let result =
+                emboss_on_face(&wedge, slope, Vec3::new(10., 10., 10.), &level, &[rect(-2., -2., 2., 2.)], 1., direction, false).unwrap();
+            let raised = solidcraft_kernel::boolean(&result, &wedge, BoolOp::Cut).unwrap().unwrap();
+            for (mid, along) in rising_edges(&raised, above, 1.) {
+                assert!(parallel(along, want), "{direction:?} on the slope: the wall edge at {mid:?} runs along {along:?}, not {want:?}");
+            }
+        }
+    }
 
     #[test]
     fn normal_to_face_wraps_a_width_into_the_same_arc_with_even_depth_and_radial_walls() {
