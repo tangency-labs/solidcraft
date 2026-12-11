@@ -25,7 +25,9 @@ use solidcraft_engine::{
         face_anchor,
         frame::short,
         joint_plate::{self, Edges, Level, Lines, MAX_JOINTS, MAX_MEMBERS, Pattern, Sides},
-        joint_rules::{self, BOLTS, BoltGrade, BoltRow, Company, Confidence, EdgeCut, MAX_NAME_CHARS, Preset, Set, Snapshot, SteelGrade},
+        joint_rules::{
+            self, BOLTS, BoltGrade, BoltRow, Company, Confidence, EdgeCut, MAX_NAME_CHARS, PlateMaterial, Preset, SCREWS, Set, Snapshot, SteelGrade,
+        },
         series_sizes, tapped_thread,
         thread_forms::ThreadItem,
     },
@@ -44,11 +46,16 @@ const EXCS: [&str; 4] = ["exc1", "exc2", "exc3", "exc4"];
 const EDGE_GRADES: [&str; 3] = ["p1", "p2", "p3"];
 const HOLE_MAKING: [&str; 2] = ["drilled", "punched"];
 const CUSTOM: usize = 2;
-// What goes through the holes, as the command takes it; a rivet and a plug weld take no bolt.
-const FIXINGS: [&str; 4] = ["bolt", "rivet", "setscrew", "plug_weld"];
+// What goes through the holes, as the command takes it; a rivet and a plug weld take no bolt. Timber
+// takes bolts and wood screws only, and a wood screw only timber (ruling 2).
+const FIXINGS: [&str; 5] = ["bolt", "rivet", "setscrew", "plug_weld", "wood_screw"];
+const BOLT: usize = 0;
 const RIVET: usize = 1;
 const SETSCREW: usize = 2;
 const PLUG_WELD: usize = 3;
+const WOOD_SCREW: usize = 4;
+// What the plate is made of, which the Timber set's checks read.
+const PLATES: [PlateMaterial; 2] = [PlateMaterial::Steel, PlateMaterial::Plywood];
 // The weld settings as the command takes them, in the dialog's order.
 const PREPS: [&str; 3] = ["square", "bevel_top", "bevel_under"];
 const SQUARE: usize = 0;
@@ -89,6 +96,10 @@ pub struct JointPlate {
     pub fixing: usize,
     /// A setscrew's thread without a rule set, an index into [`threads`].
     pub thread: usize,
+    /// A wood screw's pilot depth; empty: the hint, from the timber's depth ([`pilot_hint`]).
+    pub pilot_depth: String,
+    /// A wood screw's pilot diameter without a rule set (under Timber, the screw's 0.7 d).
+    pub pilot_diameter: String,
     /// The edge preparation, an index into [`PREPS`].
     pub prep: usize,
     /// The fillet leg; empty: the set's default ([`joint_plate::default_leg`]), left out of the
@@ -132,6 +143,10 @@ pub struct Rules {
     pub steel: usize,
     /// How the plate's edges are cut (AS 4100 9.5.2), an index into `EDGE_CUTS`.
     pub edge_cut: usize,
+    /// A wood screw under Timber, an index into [`SCREWS`]: the command's `rules.bolt` then.
+    pub screw: usize,
+    /// What the plate is made of under Timber, an index into `PLATES`.
+    pub plate: usize,
     /// The company set was picked from preferences in this dialog, so it follows the Fabrication
     /// Rules window's saves; an edited plate's own stored set doesn't.
     pub from_library: bool,
@@ -154,6 +169,8 @@ impl Default for Rules {
             exposed: true,
             steel: steel_index(SteelGrade::S355),
             edge_cut: 0,
+            screw: screw_index("6 mm").unwrap_or_default(),
+            plate: 0,
             from_library: false,
         }
     }
@@ -173,6 +190,20 @@ fn bolt_index(name: &str) -> Option<usize> {
     joint_rules::bolt_names().iter().position(|n| *n == name)
 }
 
+/// The wood screws' names as the Timber set takes them ("6 mm").
+fn screw_names() -> Vec<String> {
+    SCREWS.iter().map(|d| format!("{d} mm")).collect()
+}
+
+fn screw_index(name: &str) -> Option<usize> {
+    screw_names().iter().position(|n| n == name)
+}
+
+/// The fastener `fixing` takes under `r`: the wood screw, or the bolt (empty past either list).
+fn fastener(r: &Rules, fixing: usize) -> String {
+    if fixing == WOOD_SCREW { screw_names().get(r.screw).cloned().unwrap_or_default() } else { bolt_name(r.bolt).to_string() }
+}
+
 fn grade_index(g: BoltGrade) -> usize {
     BoltGrade::ALL.iter().position(|x| *x == g).unwrap_or_default()
 }
@@ -184,6 +215,11 @@ fn steel_index(s: SteelGrade) -> usize {
 /// How the edges of `r` are cut.
 fn edge_cut(r: &Rules) -> EdgeCut {
     EDGE_CUTS.get(r.edge_cut).copied().unwrap_or_default()
+}
+
+/// What the plate of `r` is made of.
+fn plate(r: &Rules) -> PlateMaterial {
+    PLATES.get(r.plate).copied().unwrap_or_default()
 }
 
 /// One joint in the list.
@@ -199,6 +235,8 @@ pub struct JointRow {
     pub found: bool,
     /// Member lines an edit couldn't find.
     pub missing: Vec<String>,
+    /// Whether each member's end is loaded (a timber member's end distance follows it).
+    pub loaded: Vec<bool>,
 }
 
 impl Default for JointPlate {
@@ -229,6 +267,9 @@ impl Default for JointPlate {
             fixing: 0,
             // M20 fits the default 22 mm clearance hole, as the default bolt does.
             thread: threads().iter().position(|t| t == "M20").unwrap_or_default(),
+            pilot_depth: String::new(),
+            // 0.7 d of the Timber set's default 6 mm screw (ruling 4).
+            pilot_diameter: "4.2 mm".into(),
             // Ruling 5: square edges, no chamfers, the leg following the plate's thickness.
             prep: SQUARE,
             leg: String::new(),
@@ -278,6 +319,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         end_clearance,
         fixing,
         thread,
+        pilot_depth,
+        pilot_diameter,
         rules,
         weld,
         hole_chamfer,
@@ -324,7 +367,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
             }
         }
         let reach = joint.members.iter().take(MAX_MEMBERS + 1).map(|m| m.reach.as_ref().map(length).unwrap_or_default()).collect();
-        rows.push(JointRow { face: face.unwrap_or(Value::Null), members, reach, on: true, found: false, missing });
+        let loaded = joint.members.iter().take(MAX_MEMBERS + 1).map(|m| m.loaded).collect();
+        rows.push(JointRow { face: face.unwrap_or(Value::Null), members, reach, on: true, found: false, missing, loaded });
     }
     if let Some(input) = inputs.first_mut() {
         input.items = first.into_iter().collect();
@@ -362,6 +406,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
             .and_then(|s| tapped_thread(s).ok())
             .and_then(|t| threads().iter().position(|x| *x == t.designation))
             .unwrap_or(JointPlate::default().thread),
+        pilot_depth: pilot_depth.as_ref().map(length).unwrap_or_default(),
+        pilot_diameter: pilot_diameter.as_ref().map_or_else(|| JointPlate::default().pilot_diameter, length),
         rules: rules.as_ref().map_or_else(Rules::default, |r| {
             let d = Rules::default();
             Rules {
@@ -369,6 +415,9 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
                 company: r.snapshot.company.clone(),
                 mode: at(&MODES, &r.mode, d.mode),
                 bolt: bolt_index(&r.bolt).unwrap_or(d.bolt),
+                // A wood screw's size is stored as `bolt`.
+                screw: screw_index(&r.bolt).unwrap_or(d.screw),
+                plate: PLATES.iter().position(|p| *p == r.plate).unwrap_or(d.plate),
                 preset: at(&PRESETS, &r.preset, d.preset),
                 bolt_grade: grade_index(r.bolt_grade),
                 exc: at(&EXCS, &r.exc, d.exc),
@@ -413,6 +462,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     });
     let Kind::JointPlate(k) = &mut d.kind else { return false };
     let mut enter = false;
+    let timber = on_timber(app, k);
+    let laid = timber_joints(app, k);
+    if timber {
+        lines_on_timber(app, k);
+    }
     let was = k.rules.clone();
     let editing = k.step.is_some();
     let fixing = k.fixing;
@@ -438,6 +492,28 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             enter
         })
         .unwrap_or(false);
+    }
+    if timber {
+        let joints = &mut k.joints;
+        section(ui, "joint_plate_loaded", "ui.joint_plate.loaded_ends", true, |ui| {
+            status_line(ui, tr!(app, "ui.joint_plate.loaded_hint"), StatusTone::Dim);
+            let several = joints.iter().filter(|j| j.on).count() > 1;
+            for (i, j) in joints.iter_mut().enumerate().filter(|(_, j)| j.on) {
+                // A member running through the joint has no end here, so no tick.
+                let through = |m: usize| laid.iter().find(|(at, _)| *at == i).and_then(|(_, l)| l.get(m)).is_some_and(|l| l.1);
+                ui.push_id(("joint_plate_loaded", i), |ui| {
+                    if several {
+                        status_line(ui, &j.members.join(", "), StatusTone::Dim);
+                    }
+                    j.loaded.resize(j.members.len(), true);
+                    for (_, (member, loaded)) in j.members.iter().zip(&mut j.loaded).enumerate().filter(|(m, _)| !through(*m)) {
+                        row(ui, member, |ui| {
+                            ui_kit::checkbox(ui, "", loaded);
+                        });
+                    }
+                });
+            }
+        });
     }
     enter |= section(ui, "joint_plate_outline", "ui.joint_plate.outline", true, |ui| {
         choice_row(
@@ -481,7 +557,8 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     let (typed, pattern, hole) = (spacings(k), k.pattern, hole_text(k));
     enter |= section(ui, "joint_plate_holes", "ui.joint_plate.holes", true, |ui| {
         let lines = [tr!(app, "ui.joint_plate.no_lines"), tr!(app, "ui.joint_plate.one_line"), tr!(app, "ui.joint_plate.two_lines")];
-        choice_row(ui, tr!(app, "ui.joint_plate.lines"), "joint_plate_lines", &mut k.lines, &lines);
+        // Timber takes no welds, so its plate needs hole lines.
+        subset_row(ui, tr!(app, "ui.joint_plate.lines"), "joint_plate_lines", &mut k.lines, &lines, |i| i != 0 || !timber);
         let mut enter = false;
         if k.lines != 0 {
             let fixings = [
@@ -489,8 +566,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                 tr!(app, "ui.joint_plate.rivet"),
                 tr!(app, "ui.joint_plate.setscrew"),
                 tr!(app, "ui.joint_plate.plug_weld"),
+                tr!(app, "ui.joint_plate.wood_screw"),
             ];
-            choice_row(ui, tr!(app, "ui.joint_plate.fixing"), "joint_plate_fixing", &mut k.fixing, &fixings);
+            // Ruling 2: timber takes bolts and wood screws, and a wood screw only timber.
+            let listed = |i: usize| if timber { matches!(i, BOLT | WOOD_SCREW) } else { i != WOOD_SCREW };
+            subset_row(ui, tr!(app, "ui.joint_plate.fixing"), "joint_plate_fixing", &mut k.fixing, &fixings, listed);
             // A rivet's hole and a plug's diameter are typed; under a rule set a bolt's or setscrew's
             // hole is the bolt's, and without one a setscrew's thread is chosen.
             match (k.fixing, &hole) {
@@ -506,6 +586,15 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                         choice_row(ui, tr!(app, "ui.joint_plate.thread"), "joint_plate_thread", &mut k.thread, &names);
                     }
                     enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), &mut k.hole_diameter);
+                }
+            }
+            // Ruling 5: the pilot's depth is typed (empty: the hint); its diameter too without a
+            // rule set, and under Timber it comes from the screw.
+            if k.fixing == WOOD_SCREW {
+                let hint = pilot_hint(k, &laid).map(mm).unwrap_or_default();
+                enter |= hint_row(ui, tr!(app, "ui.joint_plate.pilot_depth"), &mut k.pilot_depth, &hint);
+                if set_of(&k.rules) == Set::None {
+                    enter |= expr_row(ui, tr!(app, "ui.joint_plate.pilot_diameter"), &mut k.pilot_diameter);
                 }
             }
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.edge_distance"), &mut k.edge_distance);
@@ -531,7 +620,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
         fixing_changed(app, k);
     }
     let typed = [k.leg.clone(), k.top_chamfer.clone()];
-    enter |= section(ui, "joint_plate_weld", "ui.joint_plate.edges_weld", true, |ui| weld_rows(app, ui, k)).unwrap_or(false);
+    enter |= section(ui, "joint_plate_weld", "ui.joint_plate.edges_weld", true, |ui| weld_rows(app, ui, k, timber)).unwrap_or(false);
     // A leg or chamfer typed clears the bump's notes.
     if typed != [k.leg.as_str(), k.top_chamfer.as_str()] {
         k.weld_moved.clear();
@@ -546,8 +635,12 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 
 /// The Edges and Weld rows: the preparation, then a square edge's fillet leg or a bevel's angle and
 /// land, the top edge chamfer, the overhang's weld (its process only for a flare) and the finish.
-/// A setting that doesn't apply is kept while hidden, as the command keeps it.
-fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
+/// A setting that doesn't apply is kept while hidden, as the command keeps it. On `timber`, which
+/// takes no welds (ruling 3), only the top edge chamfer.
+fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate, timber: bool) -> bool {
+    if timber {
+        return expr_row(ui, tr!(app, "ui.joint_plate.top_chamfer"), &mut k.top_chamfer);
+    }
     let preps = [tr!(app, "ui.joint_plate.square"), tr!(app, "ui.joint_plate.bevel_top"), tr!(app, "ui.joint_plate.bevel_under")];
     choice_row(ui, tr!(app, "ui.joint_plate.prep"), "joint_plate_prep", &mut k.prep, &preps);
     // Ruling 6: named from each plate's outer face, not world up.
@@ -570,6 +663,47 @@ fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
         status_line(ui, note, StatusTone::Dim);
     }
     enter
+}
+
+/// Whether some ticked joint's members are all timber, as the command then takes the plate as one
+/// on timber (ruling 1).
+pub(crate) fn on_timber(app: &SolveApp, k: &JointPlate) -> bool {
+    let doc = &app.session.doc;
+    let st = k.step.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
+    let vals = doc.evaluation_values();
+    let timber = |j: &JointRow| !j.members.is_empty() && j.members.iter().all(|m| joint_plate::is_timber(doc, &vals, &st, m));
+    k.joints.iter().filter(|j| j.on).any(timber)
+}
+
+/// Each ticked timber joint, by its place in the list, as the plate lays it out on its picked face
+/// ([`joint_plate::timber_joint`]): each member's depth under the plate and whether it runs through
+/// the joint. A steel joint, or one whose face is lost, isn't listed.
+fn timber_joints(app: &SolveApp, k: &JointPlate) -> Vec<(usize, Vec<(f64, bool)>)> {
+    let doc = &app.session.doc;
+    let st = k.step.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
+    let component = k.step.and_then(|id| doc.feature(id)).map_or(app.session.active_component, |f| f.component);
+    let vals = doc.evaluation_values();
+    let laid = |(i, j): (usize, &JointRow)| {
+        let (body, index) = (j.face["body"].as_str()?, usize::try_from(j.face["index"].as_u64()?).ok()?);
+        Some((i, joint_plate::timber_joint(doc, &vals, &st, component, body, index, &j.members)?))
+    };
+    k.joints.iter().enumerate().filter(|(_, j)| j.on).filter_map(laid).collect()
+}
+
+/// On timber Hole Lines None (refused there: timber takes no welds) becomes One, noted.
+fn lines_on_timber(app: &SolveApp, k: &mut JointPlate) {
+    if k.lines == 0 {
+        k.lines = 1;
+        k.moved.push(tr!(app, "ui.joint_plate.lines_on_timber").to_string());
+    }
+}
+
+/// An empty Pilot Depth's value, worked out from the timber joints `laid` when shown and sent: half
+/// the least depth under the plate with one plate, 0.4 of it with plates on both sides (whose
+/// pilots would meet at half).
+fn pilot_hint(k: &JointPlate, laid: &[(usize, Vec<(f64, bool)>)]) -> Option<f64> {
+    let depth = laid.iter().flat_map(|(_, l)| l.iter().map(|m| m.0)).reduce(f64::min)?;
+    Some(depth * if k.sides == 1 { 0.4 } else { 0.5 })
 }
 
 /// The empty leg's hint, the set's default: AISC J2.2b can hold it under 6 mm along a plate's edge.
@@ -610,7 +744,8 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
 /// steel, the bolts, grades and steels the set's own. The bolt list is the company set's when it
 /// has one; a rivet or plug weld (`fixing`) has no bolt, bolt grade or preset (the command takes
 /// them as Custom). Execution Class shows under Eurocode only (ruling 12), Edge Cutting under AS
-/// only.
+/// only. Timber checks no bolt grade or steel, so their rows hide under it, and Plate Material
+/// shows under it only.
 fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fixing: usize) {
     let (sets, mut pick) = set_choices(app, r, editing);
     let was = pick;
@@ -633,15 +768,23 @@ fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fi
     let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
     choice_row(ui, tr!(app, "ui.joint_plate.mode"), "joint_plate_mode", &mut r.mode, &modes);
     let set = set_of(r);
+    let timber = set == Set::Timber;
     if takes_bolt(fixing) {
         bolt_rows(app, ui, r, fixing);
-        let grades = BoltGrade::ALL.iter().map(|g| g.name()).collect::<Vec<_>>();
-        let listed = |i: usize| BoltGrade::ALL.get(i).is_some_and(|g| g.set() == set);
-        subset_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &grades, listed);
+        if !timber {
+            let grades = BoltGrade::ALL.iter().map(|g| g.name()).collect::<Vec<_>>();
+            let listed = |i: usize| BoltGrade::ALL.get(i).is_some_and(|g| g.set() == set);
+            subset_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &grades, listed);
+        }
     }
-    let steels = SteelGrade::ALL.iter().map(|s| s.name()).collect::<Vec<_>>();
-    let listed = |i: usize| SteelGrade::ALL.get(i).is_some_and(|s| s.set() == set);
-    subset_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &steels, listed);
+    if timber {
+        let plates = [tr!(app, "ui.joint_plate.plate_steel"), tr!(app, "ui.joint_plate.plate_plywood")];
+        choice_row(ui, tr!(app, "ui.joint_plate.plate_material"), "joint_plate_plate_material", &mut r.plate, &plates);
+    } else {
+        let steels = SteelGrade::ALL.iter().map(|s| s.name()).collect::<Vec<_>>();
+        let listed = |i: usize| SteelGrade::ALL.get(i).is_some_and(|s| s.set() == set);
+        subset_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &steels, listed);
+    }
     if set == Set::Eurocode {
         let excs =
             [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
@@ -678,12 +821,19 @@ fn subset_row(ui: &mut egui::Ui, label: &str, id: &str, i: &mut usize, names: &[
 }
 
 /// The Rules rows of a fixing with a bolt: the bolt, from the set's list (a setscrew's metric only,
-/// ruling 11), and the preset.
+/// ruling 11), or a wood screw from the set's screws; and the preset.
 fn bolt_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, fixing: usize) {
     let s = rule_set(r);
-    let names = joint_rules::bolt_names();
-    let listed = |i: usize| bolt_in(s.as_ref(), i) && (fixing != SETSCREW || i < BOLTS.len());
-    subset_row(ui, tr!(app, "ui.joint_plate.bolt"), "joint_plate_bolt", &mut r.bolt, &names, listed);
+    if fixing == WOOD_SCREW {
+        let screws = screw_names();
+        let names: Vec<&str> = screws.iter().map(String::as_str).collect();
+        let listed = |i: usize| names.get(i).is_some_and(|n| s.as_ref().is_none_or(|s| s.bolt(n).is_some() && s.bolt_allowed(n)));
+        subset_row(ui, tr!(app, "ui.joint_plate.screw"), "joint_plate_screw", &mut r.screw, &names, listed);
+    } else {
+        let names = joint_rules::bolt_names();
+        let listed = |i: usize| bolt_in(s.as_ref(), i) && (fixing != SETSCREW || i < BOLTS.len());
+        subset_row(ui, tr!(app, "ui.joint_plate.bolt"), "joint_plate_bolt", &mut r.bolt, &names, listed);
+    }
     let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
     choice_row(ui, tr!(app, "ui.joint_plate.preset"), "joint_plate_preset", &mut r.preset, &presets);
 }
@@ -703,8 +853,16 @@ pub(crate) fn threads() -> Vec<String> {
 }
 
 /// After the Fixing row changed: a bolt or setscrew again takes the set's bolt and its preset, or
-/// under Custom and Enforce the bump to the bolt's minimums.
+/// under Custom and Enforce the bump to the bolt's minimums. A wood screw without a set takes the
+/// default 6 mm screw's ISO 273 medium hole (6.6 mm) in place of the bolt's default hole.
 pub(crate) fn fixing_changed(app: &SolveApp, k: &mut JointPlate) {
+    if k.fixing == WOOD_SCREW
+        && k.rules.set == 0
+        && k.hole_diameter == JointPlate::default().hole_diameter
+        && let Some(hole) = solidcraft_engine::doc::iso273::clearance_diameter("M6", "medium")
+    {
+        k.hole_diameter = mm(hole);
+    }
     if takes_bolt(k.fixing) {
         k.moved.clear();
         bolt_into_set(k);
@@ -799,7 +957,7 @@ pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
     }
     let r = &k.rules;
     let set_changed = (r.set, &r.company) != (was.set, &was.company);
-    if !set_changed && (r.bolt, r.preset, r.edge_cut) == (was.bolt, was.preset, was.edge_cut) {
+    if !set_changed && (r.bolt, r.screw, r.preset, r.edge_cut, r.plate) == (was.bolt, was.screw, was.preset, was.edge_cut, was.plate) {
         return;
     }
     k.moved.clear();
@@ -875,10 +1033,10 @@ fn rule_set(r: &Rules) -> Option<Snapshot> {
     }
 }
 
-/// [`rule_set`] and the bolt, when the set takes it.
-fn rule_bolt(r: &Rules) -> Option<(Snapshot, BoltRow)> {
+/// [`rule_set`] and the bolt (or wood screw) `fixing` takes, when the set takes it.
+fn rule_bolt(r: &Rules, fixing: usize) -> Option<(Snapshot, BoltRow)> {
     let s = rule_set(r)?;
-    let bolt = s.bolt(bolt_name(r.bolt))?.clone();
+    let bolt = s.bolt(&fastener(r, fixing))?.clone();
     Some((s, bolt))
 }
 
@@ -891,13 +1049,19 @@ fn fill(k: &mut JointPlate) {
     if !takes_bolt(k.fixing) {
         return;
     }
-    let Some((s, b)) = rule_bolt(&k.rules) else { return };
+    let Some((s, b)) = rule_bolt(&k.rules, k.fixing) else { return };
     let preset = match k.rules.preset {
         0 => Preset::Minimum,
         1 => Preset::Typical,
         _ => return,
     };
-    if let Some(v) = joint_rules::preset(&s, &b, preset, k.pattern == 1, edge_cut(&k.rules)) {
+    // Timber's presets depend on the plate (and can leave no room on a narrow face: the preview
+    // says so).
+    let v = match s.timber {
+        Some(_) => joint_rules::timber_preset(&s, &b, preset, plate(&k.rules)),
+        None => joint_rules::preset(&s, &b, preset, k.pattern == 1, edge_cut(&k.rules)),
+    };
+    if let Some(v) = v {
         [k.edge_distance, k.pitch, k.gauge, k.end_clearance] = [v.edge, v.pitch, v.gauge, v.end].map(mm);
     }
 }
@@ -907,9 +1071,10 @@ fn fill(k: &mut JointPlate) {
 /// = 53.33 → 53.4, 1/2 in's 19.05 mm edge → 19.1). The gauge only with two lines (its row is hidden
 /// otherwise), and a staggered one's least is for the pitch as moved.
 fn bump(app: &SolveApp, k: &mut JointPlate) {
-    let Some((s, b)) = rule_bolt(&k.rules) else { return };
+    let Some((s, b)) = rule_bolt(&k.rules, k.fixing) else { return };
     let (d, d0, cut) = (b.d, b.hole.value, edge_cut(&k.rules));
-    let bolt = bolt_name(k.rules.bolt);
+    let bolt = fastener(&k.rules, k.fixing);
+    let bolt = bolt.as_str();
     // A value that doesn't read is the preview's to refuse; a bare number is in the design's units,
     // as OK reads it.
     let read = |value: &str| crate::length_input::eval(&app.session.doc, value, ValueKind::Length).ok().filter(|v| v.is_finite());
@@ -1007,7 +1172,7 @@ fn weld_bump(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
 
 /// Under a rule set, the bolt's hole as its row shows it: "22 mm (M20 + 2)".
 fn hole_text(k: &JointPlate) -> Option<String> {
-    let (_, b) = rule_bolt(&k.rules)?;
+    let (_, b) = rule_bolt(&k.rules, k.fixing)?;
     let (d, d0) = (b.d, b.hole.value);
     Some(format!("{} mm ({} + {})", short(d0), b.name, short(d0 - d)))
 }
@@ -1098,14 +1263,28 @@ pub fn sync(app: &SolveApp, k: &mut JointPlate, inputs: &[SelInput]) {
             let own = |m: &String| old.members.iter().position(|o| o == m).and_then(|p| old.reach.get(p)).cloned().unwrap_or_default();
             members.iter().map(own).collect()
         };
+        let loaded = |old: &JointRow| {
+            let own = |m: &String| old.members.iter().position(|o| o == m).and_then(|p| old.loaded.get(p)).copied().unwrap_or(true);
+            members.iter().map(own).collect::<Vec<bool>>()
+        };
         let (on, reach) = old.map_or_else(|| (i == 0, vec![String::new(); members.len()]), |o| (o.on, reach(o)));
-        joints.push(JointRow { face: face.clone(), members, reach, on, found: true, missing: Vec::new() });
+        let loaded = old.map_or_else(|| vec![true; members.len()], loaded);
+        joints.push(JointRow { face: face.clone(), members, reach, on, found: true, missing: Vec::new(), loaded });
     }
     // The joints kept win over the farthest found ones.
     joints.truncate(MAX_JOINTS.saturating_sub(kept.len()));
     joints.extend(kept);
     joints.truncate(MAX_JOINTS);
     k.joints = joints;
+    fit_on_timber(app, k);
+}
+
+/// A new plate's timber joint fits its reach to the holes: a typed reach seldom leaves them room
+/// past timber's end distances.
+fn fit_on_timber(app: &SolveApp, k: &mut JointPlate) {
+    if k.step.is_none() && on_timber(app, k) {
+        k.fit = true;
+    }
 }
 
 /// Add Joint: the picked members, on the picked face, as a new ticked joint; the members pick is
@@ -1130,7 +1309,9 @@ pub fn add_joint(app: &SolveApp, k: &mut JointPlate, inputs: &mut [SelInput]) {
         return;
     }
     let face = face_pick(inputs).unwrap_or_default();
-    k.joints.push(JointRow { face, reach: vec![String::new(); members.len()], members, on: true, found: false, missing: Vec::new() });
+    let (reach, loaded) = (vec![String::new(); members.len()], vec![true; members.len()]);
+    k.joints.push(JointRow { face, reach, loaded, members, on: true, found: false, missing: Vec::new() });
+    fit_on_timber(app, k);
     if let Some(input) = inputs.get_mut(1) {
         input.items.clear();
     }
@@ -1176,6 +1357,10 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
             if let Some(reach) = j.reach.get(i).filter(|r| !r.trim().is_empty()) {
                 m["reach"] = json!(reach);
             }
+            // Loaded is the command's default.
+            if j.loaded.get(i) == Some(&false) {
+                m["loaded"] = json!(false);
+            }
             m
         };
         joints.push(json!({"face": j.face, "members": j.members.iter().enumerate().map(member).collect::<Vec<_>>()}));
@@ -1212,7 +1397,7 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
             "set": set,
             "mode": word(&MODES, r.mode),
             "preset": word(&PRESETS, r.preset),
-            "bolt": bolt_name(r.bolt),
+            "bolt": fastener(r, k.fixing),
             "bolt_grade": BoltGrade::ALL.get(r.bolt_grade).copied().unwrap_or(BoltGrade::default_for(set)),
             "exc": word(&EXCS, r.exc),
             "edge_grade": word(&EDGE_GRADES, r.edge_grade),
@@ -1227,6 +1412,10 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         if let Some(c) = &r.company {
             args["rules"]["company"] = serde_json::to_value(c).map_err(|e| e.to_string())?;
         }
+        // Plywood is refused under the steel sets: only Timber's plate goes.
+        if set == Set::Timber {
+            args["rules"]["plate"] = json!(plate(r));
+        }
         if bolted {
             if let Value::Object(a) = &mut args {
                 a.remove("hole_diameter");
@@ -1240,10 +1429,20 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
     } else if k.fixing == SETSCREW {
         let threads = threads();
         args["thread"] = json!(threads.get(k.thread).or(threads.first()));
+    } else if k.fixing == WOOD_SCREW {
+        args["pilot_diameter"] = json!(k.pilot_diameter);
     }
+    if k.fixing == WOOD_SCREW {
+        let typed = Some(k.pilot_depth.clone()).filter(|p| !p.trim().is_empty());
+        if let Some(depth) = typed.or_else(|| pilot_hint(k, &timber_joints(app, k)).map(mm)) {
+            args["pilot_depth"] = json!(depth);
+        }
+    }
+    // Timber takes square edges only (ruling 3): its hidden preparation isn't sent.
+    let prep = if on_timber(app, k) { SQUARE } else { k.prep };
     // The whole weld every time: one left out stores the defaults.
     let mut weld = json!({
-        "prep": word(&PREPS, k.prep),
+        "prep": word(&PREPS, prep),
         "angle": k.angle,
         "land": k.land,
         "top_chamfer": k.top_chamfer,

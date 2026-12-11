@@ -11134,6 +11134,7 @@ fn joint_plate_rules_round_trip_into_the_command() {
         exposed: true,
         steel: joint_rules::SteelGrade::S355,
         edge_cut: joint_rules::EdgeCut::Sheared,
+        plate: joint_rules::PlateMaterial::Steel,
     };
     assert_eq!(**rules, want);
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
@@ -11261,25 +11262,30 @@ fn joint_plate_redefine_keeps_its_snapshot_and_edited_hole() {
     let p = joint_plate_eurocode(&s, &members, "warn", None);
     let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
     if let Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules: Some(r), .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
-        r.snapshot.edge_min.value = 1.3;
+        if let Some(l) = r.snapshot.edge_min.as_mut() {
+            l.value = 1.3;
+        }
         r.snapshot.edition = "an older edition".into();
     }
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "24 mm"}}));
     let stored = |s: &Session| match s.doc.feature(id).map(|f| &f.kind) {
-        Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules: Some(r), hole_diameter, reach, .. }) => {
-            (r.snapshot.edge_min.value, r.snapshot.edition.clone(), hole_diameter.as_ref().to_string(), reach.as_ref().to_string())
-        }
+        Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules: Some(r), hole_diameter, reach, .. }) => (
+            r.snapshot.edge_min.as_ref().map(|l| l.value),
+            r.snapshot.edition.clone(),
+            hole_diameter.as_ref().to_string(),
+            reach.as_ref().to_string(),
+        ),
         _ => panic!("a ruled joint plate"),
     };
     let mut q = p.clone();
     q["reach"] = json!("250 mm");
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": q}));
-    assert_eq!(stored(&s), (1.3, "an older edition".to_string(), "24 mm".to_string(), "250 mm".to_string()));
+    assert_eq!(stored(&s), (Some(1.3), "an older edition".to_string(), "24 mm".to_string(), "250 mm".to_string()));
     let mut q = p;
     q["rules"]["bolt"] = json!("M24");
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": q}));
     let (edge, edition, hole, _) = stored(&s);
-    assert_eq!((edge, hole.as_str()), (1.2, "26 mm"));
+    assert_eq!((edge, hole.as_str()), (Some(1.2), "26 mm"));
     assert_ne!(edition, "an older edition");
 }
 
@@ -11656,6 +11662,234 @@ fn joint_plate_fixings_refuse_hostile_values() {
             let r = s.execute(command, &params);
             let refused = matches!(&r, Err(crate::EngineError::BadParams { .. })) || (!early && r.is_err());
             let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
+            assert!(refused && said.contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
+}
+
+/// The K joint of [`joint_plate_k`] in 100 × 100 bars of Oak: timber (ruling 1). The session and
+/// the member bodies, chord first.
+fn joint_plate_timber() -> (Session, Vec<String>) {
+    let mut s = Session::default();
+    let mut members = Vec::new();
+    let groups: [(&str, &[[[i32; 2]; 2]]); 2] = [("Chord", &[[[-500, 0], [500, 0]]]), ("Braces", &[[[0, 0], [300, 300]], [[0, 0], [-300, 300]]])];
+    for (sketch, lines) in groups {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        for points in lines {
+            run(&mut s, "sketch.line", json!({ "points": points }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(&mut s, "frame.member", json!({"sketch": sketch, "profile": {"kind": "bar", "width": 100, "height": 100}, "corner": "auto"}));
+        members.extend(r["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+    }
+    assert_eq!(members.len(), 3, "{members:?}");
+    run(&mut s, "material.assign", json!({"bodies": members, "material": "Oak"}));
+    (s, members)
+}
+
+/// The timber K joint's plate: one hole line, 6 mm wood screws (the default) under the Timber set,
+/// pilot 30 deep, plated on both sides, and `extra`'s keys set over it.
+fn joint_plate_timber_args(s: &Session, members: &[String], extra: Value) -> Value {
+    let mut p = joint_plate_args(s, members);
+    for (k, v) in json!({"lines": "one", "sides": "both", "fixing": "wood_screw", "pilot_depth": "30", "rules": {"set": "timber"}})
+        .as_object()
+        .unwrap()
+        .iter()
+        .chain(extra.as_object().unwrap())
+    {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// The exact volume of the bodies named `names`.
+fn exact_volume(s: &Session, names: &[String]) -> f64 {
+    let st = s.model.state();
+    names.iter().map(|n| solidcraft_kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume).sum()
+}
+
+/// What the members lost to a plate: `before` less their volume now, over one hole's `loss`: a
+/// whole number of holes.
+fn holes_lost(s: &Session, members: &[String], before: f64, loss: f64) -> f64 {
+    let n = (before - exact_volume(s, members)) / loss;
+    assert!(n > 0.5 && (n - n.round()).abs() < 1e-6, "{n} holes");
+    n
+}
+
+/// A Timber plate takes the set's defaults: a 6 mm wood screw in a steel plate, Typical spacings
+/// (edge 25, pitch 30, gauge 20, end 90), the ISO 273 plate hole 6.6 and the pilot 0.7 d = 4.2,
+/// every member loaded, and 8.8 and S355 recorded with no effect. Both plates are made, and each
+/// hole's pilots cut the timber 30 deep from both sides. Then an M16 bolt in one plate: hole
+/// d + 1 = 17 through the plate and the whole 100 mm of timber (Typical pitch 100, gauge 80, end
+/// 140, so reach 400 to leave room past the end clearance; the edge typed 45, as Typical's 60
+/// leaves no room on a 100 mm face), one member's end unloaded.
+#[test]
+fn joint_plate_takes_timber() {
+    use solidcraft_doc::joint_rules::{self, BoltGrade, EdgeGrade, Exc, HoleMaking, Mode, PlateMaterial, Preset, Set, SteelGrade};
+    use std::f64::consts::PI;
+    let use_of = |bolt: &str, plate| joint_rules::Use {
+        snapshot: joint_rules::snapshot(Set::Timber).unwrap(),
+        mode: Mode::Enforce,
+        preset: Preset::Typical,
+        bolt: bolt.into(),
+        bolt_grade: BoltGrade::G8_8,
+        exc: Exc::Exc2,
+        edge_grade: EdgeGrade::P1,
+        holes: HoleMaking::Drilled,
+        exposed: true,
+        steel: SteelGrade::S355,
+        edge_cut: joint_rules::EdgeCut::Sheared,
+        plate,
+    };
+    let cases = [
+        (json!({}), "6 mm", PlateMaterial::Steel, ["6.6 mm", "18 mm", "30 mm", "20 mm", "90 mm"], 2, 2.0 * PI * 2.1 * 2.1 * 30.0),
+        (
+            json!({"fixing": "bolt", "sides": "one", "pilot_depth": null, "reach": 400, "edge_distance": "45", "rules": {"set": "timber", "bolt": "M16"}}),
+            "M16",
+            PlateMaterial::Steel,
+            ["17 mm", "45", "100 mm", "80 mm", "140 mm"],
+            1,
+            PI * 8.5 * 8.5 * 100.0,
+        ),
+    ];
+    for (extra, bolt, plate, lengths, plates, loss) in cases {
+        let (mut s, members) = joint_plate_timber();
+        let before = exact_volume(&s, &members);
+        let mut p = joint_plate_timber_args(&s, &members, extra);
+        p["joints"][0]["members"][1]["loaded"] = json!(bolt != "M16");
+        let made = run(&mut s, "frame.joint_plate", p.clone());
+        let id = made["feature"].as_u64().unwrap();
+        assert_eq!(joint_plate_bodies(&s, id).len(), plates, "{bolt}: {made}");
+        let mut changed: Vec<String> = made["changed_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect();
+        changed.sort();
+        let mut want = members.clone();
+        want.sort();
+        assert_eq!(changed, want, "{bolt}: the timber keeps its names: {made}");
+        holes_lost(&s, &members, before, loss);
+        let kind = s.doc.feature(id).unwrap().kind.clone();
+        let solidcraft_doc::FeatureKind::FrameJointPlate {
+            joints,
+            hole_diameter,
+            edge_distance,
+            pitch,
+            gauge,
+            end_clearance,
+            fixing,
+            pilot_depth,
+            pilot_diameter,
+            rules: Some(rules),
+            ..
+        } = &kind
+        else {
+            panic!("a joint plate with rules: {kind:?}")
+        };
+        assert_eq!([hole_diameter, edge_distance, pitch, gauge, end_clearance].map(|e| e.as_ref()), lengths, "{bolt}");
+        let screw = bolt == "6 mm";
+        assert_eq!(serde_json::to_value(fixing).unwrap(), json!(if screw { "wood_screw" } else { "bolt" }));
+        assert_eq!((pilot_depth.as_ref().map(|e| e.as_ref()), pilot_diameter), (screw.then_some("30"), &None), "{bolt}");
+        assert_eq!(joints[0].members.iter().map(|m| m.loaded).collect::<Vec<_>>(), [true, screw, true], "{bolt}");
+        assert_eq!(**rules, use_of(bolt, plate), "{bolt}");
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(reopened.feature(id).unwrap().kind, kind, "{bolt}");
+        // `.check` reads the same plate from the parameters and from the feature.
+        let texts = |r: &Value| r["checks"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let of_feature = texts(&run(&mut s, "frame.joint_plate.check", json!({ "feature": id })));
+        assert!(of_feature.iter().any(|t| t.contains("Timber")), "{bolt}: {of_feature:?}");
+        if screw {
+            assert!(of_feature.iter().any(|t| t == "pilot 4.2 mm = 0.7 d for 6 mm"), "{of_feature:?}");
+        }
+    }
+}
+
+/// Review Focus 4 and rulings 2, 3 and 5: hostile timber input from a script is refused by name,
+/// by the command and by its check of the same parameters, and changes nothing. Each case is a
+/// real joint: timber, or the steel K joint where a timber value meets steel.
+#[test]
+fn joint_plate_timber_refuses_hostile_values() {
+    let (mut s, members) = joint_plate_timber();
+    let (mut steel, steel_members) = joint_plate_k("SHS 100x100x5");
+    let timber = |extra: Value| joint_plate_timber_args(&s, &members, extra);
+    let on_steel = |extra: Value| joint_plate_timber_args(&steel, &steel_members, extra);
+    let loaded = {
+        let mut p = timber(json!({}));
+        p["joints"][0]["members"][0]["loaded"] = json!("yes");
+        p
+    };
+    let none = json!({"rules": null, "hole_diameter": "6.6", "pilot_diameter": "4.2"});
+    // (on steel, what the refusal names, the parameters with a null key left out, whether it is
+    // refused before evaluation)
+    let cases = [
+        (false, "`rules.bolt`", timber(json!({"rules": {"set": "timber", "bolt": "7 mm"}})), true),
+        (false, "unknown wood screw `M16`", timber(json!({"rules": {"set": "timber", "bolt": "M16"}})), true),
+        (false, "unknown bolt `6 mm`", timber(json!({"fixing": "bolt", "pilot_depth": null, "rules": {"set": "timber", "bolt": "6 mm"}})), true),
+        (false, "loaded", loaded, true),
+        (false, "rules.plate", timber(json!({"rules": {"set": "timber", "plate": "oak"}})), true),
+        (false, "Pilot Depth", timber(json!({"pilot_depth": "nan"})), true),
+        (false, "joint plate sizes must be", timber(json!({"pilot_depth": "-1"})), false),
+        (false, "pilots from both sides that would meet", timber(json!({"pilot_depth": "50"})), false),
+        (false, "not less than a member's depth", timber(json!({"pilot_depth": "100", "sides": "one"})), false),
+        (false, "`pilot_diameter` comes from the screw under the Timber rule set (0.7 d)", timber(json!({"pilot_diameter": "4.2"})), true),
+        (false, "`hole_diameter` comes from the wood screw", timber(json!({"hole_diameter": "6.6"})), true),
+        (false, "`pilot_depth` is required for a wood screw", timber(json!({"pilot_depth": null})), true),
+        (false, "`pilot_diameter` is required for a wood screw without a rule set", timber(json!({"rules": null, "hole_diameter": "6.6"})), true),
+        (false, "`pilot_depth` is for wood screws only", timber(json!({"fixing": "bolt", "rules": {"set": "timber", "bolt": "M16"}})), true),
+        (false, "the Timber rule set takes wood screws or bolts, not a rivet", timber(json!({"fixing": "rivet", "pilot_depth": null})), true),
+        (
+            false,
+            "a joint plate on timber takes wood screws or bolts",
+            timber(json!({"fixing": "rivet", "pilot_depth": null, "rules": null, "hole_diameter": "11"})),
+            false,
+        ),
+        (
+            false,
+            "the Eurocode rule set is for steel members, not timber",
+            timber(json!({"fixing": "bolt", "pilot_depth": null, "rules": {"set": "eurocode", "bolt": "M20"}})),
+            false,
+        ),
+        (false, "a joint plate on timber isn't welded", timber(json!({"weld": {"prep": "bevel_top"}})), false),
+        // A plate edge of 60 for M16 leaves no room for a hole on a 100 mm face, even at reach
+        // 400: nothing would hold the plate there.
+        (
+            false,
+            "Can't fit a hole on",
+            timber(json!({"fixing": "bolt", "sides": "one", "pilot_depth": null, "reach": 400, "edge_distance": "60",
+                "rules": {"set": "timber", "bolt": "M16"}})),
+            false,
+        ),
+        (
+            false,
+            solidcraft_doc::joint_plate::TIMBER_NEEDS_HOLES,
+            timber(json!({"lines": null, "fixing": null, "pilot_depth": null, "rules": null})),
+            true,
+        ),
+        (true, "isn't timber: a wood screw goes into timber", on_steel(none.clone()), false),
+        (true, "a wood screw goes into timber: the Eurocode rule set", on_steel(json!({"rules": {"set": "eurocode", "bolt": "M20"}})), true),
+        (
+            true,
+            "the Timber rule set is for timber members, not steel",
+            on_steel(json!({"fixing": "bolt", "pilot_depth": null, "rules": {"set": "timber", "bolt": "M16"}})),
+            false,
+        ),
+        (
+            true,
+            "`rules.plate` plywood is for the Timber rule set",
+            on_steel(json!({"fixing": "bolt", "pilot_depth": null, "rules": {"set": "eurocode", "bolt": "M20", "plate": "plywood"}})),
+            true,
+        ),
+    ];
+    for (on_steel, name, p, early) in cases {
+        let s = if on_steel { &mut steel } else { &mut s };
+        let p: Value = p.as_object().unwrap().iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            // A break the layout finds is refused by the command and listed by `.check` as an error.
+            let said = match &r {
+                Err(e) => e.to_string(),
+                Ok(v) => v["checks"].as_array().into_iter().flatten().filter(|c| c["level"] == "error").map(|c| c["text"].to_string()).collect(),
+            };
+            let refused = matches!(&r, Err(crate::EngineError::BadParams { .. })) || (!early && !said.is_empty());
             assert!(refused && said.contains(name), "{command} {name}: {r:?}");
             assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
         }

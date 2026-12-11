@@ -18,16 +18,18 @@ use solidcraft_ui_text::{format, tr};
 
 /// The built-in sets in the set pickers' order (this window's and the Joint Plate dialog's), with
 /// their names' message ids.
-pub(crate) const BUILT_IN: [(Set, &str); 4] = [
+pub(crate) const BUILT_IN: [(Set, &str); 5] = [
     (Set::None, "ui.joint_plate.set_none"),
     (Set::Eurocode, "ui.joint_plate.set_eurocode"),
     (Set::Aisc, "ui.joint_plate.set_aisc"),
     (Set::As, "ui.joint_plate.set_as"),
+    (Set::Timber, "ui.joint_plate.set_timber"),
 ];
 
-/// The bolts base set `set` takes, as a company set lists them.
+/// The bolts base set `set` takes, as a company set lists them: Timber's wood screws, then its bolts.
 fn base_bolts(set: Set) -> Vec<String> {
-    joint_rules::snapshot(set).map(|s| s.bolts.into_iter().map(|b| b.name).collect()).unwrap_or_default()
+    let Some(s) = joint_rules::snapshot(set) else { return Vec::new() };
+    s.timber.iter().flat_map(|t| &t.screws).chain(&s.bolts).map(|b| b.name.clone()).collect()
 }
 
 /// The set the window shows.
@@ -276,12 +278,16 @@ impl Manager {
 /// have has no row. Eurocode's holes show as the clearances of M12, M16 and M27 (EN 1090-2 Table
 /// 11's three ranges); the other sets' as each bolt's hole, the bolts a company set allows. A
 /// factor shows to 0.01 (ruling 3: AISC's 2⅔ as 2.67), with a company set's factor alongside; a
-/// hole to 0.0001 mm (13/16 in = 20.6375).
+/// hole to 0.0001 mm (13/16 in = 20.6375). Timber lists its wood screws' holes, then its bolts',
+/// then its own limits ([`timber_limits`]).
 fn limits(s: &Snapshot) -> Vec<(String, String, Limit)> {
     let edge = s.company.as_ref().map(|c| c.edge_factor);
     let pitch = s.company.as_ref().map(|c| c.pitch_factor);
     let factor = |l: &Limit, f: Option<f64>| value_text((l.value * 100.0).round() / 100.0, f);
     let mut rows: Vec<(String, String, Limit)> = Vec::new();
+    for b in s.timber.iter().flat_map(|t| &t.screws).filter(|b| s.bolt_allowed(&b.name)) {
+        rows.push((format("ui.joint_rules.screw_hole", &[("screw", &b.name)]), short(b.hole.value), b.hole.clone()));
+    }
     if s.set == Set::Eurocode {
         let clearance = |name: &str| s.bolt(name).map(|b| Limit { value: b.hole.value - b.d, ..b.hole.clone() });
         for (key, name) in
@@ -310,24 +316,58 @@ fn limits(s: &Snapshot) -> Vec<(String, String, Limit)> {
         "ui.joint_rules.edge_min"
     };
     let limits = [
-        (edge_min, Some(s.edge_min.clone()), edge),
+        (edge_min, s.edge_min.clone(), edge),
         ("ui.joint_rules.edge_min_machine", cut(1), edge),
         ("ui.joint_rules.edge_min_rolled", cut(2), edge),
-        ("ui.joint_rules.end_min", Some(s.end_min.clone()), edge),
-        ("ui.joint_rules.pitch_min", Some(s.pitch_min.clone()), pitch),
-        ("ui.joint_rules.gauge_min", Some(s.gauge_min.clone()), pitch),
+        ("ui.joint_rules.end_min", s.end_min.clone(), edge),
+        ("ui.joint_rules.pitch_min", s.pitch_min.clone(), pitch),
+        ("ui.joint_rules.gauge_min", s.gauge_min.clone(), pitch),
         ("ui.joint_rules.stagger_gauge", s.stagger_gauge.clone(), pitch),
-        ("ui.joint_rules.stagger_pair", Some(s.stagger_pair.clone()), pitch),
-        ("ui.joint_rules.pitch_max_factor", Some(s.pitch_max_factor.clone()), None),
-        ("ui.joint_rules.pitch_max_cap", Some(s.pitch_max_cap.clone()), None),
+        ("ui.joint_rules.stagger_pair", s.stagger_pair.clone(), pitch),
+        ("ui.joint_rules.pitch_max_factor", s.pitch_max_factor.clone(), None),
+        ("ui.joint_rules.pitch_max_cap", s.pitch_max_cap.clone(), None),
         ("ui.joint_rules.pitch_max_weathering_factor", weathering(0), None),
         ("ui.joint_rules.pitch_max_weathering_cap", weathering(1), None),
-        ("ui.joint_rules.edge_max_factor", Some(s.edge_max_factor.clone()), None),
+        ("ui.joint_rules.edge_max_factor", s.edge_max_factor.clone(), None),
         ("ui.joint_rules.edge_max_add", s.edge_max_add.clone(), None),
         ("ui.joint_rules.edge_max_cap", s.edge_max_cap.clone(), None),
         ("ui.joint_rules.punch", s.punch.clone(), None),
     ];
     rows.extend(limits.into_iter().filter_map(|(key, l, f)| l.map(|l| (label(key), factor(&l, f), l))));
+    if let Some(t) = &s.timber {
+        let scale = |f: Option<bool>| match f {
+            Some(true) => edge,
+            Some(false) => pitch,
+            None => None,
+        };
+        rows.extend(timber_limits(t).into_iter().map(|(label, l, f)| (label, factor(&l, scale(f)), l)));
+    }
+    rows
+}
+
+/// The Timber set's own rows: each rule family's spacings (the nail rules', then the bolt rules'),
+/// the plate factors on the nail rules, the plywood plate's edges and the pilot. Each with whether
+/// a company set's edge factor scales it (true), its pitch factor (false), or neither (none).
+fn timber_limits(t: &joint_rules::Timber) -> Vec<(String, Limit, Option<bool>)> {
+    let mut rows = vec![(tr!("ui.joint_rules.nail_max_d").to_string(), t.nail_max_d.clone(), None)];
+    for (rules, f) in [("ui.joint_rules.nail_rules", &t.nail), ("ui.joint_rules.bolt_rules", &t.bolt)] {
+        let named = |key: &str| format(key, &[("rules", tr(rules))]);
+        rows.extend([
+            (named("ui.joint_rules.timber_a1"), f.a1.clone(), Some(false)),
+            (named("ui.joint_rules.timber_a2"), f.a2.clone(), Some(false)),
+            (named("ui.joint_rules.timber_end_loaded"), f.end_loaded.clone(), Some(true)),
+            (named("ui.joint_rules.timber_end_unloaded"), f.end_unloaded.clone(), Some(true)),
+            (named("ui.joint_rules.timber_side"), f.side.clone(), Some(true)),
+        ]);
+    }
+    rows.extend([
+        (tr!("ui.joint_rules.bolt_end_floor").to_string(), t.bolt_end_floor.clone(), Some(true)),
+        (tr!("ui.joint_rules.steel_plate_factor").to_string(), t.steel_plate.clone(), None),
+        (tr!("ui.joint_rules.plywood_plate_factor").to_string(), t.plywood_plate.clone(), None),
+        (tr!("ui.joint_rules.plywood_edge_loaded").to_string(), t.plywood_edge_loaded.clone(), Some(true)),
+        (tr!("ui.joint_rules.plywood_edge_unloaded").to_string(), t.plywood_edge_unloaded.clone(), Some(true)),
+        (tr!("ui.joint_rules.pilot").to_string(), t.pilot.clone(), None),
+    ]);
     rows
 }
 

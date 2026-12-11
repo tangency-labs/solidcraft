@@ -22,7 +22,7 @@ const EXTRUDE_TOLERANCE: f64 = 1e-7;
 pub type Error = JointPlateFailure<KernelError>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use crate::joint_plate::{Axes, BevelFace, Edges, Lines, Note, stagger_gauge, stagger_pair};
+pub use crate::joint_plate::{Axes, Band, BevelFace, Edges, Lines, Note, stagger_gauge, stagger_pair};
 pub use crate::joint_plate_data::{BevelTool, HoleCut, Measured, Run, Sides, Slab};
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each
@@ -82,7 +82,7 @@ fn bevel_tool(tool: kj::BevelTool) -> BevelTool {
     }
 }
 
-/// How holes are laid out, within each member's flat face.
+/// How holes are laid out, within each member's band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoleSettings {
     /// Hole diameter d0.
@@ -95,6 +95,11 @@ pub struct HoleSettings {
     pub end_clear: f64,
     /// The hole lines.
     pub lines: Lines,
+    /// Where across a member hole centres may sit: [`Band::Flat`] on a tube's flat face,
+    /// [`Band::WholeLess`] a side distance in from a solid section's sides.
+    pub band: Band,
+    /// How deep each hole's pilot goes into its member, from each plated side; `None` for none.
+    pub pilot_depth: Option<f64>,
 }
 
 /// A joint's plates and packers.
@@ -194,7 +199,7 @@ impl Settings {
             thickness,
             sides,
             holes: holes.map(|h| {
-                let data::HoleSettings { d0, edge, pitch, end_clear, lines } = h;
+                let data::HoleSettings { d0, edge, pitch, end_clear, lines, band, pilot_depth } = h;
                 HoleSettings {
                     d0,
                     edge,
@@ -204,6 +209,12 @@ impl Settings {
                         data::Lines::One => Lines::One,
                         data::Lines::Two { gauge, staggered } => Lines::Two { gauge, staggered },
                     },
+                    band: match band {
+                        data::Band::Flat => Band::Flat,
+                        data::Band::Whole => Band::Whole,
+                        data::Band::WholeLess(x) => Band::WholeLess(x),
+                    },
+                    pilot_depth,
                 }
             }),
             fit_holes,
@@ -307,7 +318,7 @@ pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) 
 /// to l. A member whose top is under h by [`kj::MIN_PACKER`] or more gets near packers, less the
 /// hole circles, from its top to h on the joint frame; with both sides, one whose bottom is over
 /// l the same, from l to its bottom. A gap over 1e-6 mm and under the minimum is listed as thin.
-/// Each hole gets its axis and the plate and wall depths it passes ([`kj::hole_cuts`]).
+/// Each hole gets its axis and the plate, wall and pilot depths it passes ([`kj::hole_cuts`]).
 ///
 /// Each plate gets the edge runs, drawn at its face against the members, and the overhang runs,
 /// drawn at each member's face on its side; its outline's edge points on its outer face; and, with
@@ -318,9 +329,11 @@ pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) 
 ///
 /// # Errors
 /// [`Error::Refused`] for a measured body count other than the line count, a hole count to fit
-/// of 0 or without holes, a hole not narrower than a member's flat face, and the kernel's refusals (a thickness not positive, finite and within
-/// 1e6 mm, a member turned off square to the plate, a wall over half its member's depth and a
-/// bevel's land or angle out of range among them); the planar boolean's errors.
+/// of 0 or without holes, a hole that can't go on a member within its band ([`Band::misfit`]),
+/// and the kernel's refusals (a thickness not positive, finite and within 1e6 mm, a member turned
+/// off square to the plate, a wall over half its member's depth but not all of it, a pilot depth
+/// out of range or meeting the other side's, and a bevel's land or angle out of range among
+/// them); the planar boolean's errors.
 pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Result<Layout> {
     if measured.len() != joint.axes.len() {
         return Err(refused("one measured body per member line"));
@@ -336,10 +349,10 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let mut members: Vec<kj::Member> = laid.iter().map(|l| l.member).collect();
     let outline_spec = kj::OutlineSpec { edges: settings.edges, setback: settings.setback, cutback: settings.cutback };
     let hole_spec =
-        settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: kj::Band::Flat });
+        settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: h.band });
     // The kernel leaves such a member without holes; a typed hole that can't go on it is refused.
-    if hole_spec.is_some_and(|h| members.iter().any(|m| h.d0 >= m.flat)) {
-        return Err(refused("a hole as wide as a member's flat face, or wider"));
+    if let Some(reason) = hole_spec.and_then(|h| members.iter().find_map(|m| h.band.misfit(m, h.d0))) {
+        return Err(refused(reason));
     }
     let (reaches, short) = match (settings.fit_holes, &hole_spec) {
         (None, _) => (members.iter().map(|m| m.reach).collect(), Vec::new()),
@@ -369,7 +382,8 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let frame = kj::Frame::from_plane(&joint.frame);
     let walls: Vec<f64> = measured.iter().map(|m| m.wall).collect();
     let both = settings.sides == Sides::Both;
-    let holes = kj::hole_cuts(&frame, &laid, &walls, &holes, settings.thickness, both)
+    let pilot = settings.holes.and_then(|h| h.pilot_depth);
+    let holes = kj::hole_cuts(&frame, &laid, &walls, &holes, settings.thickness, both, pilot)
         .map_err(kernel)?
         .into_iter()
         .map(|c| HoleCut {
@@ -380,6 +394,8 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
             far_plate: c.far_plate,
             near_wall: c.near_wall,
             far_wall: c.far_wall,
+            pilot: c.pilot,
+            far_pilot: c.far_pilot,
         })
         .collect();
     let plate = |face: &Frame, (from, to): (f64, f64)| Slab { plane: face.to_plane(), region: region.clone(), from, to };

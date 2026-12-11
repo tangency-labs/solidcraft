@@ -822,6 +822,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             on: true,
             found: true,
             missing: Vec::new(),
+            loaded: vec![true; 2],
         });
         // Eurocode: every row of the Rules section, and the hole shown from the bolt.
         k.rules.set = 1;

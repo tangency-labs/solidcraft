@@ -510,10 +510,15 @@ on rule values and lengths, not coordinates.
    cut away.
 4. Builds the packer bodies.
 5. Cuts the member holes, limited to the members through participants: each hole's axis and
-   depths come with the layout (`HoleCut`), and a setscrew's thread point from
+   depths come with the layout (`HoleCut`, with a wood screw's pilot ranges from both sides; the
+   settings name the band holes sit in, `Band`, a timber bar's `WholeLess` side distance among
+   them), and a setscrew's thread point from
    `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
    `cad_geom::plate_layout::bore_point`).
 6. Stores the weld runs for display (`ModelState.joint_welds`, from the layout's `Run`s).
+
+Doc's own geometry goes through cad-geom too: a member's width and depth are `Aabb3::size` of
+its bounds in the joint's frame.
 
 All kernel calls go through `guard`.
 
@@ -755,17 +760,18 @@ edition before a set ships as anything other than "draft".
 | Setscrew engagement | ≥ 1.0–1.58 d by class and grade (8.8 in S355: 1.11 d), M12–M36 · EN 1993-1-8:2024 5.9.3 T5.10 ✓ | none found ? | none found ? |
 | Tube corner radius | SHS outside 1.6–2.4 T (T ≤ 6), 2.0–3.0 T (to 10), 2.4–3.6 T (over 10) · EN 10219-2 T3 ✓ | (same) | (same) |
 
-### Timber: EN 1995-1-1:2004 + A1 + A2, screws into solid wood
+### Timber: EN 1995-1-1:2004 + A1 + A2, screws and bolts into solid wood
 
 | Rule | Value |
 |---|---|
 | Small and large screws | d_ef ≤ 6: nail rules (8.3.1); larger: bolt rules (8.5.1); spacings use outer thread d · 8.7.1 + A2 ✓ |
 | Nail rules, pre-drilled, along the grain | a₁ 5 d, a₂ 3 d, loaded end 12 d, unloaded end 7 d, edge 3 d · T8.2 ✓ |
-| Bolt rules | a₁ 5 d, a₂ 4 d, loaded end max(7 d, 80), edge 3 d · T8.4 ✓ |
+| Bolt rules | a₁ 5 d, a₂ 4 d, loaded end max(7 d, 80), unloaded end 4 d (force along the grain, 150° ≤ α < 210°), edge 3 d · T8.4 ✓ (unloaded end: Swedish Wood, *Design of timber structures* vol. 2, Table 10.4) |
 | Steel plate on timber | nail spacings × 0.7, end and edge unchanged · 8.3.1.4 ✓ |
-| Plywood plate on timber | spacings × 0.85; plywood edges 3 d unloaded, (3 + 4 sin α) d loaded · 8.3.1.3 ✓ |
+| Plywood plate on timber | spacings × 0.85; plywood edges 3 d unloaded, (3 + 4 sin α) d loaded, taken as 7 d (sin α = 1) since α isn't known · 8.3.1.3 ✓ |
 | Pilot hole | above 6 mm and all hardwoods; threaded part about 70 % of shank · 10.4.5 ✓ |
-| Clearance in the plate | 5→5.5, 6→6.6, 8→9, 10→11 · ISO 273 medium ✓ |
+| Clearance in the plate | 4→4.5, 5→5.5, 6→6.6, 8→9, 10→11, 12→13.5 · ISO 273 medium ✓ |
+| Bolt holes in timber | d + 1 mm, used through plate and timber · 10.4.3 ? |
 
 ### Newer editions
 

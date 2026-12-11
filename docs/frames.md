@@ -933,8 +933,25 @@ has: the fillet leg's limits, the weld runs' lengths and a member with no weld; 
 notes: the packers it adds, gaps too thin to pack, an arc refused or a cut-back limited, and
 members that can't fit their holes.
 
-The members must be rectangular or square hollow sections, square to the plate (not turned about
-their axes), parallel to it and meeting at one point within 0.5 mm.
+The members must be rectangular or square hollow sections, or timber, square to the plate (not
+turned about their axes), parallel to it and meeting at one point within 0.5 mm.
+
+**Timber.** A member is timber when it is a `bar` and its body's material is wood: the built-in
+Oak, or a design material whose physical card's family is Wood. Assign the material to the member
+bodies (`material.assign`) before plating them; a bar of any other material is refused. A joint's
+members are all steel or all timber: a mixed joint is refused. A bar may lie either way up: the
+holes go through the depth it has under the plate. Timber takes wood screws or bolts (below), and
+no welds: the edge preparation must be `square`, `overhang` is ignored, no weld runs are drawn and
+no weld checks are made, so `lines: none` is refused ("a timber joint plate needs hole lines:
+timber takes no welds"); a saved one says so in its warning and checks. Top and hole chamfers
+still apply to the plate. Timber members of different depths get packers as tubes do. Each
+member's `loaded` (default true) says whether its end at the joint is loaded, which sets its end
+distance under the Timber set; the checks name each member and whether its end is loaded. A member
+that runs through the joint (a chord) has no end there, so it gets no end distance check and the
+dialog shows no Loaded End tick for it. The holes are all that hold a plate on timber, so a member
+with no hole on it fails ("Can't fit a hole on <member>", an error under Enforce, else a warning):
+fit the reach to the holes or give it a longer reach, or make the end clearance or the bolt or screw
+smaller (on a narrow face the side distance a₄ can leave a big fastener no room).
 
 **Edges and welds.** `weld` sets how the plate is welded to the members; every key is optional:
 
@@ -972,7 +989,8 @@ limits: one note says so. The toe, open-lap and galvanizing checks run under eve
 **Fixings.** `fixing` says what goes through the holes, and so which members they cut:
 
 - `bolt` (the default): the hole goes through the plate, both walls of the member and, with
-  `sides: both`, the far plate.
+  `sides: both`, the far plate. Through timber it is one hole through the plate and the whole
+  timber, ending at the timber's far face or, with `sides: both`, through the far plate.
 - `rivet`: a hole of the `hole_diameter` you type (required: take it from the rivet maker) through
   the plate and the near wall, and with plates on both sides the far wall too.
 - `setscrew`: the plate's clearance hole, and the near wall (the far wall too with plates on both
@@ -981,9 +999,16 @@ limits: one note says so. The toe, open-lap and galvanizing checks run under eve
   `hole_diameter`; with one the thread is `rules.bolt`, the hole is its clearance, and `thread` is
   refused.
 - `plug_weld`: a hole of the plug's diameter (`hole_diameter`, required) in the plate only.
+- `wood_screw` (timber only): the plate's clearance hole, and a pilot hole in the timber from each
+  plated side, `pilot_depth` deep (required). The pilot starts at the timber's face, under any
+  packer, and must stop short of the timber's far face; with plates on both sides the two pilots
+  share an axis, so twice the depth must be under the timber's depth. Without a rule set give the
+  plate's `hole_diameter` and the `pilot_diameter`, under it; under Timber both come from the screw
+  (ISO 273 medium, and 0.7 d), and `pilot_diameter` is refused. A wood screw into a member that
+  isn't timber, or that stops being timber when its material changes, fails by the member's name.
 
-`thread` with any other fixing is refused, and so is a `hole_diameter` as wide as a member's flat
-face. Under a rule set a rivet's or plug weld's hole is no bolt's: `rules.bolt` and the `minimum`
+`thread` with any other fixing is refused, and so are `pilot_depth` and `pilot_diameter`, and a
+`hole_diameter` as wide as a member's flat face. Under a rule set a rivet's or plug weld's hole is no bolt's: `rules.bolt` and the `minimum`
 and `typical` presets are refused, a rivet needs every spacing and its typed hole is d₀ for the
 spacing limits (the hole itself isn't checked), and a plug weld's spacings left out are the defaults
 (edge 30, pitch 60, gauge 55, end clearance 30 mm) with no limits until welds come. `rules.steel`
@@ -995,7 +1020,9 @@ so under AISC an inch `rules.bolt` is refused for a setscrew: pick a metric bolt
 **Rule sets.** Without `rules` (or with `rules: {"set": "none"}`) the hole sizes and distances are
 what you enter, and only the geometry is checked. `rules: {"set": "eurocode", "bolt": "M20"}` lays
 the holes out by EN 1993-1-8:2005 and EN 1090-2:2018, `"set": "aisc"` by AISC 360-22 with AWS
-D1.1:2025's welds, and `"set": "as"` by AS 4100:2020 with AS/NZS 5131. Every set is a **draft**: its
+D1.1:2025's welds, `"set": "as"` by AS 4100:2020 with AS/NZS 5131, and `"set": "timber"` by
+EN 1995-1-1:2004 + A1 + A2 (timber only; the others are for steel members, and each is refused on
+the other). Every set is a **draft**: its
 values are not yet signed off against a bought copy of the standards, and its checks say so. A
 limit no public source confirms (marked ? in the design's Appendix A, such as AISC's and AS's end
 distance) is never passed or failed: its check is an Info ending "unconfirmed: check by hand", and
@@ -1035,9 +1062,35 @@ such note. With a set:
 - `company` takes a company set in full, as one set of a rule-set file
   ([joint-rule-sets.md](formats/joint-rule-sets.md)) without `edition`: bigger spacings and only
   the listed bolts (from its base set's), thicknesses and hole making. Its `base` is `eurocode`,
-  `aisc` or `as`, and `set` must be it; a looser value is
+  `aisc`, `as` or `timber`, and `set` must be it; a looser value is
   refused, and the set's restrictions are checked like the limits. Scripts carry the set
   themselves: the command never reads your preferences.
+
+Under `"set": "timber"` the fixing is a wood screw or a bolt:
+
+- `bolt` names a wood screw (`4 mm`, `5 mm`, `6 mm`, `8 mm`, `10 mm` or `12 mm`, the screw's outer
+  thread diameter d; default `6 mm`) or a bolt (M12 to M36). A screw's plate hole is ISO 273
+  medium (6 mm: 6.6 mm) and its pilot 0.7 d (EN 1995-1-1 10.4.5); a bolt's hole is d + 1 mm
+  through plate and timber (10.4.3, unconfirmed: an Info to check by hand).
+- `plate` is what the plate is made of: `steel` (the default) or `plywood` (refused under the
+  steel sets). A plywood plate's body gets no material: assign it for its mass.
+- The grain runs along each member. A screw up to 6 mm follows the nail rules, a bigger screw or a
+  bolt the bolt rules: pitch a₁ (nail rules 5 d) and gauge a₂ (3 d), × 0.7 under a steel plate and
+  × 0.85 under plywood; bolt rules 5 d and 4 d, with no factor. The end distance a₃ follows each
+  member's `loaded`: nail rules 12 d loaded, 7 d unloaded; bolt rules max(7 d, 80 mm) loaded, 4 d
+  unloaded. The side distance a₄ (3 d) keeps the holes off the timber's sides. Under the nail rules
+  a plywood plate's edges are 7 d at a loaded member and 3 d at an unloaded one (8.3.1.3, a nailed
+  panel's clause); under the bolt rules, and for a steel plate, the plate's own edge distances
+  aren't an EN 1995 rule, and one Info says so, as one does for staggered lines.
+- `preset` fills the spacings left out as under the steel sets (`typical` by default): the edge
+  distance is a plywood plate's loaded edge under the nail rules or, for any other plate, a₄ as it
+  is (Typical doesn't raise it: no rule asks more); the end clearance the loaded end. A 6 mm screw
+  in a steel plate takes edge 18, pitch 30, gauge 20 and end 90 mm; an M16 bolt 48, 100, 80 and
+  140 mm.
+- `bolt_grade` and `steel` are kept (default `8.8` and `s355`) but Timber checks neither; `exc`,
+  `edge_grade`, `holes`, `exposed` and `edge_cut` are kept as under the other sets.
+- A company set may have `base: "timber"`; its `bolts` then list the set's screws and bolts, its
+  `edge_factor` scales a₃, a₄ and the plywood edges and its `pitch_factor` a₁ and a₂.
 
 The plate keeps the rule set's numbers as they were when it was made or last edited, so a later
 edition of a built-in set doesn't change it.
@@ -1053,7 +1106,10 @@ keeps the bolt if the set has it, else takes M20, and moves the grade and steel 
 defaults; Execution Class shows under Eurocode only, Edge Cutting under AS only. Under Custom and
 Enforce a bigger bolt moves each spacing below its new minimum up to it, with a note per value moved
 ("Edge distance 28 → 36 mm for M27"); under Custom and Warn only they're kept; a preset refills
-them. The Checks section lists `frame.joint_plate.check` `{params}` for the dialog's values, each
+them. On timber a new plate fits its reach to the holes, and an empty Pilot Depth is a hint worked
+out when the plate is made: half the depth under the plate (measured along the picked face's
+normal), or 0.4 of it with plates on both sides. The Checks section lists
+`frame.joint_plate.check` `{params}` for the dialog's values, each
 rule's check with its clause, edition and ✓ or ?: under Enforce every break is listed and OK is
 disabled until they're fixed or you switch to Warn only.
 Editing a joint plate opens the dialog with each joint on its own face. A joint whose member was

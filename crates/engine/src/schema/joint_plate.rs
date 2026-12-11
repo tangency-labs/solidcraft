@@ -5,7 +5,9 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::joint_plate::{Finish, Fixing, Overhang, Prep, Process};
-use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeCut, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
+use solidcraft_doc::joint_rules::{
+    self, BoltGrade, Company, Confidence, EdgeCut, EdgeGrade, Exc, HoleMaking, Mode, PlateMaterial, Preset, Set, SteelGrade,
+};
 
 /// A member meeting at a joint.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -16,6 +18,10 @@ pub struct MemberPick {
     /// This member's own reach, when it isn't the feature's.
     #[serde(default)]
     pub reach: Option<LengthExpr>,
+    /// Whether the member's end at the joint is loaded (a timber member's end distance follows
+    /// it). Default true.
+    #[serde(default)]
+    pub loaded: Option<bool>,
 }
 
 /// A joint: the face the plate lies on and the members meeting there.
@@ -102,6 +108,13 @@ pub struct JointPlateParams {
     /// A setscrew's thread without a rule set: an ISO metric coarse size, M3…M36.
     #[serde(default)]
     pub thread: Option<String>,
+    /// How deep a wood screw's pilot goes into the timber from each plated side; required for a
+    /// wood screw.
+    #[serde(default)]
+    pub pilot_depth: Option<LengthExpr>,
+    /// A wood screw's pilot diameter without a rule set, required then (under Timber, 0.7 d).
+    #[serde(default)]
+    pub pilot_diameter: Option<LengthExpr>,
     /// The rule set the plate follows; none (or `set: none`) checks geometry only.
     #[serde(default)]
     pub rules: Option<JointPlateRules>,
@@ -129,7 +142,8 @@ pub struct JointPlateRules {
     #[serde(default)]
     #[schemars(schema_with = "preset_schema")]
     pub preset: Option<Preset>,
-    /// One of the set's bolts (M12…M36; AISC also 1/2 in…1-1/2 in); required with a rule set.
+    /// One of the set's bolts (M12…M36; AISC also 1/2 in…1-1/2 in), or under Timber for a wood
+    /// screw one of its screws (4 mm…12 mm, default 6 mm); required with a rule set otherwise.
     #[serde(default)]
     pub bolt: Option<String>,
     /// One of the set's grades. Default the set's: 8.8 (Eurocode), a325 (AISC), 8.8/s (AS).
@@ -165,6 +179,11 @@ pub struct JointPlateRules {
     #[serde(default)]
     #[schemars(schema_with = "company_schema")]
     pub company: Option<Company>,
+    /// What the plate is made of, which the Timber set's checks read: steel (the default) or, under
+    /// Timber only, plywood.
+    #[serde(default)]
+    #[schemars(schema_with = "plate_schema")]
+    pub plate: Option<PlateMaterial>,
 }
 
 /// A joint plate's edge preparation and welds (#21885). A key that doesn't apply to `prep` is
@@ -216,7 +235,7 @@ fn finish_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["paint", "galvanized", null]})
 }
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": ["none", "eurocode", "aisc", "as"]})
+    json_schema!({"enum": ["none", "eurocode", "aisc", "as", "timber"]})
 }
 fn mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["enforce", "warn", null]})
@@ -237,7 +256,7 @@ fn holes_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["drilled", "punched", null]})
 }
 fn fixing_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": ["bolt", "rivet", "setscrew", "plug_weld"]})
+    json_schema!({"enum": ["bolt", "rivet", "setscrew", "plug_weld", "wood_screw"]})
 }
 fn steel_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["s235", "s275", "s355", "s420", "s460", "a500c", "a1085", "a847", "c250l0", "c350l0", "c450l0", null]})
@@ -245,19 +264,24 @@ fn steel_schema(_: &mut SchemaGenerator) -> Schema {
 fn edge_cut_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["sheared", "machine", "rolled", null]})
 }
+fn plate_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["steel", "plywood", null]})
+}
 fn confidence_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["checked", "unconfirmed", null]})
 }
 fn company_schema(_: &mut SchemaGenerator) -> Schema {
     let factor = json!({"type": "number", "minimum": 1, "maximum": 5});
-    let bolts = joint_rules::bolt_names();
+    // The steel sets' bolts and Timber's wood screws, named as its snapshot names them.
+    let mut bolts: Vec<String> = joint_rules::bolt_names().into_iter().map(String::from).collect();
+    bolts.extend(joint_rules::SCREWS.iter().map(|d| format!("{d} mm")));
     json_schema!({"anyOf": [{
         "type": "object",
         "additionalProperties": false,
         "required": ["name", "base", "edge_factor", "pitch_factor", "bolts", "thicknesses", "punching"],
         "properties": {
             "name": {"type": "string", "minLength": 1, "maxLength": joint_rules::MAX_NAME_CHARS},
-            "base": {"enum": ["eurocode", "aisc", "as"]},
+            "base": {"enum": ["eurocode", "aisc", "as", "timber"]},
             "edge_factor": factor,
             "pitch_factor": factor,
             "bolts": {"type": "array", "uniqueItems": true, "items": {"enum": bolts}},

@@ -1480,7 +1480,7 @@ const FLUSH_K: [(f64, f64); 3] = [(0.0, -100.0); 3];
 fn hole_cuts_follow_the_hole_centres() {
     let (ls, walls, hs) = k_laid(FLUSH_K);
     assert_eq!(hs.len(), 12);
-    let cuts = hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap();
+    let cuts = hole_cuts(&face(), &ls, &walls, &hs, 10.0, false, None).unwrap();
     assert_eq!(cuts.len(), hs.len());
     for (c, h) in cuts.iter().zip(&hs) {
         assert_eq!(c.member, h.member);
@@ -1493,7 +1493,7 @@ fn hole_cuts_follow_the_hole_centres() {
 #[test]
 fn bore_points_lie_on_the_bore_within_the_wall() {
     let (ls, walls, hs) = k_laid(FLUSH_K);
-    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false, None).unwrap() {
         let p = bore_point(c.origin, c.dir, 5.1, c.near_wall).unwrap();
         // 12.5 down the axis (the near wall's middle), 5.1 off it.
         let along = (p - c.origin).dot(c.dir);
@@ -1519,14 +1519,14 @@ fn bore_points_lie_on_the_bore_within_the_wall() {
 #[test]
 fn wall_depths_come_from_the_member() {
     let (ls, walls, hs) = k_laid(FLUSH_K);
-    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false, None).unwrap() {
         assert_eq!(c.plate, (0.0, 10.0));
         assert_eq!(c.far_plate, None);
         assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
     }
     // 80 deep braces centred on the chord: 10 mm packers between them and the plate.
     let (ls, walls, hs) = k_laid([(0.0, -100.0), (-10.0, -90.0), (-10.0, -90.0)]);
-    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false, None).unwrap() {
         let want = if c.member == 0 { ((10.0, 15.0), (105.0, 110.0)) } else { ((20.0, 25.0), (95.0, 100.0)) };
         assert_eq!((c.near_wall, c.far_wall), want, "{c:?}");
     }
@@ -1535,32 +1535,118 @@ fn wall_depths_come_from_the_member() {
         Err(Refused { reason, .. }) => reason,
         other => panic!("{other:?}"),
     };
-    let wall = "a wall not positive, finite and within half its member's depth";
+    let wall = "a wall not positive, finite and within half its member's depth or all of it";
     for w in [0.0, -5.0, f64::NAN, 50.5] {
         let walls = [5.0, w, 5.0];
-        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &hs, 10.0, false)), wall, "{w}");
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &hs, 10.0, false, None)), wall, "{w}");
     }
-    assert_eq!(reason(hole_cuts(&face(), &ls, &walls[..2], &hs, 10.0, false)), "one wall per member");
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls[..2], &hs, 10.0, false, None)), "one wall per member");
     let mut bad = hs.clone();
     bad[0].member = 3;
-    assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole on no member");
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false, None)), "a hole on no member");
     for x in [f64::NAN, 2e6] {
         let mut bad = hs.clone();
         bad[0].at.x = x;
-        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole centre not finite or past 1e6 mm");
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false, None)), "a hole centre not finite or past 1e6 mm");
     }
     let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..face() };
-    assert!(hole_cuts(&skew, &ls, &walls, &hs, 10.0, false).is_err());
-    assert!(hole_cuts(&face(), &ls, &walls, &hs, f64::NAN, false).is_err());
+    assert!(hole_cuts(&skew, &ls, &walls, &hs, 10.0, false, None).is_err());
+    assert!(hole_cuts(&face(), &ls, &walls, &hs, f64::NAN, false, None).is_err());
 }
 
 #[test]
 fn both_sides_give_the_far_plate() {
     let (ls, walls, hs) = k_laid(FLUSH_K);
-    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, true).unwrap() {
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, true, None).unwrap() {
         assert_eq!(c.far_plate, Some((110.0, 120.0)));
         assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+        assert_eq!((c.pilot, c.far_pilot), (None, None));
     }
+}
+
+/// A solid 100 x 100 bar chord with 80 x 80 bar braces centred on it, each wall its whole depth.
+const BARS: [(f64, f64); 3] = [(0.0, -100.0), (-10.0, -90.0), (-10.0, -90.0)];
+const BAR_WALLS: [f64; 3] = [100.0, 80.0, 80.0];
+
+#[test]
+fn solid_section_walls_span_the_depth() {
+    let (ls, _, hs) = k_laid(BARS);
+    for c in hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, true, None).unwrap() {
+        // Under the 10 mm plate: the chord 10..110, the braces (under 10 mm packers) 20..100.
+        let depth = if c.member == 0 { (10.0, 110.0) } else { (20.0, 100.0) };
+        assert_eq!((c.near_wall, c.far_wall), (depth, depth), "{c:?}");
+    }
+    // Bound noise within 1e-6 under the depth is the depth, and so is any wall over it (a bar's
+    // larger side, whichever way up it lies); under it, a wall neither half nor whole.
+    for near in [[100.0 + 5e-5, 80.0 - 5e-5, 80.0], [100.0, 100.0, 1e6]] {
+        for c in hole_cuts(&face(), &ls, &near, &hs, 10.0, false, None).unwrap() {
+            let depth = if c.member == 0 { (10.0, 110.0) } else { (20.0, 100.0) };
+            assert_eq!((c.near_wall, c.far_wall), (depth, depth), "{near:?}: {c:?}");
+        }
+    }
+    let reason = |r: Result<Vec<HoleCut>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    for w in [79.9, 60.0, 40.1] {
+        assert_eq!(
+            reason(hole_cuts(&face(), &ls, &[100.0, w, 80.0], &hs, 10.0, false, None)),
+            "a wall not positive, finite and within half its member's depth or all of it",
+            "{w}"
+        );
+    }
+}
+
+#[test]
+fn pilot_ranges_follow_the_pilot_depth() {
+    let (ls, _, hs) = k_laid(BARS);
+    for both in [false, true] {
+        for c in hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, both, Some(30.0)).unwrap() {
+            // From the near wall's start down 30; with both sides, up 30 from the far wall's end.
+            let (top, bottom) = if c.member == 0 { (10.0, 110.0) } else { (20.0, 100.0) };
+            assert_eq!(c.pilot, Some((top, top + 30.0)), "{c:?}");
+            let far = both.then_some((bottom - 30.0, bottom));
+            assert_eq!(c.far_pilot, far, "{c:?}");
+        }
+    }
+    // The chord's: near 10..40, far 80..110.
+    let c = hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, true, Some(30.0)).unwrap()[0];
+    assert_eq!(c.member, 0);
+    assert_eq!((c.pilot, c.far_pilot), (Some((10.0, 40.0)), Some((80.0, 110.0))));
+    // Hostile depths: not finite, not positive, or as deep as the 80 mm braces.
+    let reason = |r: Result<Vec<HoleCut>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    for p in [f64::NAN, f64::INFINITY, 0.0, -1.0, 80.0, 1e7] {
+        assert_eq!(
+            reason(hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, false, Some(p))),
+            "a pilot depth not finite, not positive or not less than a member's depth",
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn pilots_that_meet_are_refused() {
+    let (ls, _, hs) = k_laid(BARS);
+    let meet = "pilots from both sides that would meet: a pilot depth of half a member's depth or more";
+    let reason = |r: Result<Vec<HoleCut>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    // 50 from each side of the 100 mm chord meet; 40 meet in the 80 mm braces.
+    for p in [50.0, 40.0] {
+        assert_eq!(reason(hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, true, Some(p))), meet, "{p}");
+        // One side: a single pilot, shorter than every member.
+        assert!(hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, false, Some(p)).is_ok());
+    }
+    assert!(hole_cuts(&face(), &ls, &BAR_WALLS, &hs, 10.0, true, Some(39.9)).is_ok());
+    // The chord's own depth: with 120 mm braces, 50 a side meets in the 100 mm chord only.
+    let (ls, _, hs) = k_laid([(0.0, -100.0), (0.0, -120.0), (0.0, -120.0)]);
+    let walls = [100.0, 120.0, 120.0];
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &hs, 10.0, true, Some(50.0))), meet);
+    assert!(hole_cuts(&face(), &ls, &walls, &hs, 10.0, true, Some(49.9)).is_ok());
 }
 
 /// A frame whose normal is world x, so heights and in-plane axes can't be mixed up.

@@ -23,7 +23,7 @@
 //! | [`lifted`]          | a frame moved along its normal: a plate's or a packer's plane         |
 //! | [`levels`]          | the plates' heights and ranges and each member's gap under them       |
 //! | [`thin_gaps`]       | the gaps too thin for a packer                                        |
-//! | [`hole_cuts`]       | each hole's axis and the plate and wall depths it passes              |
+//! | [`hole_cuts`]       | each hole's axis and the plate, wall and pilot depths it passes       |
 //! | [`bore_point`]      | a point on a hole's bore, within a depth range along its axis         |
 //! | [`bevel_tools`]     | the solids that, cut from the plate, bevel its edge along runs        |
 //! | [`run_points`]      | a run's pieces as points in 3D at a height, for drawing               |
@@ -317,6 +317,47 @@ pub enum Band {
     WholeLess(f64),
 }
 
+impl Band {
+    /// How far either side of `m`'s axis the centre of a hole `d0` wide may sit; negative where
+    /// none may.
+    fn limit(self, m: &Member, d0: f64) -> f64 {
+        match self {
+            Band::Flat => 0.5 * (m.flat - d0),
+            Band::Whole => 0.5 * (m.width - d0),
+            Band::WholeLess(x) => 0.5 * m.width - x,
+        }
+    }
+
+    /// Why a hole `d0` wide can't go on `m` within this band, if it can't: a hole as wide as the
+    /// flat face ([`Band::Flat`]) or the member, or wider; or, for [`Band::WholeLess`] (whose
+    /// centres may sit on the axis), a side distance over half the member's width, not finite or
+    /// under half the hole's diameter. [`holes`] reads only the band's limit, so it leaves a
+    /// member without holes only where that is negative; a caller with typed sizes refuses every
+    /// misfit by this reason.
+    pub fn misfit(self, m: &Member, d0: f64) -> Option<&'static str> {
+        let limit = self.limit(m, d0);
+        // Written so a NaN misfits too.
+        let fits = match self {
+            Band::Flat | Band::Whole => limit > 0.0,
+            Band::WholeLess(x) => {
+                // A side distance under half the hole would let the hole break out of the side.
+                if !(x.is_finite() && x >= 0.5 * d0) {
+                    return Some("a side distance not finite or under half the hole's diameter");
+                }
+                limit >= 0.0 && d0 < m.width
+            }
+        };
+        if fits {
+            return None;
+        }
+        Some(match self {
+            Band::Flat => "a hole as wide as a member's flat face, or wider",
+            Band::Whole => "a hole as wide as a member, or wider",
+            Band::WholeLess(_) => "a hole as wide as a member, or a side distance over half a member's width",
+        })
+    }
+}
+
 /// The hole lines along each member.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lines {
@@ -447,11 +488,7 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
     for (mi, m) in members.iter().enumerate() {
         let strip = m.strip();
         let at = |along: f64, across: f64| strip_point(&strip, along, across);
-        let band_lim = match band {
-            Band::Flat => 0.5 * (m.flat - d0),
-            Band::Whole => 0.5 * (m.width - d0),
-            Band::WholeLess(x) => 0.5 * m.width - x,
-        };
+        let band_lim = band.limit(m, d0);
         // A through member ignores branches.
         let others: Vec<Strip> =
             members.iter().enumerate().filter(|&(qi, q)| qi != mi && (q.through || !m.through)).map(|(_, q)| q.strip()).collect();
@@ -1243,18 +1280,35 @@ pub struct HoleCut {
     pub near_wall: (f64, f64),
     /// The member's far wall: from its bottom face up by its wall.
     pub far_wall: (f64, f64),
+    /// The pilot hole from the near wall's start, as deep as the pilot depth.
+    pub pilot: Option<(f64, f64)>,
+    /// The pilot hole from the far wall's end, as deep, with both sides plated.
+    pub far_pilot: Option<(f64, f64)>,
 }
 
 /// Each of `holes`' axis and depths in the joint `frame`: the near plate sits on the highest top
 /// of `laid`, `thickness` thick, and the far plate, when `both`, under the lowest bottom; member
-/// `i`'s tube wall is `walls[i]`.
+/// `i`'s wall is `walls[i]`, a tube's wall or a solid section's whole depth: a wall of the depth or
+/// more (or within 1e-6 under it) is taken as the depth, so a solid section may pass its larger
+/// side whichever way up it lies. With a `pilot` depth each hole gets its pilot from the near
+/// wall's start, and with `both` one from the far wall's end too.
 ///
 /// # Errors
 ///
 /// `InvalidInput` for a frame whose axes are not orthonormal, [`levels`]' refusals, a wall count
-/// other than the member count, a wall not positive, finite and within half its member's depth,
+/// other than the member count, a wall not positive, finite and within half its member's depth
+/// or at least all of it, a pilot depth not finite, not positive or not less than a member's
+/// depth, with `both` two pilots that would meet (a pilot depth of half a member's depth or more),
 /// a hole on no member, and a hole centre not finite or past 1e6 mm.
-pub fn hole_cuts(frame: &Frame, laid: &[Laid], walls: &[f64], holes: &[Hole], thickness: f64, both: bool) -> Result<Vec<HoleCut>> {
+pub fn hole_cuts(
+    frame: &Frame,
+    laid: &[Laid],
+    walls: &[f64],
+    holes: &[Hole],
+    thickness: f64,
+    both: bool,
+    pilot: Option<f64>,
+) -> Result<Vec<HoleCut>> {
     let plane = frame.to_plane();
     if !plane_is_orthonormal(&plane) {
         return Err(invalid("a frame that is not orthonormal"));
@@ -1263,8 +1317,31 @@ pub fn hole_cuts(frame: &Frame, laid: &[Laid], walls: &[f64], holes: &[Hole], th
     if walls.len() != laid.len() {
         return Err(invalid("one wall per member"));
     }
-    if !laid.iter().zip(walls).all(|(l, &w)| w.is_finite() && w > 0.0 && 2.0 * w <= l.top - l.bottom) {
-        return Err(invalid("a wall not positive, finite and within half its member's depth"));
+    // A solid section's wall is its whole depth: from `laid`'s 1e-6 under it up, the depth itself.
+    let solid = |w: f64, depth: f64| w >= depth - SQUARE * w.max(depth);
+    let walls: Vec<f64> = laid
+        .iter()
+        .zip(walls)
+        .map(|(l, &w)| {
+            let depth = l.top - l.bottom;
+            let positive = w.is_finite() && w > 0.0;
+            if positive && 2.0 * w <= depth {
+                Ok(w)
+            } else if positive && solid(w, depth) {
+                Ok(depth)
+            } else {
+                Err(invalid("a wall not positive, finite and within half its member's depth or all of it"))
+            }
+        })
+        .collect::<Result<_>>()?;
+    if let Some(p) = pilot {
+        let depths = || laid.iter().map(|l| l.top - l.bottom);
+        if !(p.is_finite() && p > 0.0 && depths().all(|d| p < d)) {
+            return Err(invalid("a pilot depth not finite, not positive or not less than a member's depth"));
+        }
+        if both && !depths().all(|d| 2.0 * p < d) {
+            return Err(invalid("pilots from both sides that would meet: a pilot depth of half a member's depth or more"));
+        }
     }
     let n = plane.normal();
     // The near plate's outer face, in the frame's z, and the far plate's inner face below it.
@@ -1286,6 +1363,8 @@ pub fn hole_cuts(frame: &Frame, laid: &[Laid], walls: &[f64], holes: &[Hole], th
                 far_plate: both.then_some((far, far + thickness)),
                 near_wall: (top, top + wall),
                 far_wall: (bottom - wall, bottom),
+                pilot: pilot.map(|p| (top, top + p)),
+                far_pilot: pilot.filter(|_| both).map(|p| (bottom - p, bottom)),
             })
         })
         .collect()

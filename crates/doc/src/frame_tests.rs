@@ -891,7 +891,13 @@ fn joint_design(
             sk.add_line_pts(a, b, Some(id)).unwrap();
         }
         let s = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: (*plane).into() }, sketch: sk }, None).unwrap();
-        let member = serde_json::json!({"type": "frame_member", "path_sketch": s, "profile": profile, "corner": "auto"});
+        // A profile may carry its member's turn about the line (`angle`).
+        let mut profile = profile.clone();
+        let angle = profile.as_object_mut().and_then(|o| o.remove("angle"));
+        let mut member = serde_json::json!({"type": "frame_member", "path_sketch": s, "profile": profile, "corner": "auto"});
+        if let Some(angle) = angle {
+            member["angle"] = angle;
+        }
         let m = doc.add_feature(serde_json::from_value(member).unwrap(), None).unwrap();
         feature_of.extend(lines.iter().map(|l| (l.0, m)));
     }
@@ -2222,6 +2228,498 @@ fn removing_the_plate_restores_the_members() {
     let undone = evaluated(&doc);
     assert_eq!(member_bodies(&undone), cut);
     assert!(undone.state().threads.iter().any(|t| t.feature == id));
+}
+
+/// A 100 × 100 bar.
+fn bar100() -> serde_json::Value {
+    serde_json::json!({"source": "library", "profile": {"kind": "bar", "width": "100", "height": "100"}})
+}
+
+/// The K joint of [`k_joint`] in 100 × 100 bars, or with `braces` (a profile) the chord a bar and
+/// the braces of that profile; the bodies on the lines `oak` made of Oak, then the plate changed
+/// by `extra` evaluated again.
+fn timber_k_joint(braces: Option<serde_json::Value>, oak: &[&str], extra: serde_json::Value) -> (crate::Document, crate::Model, u64) {
+    let [chord, b1, b2] = k_lines();
+    let members = match braces {
+        None => vec![(bar100(), "XY", vec![chord, b1, b2])],
+        Some(profile) => vec![(bar100(), "XY", vec![chord]), (profile, "XY", vec![b1, b2])],
+    };
+    oak_design(members, oak, extra)
+}
+
+/// The K joint's lines: the chord (−500,0)→(500,0), braces b1 (0,0)→(300,300) and b2
+/// (0,0)→(−300,300).
+fn k_lines() -> [FrameLine; 3] {
+    [("chord", (-500.0, 0.0), (500.0, 0.0)), ("b1", (0.0, 0.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))]
+}
+
+/// The joint plate design of `members` ([`joint_design`] on the chord, b1 and b2), the bodies on
+/// the lines `oak` made of Oak, then the plate changed by `extra` evaluated again.
+fn oak_design(
+    members: Vec<(serde_json::Value, &str, Vec<FrameLine>)>,
+    oak: &[&str],
+    extra: serde_json::Value,
+) -> (crate::Document, crate::Model, u64) {
+    let (mut doc, model, id) = joint_design(&members, &["chord", "b1", "b2"], extra);
+    for b in &model.state().bodies {
+        if b.frame_member_line.as_deref().is_some_and(|l| oak.contains(&l)) {
+            doc.materials.insert(b.name.clone(), "Oak".into());
+        }
+    }
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    (doc, model, id)
+}
+
+/// Every member of the timber K joint.
+const TIMBER: [&str; 3] = ["chord", "b1", "b2"];
+
+/// `extra` with `change`'s keys set.
+fn with(extra: &serde_json::Value, change: serde_json::Value) -> serde_json::Value {
+    let mut extra = extra.clone();
+    for (k, v) in change.as_object().unwrap() {
+        extra[k] = v.clone();
+    }
+    extra
+}
+
+/// Review Focus 1: a steel plate on the timber K joint (100 deep), 6 mm wood screws on both sides
+/// under no rule set: each plate's holes are 6.6 mm and each hole's pilots, 4.2 mm, go 30 mm into
+/// the timber from each face (2 × 30 < 100, so they don't meet), so the members, keeping their
+/// names and lines, lose n × 2 × π × 2.1² × 30. Stored plates that don't fit timber fail, saying
+/// why.
+#[test]
+fn wood_screws_cut_pilots_from_both_sides() {
+    let (_, base, base_id) = timber_k_joint(None, &TIMBER, serde_json::json!({"sides": "both", "hole_diameter": "6.6"}));
+    assert_eq!(error_of(&base, base_id), "");
+    let screws = serde_json::json!({"sides": "both", "lines": "one", "fixing": "wood_screw", "hole_diameter": "6.6",
+        "pilot_diameter": "4.2", "pilot_depth": "30"});
+    let (doc, model, id) = timber_k_joint(None, &TIMBER, screws.clone());
+    assert_eq!(error_of(&model, id), "");
+    let n = plate_holes(&base, base_id, &model, id, 6.6);
+    let plates = joint_plate_bodies(&model, id);
+    assert_eq!(plates.len(), 2, "two plates, no packers: {plates:?}");
+    assert!((plates[0].1 - plates[1].1).abs() <= 1e-6 * plates[0].1, "the far plate has the same holes: {plates:?}");
+    let want = n * 2.0 * PI * 2.1 * 2.1 * 30.0;
+    let lost = member_loss(&base, &model);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    // Plated on one side, only the near pilot is cut (Task 2 review, Minor 5).
+    let (_, one, one_id) = timber_k_joint(None, &TIMBER, serde_json::json!({"hole_diameter": "6.6"}));
+    let (_, model_one, id_one) = timber_k_joint(None, &TIMBER, with(&screws, serde_json::json!({"sides": "one"})));
+    assert_eq!(error_of(&model_one, id_one), "");
+    let n = plate_holes(&one, one_id, &model_one, id_one, 6.6);
+    let want = n * PI * 2.1 * 2.1 * 30.0;
+    let lost = member_loss(&one, &model_one);
+    assert!((lost - want).abs() <= 1e-6 * want, "one side: {lost} vs {want}");
+    // The fixing and its pilot are stored by their JSON names.
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    assert_eq!((&saved["fixing"], &saved["pilot_depth"], &saved["pilot_diameter"]), (&"wood_screw".into(), &"30".into(), &"4.2".into()));
+    for (change, why) in [
+        (serde_json::json!({"pilot_depth": "50"}), "pilots from both sides that would meet"),
+        (serde_json::json!({"pilot_depth": "100", "sides": "one"}), "a pilot depth not finite, not positive or not less than a member's depth"),
+        (serde_json::json!({"pilot_depth": null}), "a wood screw joint plate needs a pilot depth"),
+        (serde_json::json!({"pilot_diameter": null}), "a wood screw joint plate needs a pilot diameter"),
+        (serde_json::json!({"pilot_diameter": "6.6"}), "a wood screw's pilot diameter must be less than the plate's hole diameter"),
+        (serde_json::json!({"pilot_depth": "-1"}), "joint plate sizes must be"),
+        (serde_json::json!({"fixing": "bolt"}), "a joint plate's pilot depth and pilot diameter are for wood screws only"),
+        (serde_json::json!({"fixing": "rivet", "pilot_depth": null, "pilot_diameter": null}), "a joint plate on timber takes wood screws or bolts"),
+        (serde_json::json!({"rules": eurocode_rules("warn")}), "the Eurocode rule set is for steel members, not timber"),
+        (serde_json::json!({"weld": {"prep": "bevel_top"}}), "a joint plate on timber isn't welded: its edge preparation must be square"),
+    ] {
+        let (_, model, id) = timber_k_joint(None, &TIMBER, with(&screws, change.clone()));
+        let error = error_of(&model, id);
+        assert!(error.contains(why) && error.len() < 300, "{change}: {error}");
+        assert!(member_bodies(&model) == member_bodies(&base), "{change}: the members stay whole");
+    }
+}
+
+/// An M12 bolt at 13 mm through the timber K joint under no rule set: each hole passes the near
+/// plate, the whole 100 mm of timber and, plated on both sides, the far plate; with one plate it
+/// ends at the timber's far face (Task 2 review, Minor 5). Either way the members lose
+/// n × π × 6.5² × 100.
+#[test]
+fn a_bolt_goes_through_the_timber() {
+    for sides in ["both", "one"] {
+        let (_, base, base_id) = timber_k_joint(None, &TIMBER, serde_json::json!({"sides": sides, "hole_diameter": "13"}));
+        let (_, model, id) = timber_k_joint(None, &TIMBER, serde_json::json!({"sides": sides, "lines": "one", "hole_diameter": "13"}));
+        assert_eq!(error_of(&model, id), "", "{sides}");
+        let n = plate_holes(&base, base_id, &model, id, 13.0);
+        let plates = joint_plate_bodies(&model, id);
+        assert_eq!(plates.len(), if sides == "both" { 2 } else { 1 }, "{sides}: {plates:?}");
+        assert!((plates[0].1 - plates[plates.len() - 1].1).abs() <= 1e-6 * plates[0].1, "the far plate has the same holes: {plates:?}");
+        let want = n * PI * 6.5 * 6.5 * 100.0;
+        let lost = member_loss(&base, &model);
+        assert!((lost - want).abs() <= 1e-6 * want, "{sides}: {lost} vs {want}");
+    }
+}
+
+/// A 60 × 100 oak bar lies either way up (Task 2 review, Important 1): turned or not, it's plated
+/// on its 60 face (100 deep) or its 100 face (60 deep). An M12 bolt at 13 through both plates
+/// passes the whole depth under each, so the members lose n × π × 6.5² × the depth; under the
+/// Timber set a 6 mm screw's side distance on one line is half the face's width.
+#[test]
+fn timber_bars_either_way_up() {
+    let mut depths = Vec::new();
+    for angle in ["0 deg", "90 deg"] {
+        let bar = serde_json::json!({"source": "library", "profile": {"kind": "bar", "width": "60", "height": "100"}, "angle": angle});
+        let joint = |extra: serde_json::Value| oak_design(vec![(bar.clone(), "XY", k_lines().to_vec())], &TIMBER, extra);
+        let (_, base, base_id) = joint(serde_json::json!({"sides": "both", "hole_diameter": "13"}));
+        let st = base.state();
+        let chord = st.bodies.iter().find(|b| b.frame_member_line.as_deref() == Some("chord")).unwrap();
+        let bounds = chord.body.exact_bounds().unwrap();
+        let (face, depth) = (bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
+        depths.push(depth.round());
+        let bolts = serde_json::json!({"sides": "both", "lines": "one", "hole_diameter": "13", "edge_distance": "25", "pitch": "40",
+            "end_clearance": "40"});
+        let (_, model, id) = joint(bolts);
+        assert_eq!(error_of(&model, id), "", "{angle}");
+        let n = plate_holes(&base, base_id, &model, id, 13.0);
+        let want = n * PI * 6.5 * 6.5 * depth;
+        let lost = member_loss(&base, &model);
+        assert!((lost - want).abs() <= 1e-6 * want, "{angle}: {lost} vs {want}");
+        let (doc, model, id) = joint(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({})));
+        assert_eq!(error_of(&model, id), "", "{angle}");
+        let text = format!("member chord (nail rules, d ≤ 6): side distance {} mm ≥ 3 d = 18 mm", crate::frame::short(face / 2.0));
+        let checks = plate_checks(&doc, &model, id);
+        assert!(checks.iter().any(|c| c.level == crate::joint_plate::Level::Ok && c.text == text), "{angle}: {checks:?}");
+    }
+    depths.sort_by(f64::total_cmp);
+    assert_eq!(depths, [60.0, 100.0]);
+}
+
+/// Review Focus 2: a wood screwed plate whose chord stops being wood (its material removed, made
+/// Steel, or a design material that isn't wood) fails on rebuild naming it, the members left
+/// whole; Oak, or a design material whose card is wood, builds it again as it was. A model kept
+/// from one edit to the next says the same as a new one, though only a material changed.
+#[test]
+fn a_member_that_stops_being_timber_fails_the_plate() {
+    let screws = serde_json::json!({"lines": "one", "fixing": "wood_screw", "hole_diameter": "6.6", "pilot_diameter": "4.2", "pilot_depth": "30"});
+    let (_, base, _) = timber_k_joint(None, &TIMBER, serde_json::json!({}));
+    let (mut doc, model, id) = timber_k_joint(None, &TIMBER, screws);
+    assert_eq!(error_of(&model, id), "");
+    let cut = member_bodies(&model);
+    assert_ne!(cut, member_bodies(&base));
+    let chord = cut.iter().find(|m| m.0 == "chord").unwrap().1.clone();
+    let card = |family: &str| {
+        let card = serde_json::json!({"schema_version": 1, "designation": "Original synthetic fixture", "family": family,
+            "sources": [{"id": "test", "title": "Analytic synthetic data, not a material specification", "kind": "illustrative", "license": "MIT OR Apache-2.0"}],
+            "properties": [{"data": {"kind": "density", "kg_m3": 500.0}, "source_id": "test"}]});
+        Some(crate::physical_material::ValidatedCard::from_value(&card).unwrap())
+    };
+    doc.user_materials.push(crate::UserMaterial { name: "Pine".into(), density: 0.5, appearance: None, physical_card: card("wood") });
+    doc.user_materials.push(crate::UserMaterial { name: "Resin".into(), density: 1.2, appearance: None, physical_card: card("polymer") });
+    let rebuilt = |doc: &crate::Document| {
+        let mut m = crate::Model::new();
+        m.evaluate(doc);
+        m
+    };
+    let mut kept = model;
+    for material in [None, Some("Steel"), Some("Resin")] {
+        match material {
+            None => doc.materials.remove(&chord),
+            Some(m) => doc.materials.insert(chord.clone(), m.into()),
+        };
+        kept.evaluate(&doc);
+        for model in [&rebuilt(&doc), &kept] {
+            let error = error_of(model, id);
+            assert!(error.contains("member chord isn't timber: a wood screw goes into timber"), "{material:?}: {error}");
+            assert_eq!(member_bodies(model), member_bodies(&base), "{material:?}: the members stay whole");
+        }
+    }
+    for wood in ["Pine", "Oak"] {
+        doc.materials.insert(chord.clone(), wood.into());
+        kept.evaluate(&doc);
+        for model in [&rebuilt(&doc), &kept] {
+            assert_eq!(error_of(model, id), "", "{wood}");
+            assert_eq!(member_bodies(model), cut, "{wood}");
+        }
+    }
+}
+
+/// A joint's members are all steel or all timber: an oak chord with steel tube braces is refused,
+/// and so is a bar that isn't wood.
+#[test]
+fn a_mixed_joint_is_refused() {
+    let (_, model, id) = timber_k_joint(Some(shs("SHS 100x100x5")), &["chord"], serde_json::json!({"lines": "one", "hole_diameter": "13"}));
+    let error = error_of(&model, id);
+    assert!(error.contains("joint of chord, b1, b2: not supported yet: a joint plate's members must be all steel or all timber"), "{error}");
+    let (_, model, id) = timber_k_joint(None, &["chord", "b1"], serde_json::json!({"lines": "one", "hole_diameter": "13"}));
+    let error = error_of(&model, id);
+    assert!(error.contains("not supported yet: a joint plate takes rectangular hollow sections, or bars of wood"), "{error}");
+}
+
+/// Ruling 3: a plate on timber has no weld runs, no weld checks and no "no weld" warning. With no
+/// holes it is held by nothing: its warning and checks say it needs hole lines (Task 2 review,
+/// Minor 4).
+#[test]
+fn timber_joints_draw_no_weld_runs() {
+    use crate::joint_plate::TIMBER_NEEDS_HOLES;
+    for (extra, warning) in
+        [(serde_json::json!({"sides": "both", "lines": "one", "hole_diameter": "13"}), ""), (serde_json::json!({}), TIMBER_NEEDS_HOLES)]
+    {
+        let (doc, model, id) = timber_k_joint(None, &TIMBER, extra.clone());
+        assert_eq!(error_of(&model, id), "", "{extra}");
+        assert_eq!(warning_of(&model, id), warning, "{extra}");
+        assert!(joint_welds(&model, id).is_empty(), "{extra}");
+        let checks = plate_checks(&doc, &model, id);
+        let (needs, rest): (Vec<_>, Vec<_>) = checks.iter().partition(|c| c.text == TIMBER_NEEDS_HOLES);
+        assert_eq!(
+            needs.iter().map(|c| c.level).collect::<Vec<_>>(),
+            if warning.is_empty() { vec![] } else { vec![crate::joint_plate::Level::Warn] }
+        );
+        assert!(rest.iter().all(|c| !c.text.contains("weld") && !c.text.contains("fillet")), "{extra}: {checks:?}");
+    }
+}
+
+/// The timber K joint's plate settings under the Timber set (Enforce) with fastener `bolt` (a wood
+/// screw, pilot 30 deep, for a screw size; else a bolt) on a `plate` plate: one line, the set's
+/// plate hole, `spacing`'s edge distance, pitch, gauge and end clearance, then `extra`'s keys.
+fn timber_set(bolt: &str, plate: &str, spacing: [f64; 4], extra: serde_json::Value) -> serde_json::Value {
+    use crate::joint_rules::{Set, snapshot};
+    let mm = crate::frame::short;
+    let screw = !bolt.starts_with('M');
+    let mut rules = set_rules(Set::Timber, "enforce", bolt);
+    rules["plate"] = plate.into();
+    let [edge, pitch, gauge, end] = spacing.map(mm);
+    let mut p = serde_json::json!({"lines": "one", "fixing": if screw { "wood_screw" } else { "bolt" },
+        "hole_diameter": mm(snapshot(Set::Timber).unwrap().hole(bolt).unwrap()), "edge_distance": edge, "pitch": pitch, "gauge": gauge,
+        "end_clearance": end, "rules": rules});
+    if screw {
+        p["pilot_depth"] = "30".into();
+    }
+    with(&p, extra)
+}
+
+/// The rule checks of the timber K joint with `extra`, its members `unloaded` (by index) given
+/// unloaded ends: (level, text). A broken limit under Enforce fails the rebuild; the checks are
+/// still read.
+fn timber_checks(extra: serde_json::Value, unloaded: &[usize]) -> Vec<(crate::joint_plate::Level, String)> {
+    let (mut doc, model, id) = timber_k_joint(None, &TIMBER, extra);
+    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
+    for &i in unloaded {
+        joints[0].members[i].loaded = false;
+    }
+    plate_checks(&doc, &model, id).into_iter().filter(|c| c.clause.is_some() || c.confidence.is_some()).map(|c| (c.level, c.text)).collect()
+}
+
+/// Whether `checks` hold one of `level` reading `text`.
+fn has(checks: &[(crate::joint_plate::Level, String)], level: crate::joint_plate::Level, text: &str) -> bool {
+    checks.iter().any(|(l, t)| *l == level && t == text)
+}
+
+/// A 6 mm screw takes the nail rules: under a steel plate the pitch is 0.7 × 5 × 6 = 21 mm. An
+/// 8 mm screw takes the bolt rules: pitch 5 d = 40, the loaded end max(7 d, 80) = 80.
+#[test]
+fn screws_switch_rules_at_6_mm() {
+    use crate::joint_plate::Level::{Error, Ok};
+    let six = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({})), &[]);
+    for m in TIMBER {
+        assert!(has(&six, Ok, &format!("member {m} (nail rules, d ≤ 6): pitch 21 mm ≥ 0.7 × 5 d = 21 mm")), "{six:?}");
+    }
+    let under = timber_checks(timber_set("6 mm", "steel", [25.0, 20.9, 60.0, 72.0], serde_json::json!({})), &[]);
+    let text = "member b1 (nail rules, d ≤ 6): pitch 20.9 mm is under 0.7 × 5 d = 21 mm (EN 1995-1-1 Table 8.2); make it at least 21 mm";
+    assert!(has(&under, Error, text), "{under:?}");
+    let eight = timber_checks(timber_set("8 mm", "steel", [25.0, 40.0, 60.0, 80.0], serde_json::json!({})), &[]);
+    assert!(has(&eight, Ok, "member chord (bolt rules): pitch 40 mm ≥ 5 d = 40 mm"), "{eight:?}");
+    assert!(has(&eight, Ok, "member b1 (bolt rules, loaded end): end clearance 80 mm ≥ max(7 d, 80 mm) = 80 mm"), "{eight:?}");
+    let short = timber_checks(timber_set("8 mm", "steel", [25.0, 40.0, 60.0, 79.0], serde_json::json!({})), &[]);
+    assert!(short.iter().any(|(l, t)| *l == Error && t.starts_with("member b2 (bolt rules, loaded end): end clearance 79 mm is under")), "{short:?}");
+}
+
+/// A plywood plate: a 5 mm screw's pitch is 0.85 × 5 d = 21.25, which the Minimum preset gives as
+/// 21.3 (7a ruling 4) and the check holds at 21.25 (a whole 0.01 mm, as the steel sets'); its
+/// plate edge is 7 d = 35 at a loaded member and 3 d = 15 at an unloaded one. Under the bolt rules
+/// (8.3.1.3 is for nails) a plywood plate's edge is an Info to check by hand, never checked.
+#[test]
+fn plywood_factor_and_edges() {
+    use crate::joint_plate::Level::{Error, Ok};
+    use crate::joint_rules::{PlateMaterial, Preset, Set, snapshot, timber_preset};
+    let s = snapshot(Set::Timber).unwrap();
+    let min = timber_preset(&s, s.bolt("5 mm").unwrap(), Preset::Minimum, PlateMaterial::Plywood).unwrap();
+    assert_eq!((min.pitch, min.edge), (21.3, 35.0));
+    let five = timber_checks(timber_set("5 mm", "plywood", [35.0, 21.3, 60.0, 60.0], serde_json::json!({})), &[1]);
+    assert!(has(&five, Ok, "member chord (nail rules, d ≤ 6): pitch 21.3 mm ≥ 0.85 × 5 d = 21.25 mm"), "{five:?}");
+    assert!(has(&five, Ok, "member chord (nail rules, d ≤ 6, loaded end): plywood plate edge distance 35 mm ≥ 7 d = 35 mm"), "{five:?}");
+    assert!(has(&five, Ok, "member b1 (nail rules, d ≤ 6, unloaded end): plywood plate edge distance 35 mm ≥ 3 d = 15 mm"), "{five:?}");
+    // No steel plate note under plywood.
+    let (doc, model, id) = timber_k_joint(None, &TIMBER, timber_set("5 mm", "plywood", [35.0, 21.3, 60.0, 60.0], serde_json::json!({})));
+    assert!(!plate_checks(&doc, &model, id).iter().any(|c| c.text.contains("steel plate")));
+    let extra = serde_json::json!({"reach": "400"});
+    let (doc, model, id) = timber_k_joint(None, &TIMBER, timber_set("M16", "plywood", [48.0, 80.0, 64.0, 112.0], extra));
+    assert_eq!(error_of(&model, id), "");
+    let bolts = plate_checks(&doc, &model, id);
+    let note = "plywood plate edge distances: EN 1995-1-1 gives no rule for them under the bolt rules; check them by hand";
+    assert!(bolts.iter().any(|c| c.level == crate::joint_plate::Level::Info && c.text == note), "{bolts:?}");
+    assert!(!bolts.iter().any(|c| c.text.contains(": plywood plate edge distance")), "{bolts:?}");
+    let low = timber_checks(timber_set("5 mm", "plywood", [15.0, 21.2, 60.0, 60.0], serde_json::json!({})), &[1]);
+    let text = "member b2 (nail rules, d ≤ 6): pitch 21.2 mm is under 0.85 × 5 d = 21.25 mm (EN 1995-1-1 Table 8.2); make it at least 21.25 mm";
+    assert!(has(&low, Error, text), "{low:?}");
+    assert!(has(&low, Ok, "member b1 (nail rules, d ≤ 6, unloaded end): plywood plate edge distance 15 mm ≥ 3 d = 15 mm"), "{low:?}");
+    let edge = "member chord (nail rules, d ≤ 6, loaded end): plywood plate edge distance 15 mm is under 7 d = 35 mm (EN 1995-1-1 8.3.1.3); make it at least 35 mm";
+    assert!(has(&low, Error, edge), "{low:?}");
+}
+
+/// Review Focus 3: an unticked member's end takes 7 d (nail rules) or 4 d (bolt rules), the
+/// others 12 d or max(7 d, 80); each check names its member and whether its end is loaded. The
+/// chord runs through the joint, its ends elsewhere: it has no end check, ticked or not.
+#[test]
+fn loaded_end_tick_per_member() {
+    use crate::joint_plate::Level::{Error, Ok};
+    let six = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 42.0], serde_json::json!({})), &[1]);
+    assert!(has(&six, Ok, "member b1 (nail rules, d ≤ 6, unloaded end): end clearance 42 mm ≥ 7 d = 42 mm"), "{six:?}");
+    let text = "member b2 (nail rules, d ≤ 6, loaded end): end clearance 42 mm is under 12 d = 72 mm (EN 1995-1-1 Table 8.2); make it at least 72 mm";
+    assert!(has(&six, Error, text), "{six:?}");
+    let m16 = timber_checks(timber_set("M16", "steel", [50.0, 80.0, 64.0, 64.0], serde_json::json!({})), &[2]);
+    assert!(has(&m16, Ok, "member b2 (bolt rules, unloaded end): end clearance 64 mm ≥ 4 d = 64 mm"), "{m16:?}");
+    let text =
+        "member b1 (bolt rules, loaded end): end clearance 64 mm is under max(7 d, 80 mm) = 112 mm (EN 1995-1-1 Table 8.4); make it at least 112 mm";
+    assert!(has(&m16, Error, text), "{m16:?}");
+    // Braces unloaded (compression, a₃,c) and the chord left ticked: nothing fails on the chord.
+    let braces = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 42.0], serde_json::json!({})), &[1, 2]);
+    assert!(!braces.iter().any(|(l, _)| *l == Error), "{braces:?}");
+    for checks in [&six, &m16, &braces] {
+        assert!(!checks.iter().any(|(_, t)| t.starts_with("member chord") && t.contains("end clearance")), "{checks:?}");
+    }
+}
+
+/// A bolt's hole through timber, d + 1 (10.4.3, ?), is an Info whatever it is: never passed or
+/// failed. Reach 400 leaves the braces room for a hole past the 112 mm end clearance.
+#[test]
+fn timber_bolt_hole_is_info_only() {
+    use crate::joint_plate::Level;
+    for (hole, text) in [
+        ("17", "hole 17 mm, M16: d + 1 mm = 17 mm (EN 1995-1-1 10.4.3, unconfirmed: check by hand)"),
+        ("18", "hole 18 mm, M16: d + 1 mm = 17 mm (EN 1995-1-1 10.4.3, unconfirmed: check by hand)"),
+    ] {
+        let (doc, model, id) = timber_k_joint(
+            None,
+            &TIMBER,
+            timber_set("M16", "steel", [50.0, 80.0, 64.0, 112.0], serde_json::json!({"hole_diameter": hole, "reach": "400"})),
+        );
+        assert_eq!(error_of(&model, id), "");
+        let checks = plate_checks(&doc, &model, id);
+        let holes: Vec<_> = checks.iter().filter(|c| c.text.starts_with("hole")).collect();
+        let [c] = holes.as_slice() else { panic!("one hole line: {checks:?}") };
+        assert_eq!((c.level, c.text.as_str(), c.confidence), (Level::Info, text, Some(crate::joint_rules::Confidence::Unconfirmed)));
+        assert!(!checks.iter().any(|c| c.text.starts_with("pilot")), "{checks:?}");
+    }
+}
+
+/// Minimum and Typical for a 6 mm screw (two lines) and an M16 bolt (one line) pass their own
+/// checks under a steel plate, and the 6 mm screw's under plywood: every check met or an Info,
+/// with the screw's ISO 273 hole and 0.7 d pilot, the steel plate's edge note and, for staggered
+/// lines, one more. The presets are laid out on 160 × 160 bars at reach 400: on a 100 mm face a
+/// plywood plate's Typical edge (55 mm) leaves no room for a hole at any reach, and the braces need
+/// the reach to clear the end distance. Two M16 lines 64 apart on a 100 mm
+/// bar sit 18 mm from its sides, under a₄ = 48 mm: the band gives them no holes, and the check
+/// says so.
+#[test]
+fn timber_presets_pass_their_own_checks() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::{PlateMaterial, Preset, Set, snapshot, timber_preset};
+    let s = snapshot(Set::Timber).unwrap();
+    let bar = serde_json::json!({"source": "library", "profile": {"kind": "bar", "width": "160", "height": "160"}});
+    for (bolt, lines, plate) in [("6 mm", "two", PlateMaterial::Steel), ("6 mm", "two", PlateMaterial::Plywood), ("M16", "one", PlateMaterial::Steel)]
+    {
+        let name = if plate == PlateMaterial::Steel { "steel" } else { "plywood" };
+        for p in [Preset::Minimum, Preset::Typical] {
+            let sp = timber_preset(&s, s.bolt(bolt).unwrap(), p, plate).unwrap();
+            let extra = timber_set(bolt, name, [sp.edge, sp.pitch, sp.gauge, sp.end], serde_json::json!({"lines": lines, "reach": "400"}));
+            let (doc, model, id) = oak_design(vec![(bar.clone(), "XY", k_lines().to_vec())], &TIMBER, extra.clone());
+            assert_eq!(error_of(&model, id), "", "{extra}");
+            assert!(!joint_plate_bodies(&model, id).is_empty());
+            let checks = plate_checks(&doc, &model, id);
+            assert_eq!(checks[0].text, "Timber rules, EN 1995-1-1:2004 + A1 + A2 (draft: not yet signed off against the standards)");
+            assert!(checks.iter().all(|c| matches!(c.level, Level::Ok | Level::Info)), "{bolt} {name} {p:?}: {checks:?}");
+            let oks = checks.iter().filter(|c| c.level == Level::Ok).count();
+            // Per member pitch, end and side, the gauge with two lines, plywood's edge; the chord,
+            // running through, has no end.
+            let per = 3 + usize::from(lines == "two") + usize::from(plate == PlateMaterial::Plywood);
+            let extra_oks = if bolt == "6 mm" { 2 } else { 0 };
+            assert_eq!(oks, 3 * per - 1 + extra_oks, "{bolt} {name} {p:?}: {checks:?}");
+            let note = checks.iter().any(|c| c.text.starts_with("steel plate edge distances"));
+            assert_eq!(note, plate == PlateMaterial::Steel, "{checks:?}");
+        }
+    }
+    let six = timber_checks(timber_set("6 mm", "steel", [18.0, 21.0, 12.6, 72.0], serde_json::json!({"lines": "two"})), &[]);
+    assert!(has(&six, Level::Ok, "hole 6.6 mm = 6 mm's ISO 273 medium clearance"), "{six:?}");
+    assert!(has(&six, Level::Ok, "pilot 4.2 mm = 0.7 d for 6 mm"), "{six:?}");
+    assert!(has(&six, Level::Ok, "member b1 (nail rules, d ≤ 6): gauge 12.6 mm ≥ 0.7 × 3 d = 12.6 mm"), "{six:?}");
+    assert!(has(&six, Level::Ok, "member b1 (nail rules, d ≤ 6): side distance 43.7 mm ≥ 3 d = 18 mm"), "{six:?}");
+    let (doc, model, id) = timber_k_joint(
+        None,
+        &TIMBER,
+        timber_set("6 mm", "steel", [18.0, 21.0, 30.0, 72.0], serde_json::json!({"lines": "two", "pattern": "staggered"})),
+    );
+    let staggered = plate_checks(&doc, &model, id);
+    assert!(staggered.iter().any(|c| c.level == Level::Info && c.text.starts_with("staggered lines: EN 1995-1-1")), "{staggered:?}");
+    assert!(!staggered.iter().any(|c| c.text.contains("gauge 30 mm")), "no a₂ check for staggered lines: {staggered:?}");
+    let wide = timber_checks(timber_set("M16", "steel", [48.0, 80.0, 64.0, 112.0], serde_json::json!({"lines": "two"})), &[]);
+    let text = "member chord (bolt rules): side distance 18 mm is under 3 d = 48 mm (EN 1995-1-1 Table 8.4); no holes fit on it: make the gauge at most 4 mm, or use one line";
+    assert!(has(&wide, Level::Error, text), "{wide:?}");
+}
+
+/// The Timber set takes timber members, and with holes its own screw for a wood screw and its own
+/// bolt for a bolt, the pilot coming from the screw; a steel set stays refused on timber.
+#[test]
+fn the_timber_set_takes_its_own_fasteners_on_timber() {
+    let six = timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({}));
+    let mut seven = six.clone();
+    seven["rules"]["bolt"] = "7 mm".into();
+    for (extra, why) in [
+        (
+            with(&six, serde_json::json!({"pilot_diameter": "4.2"})),
+            "under the Timber rule set a wood screw's pilot is 0.7 d: leave out the pilot diameter",
+        ),
+        (seven, "unknown wood screw `7 mm`: the Timber rule set takes 4 mm, 5 mm, 6 mm, 8 mm, 10 mm, 12 mm"),
+        (with(&six, serde_json::json!({"fixing": "bolt", "pilot_depth": null})), "unknown bolt `6 mm`: the Timber rule set takes M12, M14"),
+        (
+            with(&six, serde_json::json!({"rules": eurocode_rules("warn"), "pilot_diameter": "4.2"})),
+            "the Eurocode rule set is for steel members, not timber",
+        ),
+    ] {
+        let (_, model, id) = timber_k_joint(None, &TIMBER, extra.clone());
+        let error = error_of(&model, id);
+        assert!(error.contains(why) && error.len() < 300, "{extra}: {error}");
+    }
+    // On steel tubes the Timber set is refused, whatever the fastener.
+    let (_, model, id) = k_joint(None, (0.0, 0.0), timber_set("M16", "steel", [50.0, 80.0, 64.0, 112.0], serde_json::json!({})));
+    assert!(error_of(&model, id).contains("the Timber rule set is for timber members, not steel"), "{}", error_of(&model, id));
+    // The pilot is 0.7 d: the members lose n × π × 2.1² × 30, as with a typed 4.2 mm pilot.
+    let typed = serde_json::json!({"lines": "one", "fixing": "wood_screw", "hole_diameter": "6.6", "pilot_diameter": "4.2", "pilot_depth": "30",
+        "edge_distance": "25", "pitch": "21", "end_clearance": "72"});
+    let (_, by_hand, _) = timber_k_joint(None, &TIMBER, typed);
+    let (_, by_set, _) = timber_k_joint(None, &TIMBER, six);
+    assert_eq!(member_bodies(&by_set), member_bodies(&by_hand));
+}
+
+/// Review Focus 5: a plate saved by stages 2–7a (rules, welds, a hole chamfer) saves none of the
+/// timber keys (`pilot_depth`, `pilot_diameter`, `members[].loaded`), its members' ends are loaded,
+/// and it reloads to the same feature and bodies.
+#[test]
+fn a_stage_7a_plate_round_trips_unchanged() {
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["setback"] = "10".into();
+    extra["weld"] = serde_json::json!({"prep": "bevel_top", "top_chamfer": "1"});
+    extra["hole_chamfer"] = "1".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert_eq!(error_of(&model, id), "");
+    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature(id).map(|f| &f.kind) else { panic!("a joint plate") };
+    assert!(joints[0].members.iter().all(|m| m.loaded));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    let keys = saved.as_object().unwrap();
+    assert!(!keys.contains_key("pilot_depth") && !keys.contains_key("pilot_diameter"), "{saved}");
+    let members = saved["joints"][0]["members"].as_array().unwrap();
+    assert!(members.iter().all(|m| m.as_object().is_some_and(|m| m.keys().map(String::as_str).eq(["member"]))), "{saved}");
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.feature(id), doc.feature(id));
+    let mut reloaded = crate::Model::new();
+    reloaded.evaluate(&back);
+    let volumes = |m: &crate::Model| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    assert_eq!(volumes(&reloaded), volumes(&model));
+    assert_eq!(member_bodies(&reloaded), member_bodies(&model));
 }
 
 /// The K joint with its edges 10 mm in from the members' sides (so each plate edge on a member

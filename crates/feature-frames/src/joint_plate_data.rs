@@ -1,6 +1,6 @@
 //! A joint plate as data (#21885): a joint's frame and its member lines' axes ([`Joint`],
 //! [`Axes`]), each member's body measured in its own frame ([`Measured`]), the layout asked for
-//! ([`Settings`], [`HoleSettings`], [`Edges`], [`Lines`], [`Sides`]) and the plates and packers
+//! ([`Settings`], [`HoleSettings`], [`Band`], [`Edges`], [`Lines`], [`Sides`]) and the plates and packers
 //! laid out ([`Layout`], [`Slab`], [`Note`]), with each hole's axis and the depths it passes
 //! ([`HoleCut`]), the runs along the plates' and members' edges ([`Run`]) and the tools that cut a
 //! bevel along the edge runs ([`BevelSettings`], [`BevelFace`], [`BevelTool`]).
@@ -51,7 +51,8 @@ pub struct Measured {
     pub height: f64,
     /// The section's outer corner radius.
     pub outer_radius: f64,
-    /// The section's wall: how deep the member's near and far walls are.
+    /// The section's wall: how deep the member's near and far walls are; a solid section's whole
+    /// depth.
     pub wall: f64,
     /// The plate corner's distance from J along the member. Checked even when
     /// [`Settings::fit_holes`] is set, which replaces it: pass a valid placeholder then.
@@ -93,7 +94,19 @@ pub enum Lines {
     },
 }
 
-/// How holes are laid out, within each member's flat face.
+/// Where across a member hole centres may sit.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Band {
+    /// Within a tube's flat face.
+    Flat,
+    /// Within the member's whole width.
+    Whole,
+    /// Within the member's whole width less this side distance (mm) from each side.
+    WholeLess(f64),
+}
+
+/// How holes are laid out, within each member's band.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HoleSettings {
     /// Hole diameter d0.
@@ -106,6 +119,11 @@ pub struct HoleSettings {
     pub end_clear: f64,
     /// The hole lines.
     pub lines: Lines,
+    /// Where across a member hole centres may sit: [`Band::Flat`] on a tube's flat face,
+    /// [`Band::WholeLess`] a side distance in from a solid section's sides.
+    pub band: Band,
+    /// How deep each hole's pilot goes into its member, from each plated side; `None` for none.
+    pub pilot_depth: Option<f64>,
 }
 
 /// How the plates are laid out.
@@ -269,6 +287,10 @@ pub struct HoleCut {
     pub near_wall: (f64, f64),
     /// The member's far wall.
     pub far_wall: (f64, f64),
+    /// The pilot from the near wall's start, with [`HoleSettings::pilot_depth`].
+    pub pilot: Option<(f64, f64)>,
+    /// The pilot from the far wall's end, with a pilot depth and [`Sides::Both`].
+    pub far_pilot: Option<(f64, f64)>,
 }
 
 #[cfg(test)]
@@ -285,5 +307,9 @@ mod tests {
         assert!(json.starts_with("{\"two\":"), "{json}");
         assert_eq!(serde_json::from_str::<Lines>(&json).unwrap(), two);
         assert_eq!(serde_json::to_string(&BevelFace::Outer).unwrap(), "\"outer\"");
+        let band = Band::WholeLess(12.0);
+        let json = serde_json::to_string(&band).unwrap();
+        assert_eq!(json, "{\"whole_less\":12.0}");
+        assert_eq!(serde_json::from_str::<Band>(&json).unwrap(), band);
     }
 }

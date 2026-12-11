@@ -10,8 +10,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_frames::frames_api::JointPlateFailure as Error;
 use solidcraft_feature_frames::joint_plate as kj;
 use solidcraft_feature_frames::ops::frame_joint_plate::{
-    BevelFace, BevelSettings, BevelTool, Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, bore_point, find_joints, joint, layout,
-    stagger_gauge, stagger_pair,
+    Band, BevelFace, BevelSettings, BevelTool, Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, bore_point, find_joints, joint,
+    layout, stagger_gauge, stagger_pair,
 };
 use solidcraft_kernel::{BoolOp as BooleanOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
@@ -49,7 +49,8 @@ fn measured(brace: (f64, f64)) -> Vec<Measured> {
 const PLAIN: Settings =
     Settings { edges: Edges::Straight, setback: 0.0, cutback: 0.0, thickness: 10.0, sides: Sides::One, holes: None, fit_holes: None, bevel: None };
 
-const HOLES: HoleSettings = HoleSettings { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One };
+const HOLES: HoleSettings =
+    HoleSettings { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat, pilot_depth: None };
 
 fn area(r: &Region2) -> f64 {
     r.outer.signed_area() + r.holes.iter().map(|h| h.signed_area()).sum::<f64>()
@@ -202,7 +203,7 @@ fn packers_lose_the_hole_circles() {
     assert_eq!(l.packers.len(), 2, "{l:?}");
     let ms = members(&j);
     let boundary = kj::outline(&ms, &STRAIGHT).unwrap().boundary;
-    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: kj::Band::Flat };
+    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
     let hs = kj::holes(&ms, &boundary, &spec).unwrap();
     for (i, slab) in &l.packers {
         // A brace's holes sit on its axis, 30 mm clear of the other members: wholly in its packer.
@@ -233,7 +234,7 @@ fn both_sides_and_holes() {
 fn k_holes(j: &Joint) -> Vec<kj::Hole> {
     let ms = members(j);
     let boundary = kj::outline(&ms, &STRAIGHT).unwrap().boundary;
-    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: kj::Band::Flat };
+    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: Band::Flat };
     kj::holes(&ms, &boundary, &spec).unwrap()
 }
 
@@ -352,6 +353,87 @@ fn a_hole_as_wide_as_the_flat_is_refused() {
     assert!(matches!(&e, Error::Refused(_)) && e.to_string().contains("a hole as wide as a member's flat face"), "{e}");
     let l = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0 - 0.01)).unwrap();
     assert!(!l.holes.is_empty(), "{l:?}");
+}
+
+/// `k_joint`'s members as solid bars: a 100 x 100 chord (z -100..0) and 80 x 80 braces centred
+/// on it (z -90..-10), square-cornered, each wall its whole depth.
+fn bars() -> Vec<Measured> {
+    let bar = |x: (f64, f64), side: f64| Measured {
+        lo: v(x.0, -0.5 * side, -50.0 - 0.5 * side),
+        hi: v(x.1, 0.5 * side, -50.0 + 0.5 * side),
+        width: side,
+        height: side,
+        outer_radius: 0.0,
+        wall: side,
+        reach: 260.0,
+    };
+    vec![bar((-500.0, 500.0), 100.0), bar((0.0, 400.0), 80.0), bar((0.0, 400.0), 80.0)]
+}
+
+/// Each hole's (member, offset across its member's axis), from its origin on the plate.
+fn across(j: &Joint, l: &solidcraft_feature_frames::ops::frame_joint_plate::Layout) -> Vec<(usize, f64)> {
+    l.holes
+        .iter()
+        .map(|c| {
+            let d = j.axes.get(c.member).unwrap().dir;
+            (c.member, c.origin.y * d.x - c.origin.x * d.y)
+        })
+        .collect()
+}
+
+#[test]
+fn the_timber_band_keeps_holes_off_the_sides() {
+    let j = k_joint();
+    let at = |gauge: f64, band: Band| Settings {
+        holes: Some(HoleSettings { edge: 15.0, lines: Lines::Two { gauge, staggered: false }, band, ..HOLES }),
+        ..PLAIN
+    };
+    // On the flat face (all 80 of a square bar's), lines 25 off the axis fit the braces.
+    let l = layout(&j, &bars(), &at(50.0, Band::Flat)).unwrap();
+    let flat = across(&j, &l);
+    assert!(flat.iter().any(|&(m, a)| m > 0 && (a.abs() - 25.0).abs() < 1e-9), "{flat:?}");
+    // 18 in from the sides: the braces' holes stay within 40 - 18 = 22 of the axis, so lines 25
+    // off it go on the chord (within 32) only, and lines 22 off it go on the braces too.
+    let l = layout(&j, &bars(), &at(50.0, Band::WholeLess(18.0))).unwrap();
+    let off = across(&j, &l);
+    assert!(!off.is_empty() && off.iter().all(|&(m, a)| m == 0 && (a.abs() - 25.0).abs() < 1e-9), "{off:?}");
+    let l = layout(&j, &bars(), &at(44.0, Band::WholeLess(18.0))).unwrap();
+    let on = across(&j, &l);
+    assert!(on.iter().any(|&(m, _)| m > 0), "{on:?}");
+    assert!(on.iter().all(|&(_, a)| (a.abs() - 22.0).abs() < 1e-9), "{on:?}");
+    // A side distance over half the braces' 80 is refused by name; half of it puts holes on the axis.
+    let e = layout(&j, &bars(), &at(44.0, Band::WholeLess(40.5))).unwrap_err();
+    assert!(matches!(&e, Error::Refused(_)) && e.to_string().contains("a side distance over half a member's width"), "{e}");
+    let one = Settings { holes: Some(HoleSettings { edge: 15.0, band: Band::WholeLess(40.0), ..HOLES }), ..PLAIN };
+    let l = layout(&j, &bars(), &one).unwrap();
+    let centred = across(&j, &l);
+    assert!(centred.iter().any(|&(m, a)| m > 0 && a.abs() < 1e-9), "{centred:?}");
+    // A side distance not finite or under half the 22 mm hole would let a hole break out.
+    for x in [10.9, 0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let e = layout(&j, &bars(), &at(44.0, Band::WholeLess(x))).unwrap_err();
+        assert!(e.to_string().contains("a side distance not finite or under half the hole's diameter"), "{x}: {e}");
+    }
+    assert!(layout(&j, &bars(), &at(44.0, Band::WholeLess(11.0))).is_ok());
+}
+
+#[test]
+fn solid_bars_pass_their_pilots() {
+    let j = k_joint();
+    let pilot = |depth: f64| Settings { sides: Sides::Both, holes: Some(HoleSettings { pilot_depth: Some(depth), ..HOLES }), ..PLAIN };
+    let l = layout(&j, &bars(), &pilot(30.0)).unwrap();
+    assert!(!l.holes.is_empty(), "{l:?}");
+    for c in &l.holes {
+        // Under the 10 mm plate, the chord spans 10..110 and the braces (under packers) 20..100.
+        let (top, bottom) = if c.member == 0 { (10.0, 110.0) } else { (20.0, 100.0) };
+        assert_eq!((c.near_wall, c.far_wall), ((top, bottom), (top, bottom)), "{c:?}");
+        assert_eq!(c.pilot, Some((top, top + 30.0)), "{c:?}");
+        assert_eq!(c.far_pilot, Some((bottom - 30.0, bottom)), "{c:?}");
+    }
+    // Without a pilot depth, none; pilots meeting in the 80 mm braces are the kernel's refusal.
+    let l = layout(&j, &bars(), &Settings { holes: Some(HOLES), ..pilot(30.0) }).unwrap();
+    assert!(l.holes.iter().all(|c| c.pilot.is_none() && c.far_pilot.is_none()));
+    let e = layout(&j, &bars(), &pilot(40.0)).unwrap_err();
+    assert!(e.to_string().contains("would meet"), "{e}");
 }
 
 #[test]

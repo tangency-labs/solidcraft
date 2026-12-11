@@ -16,6 +16,8 @@ pub enum Set {
     Aisc,
     /// AS 4100:2020 + AS/NZS 5131.
     As,
+    /// EN 1995-1-1:2004 + A1 + A2: screws and bolts into solid timber.
+    Timber,
 }
 
 /// What a rule set does with a value outside its limits.
@@ -185,7 +187,8 @@ impl SteelGrade {
     /// The grade a plate under `set` takes unless told otherwise (ruling 13).
     pub fn default_for(set: Set) -> Self {
         match set {
-            Set::None | Set::Eurocode => SteelGrade::S355,
+            // Timber has no steel rule: the grade isn't checked.
+            Set::None | Set::Eurocode | Set::Timber => SteelGrade::S355,
             Set::Aisc => SteelGrade::A500C,
             Set::As => SteelGrade::C350L0,
         }
@@ -236,7 +239,8 @@ impl BoltGrade {
     /// The grade a plate under `set` takes unless told otherwise (ruling 13).
     pub fn default_for(set: Set) -> Self {
         match set {
-            Set::None | Set::Eurocode => BoltGrade::G8_8,
+            // Timber has no bolt grade rule: the grade isn't checked.
+            Set::None | Set::Eurocode | Set::Timber => BoltGrade::G8_8,
             Set::Aisc => BoltGrade::A325,
             Set::As => BoltGrade::G8_8S,
         }
@@ -305,36 +309,45 @@ fn bounded_bolts<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<BoltRow>, D::Er
 }
 
 /// A rule set's resolved numbers, as a plate stores them: a later edition of the built-in set
-/// doesn't change a plate already made.
+/// doesn't change a plate already made. The steel limits (the `Option`s a steel set must have,
+/// [`Snapshot::validate`]) are absent under Timber, whose limits are their own block (`timber`):
+/// no steel limit is stored for it as a made-up number.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub set: Set,
     pub edition: String,
     pub draft: bool,
-    /// What the spacing factors multiply: d₀ or d.
+    /// What the spacing factors multiply: d₀ or d (Timber's multiply d).
     pub basis: Basis,
     /// The bolts the set takes (ruling 2), at most [`MAX_BOLTS`].
     #[serde(deserialize_with = "bounded_bolts")]
     pub bolts: Vec<BoltRow>,
     /// e₁, e₂ ≥ factor × basis, for a bolt the set has no tabulated edge distance for.
-    pub edge_min: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_min: Option<Limit>,
     /// The edge factor by how the edge is cut (AS 4100 9.5.2): sheared, machine-cut, rolled. In
     /// place of `edge_min`'s factor when there is one.
     pub edge_min_cut: Option<[Limit; 3]>,
     /// Distance to a member's end ≥ factor × basis (e₁ to the adjacent end of any part).
-    pub end_min: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_min: Option<Limit>,
     /// p₁ ≥ factor × basis.
-    pub pitch_min: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_min: Option<Limit>,
     /// p₂ ≥ factor × basis.
-    pub gauge_min: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_min: Option<Limit>,
     /// p ≤ min(factor × t, cap).
-    pub pitch_max_factor: Limit,
-    pub pitch_max_cap: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_max_factor: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_max_cap: Option<Limit>,
     /// For bare weathering steel (AISC A847), the factor and cap in place of the two above.
     pub pitch_max_weathering: Option<[Limit; 2]>,
     /// e ≤ factor × t + add, at most cap.
-    pub edge_max_factor: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_max_factor: Option<Limit>,
     pub edge_max_add: Option<Limit>,
     pub edge_max_cap: Option<Limit>,
     /// The greatest edge distance holds only when exposed (Eurocode), else always.
@@ -342,7 +355,8 @@ pub struct Snapshot {
     /// Staggered rows: gauge ≥ factor × basis (none: no gauge minimum) …
     pub stagger_gauge: Option<Limit>,
     /// … with every pair ≥ factor × basis apart.
-    pub stagger_pair: Limit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stagger_pair: Option<Limit>,
     /// Punching allowed when t ≤ factor × d₀; none: no thickness limit.
     pub punch: Option<Limit>,
     /// Edge grade P3's least edge radius, mm; none where the set gives none.
@@ -355,6 +369,110 @@ pub struct Snapshot {
     /// its restrictions are checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company: Option<Company>,
+    /// The Timber set's own limits (EN 1995-1-1); none under a steel set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timber: Option<Timber>,
+}
+
+/// One EN 1995-1-1 rule family's least spacings, each a factor × d, the grain along the member
+/// (ruling 7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimberSpacing {
+    /// a₁: between holes along the grain.
+    pub a1: Limit,
+    /// a₂: between lines across the grain.
+    pub a2: Limit,
+    /// a₃,t: to a loaded end.
+    pub end_loaded: Limit,
+    /// a₃,c: to an unloaded end.
+    pub end_unloaded: Limit,
+    /// a₄: to the timber's side.
+    pub side: Limit,
+}
+
+/// The Timber set's limits (Appendix A, Timber), as a plate stores them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timber {
+    /// The wood screws the set takes, named "4 mm" … "12 mm", each with its plate hole (ISO 273
+    /// medium); at most [`MAX_BOLTS`].
+    #[serde(deserialize_with = "bounded_bolts")]
+    pub screws: Vec<BoltRow>,
+    /// A screw of d up to this, mm, takes the nail rules; a larger one, and a bolt, the bolt
+    /// rules (8.7.1 + A2).
+    pub nail_max_d: Limit,
+    /// The nail rules, pre-drilled (Table 8.2).
+    pub nail: TimberSpacing,
+    /// The bolt rules (Table 8.4).
+    pub bolt: TimberSpacing,
+    /// The bolt rules' least loaded end, mm: a₃,t = max(factor × d, this).
+    pub bolt_end_floor: Limit,
+    /// A steel plate's factor on the nail rules' a₁ and a₂ (8.3.1.4).
+    pub steel_plate: Limit,
+    /// A plywood plate's factor on the nail rules' a₁ and a₂ (8.3.1.3).
+    pub plywood_plate: Limit,
+    /// A plywood plate's least edge distance × d at a loaded member, (3 + 4 sin α) d taken at
+    /// sin α = 1 (8.3.1.3, ruling 6) …
+    pub plywood_edge_loaded: Limit,
+    /// … and at an unloaded one.
+    pub plywood_edge_unloaded: Limit,
+    /// A wood screw's pilot hole × d (10.4.5).
+    pub pilot: Limit,
+}
+
+/// What the plate is made of, which the Timber set's nail rules are factored by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlateMaterial {
+    #[default]
+    Steel,
+    Plywood,
+}
+
+impl PlateMaterial {
+    fn is_steel(&self) -> bool {
+        *self == PlateMaterial::Steel
+    }
+}
+
+/// An EN 1995-1-1 rule family (8.7.1 + A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// A screw of d ≤ 6: the nail rules.
+    Nail,
+    /// A larger screw or a bolt: the bolt rules.
+    Bolt,
+}
+
+/// A fastener's least spacings under the Timber set, mm, tightened by the company set's factors,
+/// with the limits they come from.
+#[derive(Clone, Copy, Debug)]
+pub struct TimberMins<'a> {
+    pub family: Family,
+    /// The family's limits.
+    pub rules: &'a TimberSpacing,
+    /// The plate's factor on a₁ and a₂, under the nail rules only.
+    pub plate_factor: Option<&'a Limit>,
+    /// a₁ and a₂, × the plate's factor and the company set's pitch factor.
+    pub pitch: f64,
+    pub gauge: f64,
+    /// a₃ to a loaded and to an unloaded end, × the company set's edge factor.
+    pub end_loaded: f64,
+    pub end_unloaded: f64,
+    /// a₄, × the company set's edge factor: the band the holes keep to.
+    pub side: f64,
+    /// A plywood plate's least edge distance at a loaded and at an unloaded member, × the company
+    /// set's edge factor, under the nail rules (8.3.1.3 is a nailed panel's clause); none for a
+    /// steel plate (ruling 6) or under the bolt rules.
+    pub plywood_edge: Option<[f64; 2]>,
+}
+
+impl TimberMins<'_> {
+    /// The least end distance at a member whose end is `loaded`.
+    pub fn end(&self, loaded: bool) -> f64 {
+        if loaded { self.end_loaded } else { self.end_unloaded }
+    }
 }
 
 /// Most plate thicknesses a company set lists.
@@ -394,7 +512,7 @@ impl Company {
         }
         let fail = |field: &str, why: String| Err(format!("company set \"{}\": {field} {why}", self.name));
         let Some(base) = snapshot(self.base) else {
-            return fail("base", "must be eurocode, aisc or as: the None set has no limits to tighten".into());
+            return fail("base", "must be eurocode, aisc, as or timber: the None set has no limits to tighten".into());
         };
         for (field, f) in [("edge_factor", self.edge_factor), ("pitch_factor", self.pitch_factor)] {
             if !(1.0..=5.0).contains(&f) {
@@ -528,6 +646,12 @@ const J3_4: &str = "AISC 360-22 J3.4";
 const J3_6: &str = "AISC 360-22 J3.6";
 const AS_2020: &str = "AS 4100:2020";
 const AS_1998: &str = "AS 4100:1998";
+const EN_1995: &str = "EN 1995-1-1:2004 + A1 + A2";
+const ISO_273: &str = "ISO 273";
+
+/// The wood screws' outer thread diameters the Timber set takes, mm (Appendix A, "Clearance in the
+/// plate").
+pub const SCREWS: [f64; 6] = [4.0, 5.0, 6.0, 8.0, 10.0, 12.0];
 
 fn checked(value: f64, clause: &str, edition: &str) -> Limit {
     Limit { value, clause: clause.into(), edition: edition.into(), confidence: Confidence::Checked }
@@ -564,24 +688,25 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 TABLE_11,
                 EN_1090,
             ),
-            edge_min: checked(1.2, TABLE_3_3, EN_1993),
+            edge_min: Some(checked(1.2, TABLE_3_3, EN_1993)),
             edge_min_cut: None,
-            end_min: checked(1.2, "EN 1993-1-8 1.5", EN_1993),
-            pitch_min: checked(2.2, TABLE_3_3, EN_1993),
-            gauge_min: checked(2.4, TABLE_3_3, EN_1993),
-            pitch_max_factor: checked(14.0, TABLE_3_3, EN_1993),
-            pitch_max_cap: checked(200.0, TABLE_3_3, EN_1993),
+            end_min: Some(checked(1.2, "EN 1993-1-8 1.5", EN_1993)),
+            pitch_min: Some(checked(2.2, TABLE_3_3, EN_1993)),
+            gauge_min: Some(checked(2.4, TABLE_3_3, EN_1993)),
+            pitch_max_factor: Some(checked(14.0, TABLE_3_3, EN_1993)),
+            pitch_max_cap: Some(checked(200.0, TABLE_3_3, EN_1993)),
             pitch_max_weathering: None,
-            edge_max_factor: checked(4.0, TABLE_3_3, EN_1993),
+            edge_max_factor: Some(checked(4.0, TABLE_3_3, EN_1993)),
             edge_max_add: Some(checked(40.0, TABLE_3_3, EN_1993)),
             edge_max_cap: None,
             edge_max_exposed_only: true,
             stagger_gauge: Some(checked(1.2, NOTE_5, EN_1993)),
-            stagger_pair: checked(2.4, NOTE_5, EN_1993),
+            stagger_pair: Some(checked(2.4, NOTE_5, EN_1993)),
             punch: Some(checked(1.4, "EN 1090-2 6.6.3", EN_1090)),
             p3_radius: Some(checked(2.0, "ISO 8501-3 Table 1", "ISO 8501-3:2006")),
             setscrew_engagement: Some(checked(1.11, "EN 1993-1-8:2024 5.9.3 Table 5.10", "EN 1993-1-8:2024")),
             company: None,
+            timber: None,
         }),
         Set::Aisc => {
             let metric = AISC_METRIC.iter().map(|&(name, d, hole, edge)| BoltRow {
@@ -602,24 +727,25 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 draft: true,
                 basis: Basis::D,
                 bolts: metric.chain(inch).collect(),
-                edge_min: checked(1.25, "AISC 360-22 Table J3.4", AISC),
+                edge_min: Some(checked(1.25, "AISC 360-22 Table J3.4", AISC)),
                 edge_min_cut: None,
-                end_min: unconfirmed(1.25, "AISC 360-22 Table J3.4", AISC),
-                pitch_min: checked(8.0 / 3.0, J3_4, AISC),
-                gauge_min: checked(8.0 / 3.0, J3_4, AISC),
-                pitch_max_factor: checked(24.0, J3_6, AISC),
-                pitch_max_cap: checked(300.0, J3_6, AISC),
+                end_min: Some(unconfirmed(1.25, "AISC 360-22 Table J3.4", AISC)),
+                pitch_min: Some(checked(8.0 / 3.0, J3_4, AISC)),
+                gauge_min: Some(checked(8.0 / 3.0, J3_4, AISC)),
+                pitch_max_factor: Some(checked(24.0, J3_6, AISC)),
+                pitch_max_cap: Some(checked(300.0, J3_6, AISC)),
                 pitch_max_weathering: Some([checked(14.0, J3_6, AISC), checked(180.0, J3_6, AISC)]),
-                edge_max_factor: checked(12.0, J3_6, AISC),
+                edge_max_factor: Some(checked(12.0, J3_6, AISC)),
                 edge_max_add: None,
                 edge_max_cap: Some(checked(150.0, J3_6, AISC)),
                 edge_max_exposed_only: false,
                 stagger_gauge: None,
-                stagger_pair: checked(8.0 / 3.0, J3_4, AISC),
+                stagger_pair: Some(checked(8.0 / 3.0, J3_4, AISC)),
                 punch: None,
                 p3_radius: None,
                 setscrew_engagement: None,
                 company: None,
+                timber: None,
             })
         }
         Set::As => {
@@ -630,24 +756,86 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 draft: true,
                 basis: Basis::D,
                 bolts: metric_bolts(|d| if d <= 24.0 { 2.0 } else { 3.0 }, "AS 4100 14.3.5.2", AS_1998),
-                edge_min: cut(1.75),
+                edge_min: Some(cut(1.75)),
                 edge_min_cut: Some([cut(1.75), cut(1.5), cut(1.25)]),
-                end_min: unconfirmed(1.75, "AS 4100 9.5.2", AS_2020),
-                pitch_min: checked(2.5, "AS 4100 9.5.1", AS_2020),
-                gauge_min: checked(2.5, "AS 4100 9.5.1", AS_2020),
-                pitch_max_factor: checked(15.0, "AS 4100 9.6.3", AS_1998),
-                pitch_max_cap: checked(200.0, "AS 4100 9.6.3", AS_1998),
+                end_min: Some(unconfirmed(1.75, "AS 4100 9.5.2", AS_2020)),
+                pitch_min: Some(checked(2.5, "AS 4100 9.5.1", AS_2020)),
+                gauge_min: Some(checked(2.5, "AS 4100 9.5.1", AS_2020)),
+                pitch_max_factor: Some(checked(15.0, "AS 4100 9.6.3", AS_1998)),
+                pitch_max_cap: Some(checked(200.0, "AS 4100 9.6.3", AS_1998)),
                 pitch_max_weathering: None,
-                edge_max_factor: checked(12.0, "AS 4100 9.6.4", AS_1998),
+                edge_max_factor: Some(checked(12.0, "AS 4100 9.6.4", AS_1998)),
                 edge_max_add: None,
                 edge_max_cap: Some(checked(150.0, "AS 4100 9.6.4", AS_1998)),
                 edge_max_exposed_only: false,
                 stagger_gauge: None,
-                stagger_pair: checked(2.5, "AS 4100 9.5.1", AS_2020),
+                stagger_pair: Some(checked(2.5, "AS 4100 9.5.1", AS_2020)),
                 punch: None,
                 p3_radius: None,
                 setscrew_engagement: None,
                 company: None,
+                timber: None,
+            })
+        }
+        Set::Timber => {
+            let screws = SCREWS
+                .iter()
+                .map(|&d| {
+                    let hole = crate::iso273::clearance_diameter(&format!("M{d}"), "medium")?;
+                    Some(BoltRow { name: format!("{d} mm"), d, hole: checked(hole, "ISO 273 medium", ISO_273), edge: None })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            // Rule 10.4.3's d + 1 has no public source quoting it (?).
+            let bolts = BOLTS.iter().map(|&(name, d)| BoltRow {
+                name: name.into(),
+                d,
+                hole: unconfirmed(d + 1.0, "EN 1995-1-1 10.4.3", EN_1995),
+                edge: None,
+            });
+            let t = |v: f64, clause: &str| checked(v, clause, EN_1995);
+            let family = |clause: &str, [a1, a2, end_loaded, end_unloaded, side]: [f64; 5]| TimberSpacing {
+                a1: t(a1, clause),
+                a2: t(a2, clause),
+                end_loaded: t(end_loaded, clause),
+                end_unloaded: t(end_unloaded, clause),
+                side: t(side, clause),
+            };
+            Some(Snapshot {
+                set,
+                edition: EN_1995.into(),
+                draft: true,
+                basis: Basis::D,
+                bolts: bolts.collect(),
+                edge_min: None,
+                edge_min_cut: None,
+                end_min: None,
+                pitch_min: None,
+                gauge_min: None,
+                pitch_max_factor: None,
+                pitch_max_cap: None,
+                pitch_max_weathering: None,
+                edge_max_factor: None,
+                edge_max_add: None,
+                edge_max_cap: None,
+                edge_max_exposed_only: false,
+                stagger_gauge: None,
+                stagger_pair: None,
+                punch: None,
+                p3_radius: None,
+                setscrew_engagement: None,
+                company: None,
+                timber: Some(Timber {
+                    screws,
+                    nail_max_d: t(6.0, "EN 1995-1-1 8.7.1 + A2"),
+                    nail: family("EN 1995-1-1 Table 8.2", [5.0, 3.0, 12.0, 7.0, 3.0]),
+                    bolt: family("EN 1995-1-1 Table 8.4", [5.0, 4.0, 7.0, 4.0, 3.0]),
+                    bolt_end_floor: t(80.0, "EN 1995-1-1 Table 8.4"),
+                    steel_plate: t(0.7, "EN 1995-1-1 8.3.1.4"),
+                    plywood_plate: t(0.85, "EN 1995-1-1 8.3.1.3"),
+                    plywood_edge_loaded: t(7.0, "EN 1995-1-1 8.3.1.3"),
+                    plywood_edge_unloaded: t(3.0, "EN 1995-1-1 8.3.1.3"),
+                    pilot: t(0.7, "EN 1995-1-1 10.4.5"),
+                }),
             })
         }
     }
@@ -711,7 +899,8 @@ pub struct WeldLimits {
 }
 
 /// The weld limits of `set`; `None` for [`Set::None`], which checks geometry only, and for
-/// [`Set::As`], which Appendix A has no confirmed values for (ruling 8).
+/// [`Set::As`], which Appendix A has no confirmed values for (ruling 8), and for [`Set::Timber`]:
+/// timber isn't welded (ruling 3).
 pub fn weld_limits(set: Set) -> Option<WeldLimits> {
     const ISO_9692: &str = "ISO 9692-1:2013";
     const REF_1_9_1: &str = "ISO 9692-1 ref 1.9.1";
@@ -720,7 +909,7 @@ pub fn weld_limits(set: Set) -> Option<WeldLimits> {
     const D1_1: &str = "AWS D1.1:2025";
     const BTC_P4: &str = "AWS D1.1 Figure 5.2 BTC-P4";
     match set {
-        Set::None | Set::As => None,
+        Set::None | Set::As | Set::Timber => None,
         Set::Eurocode => Some(WeldLimits {
             leg_min: LegMin::Throat(checked(3.0, "EN 1993-1-8 4.5.2", EN_1993)),
             leg_max: None,
@@ -790,14 +979,95 @@ impl WeldLimits {
 }
 
 impl Snapshot {
-    /// The bolt `name` (an exact designation) if the set takes it.
-    pub fn bolt(&self, name: &str) -> Option<&BoltRow> {
-        self.bolts.iter().find(|b| b.name == name)
+    /// Refuses a stored snapshot whose limits don't fit its set, naming the set: a steel set
+    /// without one of its limits or with Timber's block, Timber with a steel limit, without its
+    /// block, or with a factor, size or spacing not finite and positive.
+    pub fn validate(&self) -> Result<(), String> {
+        let steel = [
+            &self.edge_min,
+            &self.end_min,
+            &self.pitch_min,
+            &self.gauge_min,
+            &self.pitch_max_factor,
+            &self.pitch_max_cap,
+            &self.edge_max_factor,
+            &self.stagger_pair,
+        ];
+        let name = crate::joint_plate::set_name(self.set);
+        match &self.timber {
+            None if self.set == Set::Timber => Err("the Timber rule set's stored limits are missing".into()),
+            None if steel.iter().any(|l| l.is_none()) => Err(format!("the {name} rule set's stored limits are incomplete")),
+            None => Ok(()),
+            Some(_) if self.set != Set::Timber => Err(format!("the {name} rule set stores no timber limits")),
+            Some(t) => {
+                let other = [&self.edge_max_add, &self.edge_max_cap, &self.stagger_gauge, &self.punch, &self.p3_radius, &self.setscrew_engagement];
+                if steel.iter().chain(&other).any(|l| l.is_some()) || self.edge_min_cut.is_some() || self.pitch_max_weathering.is_some() {
+                    return Err("the Timber rule set stores no steel limits".into());
+                }
+                let spacing = |s: &TimberSpacing| [s.a1.value, s.a2.value, s.end_loaded.value, s.end_unloaded.value, s.side.value];
+                let factors = [
+                    t.nail_max_d.value,
+                    t.bolt_end_floor.value,
+                    t.steel_plate.value,
+                    t.plywood_plate.value,
+                    t.plywood_edge_loaded.value,
+                    t.plywood_edge_unloaded.value,
+                    t.pilot.value,
+                ];
+                if !spacing(&t.nail).into_iter().chain(spacing(&t.bolt)).chain(factors).all(|v| v.is_finite() && v > 0.0) {
+                    return Err("the Timber rule set's stored factors, sizes and spacings must be finite and positive".into());
+                }
+                // The pilot is narrower than the screw, so narrower than its plate hole.
+                if t.pilot.value >= 1.0 {
+                    return Err("the Timber rule set's stored pilot must be under 1 d".into());
+                }
+                if t.screws.iter().any(|s| self.bolts.iter().any(|b| b.name == s.name)) {
+                    return Err("the Timber rule set's stored screws and bolts must be named apart".into());
+                }
+                Ok(())
+            }
+        }
     }
 
-    /// The set's bolt designations, as error texts list them: "M12, M14, …".
+    /// The bolt `name` (an exact designation) if the set takes it, or under Timber the screw.
+    pub fn bolt(&self, name: &str) -> Option<&BoltRow> {
+        self.bolts.iter().chain(self.timber.iter().flat_map(|t| &t.screws)).find(|b| b.name == name)
+    }
+
+    /// The set's bolt designations, as error texts list them: "M12, M14, …", Timber's screws
+    /// first.
     pub fn bolt_list(&self) -> String {
-        self.bolts.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")
+        self.timber.iter().flat_map(|t| &t.screws).chain(&self.bolts).map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The Timber set's least spacings for `bolt` (one of its screws or bolts) under a `plate`
+    /// plate: the nail rules for a screw of d up to the threshold, factored by the plate; the bolt
+    /// rules, unfactored, for a larger screw or a bolt, the loaded end at least the floor. A
+    /// company set's edge factor scales a₃, a₄ and the plywood edges, its pitch factor a₁ and
+    /// a₂. None under a steel set.
+    pub fn timber_mins(&self, bolt: &BoltRow, plate: PlateMaterial) -> Option<TimberMins<'_>> {
+        let t = self.timber.as_ref()?;
+        let screw = t.screws.iter().any(|s| s.name == bolt.name);
+        let family = if screw && bolt.d <= t.nail_max_d.value + 1e-9 { Family::Nail } else { Family::Bolt };
+        let (rules, plate_factor) = match family {
+            Family::Nail => (&t.nail, Some(if plate == PlateMaterial::Plywood { &t.plywood_plate } else { &t.steel_plate })),
+            Family::Bolt => (&t.bolt, None),
+        };
+        let (d, ef) = (bolt.d, self.edge_factor());
+        let pf = self.pitch_factor() * plate_factor.map_or(1.0, |l| l.value);
+        let floor = if family == Family::Bolt { t.bolt_end_floor.value } else { 0.0 };
+        Some(TimberMins {
+            family,
+            rules,
+            plate_factor,
+            pitch: rules.a1.value * d * pf,
+            gauge: rules.a2.value * d * pf,
+            end_loaded: (rules.end_loaded.value * d).max(floor) * ef,
+            end_unloaded: rules.end_unloaded.value * d * ef,
+            side: rules.side.value * d * ef,
+            plywood_edge: (plate == PlateMaterial::Plywood && family == Family::Nail)
+                .then_some([t.plywood_edge_loaded.value * d * ef, t.plywood_edge_unloaded.value * d * ef]),
+        })
     }
 
     /// The normal round hole d₀ of bolt `name`, if the set takes it.
@@ -846,33 +1116,35 @@ impl Snapshot {
         (v * self.edge_factor(), l)
     }
 
-    /// Least edge distance (e₁, e₂) of `bolt` in hole `d0` with edges cut as `cut`.
+    /// Least edge distance (e₁, e₂) of `bolt` in hole `d0` with edges cut as `cut`. A steel limit
+    /// the set doesn't have (all of them under Timber) holds nothing: 0 here and in the least
+    /// limits below, no greatest pitch or edge.
     pub fn edge_min(&self, bolt: &BoltRow, d0: f64, cut: EdgeCut) -> f64 {
-        self.edge_rule(&self.edge_min, bolt.edge.as_ref(), bolt.d, d0, cut).0
+        self.edge_min.as_ref().map_or(0.0, |f| self.edge_rule(f, bolt.edge.as_ref(), bolt.d, d0, cut).0)
     }
 
     /// Least distance from a hole to a member's end: `end_min` × basis, or under AISC and AS the
     /// edge rule applied to the end (Appendix A, ?), so the table and the cut factors hold for it
     /// as they do for [`Snapshot::edge_min`].
     pub fn end_min(&self, bolt: &BoltRow, d0: f64, cut: EdgeCut) -> f64 {
-        self.edge_rule(&self.end_min, bolt.edge.as_ref(), bolt.d, d0, cut).0
+        self.end_min.as_ref().map_or(0.0, |f| self.edge_rule(f, bolt.edge.as_ref(), bolt.d, d0, cut).0)
     }
 
     /// Least pitch along a line (p₁).
     pub fn pitch_min(&self, d: f64, d0: f64) -> f64 {
-        self.pitch_min.value * self.pitch_factor() * self.basis(d, d0)
+        self.pitch_min.as_ref().map_or(0.0, |l| l.value) * self.pitch_factor() * self.basis(d, d0)
     }
 
     /// Least gauge between lines: p₂ for opposite holes, the staggered gauge (none where the set
     /// has no gauge minimum) for staggered ones.
     pub fn gauge_min(&self, d: f64, d0: f64, staggered: bool) -> f64 {
-        let factor = if staggered { self.stagger_gauge.as_ref().map_or(0.0, |l| l.value) } else { self.gauge_min.value };
+        let factor = if staggered { &self.stagger_gauge } else { &self.gauge_min }.as_ref().map_or(0.0, |l| l.value);
         factor * self.pitch_factor() * self.basis(d, d0)
     }
 
     /// Least distance between any two holes of staggered lines.
     pub fn stagger_pair_min(&self, d: f64, d0: f64) -> f64 {
-        self.stagger_pair.value * self.pitch_factor() * self.basis(d, d0)
+        self.stagger_pair.as_ref().map_or(0.0, |l| l.value) * self.pitch_factor() * self.basis(d, d0)
     }
 
     /// Least pitch along a line: p₁, and for staggered lines also note 5's pair spacing, which
@@ -895,25 +1167,23 @@ impl Snapshot {
     /// Greatest pitch for the thinnest part `t` of steel `steel` (ruling 6: A847 is bare
     /// weathering steel, with its own factor and cap where the set has them).
     pub fn pitch_max(&self, t: f64, steel: SteelGrade) -> f64 {
-        let (factor, cap) = self.pitch_max_limits(steel);
-        (factor.value * t).min(cap.value)
+        self.pitch_max_limits(steel).map_or(f64::INFINITY, |(factor, cap)| (factor.value * t).min(cap.value))
     }
 
-    /// The greatest pitch's factor and cap for steel `steel`.
-    pub fn pitch_max_limits(&self, steel: SteelGrade) -> (&Limit, &Limit) {
+    /// The greatest pitch's factor and cap for steel `steel`; none where the set has none.
+    pub fn pitch_max_limits(&self, steel: SteelGrade) -> Option<(&Limit, &Limit)> {
         match (&self.pitch_max_weathering, steel) {
-            (Some([f, c]), SteelGrade::A847) => (f, c),
-            _ => (&self.pitch_max_factor, &self.pitch_max_cap),
+            (Some([f, c]), SteelGrade::A847) => Some((f, c)),
+            _ => self.pitch_max_factor.as_ref().zip(self.pitch_max_cap.as_ref()),
         }
     }
 
     /// Greatest edge distance for the thinnest part `t`; none when it holds only for exposed joints
     /// and this one isn't.
     pub fn edge_max(&self, t: f64, exposed: bool) -> Option<f64> {
-        (exposed || !self.edge_max_exposed_only).then(|| {
-            let e = self.edge_max_factor.value * t + self.edge_max_add.as_ref().map_or(0.0, |l| l.value);
-            self.edge_max_cap.as_ref().map_or(e, |c| e.min(c.value))
-        })
+        let factor = self.edge_max_factor.as_ref().filter(|_| exposed || !self.edge_max_exposed_only)?;
+        let e = factor.value * t + self.edge_max_add.as_ref().map_or(0.0, |l| l.value);
+        Some(self.edge_max_cap.as_ref().map_or(e, |c| e.min(c.value)))
     }
 
     /// Whether holes of `d0` may be punched through `t`: never when the company set forbids it.
@@ -941,8 +1211,9 @@ pub struct Use {
     pub mode: Mode,
     /// For display: a rebuild never re-applies it.
     pub preset: Preset,
-    /// The bolt's designation, one of the snapshot's bolts.
+    /// The bolt's designation, one of the snapshot's bolts, or under Timber one of its screws.
     pub bolt: String,
+    /// The bolt grade and (below) the members' steel; Timber checks neither.
     pub bolt_grade: BoltGrade,
     pub exc: Exc,
     pub edge_grade: EdgeGrade,
@@ -955,6 +1226,9 @@ pub struct Use {
     /// How the plate's edges are cut (AS 4100 9.5.2); sheared when missing.
     #[serde(default)]
     pub edge_cut: EdgeCut,
+    /// The plate's material, which the Timber set's checks read; steel when missing.
+    #[serde(default, skip_serializing_if = "PlateMaterial::is_steel")]
+    pub plate: PlateMaterial,
 }
 
 /// A preset's edge distance, pitch, gauge and end clearance.
@@ -967,15 +1241,23 @@ pub struct Spacing {
     pub end: f64,
 }
 
-/// The spacings a preset gives `bolt` with edges cut as `cut`; `None` for [`Preset::Custom`].
+/// Typical: `v` × 1.25 rounded up to a whole 5 mm. The tolerance keeps a product that is a whole
+/// 5 mm up to rounding from going up a step.
+fn typical(v: f64) -> f64 {
+    ((v * 1.25 / 5.0) - 1e-9).ceil() * 5.0
+}
+
+/// The spacings a steel set's preset gives `bolt` with edges cut as `cut`; `None` for
+/// [`Preset::Custom`] and under Timber, whose presets depend on the plate ([`timber_preset`]).
 /// Minimum is the limits rounded up to 0.1 mm (ruling 4), so each passes its own check. Typical is
 /// the minimum × 1.25, rounded up to a whole 5 mm. A staggered gauge is the least for the preset's
 /// own pitch ([`Snapshot::stagger_gauge_min`]).
 pub fn preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, staggered: bool, cut: EdgeCut) -> Option<Spacing> {
+    if s.timber.is_some() {
+        return None;
+    }
     let (d, d0) = (bolt.d, bolt.hole.value);
     let gauge = |pitch: f64| if staggered { s.stagger_gauge_min(d, d0, pitch) } else { s.gauge_min(d, d0, false) };
-    // The tolerance keeps a product that is a whole 5 mm up to rounding from going up a step.
-    let typical = |v: f64| ((v * 1.25 / 5.0) - 1e-9).ceil() * 5.0;
     let (edge, pitch, end) = (s.edge_min(bolt, d0, cut), s.line_pitch_min(d, d0, staggered), s.end_min(bolt, d0, cut));
     match preset {
         Preset::Minimum => {
@@ -986,6 +1268,24 @@ pub fn preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, staggered: bool, cut
             let pitch = typical(pitch);
             Some(Spacing { edge: typical(edge), pitch, gauge: typical(gauge(pitch)), end: typical(end) })
         }
+        Preset::Custom => None,
+    }
+}
+
+/// The spacings a Timber preset gives `bolt` (a screw or a bolt of the set) under a `plate` plate;
+/// `None` for [`Preset::Custom`] and under a steel set. As [`preset`], from the set's least
+/// limits ([`Snapshot::timber_mins`]): a₁, a₂ (also for staggered lines, which have no rule of
+/// their own: ruling 9), the loaded end (the members' default), and for the plate's edge a
+/// plywood plate's loaded edge under the nail rules; a plate EN 1995-1-1 gives no edge rule
+/// (ruling 6: steel, or plywood under the bolt rules) takes the timber's side distance a₄ as it is,
+/// rounded up to 0.1 mm but not raised by Typical.
+pub fn timber_preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, plate: PlateMaterial) -> Option<Spacing> {
+    let m = s.timber_mins(bolt, plate)?;
+    let edge = |f: fn(f64) -> f64| m.plywood_edge.map_or_else(|| round_up(m.side, 0.1), |[loaded, _]| f(loaded));
+    let at = |f: fn(f64) -> f64| Spacing { edge: edge(f), pitch: f(m.pitch), gauge: f(m.gauge), end: f(m.end_loaded) };
+    match preset {
+        Preset::Minimum => Some(at(|v| round_up(v, 0.1))),
+        Preset::Typical => Some(at(typical)),
         Preset::Custom => None,
     }
 }
@@ -1005,6 +1305,10 @@ mod tests {
 
     fn aus() -> Snapshot {
         snapshot(Set::As).expect("the AS set has a snapshot")
+    }
+
+    fn timber() -> Snapshot {
+        snapshot(Set::Timber).expect("the Timber set has a snapshot")
     }
 
     fn close(a: f64, b: f64) -> bool {
@@ -1239,8 +1543,10 @@ mod tests {
             p3_radius,
             setscrew_engagement,
             company: _,
+            timber,
         } = s;
-        let mut out: Vec<(String, Limit)> = [
+        let mut out: Vec<(String, Limit)> = Vec::new();
+        for (n, l) in [
             ("edge_min", edge_min),
             ("end_min", end_min),
             ("pitch_min", pitch_min),
@@ -1249,10 +1555,6 @@ mod tests {
             ("pitch_max_cap", pitch_max_cap),
             ("edge_max_factor", edge_max_factor),
             ("stagger_pair", stagger_pair),
-        ]
-        .map(|(n, l)| (n.to_string(), l))
-        .into();
-        for (n, l) in [
             ("edge_max_add", edge_max_add),
             ("edge_max_cap", edge_max_cap),
             ("stagger_gauge", stagger_gauge),
@@ -1264,6 +1566,37 @@ mod tests {
         }
         out.extend(edge_min_cut.into_iter().flatten().map(|l| ("edge_min_cut".to_string(), l)));
         out.extend(pitch_max_weathering.into_iter().flatten().map(|l| ("pitch_max_weathering".to_string(), l)));
+        if let Some(Timber {
+            screws,
+            nail_max_d,
+            nail,
+            bolt,
+            bolt_end_floor,
+            steel_plate,
+            plywood_plate,
+            plywood_edge_loaded,
+            plywood_edge_unloaded,
+            pilot,
+        }) = timber
+        {
+            for (family, TimberSpacing { a1, a2, end_loaded, end_unloaded, side }) in [("nail", nail), ("bolt", bolt)] {
+                for (n, l) in [("a1", a1), ("a2", a2), ("end_loaded", end_loaded), ("end_unloaded", end_unloaded), ("side", side)] {
+                    out.push((format!("{family} {n}"), l));
+                }
+            }
+            for (n, l) in [
+                ("nail_max_d", nail_max_d),
+                ("bolt_end_floor", bolt_end_floor),
+                ("steel_plate", steel_plate),
+                ("plywood_plate", plywood_plate),
+                ("plywood_edge_loaded", plywood_edge_loaded),
+                ("plywood_edge_unloaded", plywood_edge_unloaded),
+                ("pilot", pilot),
+            ] {
+                out.push((n.to_string(), l));
+            }
+            out.extend(screws.into_iter().map(|b| (format!("{} hole", b.name), b.hole)));
+        }
         for b in bolts {
             out.push((format!("{} hole", b.name), b.hole));
             out.extend(b.edge.map(|e| (format!("{} edge", b.name), e)));
@@ -1273,6 +1606,7 @@ mod tests {
 
     /// Every limit of `s` names its clause and edition, and is ✓ but those named `unconfirmed` (?).
     fn assert_marks(s: Snapshot, unconfirmed: &[&str]) {
+        assert_eq!(s.validate(), Ok(()), "{:?}", s.set);
         for (name, l) in every_limit(s) {
             assert!(!l.clause.is_empty() && !l.edition.is_empty(), "{name}: {l:?}");
             let want = if unconfirmed.contains(&name.as_str()) { Confidence::Unconfirmed } else { Confidence::Checked };
@@ -1417,7 +1751,7 @@ mod tests {
     #[test]
     fn joint_rules_serde_names() -> serde_json::Result<()> {
         let names = serde_json::to_string(&(
-            [Set::None, Set::Eurocode, Set::Aisc, Set::As],
+            [Set::None, Set::Eurocode, Set::Aisc, Set::As, Set::Timber],
             Mode::Warn,
             Preset::Typical,
             Exc::Exc2,
@@ -1430,10 +1764,11 @@ mod tests {
             [SteelGrade::A500C, SteelGrade::A1085, SteelGrade::A847, SteelGrade::C250L0, SteelGrade::C350L0, SteelGrade::C450L0],
             [EdgeCut::Sheared, EdgeCut::Machine, EdgeCut::Rolled],
             [Basis::D0, Basis::D],
+            [PlateMaterial::Steel, PlateMaterial::Plywood],
         ))?;
         assert_eq!(
             names,
-            r#"[["none","eurocode","aisc","as"],"warn","typical","exc2","p3","punched",["4.6","5.6","8.8","10.9"],["a307","a325","a490","4.6/s","8.8/s","8.8/tb","8.8/tf"],"unconfirmed",["s235","s275","s355","s420","s460"],["a500c","a1085","a847","c250l0","c350l0","c450l0"],["sheared","machine","rolled"],["d0","d"]]"#
+            r#"[["none","eurocode","aisc","as","timber"],"warn","typical","exc2","p3","punched",["4.6","5.6","8.8","10.9"],["a307","a325","a490","4.6/s","8.8/s","8.8/tb","8.8/tf"],"unconfirmed",["s235","s275","s355","s420","s460"],["a500c","a1085","a847","c250l0","c350l0","c450l0"],["sheared","machine","rolled"],["d0","d"],["steel","plywood"]]"#
         );
         // A snapshot made before setscrews reads with no engagement limit.
         let mut old = serde_json::to_value(eurocode())?;
@@ -1441,10 +1776,13 @@ mod tests {
             o.remove("setscrew_engagement");
         }
         assert_eq!(serde_json::from_value::<Snapshot>(old)?.setscrew_engagement, None);
-        for s in [eurocode(), aisc(), aus()] {
+        for s in [eurocode(), aisc(), aus(), timber()] {
             let json = serde_json::to_value(&s)?;
-            // No company set: no key, so a stage 4a snapshot reads and writes the same.
+            // No company set: no key, so a stage 4a snapshot reads and writes the same; a steel
+            // set writes no timber key, and Timber no steel limit.
             assert!(json.get("company").is_none(), "{json}");
+            assert_eq!(json.get("timber").is_some(), s.set == Set::Timber, "{json}");
+            assert_eq!(json.get("pitch_min").is_some(), s.set != Set::Timber, "{json}");
             assert_eq!(serde_json::from_value::<Snapshot>(json.clone())?, s);
             let mut extra = json;
             if let Some(o) = extra.as_object_mut() {
@@ -1495,6 +1833,180 @@ mod tests {
         // JSON has no NaN or infinity; a number too large to hold is refused by the parser.
         assert!(serde_json::from_str::<Snapshot>(&good.to_string().replacen("\"d\":12.0", "\"d\":1e999", 1)).is_err());
         Ok(())
+    }
+
+    /// Appendix A's Timber table, value by value and clause by clause: ISO 273 medium plate holes
+    /// for the 4…12 mm screws (✓), bolts M12–M36 in d + 1 holes (10.4.3, ?), the nail rules (Table
+    /// 8.2) and bolt rules (Table 8.4) with the 80 mm loaded end floor, the d ≤ 6 threshold
+    /// (8.7.1 + A2), the 0.7 steel (8.3.1.4) and 0.85 plywood (8.3.1.3) factors, plywood edges 7 d
+    /// and 3 d (8.3.1.3, ruling 6) and the pilot 0.7 d (10.4.5); no steel limit, a draft.
+    #[test]
+    fn timber_limits_follow_appendix_a() {
+        let s = timber();
+        assert_eq!((s.set, s.basis, s.draft, s.edition.as_str(), &s.company), (Set::Timber, Basis::D, true, "EN 1995-1-1:2004 + A1 + A2", &None));
+        let Some(Timber {
+            screws,
+            nail_max_d,
+            nail,
+            bolt,
+            bolt_end_floor,
+            steel_plate,
+            plywood_plate,
+            plywood_edge_loaded,
+            plywood_edge_unloaded,
+            pilot,
+        }) = s.timber.clone()
+        else {
+            panic!("the Timber block")
+        };
+        let fields =
+            |b: &BoltRow| (b.name.clone(), b.d, b.hole.value, b.hole.clause.clone(), b.hole.edition.clone(), b.hole.confidence, b.edge.clone());
+        let iso = |name: &str, d: f64, hole: f64| {
+            (name.to_string(), d, hole, "ISO 273 medium".to_string(), "ISO 273".to_string(), Confidence::Checked, None)
+        };
+        assert_eq!(
+            screws.iter().map(fields).collect::<Vec<_>>(),
+            [
+                iso("4 mm", 4.0, 4.5),
+                iso("5 mm", 5.0, 5.5),
+                iso("6 mm", 6.0, 6.6),
+                iso("8 mm", 8.0, 9.0),
+                iso("10 mm", 10.0, 11.0),
+                iso("12 mm", 12.0, 13.5)
+            ]
+        );
+        let ed = "EN 1995-1-1:2004 + A1 + A2";
+        assert_eq!(
+            s.bolts.iter().map(fields).collect::<Vec<_>>(),
+            BOLTS
+                .iter()
+                .map(|&(n, d)| (n.to_string(), d, d + 1.0, "EN 1995-1-1 10.4.3".to_string(), ed.to_string(), Confidence::Unconfirmed, None))
+                .collect::<Vec<_>>()
+        );
+        let l = |l: Limit| (l.value, l.clause, l.edition, l.confidence);
+        let want = |v: f64, clause: &str| (v, clause.to_string(), ed.to_string(), Confidence::Checked);
+        let family = |f: TimberSpacing| {
+            let TimberSpacing { a1, a2, end_loaded, end_unloaded, side } = f;
+            [a1, a2, end_loaded, end_unloaded, side].map(l)
+        };
+        let t82 = "EN 1995-1-1 Table 8.2";
+        let t84 = "EN 1995-1-1 Table 8.4";
+        assert_eq!(family(nail), [5.0, 3.0, 12.0, 7.0, 3.0].map(|v| want(v, t82)));
+        assert_eq!(family(bolt), [5.0, 4.0, 7.0, 4.0, 3.0].map(|v| want(v, t84)));
+        assert_eq!(
+            [nail_max_d, bolt_end_floor, steel_plate, plywood_plate, plywood_edge_loaded, plywood_edge_unloaded, pilot].map(l),
+            [
+                want(6.0, "EN 1995-1-1 8.7.1 + A2"),
+                want(80.0, t84),
+                want(0.7, "EN 1995-1-1 8.3.1.4"),
+                want(0.85, "EN 1995-1-1 8.3.1.3"),
+                want(7.0, "EN 1995-1-1 8.3.1.3"),
+                want(3.0, "EN 1995-1-1 8.3.1.3"),
+                want(0.7, "EN 1995-1-1 10.4.5"),
+            ]
+        );
+        // No steel limit is stored, not even as a made-up number; every limit carries its clause,
+        // edition and mark.
+        assert!(
+            [&s.edge_min, &s.end_min, &s.pitch_min, &s.gauge_min, &s.pitch_max_factor, &s.pitch_max_cap, &s.edge_max_factor, &s.stagger_pair]
+                .iter()
+                .all(|l| l.is_none())
+        );
+        let bolts: Vec<String> = BOLTS.iter().map(|(n, _)| format!("{n} hole")).collect();
+        assert_marks(s.clone(), &bolts.iter().map(String::as_str).collect::<Vec<_>>());
+        // Screws and bolts are both found by name; the list gives the screws first.
+        assert_eq!((s.hole("6 mm"), s.hole("M16")), (Some(6.6), Some(17.0)));
+        assert!(s.bolt_list().starts_with("4 mm, 5 mm, 6 mm, 8 mm, 10 mm, 12 mm, M12"), "{}", s.bolt_list());
+        // A steel set's presets don't apply, and the steel limits hold nothing.
+        let m16 = row(&s, "M16");
+        assert_eq!(preset(&s, m16, Preset::Minimum, false, EdgeCut::Sheared), None);
+        assert_eq!((s.pitch_min(16.0, 17.0), s.pitch_max(10.0, SteelGrade::S355), s.edge_max(10.0, true)), (0.0, f64::INFINITY, None));
+    }
+
+    /// The Timber spacings: a 6 mm screw takes the nail rules × 0.7 under steel (pitch 21, gauge
+    /// 12.6) or × 0.85 under plywood (pitch 25.5), ends 72 / 42, side 18, plywood edges 42 / 18;
+    /// an 8 mm screw and an M16 bolt the bolt rules, unfactored, the loaded end at least 80 mm.
+    /// Minimum rounds up to 0.1 mm, Typical × 1.25 to 5 mm; a steel plate's edge is a₄ under both,
+    /// and the bolt rules give a plywood plate no edge rule (8.3.1.3 is for nails), so a₄ too.
+    #[test]
+    fn timber_spacings_and_presets() {
+        let s = timber();
+        let six = row(&s, "6 mm");
+        let m = s.timber_mins(six, PlateMaterial::Steel).expect("timber");
+        assert_eq!(m.family, Family::Nail);
+        for (got, want) in [(m.pitch, 21.0), (m.gauge, 12.6), (m.end(true), 72.0), (m.end(false), 42.0), (m.side, 18.0)] {
+            assert!(close(got, want), "{got} != {want}");
+        }
+        assert_eq!(m.plywood_edge, None);
+        let ply = s.timber_mins(six, PlateMaterial::Plywood).expect("timber");
+        assert!(close(ply.pitch, 25.5) && ply.plywood_edge == Some([42.0, 18.0]), "{ply:?}");
+        for (name, end, unloaded) in [("8 mm", 80.0, 32.0), ("M16", 112.0, 64.0)] {
+            let m = s.timber_mins(row(&s, name), PlateMaterial::Plywood).expect("timber");
+            let d = row(&s, name).d;
+            assert_eq!(m.family, Family::Bolt, "{name}");
+            assert!(close(m.pitch, 5.0 * d) && close(m.gauge, 4.0 * d) && close(m.end(true), end) && close(m.end(false), unloaded), "{name}: {m:?}");
+            assert_eq!(m.plywood_edge, None, "{name}");
+        }
+        assert_eq!(timber_preset(&s, six, Preset::Minimum, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 21.0, gauge: 12.6, end: 72.0 }));
+        assert_eq!(timber_preset(&s, six, Preset::Typical, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 30.0, gauge: 20.0, end: 90.0 }));
+        assert_eq!(
+            timber_preset(&s, six, Preset::Minimum, PlateMaterial::Plywood),
+            Some(Spacing { edge: 42.0, pitch: 25.5, gauge: 15.3, end: 72.0 })
+        );
+        let m16 = row(&s, "M16");
+        assert_eq!(timber_preset(&s, m16, Preset::Minimum, PlateMaterial::Steel), Some(Spacing { edge: 48.0, pitch: 80.0, gauge: 64.0, end: 112.0 }));
+        assert_eq!(
+            timber_preset(&s, m16, Preset::Typical, PlateMaterial::Steel),
+            Some(Spacing { edge: 48.0, pitch: 100.0, gauge: 80.0, end: 140.0 })
+        );
+        assert_eq!(timber_preset(&s, m16, Preset::Typical, PlateMaterial::Plywood).map(|p| p.edge), Some(48.0));
+        assert_eq!(timber_preset(&s, m16, Preset::Custom, PlateMaterial::Steel), None);
+        assert_eq!(timber_preset(&eurocode(), row(&eurocode(), "M16"), Preset::Minimum, PlateMaterial::Steel), None);
+        // A company set on Timber: its edge factor scales a₃, a₄ and the plywood edges, its pitch
+        // factor a₁ and a₂.
+        let c = Company { base: Set::Timber, edge_factor: 1.5, pitch_factor: 2.0, bolts: vec!["6 mm".into(), "M16".into()], ..acme() };
+        let s = resolve(&c).expect("a Timber company set");
+        let m = s.timber_mins(row(&s, "6 mm"), PlateMaterial::Plywood).expect("timber");
+        for (got, want) in [(m.pitch, 51.0), (m.gauge, 30.6), (m.end(true), 108.0), (m.end(false), 63.0), (m.side, 27.0)] {
+            assert!(close(got, want), "{got} != {want}");
+        }
+        assert_eq!(m.plywood_edge, Some([63.0, 27.0]));
+        assert!(close(s.timber_mins(row(&s, "M16"), PlateMaterial::Steel).expect("timber").end(true), 168.0));
+        assert!(s.bolt_allowed("6 mm") && !s.bolt_allowed("8 mm"));
+        let e = Company { base: Set::Timber, bolts: vec!["7 mm".into()], ..acme() }.validate().expect_err("7 mm");
+        assert!(e.contains("bolts") && e.contains("4 mm, 5 mm"), "{e}");
+    }
+
+    /// A stored snapshot is held to its set: a steel set missing a limit or carrying Timber's
+    /// block, Timber carrying a steel limit, missing its block, or with a factor that isn't
+    /// positive or a pilot of 1 d or more, is refused naming the set.
+    #[test]
+    fn stored_snapshots_fit_their_set() {
+        let t = timber();
+        let block = t.timber.clone();
+        let e = eurocode();
+        let bad: [(Snapshot, &str); 7] = [
+            (Snapshot { pitch_min: None, ..eurocode() }, "the Eurocode rule set's stored limits are incomplete"),
+            (Snapshot { timber: block.clone(), ..aisc() }, "the AISC rule set stores no timber limits"),
+            (Snapshot { timber: None, ..t.clone() }, "the Timber rule set's stored limits are missing"),
+            (Snapshot { pitch_min: e.pitch_min.clone(), ..t.clone() }, "the Timber rule set stores no steel limits"),
+            (Snapshot { punch: e.punch.clone(), ..t.clone() }, "the Timber rule set stores no steel limits"),
+            (
+                Snapshot { timber: block.clone().map(|b| Timber { steel_plate: Limit { value: 0.0, ..b.steel_plate.clone() }, ..b }), ..t.clone() },
+                "finite and positive",
+            ),
+            (
+                Snapshot { timber: block.map(|b| Timber { pilot: Limit { value: 1.0, ..b.pilot.clone() }, ..b }), ..t.clone() },
+                "pilot must be under 1 d",
+            ),
+        ];
+        for (s, want) in bad {
+            let e = s.validate().expect_err(want);
+            assert!(e.contains(want), "{e}");
+        }
+        for s in [eurocode(), aisc(), aus(), timber()] {
+            assert_eq!(s.validate(), Ok(()));
+        }
     }
 
     fn acme() -> Company {

@@ -9470,7 +9470,14 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // Each joint's face is read as a mounting plate's: in the frame it was picked in, its body
         // through the placement it was picked at, so moving that occurrence builds the plates again.
+        // Its members' materials too: they say which are timber, and so what the plate may be.
         FeatureKind::FrameJointPlate { joints, .. } => {
+            for m in joints.iter().flat_map(|j| &j.members) {
+                if let Some(b) = st.and_then(|st| crate::joint_plate::line_body(st, m.member.feature.0, &m.member.line)) {
+                    doc.body_material(&b.name).hash(&mut h);
+                    doc.is_wood(&b.name).hash(&mut h);
+                }
+            }
             for anchor in joints.iter().filter_map(|j| crate::face_anchor::plane_face_anchor(&j.plane)) {
                 match anchor.author_frame(doc, f.component) {
                     Ok(m) => {

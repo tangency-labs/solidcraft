@@ -2401,6 +2401,14 @@ pub enum FeatureKind {
         /// A setscrew's thread ("M12") without a rule set; with one, the thread is its bolt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
+        /// How deep a wood screw's pilot goes into the timber from each plated side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pilot Depth")]
+        pilot_depth: Option<Expr>,
+        /// A wood screw's pilot diameter without a rule set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pilot Diameter")]
+        pilot_diameter: Option<Expr>,
         /// The rule set the plate follows; none checks geometry only.
         /// Boxed: the snapshot is large and would bloat every `FeatureKind`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8550,6 +8558,16 @@ impl Document {
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
+    }
+
+    /// Whether body `body`'s material is wood (#21885): the built-in "Oak", the library's only
+    /// wood, or a material of this design whose physical card's family is wood.
+    pub fn is_wood(&self, body: &str) -> bool {
+        let m = self.body_material(body);
+        if MATERIALS.iter().any(|(n, ..)| *n == m) {
+            return m == "Oak";
+        }
+        self.user_material(&m).and_then(|u| u.physical_card.as_ref()).is_some_and(|c| c.card().family == crate::physical_material::Family::Wood)
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {

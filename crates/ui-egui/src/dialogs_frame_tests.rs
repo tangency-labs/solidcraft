@@ -4942,14 +4942,14 @@ fn company_set_moves_the_bolt_into_its_list() {
     let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
     assert_eq!(
         (sets.as_slice(), chosen),
-        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Acme", "Small"].map(String::from).as_slice(), 1)
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Timber (draft)", "Acme", "Small"].map(String::from).as_slice(), 1)
     );
-    choose_set(&app, k, 4);
+    choose_set(&app, k, COMPANY);
     assert_eq!(k.rules.company, Some(company("Acme", &["M16", "M24"])));
     assert_eq!(k.rules.bolt, bolt("M24"));
     assert_eq!([&k.edge_distance, &k.pitch, &k.end_clearance], ["34.4 mm", "65 mm", "34.4 mm"]);
     assert_eq!(k.moved, ["Bolt M20 → M24 for Acme", "Edge distance 30 → 34.4 mm for M24", "End clearance 30 → 34.4 mm for M24"]);
-    choose_set(&app, k, 5);
+    choose_set(&app, k, COMPANY + 1);
     assert_eq!(k.rules.bolt, bolt("M16"));
     assert_eq!(k.moved, ["Bolt M24 → M16 for Small"]);
     // Back to Eurocode: M16 is taken, nothing moves.
@@ -4961,6 +4961,8 @@ fn company_set_moves_the_bolt_into_its_list() {
 /// The set picker's built-in sets: None, Eurocode, AISC, AS.
 const AISC: usize = 2;
 const AS: usize = 3;
+/// The set picker's first company set, after the built-in sets.
+const COMPANY: usize = crate::dialogs_fabrication_rules::BUILT_IN.len();
 
 /// The rules the dialog sends, by key.
 fn sent_rules(app: &SolveApp, d: &Dialog, keys: &[&str]) -> Vec<Value> {
@@ -5098,7 +5100,7 @@ fn edit_keeps_a_company_set_missing_from_preferences() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 4);
+    choose_set(&app, joint_plate(&mut d), COMPANY);
     // Long enough for a hole on the chord past the braces: under Enforce a member without one is refused.
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
@@ -5113,7 +5115,7 @@ fn edit_keeps_a_company_set_missing_from_preferences() {
         let k = joint_plate(&mut e);
         assert_eq!(k.rules.company.as_ref(), Some(&acme));
         let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
-        assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (5 + library.len(), Some("Acme (saved in this plate)")));
+        assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (COMPANY + 1 + library.len(), Some("Acme (saved in this plate)")));
         let c = apply_commands(&app, &e).unwrap();
         assert_eq!(c[0].1["params"], made[0].1, "{library:?}");
     }
@@ -5161,7 +5163,7 @@ fn older_settings_load_with_no_company_sets() {
     assert_eq!(older.preferences.length_decimals, 4);
     assert!(older.preferences.joint_rule_sets.sets().is_empty());
     let (sets, _) = crate::dialogs_joint_plate::set_choices(&older, &crate::dialogs_joint_plate::Rules::default(), false);
-    assert_eq!(sets, ["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)"]);
+    assert_eq!(sets, ["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Timber (draft)"]);
 }
 
 /// A set refused by `add`, `replace` or `import` leaves the library as it was; an import adds the
@@ -5400,7 +5402,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 4);
+    choose_set(&app, joint_plate(&mut d), COMPANY);
     let mut w = Manager::default();
     w.select(&app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
     let follow = |app: &SolveApp, d: &mut Dialog, w: &mut Manager| {
@@ -5418,7 +5420,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     assert_eq!((k.rules.company.as_ref(), k.rules.bolt), (Some(&stricter), bolt("M24")));
     assert_eq!(k.moved.first().map(String::as_str), Some("Bolt M20 → M24 for Acme"));
     let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, false);
-    assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (5, Some("Acme")));
+    assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (COMPANY + 1, Some("Acme")));
     let made = apply_commands(&app, &d).unwrap();
     assert_eq!(made[0].1["rules"]["company"], serde_json::to_value(&stricter).unwrap());
     app.dialog = Some(d);
@@ -5435,7 +5437,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     assert_eq!(k.rules.company.as_ref(), Some(&yard));
     assert_eq!(
         crate::dialogs_joint_plate::set_choices(&app, &k.rules, false),
-        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Yard"].map(String::from).to_vec(), 4)
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Timber (draft)", "Yard"].map(String::from).to_vec(), COMPANY)
     );
     // A set held but missing from preferences: by name, not "saved in this plate".
     let mut held = k.rules.clone();
@@ -5449,7 +5451,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     assert_eq!(k.moved.last().map(String::as_str), Some("Yard was deleted; Eurocode (draft) is used"));
     assert_eq!(
         crate::dialogs_joint_plate::set_choices(&app, &k.rules, false),
-        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)"].map(String::from).to_vec(), 1)
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Timber (draft)"].map(String::from).to_vec(), 1)
     );
     let made = apply_commands(&app, &d).unwrap();
     assert!(made[0].1["rules"].get("company").is_none_or(Value::is_null), "{}", made[0].1["rules"]);
@@ -5467,7 +5469,7 @@ fn deleting_an_aisc_company_set_keeps_aisc_and_says_so() {
     w.select(&app.preferences.joint_rule_sets, Shown::Builtin(Set::Aisc));
     w.copy(&mut app.preferences.joint_rule_sets, "US Shop").unwrap();
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 4);
+    choose_set(&app, joint_plate(&mut d), COMPANY);
     assert_eq!(joint_plate(&mut d).rules.set, AISC);
     w.delete(&mut app.preferences.joint_rule_sets);
     let (old, new) = w.changed.take().unwrap();
@@ -5489,7 +5491,7 @@ fn an_edited_plate_keeps_its_stored_set_when_the_window_deletes_it() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 4);
+    choose_set(&app, joint_plate(&mut d), COMPANY);
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
     run_all(&mut app, made);
@@ -5510,7 +5512,7 @@ fn an_edited_plate_keeps_its_stored_set_when_the_window_deletes_it() {
     assert_eq!(k.rules.company.as_ref(), Some(&acme));
     // Picked from preferences in this edit, it follows a save.
     let was = k.rules.clone();
-    crate::dialogs_joint_plate::choose_set(&app, &mut k.rules, 4);
+    crate::dialogs_joint_plate::choose_set(&app, &mut k.rules, COMPANY);
     crate::dialogs_joint_plate::rules_changed(&app, k, &was);
     let (old, new) = change(&mut app, &mut w, "1.5");
     let k = joint_plate(&mut e);
@@ -5537,7 +5539,7 @@ fn an_edited_plate_keeps_its_stored_set_equal_to_the_librarys() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 4);
+    choose_set(&app, joint_plate(&mut d), COMPANY);
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
     run_all(&mut app, made);
@@ -5787,4 +5789,199 @@ fn editing_reads_the_members_as_the_plate_was_built() {
     let k = joint_plate(&mut e);
     assert!(k.joints.iter().all(|j| j.missing.is_empty() && !j.face.is_null()), "{:?}", k.joints);
     assert_eq!(apply_commands(&app, &e).unwrap()[0].1["params"], made[0].1);
+}
+
+// Timber (#21885, stage 7b)
+
+/// The K joint's chord and two braces in 100 × 100 bars of Oak: timber (ruling 1). The app and the
+/// member bodies, chord first. The app is boxed, as the harness keeps it (#21642): two held by
+/// value overflow a test thread's stack.
+fn joint_plate_timber() -> (Box<SolveApp>, Vec<String>) {
+    timber_k(100, 100)
+}
+
+/// The K joint in `width` × `height` bars of Oak, as [`joint_plate_timber`].
+fn timber_k(width: u32, height: u32) -> (Box<SolveApp>, Vec<String>) {
+    let mut s = Session::default();
+    let mut members = Vec::new();
+    let groups: [(&str, &[[[i32; 2]; 2]]); 2] = [("Chord", &[[[-500, 0], [500, 0]]]), ("Braces", &[[[0, 0], [300, 300]], [[0, 0], [-300, 300]]])];
+    for (sketch, lines) in groups {
+        s.execute("sketch.create", &json!({"plane": "XY", "name": sketch})).unwrap();
+        for points in lines {
+            s.execute("sketch.line", &json!({ "points": points })).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let r = s
+            .execute("frame.member", &json!({"sketch": sketch, "profile": {"kind": "bar", "width": width, "height": height}, "corner": "auto"}))
+            .unwrap();
+        members.extend(r["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+    }
+    assert_eq!(members.len(), 3, "{members:?}");
+    s.execute("material.assign", &json!({"bodies": members, "material": "Oak"})).unwrap();
+    (Box::new(SolveApp::new(s, Services::default())), members)
+}
+
+/// The Fixing row's Wood Screw.
+const WOOD_SCREW: usize = 4;
+/// The set picker's Timber.
+const TIMBER: usize = 4;
+
+/// On a timber joint the pilot rows show for a wood screw (Pilot Diameter without a set), Plate
+/// Material under Timber, a Loaded End tick per member ending at the joint (none for the chord,
+/// which runs through it), and Edges and Weld only its top edge chamfer; Hole Lines None becomes
+/// One, noted. On the steel K joint none of them shows and the weld rows are back.
+#[test]
+fn timber_joint_shows_its_rows() {
+    let labels = ["Pilot Depth", "Pilot Diameter", "Plate Material", "Top Edge Chamfer", "Weld Preparation", "Finish"];
+    let (mut h, m) = weld_harness();
+    let (timber, t) = joint_plate_timber();
+    let steel = std::mem::replace(&mut h.app, timber);
+    let face = chord_top(&h.app, &t[0]);
+    let mut d = joint_plate_dialog(&mut h.app, face.clone());
+    let k = joint_plate(&mut d);
+    assert_eq!(k.joints.iter().filter(|j| j.on).map(|j| j.members.len()).collect::<Vec<_>>(), [3], "{:?}", k.joints);
+    (k.lines, k.fixing) = (0, WOOD_SCREW);
+    assert_eq!(shown_rows(&mut h, d, labels), [true, true, false, true, false, false]);
+    let k = joint_plate(h.app.dialog.as_mut().unwrap());
+    assert_eq!(k.lines, 1, "timber takes no welds, so it needs hole lines");
+    assert!(k.moved.iter().any(|n| n == "Hole Lines set to One: timber takes no welds"), "{:?}", k.moved);
+    let ticks: Vec<bool> = t.iter().map(|b| crate::scenario::rect_of(&format!("dialog:row:{b}")).is_some()).collect();
+    assert_eq!(ticks, [false, true, true], "a Loaded End tick per brace, none for the chord running through");
+    let mut d = joint_plate_dialog(&mut h.app, face);
+    let k = joint_plate(&mut d);
+    k.fixing = WOOD_SCREW;
+    choose_set(&h.app, k, TIMBER);
+    assert_eq!(shown_rows(&mut h, d, labels), [true, false, true, true, false, false], "under Timber");
+    h.app = steel;
+    let mut d = eurocode_dialog(&mut h.app, &m);
+    joint_plate(&mut d).lines = 0;
+    assert_eq!(shown_rows(&mut h, d, labels), [false, false, false, true, true, true], "on steel");
+    assert!(crate::scenario::rect_of(&format!("dialog:row:{}", m[0])).is_none(), "no Loaded End on steel");
+    assert_eq!(joint_plate(h.app.dialog.as_mut().unwrap()).lines, 0, "steel keeps None");
+}
+
+/// An empty Pilot Depth stays empty, a hint worked out when sent: half the depth under the plate
+/// with one plate (100 mm deep → 50 mm), 0.4 of it with plates on both sides (40 mm), whose pilots
+/// would meet at half. One typed is kept. OK sends it.
+#[test]
+fn pilot_depth_prefills_half_the_timber() {
+    let (mut h, _) = weld_harness();
+    let (app, t) = joint_plate_timber();
+    h.app = app;
+    for (typed, sides, sent) in [("", 0, "50 mm"), ("", 1, "40 mm"), ("30 mm", 1, "30 mm")] {
+        let face = chord_top(&h.app, &t[0]);
+        let mut d = joint_plate_dialog(&mut h.app, face);
+        let k = joint_plate(&mut d);
+        (k.fixing, k.pilot_depth, k.sides) = (WOOD_SCREW, typed.into(), sides);
+        assert_eq!(shown_rows(&mut h, d, ["Pilot Depth"]), [true]);
+        let d = h.app.dialog.clone().unwrap();
+        let Kind::JointPlate(k) = &d.kind else { panic!("joint plate") };
+        assert_eq!(k.pilot_depth, typed, "a hint, not a value typed in");
+        assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["pilot_depth"], json!(sent), "typed {typed:?}, sides {sides}");
+    }
+}
+
+/// A new plate on timber builds from its defaults, the Timber set and a wood screw picked and
+/// nothing typed: its reach fits the holes and its pilots go half the depth under the plate. On
+/// 100 × 100 oak and on a 195 × 45 plank laid flat on its wide face, 45 deep: pilots 22.5 mm,
+/// not half its 195 mm side.
+#[test]
+fn a_timber_plate_builds_from_its_defaults() {
+    for (width, height, depth) in [(100, 100, 100.0), (195, 45, 45.0)] {
+        let (mut app, t) = timber_k(width, height);
+        let st = app.session.model.state();
+        let bounds = st.body(&t[0]).unwrap().body.exact_bounds().unwrap();
+        assert_eq!(bounds.max.z - bounds.min.z, depth, "laid flat");
+        let face = top_face(&app, &t[0], Vec3::new(10.0, 0.0, bounds.max.z));
+        let mut d = joint_plate_dialog(&mut app, face);
+        let k = joint_plate(&mut d);
+        assert!(k.fit, "a new timber plate fits its reach to the holes");
+        k.fixing = WOOD_SCREW;
+        choose_set(&app, k, TIMBER);
+        let c = apply_commands(&app, &d).unwrap();
+        let p = &c[0].1;
+        assert_eq!(p["pilot_depth"], json!(format!("{} mm", solidcraft_engine::doc::frame::short(depth / 2.0))), "{p}");
+        let mut s = app.session.scratch();
+        s.execute(&c[0].0, p).unwrap_or_else(|e| panic!("{width} × {height}: {e}: {p}"));
+        let made = s.model.results.last().unwrap();
+        assert_eq!((made.error.as_deref(), made.warning.as_deref()), (None, None), "{width} × {height}: {p}");
+    }
+}
+
+/// An unticked Loaded End goes into the command as `loaded: false` on that member alone, with the
+/// Timber set's wood screw (`rules.bolt` 6 mm, a steel plate, no typed hole or pilot diameter) and
+/// square edges; the engine makes the plate and stores the member's end as unloaded.
+#[test]
+fn loaded_tick_goes_into_the_command() {
+    let (mut app, t) = joint_plate_timber();
+    let face = chord_top(&app, &t[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    let k = joint_plate(&mut d);
+    (k.fixing, k.prep) = (WOOD_SCREW, 1);
+    choose_set(&app, k, TIMBER);
+    // Typical for a 6 mm screw in a steel plate: edge a₄ = 18 (no Typical rule for a steel
+    // plate's edge), pitch 30, gauge 20, end 90.
+    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["18 mm", "30 mm", "20 mm", "90 mm"]);
+    let brace = k.joints[0].members.iter().position(|b| *b == t[1]).unwrap();
+    k.joints[0].loaded = vec![true; 3];
+    k.joints[0].loaded[brace] = false;
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    let members = p["joints"][0]["members"].as_array().unwrap();
+    let loaded: Vec<Option<&Value>> = members.iter().map(|m| m.get("loaded")).collect();
+    let unloaded = json!(false);
+    let mut expected = vec![None; 3];
+    expected[brace] = Some(&unloaded);
+    assert_eq!(loaded, expected, "{p}");
+    assert_eq!((&p["fixing"], &p["pilot_depth"]), (&json!("wood_screw"), &json!("50 mm")), "{p}");
+    assert_eq!((&p["rules"]["set"], &p["rules"]["bolt"], &p["rules"]["plate"]), (&json!("timber"), &json!("6 mm"), &json!("steel")), "{p}");
+    assert!(p.get("hole_diameter").is_none() && p.get("pilot_diameter").is_none(), "{p}");
+    assert_eq!(p["weld"]["prep"], json!("square"), "timber takes square edges: {p}");
+    let mut s = app.session.scratch();
+    s.execute(&c[0].0, p).unwrap_or_else(|e| panic!("{e}: {p}"));
+    let FeatureKind::FrameJointPlate { joints, .. } = &s.doc.features.last().unwrap().kind else { panic!("joint plate") };
+    assert_eq!(joints[0].members.iter().map(|m| m.loaded).collect::<Vec<_>>(), expected.iter().map(Option::is_none).collect::<Vec<_>>());
+}
+
+/// The Fabrication Rules window lists Timber: its wood screws' ISO 273 holes, its bolts' d + 1,
+/// each rule family's spacings as factors of d with their clauses, the floor, the plate factors and
+/// the pilot, and no steel limit. Copied, its company set takes the screws and bolts, and the edge
+/// factor shows on the end and side distances.
+#[test]
+fn fabrication_rules_show_timber() {
+    use crate::dialogs_fabrication_rules::{BUILT_IN, Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Set;
+    assert!(BUILT_IN.iter().any(|b| b.0 == Set::Timber));
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    let row = |rows: &[[String; 5]], label: &str| rows.iter().find(|r| r[0] == label).cloned().unwrap_or_else(|| panic!("{label}: {rows:?}"));
+    m.select(library, Shown::Builtin(Set::Timber));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    assert_eq!(row(&rows, "Hole, 6 mm wood screw (mm)")[1..3], ["6.6", "ISO 273 medium"]);
+    assert_eq!(row(&rows, "Hole, M16 (mm)")[1..3], ["17", "EN 1995-1-1 10.4.3"]);
+    assert_eq!(row(&rows, "Nail rules for wood screws up to (mm)")[1..3], ["6", "EN 1995-1-1 8.7.1 + A2"]);
+    assert_eq!(row(&rows, "Nail rules: least spacing along the grain a₁ (× d)")[1..3], ["5", "EN 1995-1-1 Table 8.2"]);
+    assert_eq!(row(&rows, "Nail rules: least distance to a loaded end a₃,t (× d)")[1], "12");
+    assert_eq!(row(&rows, "Bolt rules: least spacing across the grain a₂ (× d)")[1..3], ["4", "EN 1995-1-1 Table 8.4"]);
+    assert_eq!(row(&rows, "Bolt rules: least distance to an unloaded end a₃,c (× d)")[1], "4");
+    assert_eq!(row(&rows, "Bolt rules: least distance to a loaded end, at least (mm)")[1], "80");
+    assert_eq!(row(&rows, "Nail rules a₁ and a₂, steel plate (factor)")[1..3], ["0.7", "EN 1995-1-1 8.3.1.4"]);
+    assert_eq!(row(&rows, "Nail rules a₁ and a₂, plywood plate (factor)")[1], "0.85");
+    assert_eq!(row(&rows, "Plywood plate edge distance, loaded member (× d)")[1..3], ["7", "EN 1995-1-1 8.3.1.3"]);
+    assert_eq!(row(&rows, "Wood screw pilot hole (× d)")[1..3], ["0.7", "EN 1995-1-1 10.4.5"]);
+    assert!(!rows.iter().any(|r| r[0].starts_with("Least") || r[0].starts_with("Greatest")), "no steel limit: {rows:?}");
+    // 6 screws, 10 bolts, the threshold, 2 × 5 spacings, the floor, 2 plate factors, 2 plywood
+    // edges and the pilot.
+    assert_eq!(rows.len(), 6 + 10 + 1 + 10 + 1 + 2 + 2 + 1, "{rows:?}");
+    m.copy(library, "Joinery").unwrap();
+    assert_eq!(library.get("Joinery").map(|c| c.base), Some(Set::Timber));
+    let draft = m.draft.as_mut().unwrap();
+    assert_eq!(draft.bolts.len(), 16, "Timber's wood screws and bolts");
+    draft.edge_factor = "1.5".into();
+    m.save(library).unwrap();
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    assert_eq!(row(&rows, "Bolt rules: least distance to the side a₄ (× d)")[1], "3 × 1.5");
+    assert_eq!(row(&rows, "Nail rules: least spacing along the grain a₁ (× d)")[1], "5 × 1");
+    assert_eq!(row(&rows, "Wood screw pilot hole (× d)")[1], "0.7");
 }
