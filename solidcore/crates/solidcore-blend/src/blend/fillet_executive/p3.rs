@@ -758,6 +758,25 @@ pub struct FilletExecutive<O> {
     /// smooth vertex that waited for the rails' rollover is built in. An End that would wait
     /// again then has no later pass to build its edges, so it fails instead.
     pub rollover_adjusting: bool,
+    /// Not the fork's (#29989): a refusal of a rail below the solvers' resolution
+    /// ([`NoRoomReason::RailBelowResolution`]) held back while the blend is built fitted at
+    /// the part's own tolerance, with the refusal's record as it stood. The filleting puts
+    /// it back if that build fails or its result fails the level-2 check.
+    pub rail_retry: Option<RailRetry<O>>,
+}
+
+/// Not the fork's (#29989): a held-back refusal of a rail below the solvers' resolution
+/// ([`FilletExecutive::rail_retry`]).
+#[derive(Debug, Clone)]
+pub struct RailRetry<O> {
+    /// The least fit of the refused rails, judged at the solvers' own resolution.
+    pub rail: crate::blend::fillet_exact::RailBelowResolution,
+    /// The blended edge of that rail's solver.
+    pub edge: Option<O>,
+    /// The error record as the refusal found it.
+    pub error: ErrorInfo<O>,
+    /// [`FilletExecutive::fit_setback`] as the refusal found it.
+    pub fit_setback: f64,
 }
 
 impl<O: Copy> FilletExecutive<O> {
@@ -2403,6 +2422,15 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         solver: O,
     ) -> Result<Option<crate::blend::fillet_exact::RailBelowResolution>>;
 
+    /// Not the fork's (#29989): fits every solver of the blend at the part's own tolerance
+    /// where its approximation tolerance is coarser, so its rails are judged, and the
+    /// blend built, at that resolution. Whether any solver was coarser; `false` from the
+    /// adapter over [`ExecutiveAccess`], which holds no solvers.
+    ///
+    /// # Errors
+    /// A solver that is not live.
+    fn creation_fit_at_part_tolerance(&mut self) -> Result<bool>;
+
     /// The contact size of each pair of blends sharing a face, with the size's kind,
     /// limiting edge and face. Planar constant-width chamfer bands use their exact
     /// bounded-curve separation, including endpoint contacts; the other constant-ball
@@ -2587,6 +2615,10 @@ where
     ) -> Result<Option<crate::blend::fillet_exact::RailBelowResolution>> {
         // the adapter over ExecutiveAccess holds no solver geometry: no rail to judge
         Ok(None)
+    }
+
+    fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
+        Ok(false)
     }
 
     fn creation_circle_tops(&mut self, _k: &mut Kernel, _solver: O) -> Result<Vec<(f64, O)>> {
@@ -5149,10 +5181,43 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::refuse_rails_below_resolution");
+        // a refusal already held stays held: the creation can run again on the solvers
+        // already fitted finer, where their rails are no longer within resolution, and
+        // only the filleting takes it (`FilletSession::filleting_split_and_logged`)
+        let Some((rail, solver)) = self.least_rail_below_resolution(k, access)? else {
+            return Ok(());
+        };
+        let edge = access.creation_solver_fit(solver)?.map(|fit| fit.edge);
+        // (#29989) a rail on the edge's side within the solvers' resolution, which their
+        // approximation tolerance sets coarser than the part's own: the blend is fitted at
+        // the part's tolerance and its rails judged again there. Where none is refused then,
+        // the refusal is held back while the blend is built; the filleting keeps that result
+        // only if it passes the level-2 check, and otherwise refuses as here.
+        if !rail.past_axis
+            && access.creation_fit_at_part_tolerance()?
+            && self.least_rail_below_resolution(k, access)?.is_none()
+        {
+            self.rail_retry = Some(RailRetry {
+                rail,
+                edge,
+                error: self.error.clone(),
+                fit_setback: self.fit_setback,
+            });
+            return Ok(());
+        }
+        self.refuse_rail_below_resolution(rail, edge)
+    }
+
+    /// The least fit of the rails the solvers refuse as below their resolution, or past
+    /// their arc's axis ([`BrepCreationAccess::creation_rail_below_resolution`]), with its
+    /// solver; a tight corner's bridge is not judged.
+    fn least_rail_below_resolution(
+        &self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+    ) -> Result<Option<(crate::blend::fillet_exact::RailBelowResolution, O)>> {
         let mut worst: Option<(crate::blend::fillet_exact::RailBelowResolution, O)> = None;
-        let mut index = 0;
-        while let Some(solver) = self.solvers.get(index).copied() {
-            index += 1;
+        for &solver in &self.solvers {
             if access.creation_is_tight_corner_bridge(solver)? {
                 continue;
             }
@@ -5162,11 +5227,33 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
         }
-        let Some((rail, solver)) = worst else {
-            return Ok(());
-        };
+        Ok(worst)
+    }
+
+    /// Not the fork's (#29989): puts back the refusal [`Self::rail_retry`] held, with the
+    /// error record as it found it, as [`Self::refuse_rails_below_resolution`] would have
+    /// made it then.
+    ///
+    /// # Errors
+    /// The refusal.
+    pub(crate) fn refuse_held_rail(&mut self, held: RailRetry<O>) -> Result<()> {
+        self.error = held.error;
+        self.fit_setback = held.fit_setback;
+        self.refuse_rail_below_resolution(held.rail, held.edge)
+    }
+
+    /// The refusal of `rail`, of the solver blending `edge`: past its arc's axis
+    /// ([`NoRoomReason::RailPastAxis`]) or below the part's resolution
+    /// ([`NoRoomReason::RailBelowResolution`]), noting its fit.
+    ///
+    /// # Errors
+    /// The refusal.
+    fn refuse_rail_below_resolution(
+        &mut self,
+        rail: crate::blend::fillet_exact::RailBelowResolution,
+        edge: Option<O>,
+    ) -> Result<()> {
         let g = |x: f64| c_general(x, 0, 7);
-        let edge = access.creation_solver_fit(solver)?.map(|fit| fit.edge);
         self.note_fit_radius(rail.fit, edge, FitKind::Radius);
         if rail.past_axis {
             return self.record_no_room(

@@ -58,6 +58,10 @@ use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId};
 use std::collections::BTreeSet;
 
+/// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
+/// run on along rails.
+type BandLists = (Vec<EdgeId>, Vec<EdgeId>, Vec<EdgeId>);
+
 mod separate_ends;
 pub(crate) use separate_ends::OP as SEPARATE_ENDS_OP;
 
@@ -1077,6 +1081,9 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> (Result<()>, Result<()>) {
+        // (not upstream, #29989) the session's band lists as the filleting finds them: put
+        // back with a held rail refusal (`FilletExecutive::rail_retry`) if it is returned
+        let lists = self.band_lists();
         let status = self.do_filleting_unlogged(k, error_out);
         // The fork's SplitFilletFacesAtRadiusCorners (6eecf04): a fillet surface turns where
         // its radius has a corner; the face is split there into faces that are smooth, with
@@ -1097,11 +1104,65 @@ impl FilletSession<'_> {
             }
             (status, _) => status,
         };
+        // (not upstream, #29989) a rail refusal the creation held back while the blend was
+        // built fitted at the part's tolerance: returned as it was made, with the lists as
+        // they were, unless the result built and passes the level-2 check as the caller
+        // gets it (stitched and oriented, every blend evaluated as its definition)
+        let status = match self.executive.rail_retry.take() {
+            Some(held) => {
+                let valid = status.is_ok() && split.is_ok() && self.stitched_copy_is_valid(k);
+                if valid {
+                    status
+                } else {
+                    let (crossing, meeting, run_ons) = lists;
+                    self.objects.bands_crossing_past_ends = crossing;
+                    self.objects.bands_meeting_at_free_ends = meeting;
+                    self.objects.run_ons_along_rails = run_ons;
+                    self.executive.refuse_held_rail(held)
+                }
+            }
+            None => status,
+        };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
         let logged = self.take_blend_faces(k, status.is_ok() && split.is_ok());
         let unmarked = self.remove_target_face_marks();
         (status, split.and(logged).and(unmarked))
+    }
+
+    /// (#29989) whether a copy of the target, stitched and oriented as the callers of the
+    /// fillet do next, passes the level-2 check with every blend evaluated as its definition
+    /// (the kernel's default, outside the fillet's [`NetScope`]); a copy that cannot be made
+    /// or stitched does not.
+    fn stitched_copy_is_valid(&mut self, k: &mut Kernel) -> bool {
+        self.objects
+            .target
+            .clone_standing_for_self()
+            .and_then(|mut copy| {
+                crate::topology::brep::p5::stitch_and_orient(
+                    k,
+                    &mut copy,
+                    &crate::topology::brep::p5::StitchAndOrientOptions::default(),
+                )?;
+                NetScope::within_mut(k, 0.0, |k| {
+                    crate::topology::brep::validation::check_brep(
+                        k,
+                        &mut copy,
+                        crate::topology::brep::validation::CheckLevel::Level2,
+                    )
+                })
+            })
+            .is_ok_and(|check| check.lines().is_empty())
+    }
+
+    /// (#29989) the session's lists of bands that cross past their ends, meet at free ends
+    /// and run on along rails, as they are now.
+    fn band_lists(&self) -> BandLists {
+        (
+            self.objects.bands_crossing_past_ends.clone(),
+            self.objects.bands_meeting_at_free_ends.clone(),
+            self.objects.run_ons_along_rails.clone(),
+        )
     }
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with

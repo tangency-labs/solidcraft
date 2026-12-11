@@ -658,3 +658,118 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
         );
     }
 }
+
+/// An 80 x 60 x 30 block with a 50 x 30 pocket 18 deep in its top, the pocket's four upright
+/// edges rounded to `corner`.
+fn pocket_with_round_corners(corner: f64) -> Body {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_box;
+    let b = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 80.0, 60.0, 30.0)?;
+        let pocket = create_box(k, Vec3::new(15.0, 15.0, 12.0), 50.0, 30.0, 18.0)?;
+        boolean_difference(k, block, pocket)
+    });
+    let uprights: Vec<usize> = [[15.0, 15.0], [65.0, 15.0], [15.0, 45.0], [65.0, 45.0]]
+        .iter()
+        .map(|&[x, y]| edge_at(&b, [x, y, 21.0]))
+        .collect();
+    blend(&b, Blend::Round, &uprights, &[corner], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The pocket's floor rounded to 4 all round, its corners rounded to `corner` >= 4 first
+/// (#29989). Around each corner the floor round is a quarter of a torus about the corner's
+/// axis whose ball centre runs at `corner - 4` from it, so its rail on the floor is an arc of
+/// that radius: at 4.00002 its ends are 2.83e-5 apart, more than the part's resolution of two
+/// tolerances (2e-5). By hand, with k = 1 - pi/4 the round's section over r^2: the block less
+/// the pocket; 4 corner rounds of k c^2 x 18; the floor round k r^2 along the straight floor
+/// edges (2 (50 - 2c) + 2 (30 - 2c)); and per corner, Pappus over a quarter turn, the section
+/// k r^2 at its centroid c - r (5/6 - pi/4) / k from the axis. That formula gives the volumes
+/// the release builds for corners 4, 4.0001, 4.001 and 4.01 to within 5e-10.
+#[test]
+fn a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let r = 4.0;
+    let k = 1.0 - pi / 4.0;
+    for corner in [4.0, 4.00002, 4.00005, 4.0001] {
+        let b = pocket_with_round_corners(corner);
+        let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let floor: Vec<usize> = [
+            [40.0, 15.0],
+            [40.0, 45.0],
+            [15.0, 30.0],
+            [65.0, 30.0],
+            [15.0 + d, 15.0 + d],
+            [15.0 + d, 45.0 - d],
+            [65.0 - d, 15.0 + d],
+            [65.0 - d, 45.0 - d],
+        ]
+        .iter()
+        .map(|&[x, y]| {
+            // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
+            let (x, y) = if (x - 40.0).abs() < 1.0 || (y - 30.0).abs() < 1.0 {
+                (x, y)
+            } else {
+                let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
+                (
+                    x + if x < 40.0 { e } else { -e },
+                    y + if y < 30.0 { e } else { -e },
+                )
+            };
+            edge_at(&b, [x, y, 12.0])
+        })
+        .collect();
+        blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("corner {corner}: {e}"));
+        let want = 80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0
+            + 4.0 * k * corner * corner * 18.0
+            + k * r * r * (2.0 * (50.0 - 2.0 * corner) + 2.0 * (30.0 - 2.0 * corner))
+            + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
+        let v = volume(&b);
+        assert!((v - want).abs() < 1e-6, "corner {corner}: {v} vs {want}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "corner {corner}: the rounded body is valid"
+        );
+    }
+}
+
+/// #29989: closer still, the floor round's rail round a corner of radius c has its ends
+/// sqrt(2) (c - r) apart, within the part's resolution of two tolerances (2e-5) once c - r is
+/// under 1.4e-5: its two end vertices would be one. The round is refused as too large, as
+/// before #29989, and the body is left as it was.
+#[test]
+fn a_pocket_floor_round_whose_corner_rail_the_part_cannot_resolve_is_refused() {
+    all_fixes();
+    for corner in [4.000005, 4.000001] {
+        let b = pocket_with_round_corners(corner);
+        let before = volume(&b);
+        let d = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let floor: Vec<usize> = [
+            [40.0, 15.0],
+            [40.0, 45.0],
+            [15.0, 30.0],
+            [65.0, 30.0],
+            [15.0 + d, 15.0 + d],
+            [15.0 + d, 45.0 - d],
+            [65.0 - d, 15.0 + d],
+            [65.0 - d, 45.0 - d],
+        ]
+        .iter()
+        .map(|&[x, y]| edge_at(&b, [x, y, 12.0]))
+        .collect();
+        let made = blend(&b, Blend::Round, &floor, &[4.0], &[], Corners::Filled);
+        assert!(
+            matches!(
+                made,
+                Err(Error::TooLarge {
+                    kind: FitKind::Radius,
+                    ..
+                })
+            ),
+            "corner {corner}: not the sized refusal: {made:?}"
+        );
+        assert_eq!(volume(&b).to_bits(), before.to_bits(), "corner {corner}");
+    }
+}

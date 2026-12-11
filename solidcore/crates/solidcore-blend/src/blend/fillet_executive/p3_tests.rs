@@ -827,6 +827,7 @@ fn state() -> FilletExecutive<Handle> {
         fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
+        rail_retry: None,
     }
 }
 
