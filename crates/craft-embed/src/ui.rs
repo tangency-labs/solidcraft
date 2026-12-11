@@ -89,8 +89,9 @@ impl OffscreenUi {
     }
 
     /// Run the interface once and draw it into pool texture `index`, then hand that texture to
-    /// the host. Returns how soon egui wants to be run again (animations ask for "at once").
-    pub fn frame(&mut self, guest: &mut Guest, index: usize, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
+    /// the host; with no texture, run it without drawing (a last pass before leaving). Returns how
+    /// soon egui wants to be run again (animations ask for "at once").
+    pub fn frame(&mut self, guest: &mut Guest, index: Option<usize>, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
         let output = self.frame_with(guest, index, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))?;
         Ok(output.repaint_delay)
     }
@@ -98,10 +99,12 @@ impl OffscreenUi {
     /// [`OffscreenUi::frame`] for a caller that runs the pass itself: `run` gets the context and
     /// this frame's input and returns egui's output (an eframe app's `raw_input_hook`, `logic` and
     /// `ui` all go there). The frame is cleared to `clear` (linear RGBA, as `App::clear_color`).
+    /// With no `index` the pass runs and egui's texture changes are applied, but nothing is drawn
+    /// or handed to the host.
     pub fn frame_with(
         &mut self,
         guest: &mut Guest,
-        index: usize,
+        index: Option<usize>,
         clear: [f32; 4],
         run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
     ) -> Result<FrameOutput> {
@@ -132,8 +135,6 @@ impl OffscreenUi {
             _ => None,
         });
 
-        let texture_size = guest.texture_size();
-        self.ensure_targets(guest, texture_size);
         let mut renderer = self.renderer.write();
         // Both lists must be drained: this egui's `TexturesDelta` asserts on drop that nothing
         // in it was left unapplied.
@@ -142,6 +143,16 @@ impl OffscreenUi {
                 renderer.update_texture(&guest.device, &guest.queue, id, &delta);
             }
         }
+        let Some(index) = index else {
+            for id in output.textures_delta.free.drain() {
+                renderer.free_texture(&id);
+            }
+            return Ok(FrameOutput { repaint_delay, commands, copied });
+        };
+        drop(renderer);
+        let texture_size = guest.texture_size();
+        self.ensure_targets(guest, texture_size);
+        let mut renderer = self.renderer.write();
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [guest.width, guest.height], pixels_per_point: output.pixels_per_point };
 
@@ -180,14 +191,14 @@ impl OffscreenUi {
             });
             renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
         }
-        guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
+        let submission = guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
 
         for id in output.textures_delta.free.drain() {
             renderer.free_texture(&id);
         }
         drop(renderer);
 
-        guest.present(index)?;
+        guest.present(index, submission)?;
         Ok(FrameOutput { repaint_delay, commands, copied })
     }
 

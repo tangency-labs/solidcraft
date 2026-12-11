@@ -288,8 +288,8 @@ fn raw_frames_cycle_the_pool() {
                 })],
                 ..Default::default()
             });
-            guest.queue.submit([encoder.finish()]);
-            guest.present(index).expect("present");
+            let submission = guest.queue.submit([encoder.finish()]);
+            guest.present(index, submission).expect("present");
         }
         while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
         guest.goodbye();
@@ -438,6 +438,34 @@ fn run_animated_guest() {
         }
     }
     craft_embed::app::run(Animated(TestApp::default()), None).expect("embedded app");
+}
+
+/// Once the panel has held its size, the guest swaps its larger textures for ones of exactly that
+/// size and draws into them; a later resize gets larger ones again, then exact ones once it settles.
+#[test]
+fn textures_trim_to_the_panel_once_it_settles() {
+    if craft_embed::is_embedded() {
+        return run_app_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "textures_trim_to_the_panel_once_it_settles", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let exact = |host: &mut Host, size: (u32, u32), what: &str| {
+        until(what, || {
+            let mut seen = Vec::new();
+            poll(host, &mut seen);
+            (host.frame().is_some_and(|frame| (frame.width, frame.height) == size) && texture_size(host) == size).then_some(())
+        });
+    };
+    exact(&mut host, SIZE, "textures of exactly the first panel size");
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "a whole frame in the exact textures");
+
+    let larger = (SIZE.0 + 50, SIZE.1 + 30);
+    host.resize(larger.0, larger.1, 1.0);
+    until_frame(&gpu, &mut host, larger, bgra(BASE), "a frame after growing past the exact textures");
+    exact(&mut host, larger, "textures of exactly the new size once it settled");
+    until_frame(&gpu, &mut host, larger, bgra(BASE), "a whole frame in the new exact textures");
+    close(&mut host);
 }
 
 /// A click and typed text sent with `Host::send_input` reach the guest's egui, which redraws.
@@ -785,8 +813,8 @@ fn guest_crash_is_reported() {
         let mut guest = Guest::connect("crasher", Vec::new()).expect("guest handshake");
         let index = guest.acquire().expect("free texture");
         let encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        guest.queue.submit([encoder.finish()]);
-        guest.present(index).expect("present");
+        let submission = guest.queue.submit([encoder.finish()]);
+        guest.present(index, submission).expect("present");
         std::process::exit(3);
     }
     let Some(gpu) = host_gpu() else { return };

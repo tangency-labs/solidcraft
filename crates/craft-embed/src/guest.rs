@@ -3,8 +3,9 @@
 //! A guest has no window. It opens a wgpu device on the host's GPU, creates a small pool of
 //! shared textures, and for each frame draws into a free one and tells the host it is ready.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use crate::channel::{self, Sender};
 use crate::protocol::{AdapterId, GuestToHost, HostToGuest, PROTOCOL_VERSION, ToolSet};
@@ -32,7 +33,13 @@ pub enum GuestEvent {
 pub type DeviceDescriptor = std::sync::Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>;
 
 pub struct Guest {
-    tx: Sender,
+    /// Shared with the GPU waiter thread, which sends `FrameReady` once a frame's GPU work is done.
+    /// Each message is written whole under the lock.
+    tx: Arc<Mutex<Sender>>,
+    /// Frames submitted to the GPU, for the waiter thread to announce when they are done.
+    gpu_waiter: mpsc::Sender<Submitted>,
+    /// How long the last announced frame took on the GPU, from its submission (microseconds).
+    gpu_time_us: Arc<AtomicU64>,
     rx: mpsc::Receiver<Option<HostToGuest>>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -47,6 +54,9 @@ pub struct Guest {
     /// The size of the pool's textures, at least the panel's (see [`pool_size_for`]).
     pool_width: u32,
     pool_height: u32,
+    /// When the panel last changed size (or the guest started): once it has held its size for
+    /// [`TRIM_AFTER`], larger textures are swapped for ones of exactly its size.
+    resized_at: Option<Instant>,
     /// The panel's size in physical pixels: what a frame fills, from the textures' top-left.
     pub width: u32,
     pub height: u32,
@@ -57,8 +67,6 @@ pub struct Guest {
     closed: bool,
     /// The host's end of the channel closed (it exited or crashed), as opposed to a `Close` it sent.
     host_gone: bool,
-    /// How long the last [`Guest::present`] waited for the GPU to finish the frame.
-    pub last_gpu_wait: Duration,
 }
 
 impl Guest {
@@ -111,8 +119,14 @@ impl Guest {
             })
             .map_err(|e| Error(format!("could not start the reader thread: {e}")))?;
 
+        let tx = Arc::new(Mutex::new(tx));
+        let gpu_time_us = Arc::new(AtomicU64::new(0));
+        let gpu_waiter = spawn_gpu_waiter(device.clone(), tx.clone(), gpu_time_us.clone())?;
+
         let mut guest = Guest {
             tx,
+            gpu_waiter,
+            gpu_time_us,
             rx,
             instance,
             adapter,
@@ -124,6 +138,7 @@ impl Guest {
             generation: 0,
             pool_width: 0,
             pool_height: 0,
+            resized_at: Some(Instant::now()),
             width: width.max(1),
             height: height.max(1),
             pixels_per_point,
@@ -131,24 +146,25 @@ impl Guest {
             requested_tool_sets: tool_sets,
             closed: false,
             host_gone: false,
-            last_gpu_wait: Duration::ZERO,
         };
-        guest.new_pool()?;
+        guest.new_pool(false)?;
         Ok(guest)
     }
 
-    /// Create a pool that fits the current panel size and announce it. Any frame of the old pool
-    /// the host still shows stays valid on its side: it holds its own reference to that memory.
-    fn new_pool(&mut self) -> Result<()> {
+    /// Create a pool for the current panel size and announce it: with room to grow while the panel
+    /// is being resized, or `exact`ly its size once it has settled. Any frame of the old pool the
+    /// host still shows stays valid on its side: it holds its own reference to that memory.
+    fn new_pool(&mut self, exact: bool) -> Result<()> {
         let max = self.device.limits().max_texture_dimension_2d;
-        let (pool_width, pool_height) = (pool_size_for(self.width).min(max), pool_size_for(self.height).min(max));
+        let (pool_width, pool_height) =
+            if exact { (self.width, self.height) } else { (pool_size_for(self.width).min(max), pool_size_for(self.height).min(max)) };
         let mut pool = surface::export_pool(&self.device, pool_width, pool_height, POOL_SIZE)?;
         self.generation += 1;
         self.pool_width = pool_width;
         self.pool_height = pool_height;
         let message = GuestToHost::SurfaceSet { generation: self.generation, width: pool_width, height: pool_height, textures: pool.handles.clone() };
         let fds = std::mem::take(&mut pool.fds);
-        self.tx.send_with_fds(&message, &fds)?;
+        self.send_with_fds(&message, &fds)?;
         drop(fds); // The host has its own copies now.
         self.textures = std::mem::take(&mut pool.textures);
         self.busy = vec![false; self.textures.len()];
@@ -176,12 +192,13 @@ impl Guest {
                     self.width = width;
                     self.height = height;
                     self.pixels_per_point = pixels_per_point;
+                    self.resized_at = Some(Instant::now());
                     // Most resizes stay inside the textures: the next frame just fills more or
                     // less of them. New textures only when the panel outgrows them, or shrinks
                     // to well under them.
                     let fits = |panel: u32, pool: u32| panel <= pool && pool_size_for(panel) >= pool;
                     if !(fits(width, self.pool_width) && fits(height, self.pool_height))
-                        && let Err(e) = self.new_pool()
+                        && let Err(e) = self.new_pool(false)
                     {
                         log::error!("could not resize the shared textures: {e}");
                         self.closed = true;
@@ -233,38 +250,105 @@ impl Guest {
         &self.textures[index].view
     }
 
-    /// Hand a drawn frame to the host. Call after `queue.submit`.
+    /// Hand a drawn frame to the host: `submission` is what `queue.submit` returned for it.
     ///
-    /// Waits for the GPU to finish the submitted work first, so the host never samples a
-    /// half-drawn texture. This is the simplest correct handoff; see the README for the
-    /// fence-based alternative that avoids blocking here.
-    pub fn present(&mut self, index: usize) -> Result<()> {
-        let waited = std::time::Instant::now();
-        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
-            log::warn!("waiting for the GPU failed: {e}");
-        }
-        self.last_gpu_wait = waited.elapsed();
+    /// Returns at once. The GPU waiter thread sends `FrameReady` when that submission's work is
+    /// done, so the host never samples a half-drawn texture and this thread does not wait for the
+    /// GPU: it goes on with input and the next frame while the GPU draws this one. The texture is
+    /// busy from here until the host releases it.
+    pub fn present(&mut self, index: usize, submission: wgpu::SubmissionIndex) -> Result<()> {
         self.busy[index] = true;
-        let message = GuestToHost::FrameReady { generation: self.generation, index: index as u32, width: self.width, height: self.height };
-        self.tx.send(&message)?;
+        let frame = Submitted {
+            submission,
+            at: Instant::now(),
+            ready: GuestToHost::FrameReady { generation: self.generation, index: index as u32, width: self.width, height: self.height },
+        };
+        self.gpu_waiter.send(frame).map_err(|_| Error("the GPU waiter thread has stopped".into()))
+    }
+
+    /// When the textures are due to be swapped for ones of exactly the panel's size, if they are
+    /// larger than it: [`TRIM_AFTER`] after the last resize.
+    pub fn trim_due(&self) -> Option<Instant> {
+        let larger = (self.pool_width, self.pool_height) != (self.width, self.height);
+        self.resized_at.filter(|_| larger).map(|at| at + TRIM_AFTER)
+    }
+
+    /// Swap larger textures for ones of exactly the panel's size once the panel has held its size
+    /// for [`TRIM_AFTER`]: the multisampled and depth targets, the clear and the resolve then cover
+    /// only what the panel shows. Returns whether it did, and so whether a frame must be drawn
+    /// into the new textures.
+    pub fn trim_textures(&mut self) -> Result<bool> {
+        if !self.trim_due().is_some_and(|at| Instant::now() >= at) {
+            return Ok(false);
+        }
+        self.resized_at = None;
+        self.new_pool(true)?;
+        Ok(true)
+    }
+
+    /// How long the last frame announced to the host took on the GPU, from its submission.
+    pub fn last_gpu_time(&self) -> Duration {
+        Duration::from_micros(self.gpu_time_us.load(Ordering::Relaxed))
+    }
+
+    fn send(&self, message: &GuestToHost) -> Result<()> {
+        self.send_with_fds(message, &[])
+    }
+
+    fn send_with_fds(&self, message: &GuestToHost, fds: &[channel::Fd]) -> Result<()> {
+        let mut tx = self.tx.lock().map_err(|_| Error("the channel's lock was poisoned".into()))?;
+        tx.send_with_fds(message, fds)?;
         Ok(())
     }
 
     /// Tell the host the user changed tool sets from inside the guest.
     pub fn tool_sets_changed(&mut self, enabled: Vec<String>) -> Result<()> {
-        self.tx.send(&GuestToHost::ToolSetsChanged { enabled })?;
+        self.send(&GuestToHost::ToolSetsChanged { enabled })?;
         Ok(())
     }
 
     /// Ask the host for one [`GuestEvent::DrawNext`].
     pub fn request_frame(&mut self) -> Result<()> {
-        self.tx.send(&GuestToHost::RequestFrame)?;
+        self.send(&GuestToHost::RequestFrame)?;
         Ok(())
     }
 
     pub fn goodbye(&mut self) {
-        let _ = self.tx.send(&GuestToHost::Goodbye);
+        let _ = self.send(&GuestToHost::Goodbye);
     }
+}
+
+/// A frame on its way through the GPU: what to tell the host once `submission` is done.
+struct Submitted {
+    submission: wgpu::SubmissionIndex,
+    at: Instant,
+    ready: GuestToHost,
+}
+
+/// The thread that waits for each presented frame's GPU work and then sends its `FrameReady`, in
+/// the order the frames were presented (the queue finishes them in that order). It ends when the
+/// guest goes away.
+fn spawn_gpu_waiter(device: wgpu::Device, tx: Arc<Mutex<Sender>>, gpu_time_us: Arc<AtomicU64>) -> Result<mpsc::Sender<Submitted>> {
+    let (frames, arrived) = mpsc::channel::<Submitted>();
+    std::thread::Builder::new()
+        .name("craft-embed GPU waiter".into())
+        .spawn(move || {
+            for frame in arrived {
+                let wait = wgpu::PollType::Wait { submission_index: Some(frame.submission), timeout: None };
+                if let Err(e) = device.poll(wait) {
+                    log::warn!("waiting for the GPU failed: {e}");
+                }
+                let micros = u64::try_from(frame.at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                gpu_time_us.store(micros, Ordering::Relaxed);
+                let Ok(mut tx) = tx.lock() else { break };
+                if let Err(e) = tx.send(&frame.ready) {
+                    log::info!("the host stopped listening for frames: {e}");
+                    break;
+                }
+            }
+        })
+        .map_err(|e| Error(format!("could not start the GPU waiter thread: {e}")))?;
+    Ok(frames)
 }
 
 /// The texture size for a panel side of `pixels`: the next step of [`POOL_STEP`] at or above it
@@ -275,6 +359,9 @@ fn pool_size_for(pixels: u32) -> u32 {
     let wanted = pixels.max(1).saturating_add(pixels / 4);
     wanted.div_ceil(POOL_STEP).saturating_mul(POOL_STEP)
 }
+
+/// How long the panel must hold its size before larger textures are swapped for exact ones.
+const TRIM_AFTER: Duration = Duration::from_millis(300);
 
 /// Texture sides are multiples of this many pixels.
 const POOL_STEP: u32 = 256;
