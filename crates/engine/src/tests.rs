@@ -2237,6 +2237,10 @@ fn hostile_params_never_panic() {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    // `file.gpg_keys` must not run this computer's GnuPG on the user's keys for every
+                    // hostile value: GnuPG can leave a background process holding the test's output
+                    // open (#25939). The switch holds for this thread only.
+                    crate::gpg::tests_without_gpg::set(true);
                     let mut internal = Vec::new();
                     while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let id = *id;
@@ -4315,6 +4319,35 @@ fn press_pull_pushes_in_by_a_formula() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 16.0) < 1e-6);
     run(&mut s, "solid.press_pull", json!({"face": [20, 15, 16], "distance": "= w / 2"}));
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
+}
+
+/// Press Pull picks cut or join from the distance as the extrude reads it. In an inch design
+/// `=1-w` with `w` = 10 mm is 15.4 mm out; it was read as 9 mm in and cut.
+#[test]
+fn press_pull_reads_a_formula_in_the_designs_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "40 mm", "width": "30 mm", "height": "20 mm"}));
+    run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": "=1-w"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 35.4) < 1e-6);
+}
+
+/// Press Pull on a blend keeps the stored radius in millimetres when the distance is a formula
+/// without a unit. After a switch to inches a stored `4` became 4 in.
+#[test]
+fn press_pull_on_a_blend_keeps_its_stored_radius_in_millimetres() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 300, "height": 200}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 100]], "radius": 4}))["feature"].as_u64().unwrap();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let off = 4.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.press_pull", json!({"face": [off, off, 100], "distance": "=w"}));
+    let radius = out["radius"].as_str().unwrap();
+    let mm = Document::eval_as_features(&s.doc.evaluation_values(), radius, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((mm - 29.4).abs() < 1e-9, "{radius} = {mm}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
 }
 
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
