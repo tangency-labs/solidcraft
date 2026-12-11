@@ -215,6 +215,18 @@ fn a_touching_arc_and_too_short_steps_do_not_stop_a_break() {
     assert_eq!(cut.runs.len(), 1, "{cut:?}");
     outline.extend(cut.outline);
     assert_eq!(end_markers(&frame, &map, &outline).unwrap().len(), 2);
+    // The same end drawn as two quarter circles meeting on the line (a slot's round end, its edge
+    // split where its circle starts), a straight V whose tip touches it, and one rail edge drawn
+    // twice: no third crossing either.
+    let quarter = |start: f64| frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(55.0, 10.0), radius: 5.0, start, sweep: FRAC_PI_2 });
+    for half in [quarter(-FRAC_PI_2), quarter(0.0)] {
+        outline.extend(stroke(&frame, &map, &[half], 0.01, &mut left).unwrap().outline);
+    }
+    let v = [Seg2::Line { a: at(50.0, 3.0), b: at(60.0, 4.0) }, Seg2::Line { a: at(60.0, 4.0), b: at(50.0, 5.0) }];
+    outline.extend(stroke(&frame, &map, &v, 0.01, &mut left).unwrap().outline);
+    let twice = [Seg2::Line { a: at(0.0, 20.0), b: at(200.0, 20.0) }];
+    outline.extend(stroke(&frame, &map, &twice, 0.01, &mut left).unwrap().outline);
+    assert_eq!(end_markers(&frame, &map, &outline).unwrap().len(), 2);
     // A cubic whose first sample is 3.75e-11 mm from its start, and a 5e-10 mm line.
     let o = at(10.0, 10.0);
     let tiny = [

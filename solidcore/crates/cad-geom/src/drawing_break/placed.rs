@@ -439,6 +439,11 @@ pub fn marker(
 /// Break boundaries crossing retained strokes. Both ends of every band must meet
 /// the profile and continue into the retained side. A surviving exterior edge alone
 /// has no retained area and cannot stand in for a crossing.
+///
+/// Where the profile crosses a break line one retained piece leaves the point (the other side
+/// was cut away); where it only touches the line, or two of its pieces meet on it, two leave it
+/// in different directions. So a point counts as a crossing when an odd number of directions
+/// leave it; pieces leaving in the same direction (one edge drawn twice) count once.
 pub fn end_markers(
     frame: &Placement,
     map: &BreakMap,
@@ -450,7 +455,9 @@ pub fn end_markers(
     let mut markers = Vec::new();
     for gap in map.paper_gaps() {
         for (side, coordinate) in gap.into_iter().enumerate() {
-            let mut crossings = Vec::<f64>::with_capacity(2);
+            // Each piece ending on this line and going on into the retained side: where along
+            // the line, and its direction from there as an angle.
+            let mut ends = Vec::<(f64, f64)>::new();
             for &[a, b] in parts {
                 for (p, other) in [(a, b), (b, a)] {
                     let local = p - by;
@@ -470,16 +477,28 @@ pub fn end_markers(
                         if !continues {
                             continue;
                         }
-                        let along = local.dot(tangent);
-                        if crossings.iter().all(|other| (along - other).abs() > 1e-9) {
-                            if crossings.len() == 2 {
-                                return Err(Invalid(
-                                    "not supported yet: a break line crosses more than two profile boundaries",
-                                ));
-                            }
-                            crossings.push(along);
-                        }
+                        let way = other - local;
+                        ends.push((local.dot(tangent), crate::det::atan2(way.y, way.x)));
                     }
+                }
+            }
+            ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut crossings = Vec::<f64>::with_capacity(2);
+            let mut rest = ends.as_slice();
+            while let Some(&(along, _)) = rest.first() {
+                let here = rest
+                    .iter()
+                    .take_while(|(other, _)| other - along <= 1e-9)
+                    .count();
+                let (point, after) = rest.split_at(here.min(rest.len()));
+                rest = after;
+                if leaving_ways(point) % 2 == 1 {
+                    if crossings.len() == 2 {
+                        return Err(Invalid(
+                            "not supported yet: a break line crosses more than two profile boundaries",
+                        ));
+                    }
+                    crossings.push(along);
                 }
             }
             let &[a, b] = crossings.as_slice() else {
@@ -495,6 +514,23 @@ pub fn end_markers(
         }
     }
     Ok(markers)
+}
+
+/// How many different directions the pieces ending at one point of a break line leave it in:
+/// `ends` are (place along the line, angle) pairs; angles within a millionth of a radian, across
+/// the half turn too, are one direction.
+fn leaving_ways(ends: &[(f64, f64)]) -> usize {
+    use std::f64::consts::TAU;
+    const SAME: f64 = 1e-6;
+    let mut angles: Vec<f64> = ends.iter().map(|(_, angle)| *angle).collect();
+    angles.sort_by(f64::total_cmp);
+    angles.dedup_by(|later, earlier| *later - *earlier <= SAME);
+    let wraps = angles.len() > 1
+        && angles
+            .first()
+            .zip(angles.last())
+            .is_some_and(|(first, last)| first + TAU - last <= SAME);
+    angles.len().saturating_sub(usize::from(wraps))
 }
 
 /// A zigzag boundary, in paper millimetres, with fixed paper-sized teeth.
