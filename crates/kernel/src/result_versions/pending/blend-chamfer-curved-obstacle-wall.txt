@@ -1,0 +1,1 @@
+blend: require tangent curved continuation for narrow-end run-out and trim convex chamfers against curved obstacle walls

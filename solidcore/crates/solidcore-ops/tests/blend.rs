@@ -20615,3 +20615,99 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         );
     }
 }
+
+/// #30526: four upright edges of a 13 x 13.5 shaft (z in -33..-4) fused between two x-axis
+/// cylinders (R 7.5 about z = 0 and R 7 about z = -36, both 15 long) end on narrow flat strips
+/// (0.406 and 0.425 wide) beside overhanging cylinders. For chamfer distances past those strips,
+/// each chamfer ends where it meets the flat strip or the cylinder underside, whichever comes
+/// first; it must not run through the overhanging cylinders.
+#[test]
+fn chamfer_upright_edges_ending_on_narrow_strip_beside_cross_cylinders() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let rod = |z: f64, r: f64, l: f64| -> Body {
+        let b = make_cylinder([0.0, 0.0, -l / 2.0], r, l).unwrap();
+        b.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+
+    let expected_removed = |d: f64| -> f64 {
+        let n = 200_000usize;
+        let h = |y: f64| {
+            (-4.0_f64).min(-(56.25 - y * y).sqrt()) - (-33.0_f64).max(-36.0 + (49.0 - y * y).sqrt())
+        };
+        let dy = d / n as f64;
+        4.0 * (0..n)
+            .map(|i| {
+                let y = 6.75 - d + (i as f64 + 0.5) * dy;
+                (d - (6.75 - y)) * h(y) * dy
+            })
+            .sum::<f64>()
+    };
+
+    for all_on in [false, true] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let shaft = make_box([-6.5, -6.75, -33.0], [13.0, 13.5, 29.0]).unwrap();
+        let part = boolean(rod(0.0, 7.5, 15.0), shaft, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let part = boolean(part, rod(-36.0, 7.0, 15.0), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&part);
+        let order = part.own_order();
+        let samples = part
+            .edge_samples(&order, &[0.0, 0.25, 0.5, 0.75, 1.0])
+            .unwrap();
+        let upright: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter()
+                        .all(|p| (p[0] - s[0][0]).abs() < 1e-9 && (p[1] - s[0][1]).abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(upright.len(), 4);
+
+        for d in [0.4, 0.45, 0.5, 0.7, 1.0, 1.1, 1.2] {
+            let body = part.copy().unwrap();
+            let order = body.own_order();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Chamfer,
+                &upright,
+                &[d],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("all_on={all_on} d={d}: unexpected error {e:?}"));
+            assert!(
+                body.check(CheckLevel::All).unwrap().is_valid(),
+                "all_on={all_on} d={d}: invalid body"
+            );
+            assert_eq!(
+                body.counts().unwrap()[0],
+                18,
+                "all_on={all_on} d={d}: expected 18 faces"
+            );
+            let removed = before - volume(&body);
+            let want = expected_removed(d);
+            assert!(
+                (removed - want).abs() < 1e-4,
+                "all_on={all_on} d={d}: removed {removed:.6} vs closed-form {want:.6}"
+            );
+        }
+    }
+}

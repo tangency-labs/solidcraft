@@ -27,7 +27,7 @@
 //! the face by its depth is the part with them carried on exactly ([`RunOut::backing_slabs`],
 //! tangency-labs/solidcraft#22821).
 
-use crate::blend::carried_face::plane_normal;
+use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -676,11 +676,13 @@ fn narrow_end(
 }
 
 /// Whether the flat face `f` (outward normal `n`) at the end `at` of `w` is narrower than the
-/// blend's band and turns into a curved face: a contact point, `reach` in from `at` along one
-/// of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`]) but off `f` (the band runs past `f`'s far edge),
-/// and a face sharing an edge with `f` is curved (a tab's side running tangentially into the
-/// wall it stands out of). A flat face as wide as the band holds the contact point on its
-/// edge, and is the executives' to settle.
+/// blend's band and turns tangentially into a curved face: a contact point, `reach` in from `at`
+/// along one of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`]) but off `f` (the band
+/// runs past `f`'s far edge), and a face sharing an edge with `f` is curved and tangent to `f`
+/// along that edge (outward normal matching `n` within [`TANGENT`], as a tab's side running
+/// tangentially into the wall it stands out of, not a sharp crease into an overhanging boss). A
+/// flat face as wide as the band holds the contact point on its edge, and is the executives' to
+/// settle.
 #[allow(clippy::too_many_arguments)]
 fn narrow_end_into_curve(
     k: &Kernel,
@@ -709,13 +711,28 @@ fn narrow_end_into_curve(
         return Ok(false);
     }
     for e in face_edges(b, f)? {
+        let Some(mid) = edge_midpoint(k, b, e)? else {
+            continue;
+        };
         for g in edge::faces(b, e, None)? {
-            if g != f && plane_normal(k, b, g, tolerance)?.is_none() {
+            if g != f
+                && plane_normal(k, b, g, tolerance)?.is_none()
+                && face_normal_at(k, b, g, mid, tolerance)?.is_some_and(|ng| ng.dot(n) >= TANGENT)
+            {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// The midpoint of `e`'s curve over its interval, or `None` when `e` has no curve.
+fn edge_midpoint(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    Ok(Some(curve.evaluate_point(k, interval.evaluate(0.5))?))
 }
 
 /// The greatest sine between a direction and a face's plane for [`narrow_end_into_curve`] to
@@ -915,6 +932,54 @@ mod tests {
         // depth would open a gap wider than the tolerance the part keeps
         let leaning = leaning_box(&mut k, zone * 50.0)?;
         assert!(!slab_is_prism(&k, &leaning, &along_z)?);
+        Ok(())
+    }
+
+    /// #30526: a flat end face narrower than the chamfer that meets a curved cylinder at a sharp
+    /// concave crease (not tangentially) must not be planned by [`plan_past_narrow_ends`].
+    #[test]
+    fn narrow_end_meeting_curved_boss_at_sharp_crease_is_not_run_out() -> Result<()> {
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::mirror::transform_matrix;
+
+        let mut k = Kernel::default();
+        let shaft = create_box(&mut k, Point3::new(-6.5, -6.75, -33.0), 13.0, 13.5, 29.0)?;
+        let mut rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -7.5), 7.5, 15.0)?;
+        let rot = [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut rod, &rot, true)?;
+        let mut part = crate::boolean::api_brep::boolean(
+            &mut k,
+            rod,
+            shaft,
+            crate::geom::a_object::BooleanOperation::Union,
+        )?
+        .result;
+        // Find the four upright edges at x = +-6.5, y = +-6.75.
+        let mut upright = Vec::new();
+        for e in part.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(&part, e)?, edge::end_vertex(&part, e)?)
+            else {
+                continue;
+            };
+            let (p, q) = (vertex::point(&part, s)?, vertex::point(&part, t)?);
+            if (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 && (p.z - q.z).abs() > 20.0 {
+                upright.push(e);
+            }
+        }
+        assert_eq!(upright.len(), 4);
+        for d in [0.45, 0.7, 1.0] {
+            let planned =
+                plan_past_narrow_ends(&k, &mut part, &upright, RunOutKind::Chamfer, &[d; 4])?;
+            assert!(
+                planned.is_none(),
+                "d={d}: sharp concave boss crease must not trigger plan_past_narrow_ends"
+            );
+        }
         Ok(())
     }
 }
