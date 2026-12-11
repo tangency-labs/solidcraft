@@ -1957,6 +1957,18 @@ pub(crate) fn open_profiles(app: &mut SolveApp) {
     open_at(app, PAGE_GENERAL);
 }
 
+/// Returns the committed Assistant custom instructions, or `None` while the Preferences
+/// dialog is open with an uncommitted draft (`Apply` or `OK` commits it; `Cancel` discards it) (#30782).
+pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
+    if app.prefs_window.shell.open
+        && let Some(snapshot) = app.prefs_window.shell.snapshot()
+        && snapshot.prefs.agent_instructions != app.preferences.agent_instructions
+    {
+        return None;
+    }
+    Some(app.preferences.agent_instructions.as_str())
+}
+
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {

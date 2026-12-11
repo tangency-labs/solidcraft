@@ -1442,15 +1442,59 @@ fn apply_recalled_view(app: &mut SolveApp, view: &DesignView) {
     apply_view(app, view);
     (app.ui.perspective, app.ui.up_axis) = projection;
     show_look(app, view);
-    // The remembered camera is shown as it was left. The framing the open asked for, the app's
-    // first one in a new session, and the one the open makes once its parts are meshed would each
-    // keep its direction but change its zoom and centre (#23271).
     if view.kind == ViewKind::Model && view.spec.is_some() {
-        app.pending_fit = None;
-        app.fitted = true;
-        crate::open_meshing::keep_camera(app);
-        app.docs.camera_recalled = true;
+        keep_opened_camera(app);
     }
+}
+
+/// A design just opened from its file comes up at its own Home view (Set Current View as Home,
+/// saved with it), as whoever set it left it for the next person to open it, not at the iso view
+/// (#28968). The views it is remembered with ([`design_opened`]) come after this and win.
+pub(crate) fn show_opened_home(app: &mut SolveApp) {
+    let Some(home) = own_home(&app.session, app.ui.up_axis) else { return };
+    app.cam = home;
+    keep_opened_camera(app);
+}
+
+/// The design's own Home view, when it has one a view can be drawn from, seen as it was set in
+/// the world's up axis `up` of whoever opens it: one set with Y up, opened where Z is up, shows
+/// the same picture instead of being turned to the iso view by the change of up axis, and the
+/// opener's up axis stays theirs.
+fn own_home(session: &Session, up: solidcraft_viewport::UpAxis) -> Option<Camera> {
+    let home = solidcraft_engine::view::home_view(session).filter(Camera::is_valid)?;
+    if home.up == up {
+        return Some(home);
+    }
+    let (right, _, back) = home.basis();
+    let turned = Camera { up, ..home };
+    turned.with_frame(right, back).filter(Camera::is_valid)
+}
+
+/// A design opened in a tab behind the shown one comes up at its own Home view when it is shown,
+/// as one opened in front does ([`show_opened_home`]), instead of being framed then.
+fn home_when_shown(slot: &mut DocSlot, up: solidcraft_viewport::UpAxis) {
+    if let Some(home) = own_home(&slot.session, up) {
+        slot.cam = home;
+        slot.fit = false;
+    }
+}
+
+/// [`home_when_shown`] for the design just opened behind, in the tab of session `uid`.
+pub(crate) fn opened_behind(app: &mut SolveApp, uid: u64) {
+    let up = app.ui.up_axis;
+    if let Some(slot) = app.docs.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid) {
+        home_when_shown(slot, up);
+    }
+}
+
+/// The camera an opened design shows now is shown as it is. The framing the open asked for, the
+/// app's first one in a new session, and the one the open makes once its parts are meshed would
+/// each keep its direction but change its zoom and centre (#23271).
+fn keep_opened_camera(app: &mut SolveApp) {
+    app.pending_fit = None;
+    app.fitted = true;
+    crate::open_meshing::keep_camera(app);
+    app.docs.camera_recalled = true;
 }
 
 /// Run `draw` with the Model view `id` standing in for the shown one: its camera and analyses are
@@ -2905,12 +2949,15 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
-            let SolveApp { docs, personal_materials, preferences, .. } = app;
+            let SolveApp { docs, personal_materials, preferences, ui, .. } = app;
             let Some(slot) = docs.slots.get_mut(at).and_then(Option::as_mut) else {
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
             let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
+            if id == "doc.open" {
+                home_when_shown(slot, ui.up_axis);
+            }
             if id == "file.new"
                 && let Some(obj) = reply.as_object_mut()
             {
