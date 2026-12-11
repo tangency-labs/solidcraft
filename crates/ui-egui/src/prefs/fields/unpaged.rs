@@ -26,6 +26,10 @@ macro_rules! unpaged_preferences {
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
+            /// template and the formats it takes. Added and removed in the Send to App window; no
+            /// command adds one, so a script can start only what the user chose.
+            app_targets: Vec<solidcraft_engine::apps::AppTarget> = Vec::new();
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
@@ -61,6 +65,14 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The user's library places, in the order their libraries are used, after the built-in library
+            /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "places_that_read")]
+            library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// My Library: the folder new libraries are saved to, listed right after the built-in library.
+            /// Empty where there is no data folder (the browser): then there is no My Library.
+            my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
@@ -104,6 +116,8 @@ macro_rules! unpaged_preferences {
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Send to App: the last app used (an app target's id).
+            send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
             /// `stl` or `step`). A slicer that is not in it starts from its own default, 3MF for most.
             send_formats: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();

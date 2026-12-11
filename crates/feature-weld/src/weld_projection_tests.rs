@@ -12,6 +12,7 @@
 //! with their notices and the marks on the real faces; a round projection on curved shells as
 //! found, touching (built) and apart (refused with the gap and the fix).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;
@@ -58,14 +59,14 @@ impl Dish {
 
     /// The area under the dish from `a` to `b` across (`0 <= a < b <= ro`).
     fn area(&self, a: f64, b: f64) -> f64 {
-        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).asin();
+        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).det_asin();
         self.zc * (b - a) - (f(b) - f(a))
     }
 
     /// The volume under the dish turned a whole turn about its centre, between radii `a` and `b`.
     fn turned(&self, a: f64, b: f64) -> f64 {
         let (rs, zc) = (self.rs, self.zc);
-        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).powf(1.5) - (rs * rs - a * a).powf(1.5))
+        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).det_powf(1.5) - (rs * rs - a * a).det_powf(1.5))
     }
 }
 
@@ -474,7 +475,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
     let got = projection_weld_as_found(&[&lower, &tilted], 0, face, &[ring, oval], None).unwrap();
     for (i, x) in [(0, 5.0_f64), (1, -5.0)] {
         let told: Vec<SpotNotice> = got.notices.iter().filter(|n| n.projection == i).map(|n| n.notice).collect();
-        let off = x.abs() * 5f64.to_radians().tan();
+        let off = x.abs() * 5f64.to_radians().det_tan();
         assert_eq!(told.len(), 3, "{told:?}");
         for notice in told {
             match notice {
@@ -487,7 +488,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
     }
     assert_eq!(got.pieces.len(), 2);
     for pieces in &got.pieces {
-        let n = [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()];
+        let n = [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()];
         for piece in pieces {
             check(&piece.body, "a ring or an oval on a tilted face");
             let (sheet, out) = if piece.side == SpotSide::Upper { (&tilted, n) } else { (&lower, [0.0, 0.0, -1.0]) };
@@ -495,7 +496,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
         }
         for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
             let (up, down) = (zone_volume(pieces, SpotSide::Upper, zone), zone_volume(pieces, SpotSide::Lower, zone));
-            close(up, down / 5f64.to_radians().cos(), "a zone on the tilted face");
+            close(up, down / 5f64.to_radians().det_cos(), "a zone on the tilted face");
         }
     }
     let dimpled = projection_weld_as_found(&[&lower, &tilted], 0, face, &[oval], Some(SpotSide::Upper));

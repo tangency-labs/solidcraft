@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -138,7 +139,7 @@ fn unit_errors_and_cycles_are_refused() {
     assert_eq!(s.doc.param("tilt").map(|p| p.unit.as_str()), Some("deg"));
     assert_eq!(s.doc.param("n").map(|p| p.unit.as_str()), Some(""));
     let r = run(&mut s, "expr.evaluate", json!({"expression": "atan2(b; a) + tilt", "kind": "angle"}));
-    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
+    assert!((r["display_value"].as_f64().unwrap_or(0.0) - (2.0f64.det_atan().to_degrees() + 30.0)).abs() < 1e-9, "{r}");
     let r = run(&mut s, "expr.evaluate", json!({"expression": "a + tilt"}));
     assert_eq!(r["ok"], false);
     assert!(r["error"].as_str().unwrap_or("").contains("cannot add"), "{r}");
@@ -421,6 +422,30 @@ fn favorites_comments_and_completion() {
     assert_eq!(c["suggestions"][0]["text"], "len", "{c}");
     let c = run(&mut s, "parameters.complete", json!({"prefix": "at"}));
     assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "atan2("), "{c}");
+}
+
+/// #29737: a text parameter's suggestion shows its words, quoted, beside the expression it was
+/// typed as (`x038-007 = 'x038-007'`, `'SN-' + number(k, 0) = 'SN-3'`), not "error" for a number it
+/// has none of; a number parameter still shows its value and unit.
+#[test]
+fn a_text_parameter_completes_with_its_words() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"}));
+    run(&mut s, "parameters.add", json!({"name": "p_Label", "unit": "text", "expression": "'SN-' + number(k, 0)"}));
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "p_"}));
+    let detail = |name: &str| c["suggestions"].as_array().unwrap().iter().find(|x| x["text"] == name).map(|x| x["detail"].clone());
+    assert_eq!(detail("p_SerialNo"), Some(json!("x038-007 = 'x038-007'")), "{c}");
+    assert_eq!(detail("p_Label"), Some(json!("'SN-' + number(k, 0) = 'SN-3'")), "{c}");
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "k"}));
+    assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "k" && x["detail"] == "3 mm = 3.0000 mm"), "{c}");
+    // One that can't be worked out says so, not its expression in quotes as if those were its
+    // words (#29737 review).
+    let rows = s.doc.param_completion_rows_with(None);
+    let mut broken = rows.iter().find(|r| r.name == "p_Label").cloned().unwrap();
+    broken.error = Some("too long".into());
+    let c = super::completions(&[broken], "p_L");
+    assert_eq!(c.suggestions[0].detail, "'SN-' + number(k, 0) = error");
 }
 
 /// #2757: a parameter is suggested for a word anywhere in its name, not only at its start;
@@ -726,6 +751,29 @@ fn text_parameter_imports_keep_unknown_units_atomic() {
     }
 }
 
+/// A text parameter built from a name the design does not have, or from a text that is built from
+/// it in turn, is refused by `parameters.import` as `parameters.add` refuses it, and the import
+/// changes nothing. It was imported, and the reply said `"errors": []`.
+#[test]
+fn text_parameter_imports_refuse_a_built_text_that_cannot_be_read() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    let before = s.doc.to_json();
+    let unknown = [json!({"name": "code", "unit": "text", "expression": "'STRIP-' + number(nope, 0)"})];
+    let circle = [json!({"name": "a", "unit": "text", "expression": "'A' + b"}), json!({"name": "b", "unit": "text", "expression": "'B' + a"})];
+    for (rows, said) in [(json!(unknown), "`nope`"), (json!(circle), "in a circle")] {
+        let csv = std::iter::once("name,unit,expression".to_string())
+            .chain(rows.as_array().unwrap().iter().map(|r| format!("{},text,\"{}\"", r["name"].as_str().unwrap(), r["expression"].as_str().unwrap())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [rows.to_string(), csv] {
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains(said), "{text}: {why}");
+            assert_eq!(s.doc.to_json(), before, "{text}");
+        }
+    }
+}
+
 #[test]
 fn text_parameter_commands_accept_mixed_case_units() {
     let mut s = Session::default();
@@ -781,6 +829,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
         let mut t = Session::default();
         run(&mut t, "parameters.import", json!({"text": text}));
         assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
+/// A long text with many apostrophes and a space at its end, typed inside double quotes, is
+/// exported inside double quotes too. Exported inside single quotes, each apostrophe would be
+/// doubled, and the import would refuse the export as longer than 4096 bytes.
+#[test]
+fn a_long_text_full_of_apostrophes_exports_no_longer_than_it_was_typed() {
+    let mut s = Session::default();
+    let text = "it's ".repeat(818);
+    let typed = format!("\"{text}\"");
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": typed, "unit": "text"}));
+    assert_eq!(s.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()));
+    for format in ["csv", "json"] {
+        let exported = run(&mut s, "parameters.export", json!({"format": format}))["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        let reply = t.execute("parameters.import", &json!({"text": exported}));
+        assert!(reply.is_ok(), "{format}: {reply:?}");
+        assert_eq!(t.doc.text_param("note").map(|p| p.text.as_str()), Some(text.as_str()), "{format}");
     }
 }
 
@@ -1753,18 +1820,47 @@ fn far_x(s: &Session, feature: u64) -> f64 {
     stored_points(s, feature).iter().map(|p| p.x).fold(f64::MIN, f64::max)
 }
 
-/// The same through a configuration row: activating a row whose value collapses the line is
-/// refused, and the Default row can still be activated afterwards.
+/// The same through a configuration row: the strict switch (`refuse_failures`) refuses a row
+/// whose value collapses the line; the plain switch opens it, keeps the line's stored shape and
+/// lists the sketch; the Default row can still be activated afterwards.
 #[test]
 fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     let (mut s, feature) = line_dimensioned_by_a_parameter();
     run(&mut s, "config.configure", json!({"params": ["L"]}));
     run(&mut s, "config.row", json!({"name": "Zero", "values": {"param:L": "0"}}));
-    let e = err(&mut s, "config.activate", json!({"row": "Zero"}));
+    let e = err(&mut s, "config.activate", json!({"row": "Zero", "refuse_failures": true}));
     assert!(e.contains("shrink l1 to a point"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Zero"}));
+    assert_eq!(opened["active"], "Zero", "{opened}");
+    assert!(opened.to_string().contains("shrink l1 to a point"), "{opened}");
+    assert!((far_x(&s, feature) - 30.0).abs() < 1e-6, "the line keeps its stored shape");
     // The Default row still activates and the line is untouched.
     run(&mut s, "config.activate", json!({"row": "Default"}));
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
+}
+
+/// #29573: two fillets side by side whose radius is a parameter. At half the width they would
+/// make a full round, which the Fillet tool makes by removing the line between them; a value
+/// change cannot remove a curve, so it squeezes that line to a point and is refused. The
+/// refusal says so and names the full round's radius, so the user knows what to do instead.
+#[test]
+fn a_parameter_fillet_radius_at_a_full_round_is_refused_with_its_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l3.start", "l3.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Just under half the width the line between the arcs is short but still there.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2 - 0.01"}));
+    let e = err(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2"}));
+    assert!(e.contains("shrink l3 to a point") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains("full round") && e.contains("10 mm") && e.contains("Fillet"), "{e}");
+    // The refused value was not stored, and the sketch still follows other values.
+    let r = run(&mut s, "parameters.change", json!({"name": "r", "expression": "5"}));
+    assert_eq!(r["value"].as_f64(), Some(5.0), "{r}");
 }
 
 /// #10747: `value` means millimetres (and degrees) in every reply — add, change and list —
@@ -1927,14 +2023,14 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     // Editing upstream `w` updates `diag`, recomputes the extrude and updates `Sketch2`.
     let ch = run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     assert_eq!(ch["errors"], json!([]), "{ch}");
-    let expected_diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let expected_diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     let updated = run(&mut s, "parameters.list", json!({"filter": "driven"}));
     assert!((row(&updated, "diag")["value"].as_f64().unwrap_or_default() - expected_diag).abs() < 1e-3, "{updated}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
     let state = s.model.state();
     let ss2 = state.sketch(sketch2_id).unwrap();
     let (a, b) = (ss2.sketch.points[1].pos, ss2.sketch.points[2].pos);
-    assert!(((a.x - b.x).hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
+    assert!(((a.x - b.x).det_hypot(a.y - b.y) - expected_diag).abs() < 1e-5);
 
     // Renaming the driven parameter updates downstream references without breaking geometry.
     let ren = run(&mut s, "parameters.rename", json!({"name": "diag", "new_name": "hyp"}));
@@ -1942,6 +2038,27 @@ fn driven_dimension_as_read_only_parameter_drives_extrude_and_later_sketch() {
     let users = run(&mut s, "parameters.users", json!({"name": "hyp"}));
     assert!(!users["users"].as_array().unwrap_or(&Vec::new()).is_empty(), "{users}");
     assert!(rel(volume(&mut s), 60.0 * 40.0 * (expected_diag / 2.0)) < 1e-6);
+}
+
+/// A driven dimension named like a generated name (`d1`) keeps it to itself: a feature made
+/// after it names its inputs past it, as a new dimension and the file reader do, so each input
+/// can be changed by its name.
+#[test]
+fn a_new_features_inputs_do_not_take_a_driven_dimensions_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "d1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube"}))["feature"].as_u64().unwrap_or_default();
+    let names = s.doc.feature(made).map(|f| f.param_names.clone()).unwrap_or_default();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(!names.iter().any(|n| n == "d1"), "the box took the driven dimension's name: {names:?}");
+    run(&mut s, "parameters.change", json!({"name": names[0], "expression": "4 mm"}));
+    assert!(rel(volume(&mut s), 16.0) < 1e-9, "the box's length changes by its name");
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).map(|d| d.to_json()).unwrap_or_default();
+    assert_eq!(reopened, saved, "the design opens as it was saved");
 }
 
 /// #14426: self-references, forward-references and attempts to overwrite or delete a read-only
@@ -1979,7 +2096,7 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     // `w` follows: 60 makes the diagonal 72.11, and the line takes it in the same rebuild.
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
     let list = run(&mut s, "parameters.list", json!({}));
-    let diag = (60.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt();
+    let diag = (60.0_f64.det_powi(2) + 40.0_f64.det_powi(2)).sqrt();
     assert!((row(&list, &span)["value"].as_f64().unwrap_or_default() - diag).abs() < 1e-6, "{list}");
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 

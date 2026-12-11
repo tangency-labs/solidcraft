@@ -1,0 +1,1 @@
+boolean: exact coincident B-spline faces keep their common rim without a spurious intersection (#4547)

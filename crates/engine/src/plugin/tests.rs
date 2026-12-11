@@ -935,6 +935,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("sketch.insert_dxf", Some("file")),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
         ("settings.get", Some("app")),
@@ -1196,6 +1197,78 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     }
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() {
+    use solidcraft_io::vfs::{self, PathScope};
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Claim a fresh fixture, including when a previous test process left a folder behind.
+    let root = (0_u64..)
+        .find_map(|n| {
+            let path = vfs::temp_dir().join(format!("solidcraft-plugin-native-file-scope-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("create fixture {}: {e}", path.display()),
+            }
+        })
+        .unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let mut results = Vec::new();
+    for mode in ["automatic", "unscoped", "explicit"] {
+        let granted = root.join(mode);
+        std::fs::create_dir_all(granted.join(".hidden")).unwrap();
+        let caller = match mode {
+            "automatic" => Some(PathScope::default().with_design_folder(&granted)),
+            "explicit" => Some(PathScope::new([granted.clone()])),
+            _ => None,
+        };
+        let hidden = granted.join(".hidden/export.sc");
+        if let Some(scope) = &caller {
+            assert!(scope.check(&granted.to_string_lossy()).is_ok(), "{mode}: root is admitted");
+            assert_eq!(scope.check(&hidden.to_string_lossy()).is_ok(), mode == "explicit", "{mode}: caller policy");
+        }
+        let mut session = Session::default();
+        session.plugin_state.file_grants.push(FileGrant { name: "project".into(), folder: granted.clone(), read: true, write: true });
+        let mut host = SolidCraftHost {
+            session,
+            input_folders: Vec::new(),
+            view: None,
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+            file_read_folders: vec![granted.clone()],
+            transaction: None,
+            sketch_exits: Vec::new(),
+            groups: BTreeSet::from(["file".into()]),
+            file_folders: vec![granted.clone()],
+        };
+        host.begin_transaction().unwrap();
+        vfs::scoped(caller, || {
+            assert_eq!(host.granted_folders().len(), 1, "{mode}: filtering the root cannot protect its descendants");
+            let public = granted.join("public.sc");
+            host.run_command("file.save_as", &json!({"path":public.to_string_lossy(), "format":"json"})).unwrap();
+            assert!(public.is_file(), "{mode}: an empty design can be saved inside the grant");
+            let reply = host.run_command("file.save_as", &json!({"path":hidden.to_string_lossy(), "format":"json"}));
+            // Collect all three cases before asserting so the before-proof shows both refusals.
+            results.push((mode, reply.is_ok(), hidden.is_file(), reply.err().map(|e| e.to_string())));
+        });
+    }
+    let actual: Vec<_> = results.iter().map(|(mode, succeeded, written, _)| (*mode, *succeeded, *written)).collect();
+    assert_eq!(
+        actual,
+        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", false, false)],
+        "native file commands must preserve caller restrictions and exclude hidden children even for explicit callers: {results:?}",
+    );
 }
 
 #[test]
@@ -1498,6 +1571,41 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
+    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// no command group, and a successful run forgets it.
+    #[test]
+    fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
+        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
+        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err().to_string();
+        let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "make");
+        assert_eq!(failure.message, error);
+        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.at_ms > 0);
+        // Outside a plugin run, nobody's failure is answered.
+        assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
+        assert!(s.execute("plugin.last_failure", &json!({"x": 1})).is_err(), "it takes no parameters");
+        // The next run asks for its last failure and returns the reply as its result.
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.last_failure"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 19\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.last_failure\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["failure"]["message"], json!(error), "{reply}");
+        assert_eq!(reply["result"]["failure"]["entry"], json!("make"));
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "that run succeeded and forgot the failure");
+        assert!(s.plugin_state.run_failures.is_empty());
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
@@ -3782,6 +3890,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));
@@ -5978,6 +6098,9 @@ mod exporters {
             let e = s.execute("file.export", &p).unwrap_err().to_string();
             assert!(e.contains("own formats"), "{p}: {e}");
         }
+        // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());

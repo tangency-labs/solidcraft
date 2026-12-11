@@ -3,6 +3,7 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -1232,9 +1233,9 @@ fn a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick() {
     // 0.095. The rod's wall leaves the cap leaning back over the rod at acos(2 / 3) to the cap's
     // plane (its normal there is (sqrt(5), 2) / 3 in y, z), so the corner outside it opens
     // 180 deg - acos(2 / 3). The lower cap's line is the mirror image in z 10.
-    let half = (std::f64::consts::PI - (2.0f64 / 3.0).acos()) / 2.0;
+    let half = (std::f64::consts::PI - (2.0f64 / 3.0).det_acos()) / 2.0;
     let [x, y, z] = rod_line(1.0);
-    let (up, down) = ([x, y + 0.05 * half.cos(), z + 0.05 * half.sin()], [x, y + 0.05 * half.cos(), 20.0 - z - 0.05 * half.sin()]);
+    let (up, down) = ([x, y + 0.05 * half.det_cos(), z + 0.05 * half.det_sin()], [x, y + 0.05 * half.det_cos(), 20.0 - z - 0.05 * half.det_sin()]);
     let rounded = |s: &Session| solid_at(s, up) && !solid_at(s, down);
     assert!(rounded(&s), "{:?}", names(&s, "Part"));
     assert!(names(&s, "Part").iter().any(|(n, _)| *n == format!("F{round}:blend({stored})")), "{:?}", names(&s, "Part"));
@@ -1419,7 +1420,7 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
     );
     // A round of 1 mm on both pieces of the split circle, as a pick made today stores it: the
     // pieces meet at the seams (angle 0 and 0.5 rad), and each pick sits between them.
-    let on_circle = |angle: f64| [30.0 * angle.cos(), 30.0 * angle.sin(), -5.0];
+    let on_circle = |angle: f64| [30.0 * angle.det_cos(), 30.0 * angle.det_sin(), -5.0];
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     let sharp = volume(&mut s);
     run(&mut s, "solid.fillet", json!({"edges": [on_circle(std::f64::consts::PI), on_circle(0.25)], "radius": 1, "name": "Round"}));
@@ -2433,4 +2434,161 @@ fn saved_symmetric_thicken_skin_names_survive_a_copy_and_reopen() {
     // distinguish a remaining geometry failure from lost saved references.
     let join = cold.execute("solid.combine", &json!({"target": "Vane", "tools": ["Vane (2)"], "operation": "join"}));
     eprintln!("vane join after restoring saved skin names: {join:?}");
+}
+
+/// An inner copy suffix belongs to the source face; only the outer one is an instance.
+#[test]
+fn saved_symmetric_thicken_skin_names_nested_copy() {
+    let mut doc = (*symmetric_thicken_skin_copy().doc).clone();
+    doc.features.truncate(3);
+    let mut s = Session::new(doc);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "angle": "90 deg", "copy": true}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Body1 (2)"], "thickness": "3 mm", "symmetric": true, "body_name": "Nested"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Nested"], "angle": "90 deg", "copy": true}));
+    let copy = s.doc.features[3].id;
+    let thicken = s.doc.features[4].id;
+    let outer = s.doc.features[5].id;
+    for format in ["solidcraft/83", "solidcraft/85"] {
+        for (body, suffix) in [("Nested", String::new()), ("Nested (2)", format!("@F{outer}.1"))] {
+            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            saved["features"].as_array_mut().unwrap().push(json!({
+                "id": 100, "name": "SavedShell", "type": "shell", "suppressed": false,
+                "body": body, "thickness": "3 mm", "faces": [[0, 0, 25], [0, 0, 25]],
+                "face_names": [format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#1{suffix}"),
+                               format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#2{suffix}")]
+            }));
+            saved["next_id"] = json!(101);
+            saved.as_object_mut().unwrap().remove("format_pending");
+            saved["format"] = json!(format);
+            let reopened = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+            let migrated: Value = serde_json::from_str(&reopened.to_json()).unwrap();
+            let refs = &migrated["features"].as_array().unwrap().last().unwrap()["face_names"];
+            let mut actual: Vec<_> = refs.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect();
+            actual.sort();
+            let mut expected = vec![format!("F3:side:l1@F{copy}.1{suffix}"), format!("F{thicken}:inner(F3:side:l1@F{copy}.1){suffix}")];
+            expected.sort();
+            assert_eq!(actual, expected, "{format}: {body}");
+            let mut cold = Session::new(reopened);
+            run(&mut cold, "model.faces", json!({"body": body}));
+            assert_eq!(error(&cold, "SavedShell"), None, "{format}: {body}");
+            let state = cold.model.state();
+            let built = state.body(body).unwrap();
+            assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
+        }
+    }
+}
+
+/// An 80 × 40 × 30 box with a dimension on an annotation plane between its two vertical front
+/// edges, at x = 0 and x = 80: it reads 80, and names the second edge `F1:+x|F1:-y`.
+fn box_with_dimension() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}], "text_at": [40, -15]}),
+    );
+    assert_eq!(dimension(&mut s), ("ok".to_string(), "80".to_string()));
+    s
+}
+
+/// The one annotation dimension's status and text.
+fn dimension(s: &mut Session) -> (String, String) {
+    let listed = run(s, "annotation.list", json!({"kind": "dimension"}));
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{listed}");
+    (items[0]["status"].as_str().unwrap().to_string(), items[0]["text"].as_str().unwrap().to_string())
+}
+
+/// #29400: Press Pull (an Extrude from a face that joins or cuts the face's own body, starting on
+/// the face) moves the face as Offset Face does. The face it leaves is the extrude's far cap, named
+/// `F<extrude>:top` or `:bottom`; it also answers to the name of the face that was pushed, so a
+/// dimension on one of that face's edges follows it instead of reading lost.
+#[test]
+fn a_pushed_face_still_answers_to_the_name_it_had() {
+    let pushes = [
+        ("solid.press_pull", json!({"face": [80, 20, 15], "face_body": "Box", "distance": 10}), "top", "90"),
+        ("solid.press_pull", json!({"face": [80, 20, 15], "face_body": "Box", "distance": -10}), "bottom", "70"),
+        ("solid.extrude", json!({"face": [80, 20, 15], "face_body": "Box", "distance": 10, "operation": "join"}), "top", "90"),
+        (
+            "solid.extrude",
+            json!({"face": [80, 20, 15], "face_body": "Box", "distance": 10, "operation": "cut", "direction": "negative"}),
+            "bottom",
+            "70",
+        ),
+    ];
+    for (command, params, cap, reads) in pushes {
+        let mut s = box_with_dimension();
+        let pushed = run(&mut s, command, params.clone())["feature"].as_u64().unwrap();
+        assert_eq!(dimension(&mut s), ("ok".to_string(), reads.to_string()), "{command} {params}");
+        assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]), "{command} {params}");
+        // The face keeps the name its feature gives it; the pushed face's name is one more.
+        let faces = names(&s, "Box");
+        assert!(
+            faces.contains(&(format!("F{pushed}:{cap}"), true)) && !faces.iter().any(|(name, _)| name == "F1:+x"),
+            "{command} {params}: {faces:?}"
+        );
+        assert!(faces.iter().all(|(_, exact)| *exact), "{command} {params}: {faces:?}");
+        // By that name a command finds the face where it is now.
+        run(&mut s, "solid.offset_face", json!({"faces": ["F1:+x"], "body": "Box", "distance": 5}));
+        let moved: f64 = reads.parse::<f64>().unwrap() + 5.0;
+        assert_eq!(dimension(&mut s), ("ok".to_string(), format!("{moved}")), "{command} {params}");
+    }
+}
+
+/// A face pushed twice answers to the names it had before each push.
+#[test]
+fn a_face_pushed_twice_answers_to_its_first_name() {
+    let mut s = box_with_dimension();
+    let first = run(&mut s, "solid.press_pull", json!({"face": [80, 20, 15], "face_body": "Box", "distance": 10}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.press_pull", json!({"face": [90, 20, 15], "face_body": "Box", "distance": -25}));
+    assert_eq!(dimension(&mut s), ("ok".to_string(), "65".to_string()));
+    run(&mut s, "solid.offset_face", json!({"faces": [format!("F{first}:top")], "body": "Box", "distance": 1}));
+    assert_eq!(dimension(&mut s), ("ok".to_string(), "66".to_string()));
+    // Rebuilt from the saved design, the names are the same.
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(dimension(&mut cold), ("ok".to_string(), "66".to_string()));
+}
+
+/// Only an extrude that starts on the face it was made from, into or out of that face's own body,
+/// pushes the face. A new body leaves the face where it was; an extrude that starts off the face
+/// or runs both ways from it builds other faces, and the face it buries is gone, as on main.
+#[test]
+fn an_extrude_that_does_not_start_on_its_face_or_makes_a_new_body_pushes_no_face() {
+    let mut s = box_with_dimension();
+    run(&mut s, "solid.extrude", json!({"face": [80, 20, 15], "face_body": "Box", "distance": 10, "operation": "new", "body_name": "Pad"}));
+    assert_eq!(dimension(&mut s), ("ok".to_string(), "80".to_string()));
+    assert!(names(&s, "Box").iter().any(|(name, _)| name == "F1:+x"));
+    for extent in [json!({"start_offset": -5, "distance": 15}), json!({"distance": 10, "distance2": 5})] {
+        let mut s = box_with_dimension();
+        let mut params = json!({"face": [80, 20, 15], "face_body": "Box", "operation": "join"});
+        for (key, value) in extent.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        run(&mut s, "solid.extrude", params.clone());
+        assert_eq!(dimension(&mut s).0, "lost", "{params}");
+        assert!(s.execute("solid.offset_face", &json!({"faces": ["F1:+x"], "body": "Box", "distance": 5})).is_err(), "{params}");
+    }
+}
+
+/// One piece of a split face pushed: the name its sketch found it by finds the other piece too,
+/// so no one face of the body before is the pushed one, and the other piece still has the face's
+/// name afterwards. The face the push left answers only to its own name, as on main: by the
+/// pushed piece's name nothing moves it.
+#[test]
+fn a_pushed_piece_of_a_split_face_takes_no_name_while_another_piece_has_the_face_s() {
+    let mut s = Session::default();
+    block(&mut s);
+    slot(&mut s, 5.0);
+    let body = s.model.state().bodies[0].name.clone();
+    let before = listed(&mut s, &body);
+    let (pushed, other) = (named_at(&before, [7.5, 15.0, 10.0]), named_at(&before, [32.5, 15.0, 10.0]));
+    assert_ne!(pushed, other, "{before:?}");
+    let push = run(&mut s, "solid.press_pull", json!({"face": [7.5, 15, 10], "face_body": body, "distance": 5}))["feature"].as_u64().unwrap();
+    let after = listed(&mut s, &body);
+    assert_eq!(named_at(&after, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{after:?}");
+    let _ = s.execute("solid.offset_face", &json!({"faces": [pushed], "body": body, "distance": 1}));
+    let moved = listed(&mut s, &body);
+    assert_eq!(named_at(&moved, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{moved:?}");
 }

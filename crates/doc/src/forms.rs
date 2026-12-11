@@ -10,6 +10,7 @@ mod capping;
 mod collapse;
 mod edge_curve;
 mod pipe;
+pub mod pipe_network;
 mod placement;
 mod planar_wall;
 mod preview_compaction;
@@ -450,6 +451,7 @@ impl crate::walk::Walk for Definition {
 mod tests {
     use super::*;
     use crate::kernel::history::BodyHistory;
+    use cad_geom::det::DetMath;
 
     fn assert_surface_cell_owners(fit: &ProfileFit, cage: &Cage) {
         let roots = fit.patch_roots.as_ref().expect("the fitted surface must retain its CAD cells");
@@ -764,9 +766,167 @@ mod tests {
         assert!(second.points.iter().any(|p| p.x > 34.9));
     }
     #[test]
+    fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::{BranchSettings, Network, PathEdge};
+        let geometry = solidcraft_kernel::pipe_geometry().unwrap();
+        let network = Network::new(
+            geometry,
+            vec![
+                PathEdge { key: "left".into(), points: vec![Vec3::ZERO, Vec3::X * 10.0] },
+                PathEdge { key: "right".into(), points: vec![Vec3::Y * 20.0, Vec3::Y * 20.0 + Vec3::X * 10.0] },
+            ],
+        )
+        .unwrap();
+        assert_eq!(network.chains().len(), 2);
+        let setting = |chain| BranchSettings { chain, diameter: 2.0, samples: 2 };
+        assert!(network.build(geometry, &[setting(0)], 1).is_err());
+        assert!(network.build(geometry, &[setting(0), setting(0)], 1).is_err());
+        assert!(network.build(geometry, &[setting(0), setting(2)], 1).is_err());
+        let built = network.build(geometry, &[setting(1), setting(0)], 1).unwrap();
+        assert_eq!(built.segments.len(), 2);
+        assert_eq!(built.segments[0].path, network.sample(geometry, 1, 2).unwrap());
+        assert_eq!(built.segments[1].path, network.sample(geometry, 0, 2).unwrap());
+        assert!(built.cage.boundary_loops().unwrap().is_empty());
+    }
+
+    #[test]
+    fn network_pipe_sweeps_have_quad_caps_and_closed_frames_on_nonplanar_paths() {
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::swept_path;
+        let geometry = solidcraft_kernel::pipe_geometry().unwrap();
+        let open = [Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 10.0)];
+        for density in [1, 2, 3] {
+            let cage = swept_path(geometry, &open, 0.8, density, false, [true; 2]).unwrap();
+            assert!(cage.boundary_loops().unwrap().is_empty());
+            assert!(cage.faces.iter().all(|face| face.len() == 4));
+            assert_eq!(cage.faces.len(), 16 * density + 8 * density * density);
+            let mesh = cage.mesh(1).unwrap();
+            let volume: f64 = mesh
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                    a.dot(b.cross(c)) / 6.0
+                })
+                .sum();
+            assert!(volume > 0.1);
+            let open_end = swept_path(geometry, &open, 0.8, density, false, [false, true]).unwrap();
+            let loops = open_end.boundary_loops().unwrap();
+            assert_eq!(loops.len(), 1);
+            assert_eq!(loops[0].len(), 8 * density);
+        }
+        let mut loop_points: Vec<_> = (0..32)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 32.0;
+                Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), (2.0 * a).det_sin())
+            })
+            .collect();
+        loop_points.push(loop_points[0]);
+        let cage = swept_path(geometry, &loop_points, 0.5, 2, true, [false; 2]).unwrap();
+        assert!(cage.boundary_loops().unwrap().is_empty());
+        assert_eq!(cage.faces.len(), 32 * 16);
+        assert!(cage.mesh(1).unwrap().normals.iter().all(|p| p.is_finite()));
+        assert!(swept_path(geometry, &open, f64::NAN, 1, false, [true; 2]).is_err());
+        assert!(swept_path(geometry, &[Vec3::ZERO, Vec3::X, Vec3::ZERO], 0.5, 1, false, [true; 2]).is_err());
+        assert!(swept_path(geometry, &open, 0.5, usize::MAX, false, [true; 2]).is_err());
+        assert!(swept_path(geometry, &[Vec3::ZERO, Vec3::X, Vec3::ZERO], 0.5, 1, true, [false; 2]).is_err());
+    }
+
+    #[test]
+    fn network_pipe_junctions_share_quad_rims_for_three_to_six_branches_and_overrides() {
+        use super::pipe_network::Network;
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::{PathEdge, PipeSettings, SegmentOverride};
+        let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        for directions in [
+            vec![Vec3::X, Vec3::new(-0.5, 0.866025403784, 0.0), Vec3::new(-0.5, -0.866025403784, 0.0)],
+            vec![Vec3::X, -Vec3::X, Vec3::Y],
+            vec![Vec3::X, Vec3::Y, Vec3::Z],
+            axes[..4].to_vec(),
+            axes[..5].to_vec(),
+            axes.to_vec(),
+        ] {
+            let network = Network::new(
+                directions.iter().enumerate().map(|(i, &d)| PathEdge { key: format!("edge{i}"), points: vec![Vec3::ZERO, d * 20.0] }).collect(),
+            )
+            .unwrap();
+            let mut settings = PipeSettings { diameter: 2.0, ..Default::default() };
+            settings.overrides.insert(network.chains()[0].key.clone(), SegmentOverride { diameter: Some(3.0), samples: Some(5) });
+            let built = network.build(&settings).unwrap();
+            assert!(built.cage.faces.iter().all(|f| f.len() == 4));
+            assert!(built.cage.boundary_loops().unwrap().is_empty());
+            assert_eq!(built.cage.points.len() as i64 - built.cage.edges().unwrap().len() as i64 + built.cage.faces.len() as i64, 2);
+            assert_eq!(built.segments[0].diameter, 3.0);
+            assert_eq!(built.segments[0].samples, 5);
+            assert_eq!(built.segments.len(), directions.len());
+            assert!(built.cage.mesh(1).unwrap().normals.iter().all(|p| p.is_finite()));
+        }
+        let short = Network::new(vec![
+            PathEdge { key: "a".into(), points: vec![Vec3::ZERO, Vec3::X] },
+            PathEdge { key: "b".into(), points: vec![Vec3::ZERO, Vec3::Y] },
+            PathEdge { key: "c".into(), points: vec![Vec3::ZERO, Vec3::Z] },
+        ])
+        .unwrap();
+        assert!(short.build(&PipeSettings::default()).is_err());
+        assert!(short.build(&PipeSettings { diameter: f64::INFINITY, ..Default::default() }).is_err());
+    }
+    #[test]
+    fn network_pipe_chains_keep_source_identity_and_distribute_intervals_by_length() {
+        use super::pipe_network::Network;
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::PathEdge;
+        let edge = |key: &str, a: Vec3, b: Vec3| PathEdge { key: key.into(), points: vec![a, b] };
+        let source = vec![edge("a", Vec3::ZERO, Vec3::X), edge("b", Vec3::X, Vec3::X * 10.0)];
+        let network = Network::new(source.clone()).unwrap();
+        assert_eq!(network.chains().len(), 1);
+        assert!(!network.chains()[0].closed);
+        let points = network.sample(0, 3).unwrap();
+        assert_eq!(points.len(), 7);
+        assert_eq!(points[0], Vec3::ZERO);
+        assert_eq!(points[1], Vec3::X);
+        assert_eq!(points[6], Vec3::X * 10.0);
+        let uneven =
+            Network::new(vec![edge("a", Vec3::ZERO, Vec3::X), edge("b", Vec3::X, Vec3::X * 11.0), edge("c", Vec3::X * 11.0, Vec3::X * 111.0)])
+                .unwrap();
+        let samples = uneven.sample(0, 3).unwrap();
+        assert_eq!(samples.len(), 10);
+        assert_eq!(samples[2], Vec3::X * 11.0, "short edges retain one interval each while the long edge receives seven");
+        let moved = source
+            .into_iter()
+            .rev()
+            .map(|mut e| {
+                for p in &mut e.points {
+                    *p += Vec3::Y;
+                }
+                e
+            })
+            .collect();
+        assert_eq!(Network::new(moved).unwrap().chains()[0].key, network.chains()[0].key);
+        let branch =
+            Network::new(vec![edge("a", Vec3::ZERO, Vec3::X * 10.0), edge("b", Vec3::ZERO, Vec3::Y * 10.0), edge("c", Vec3::ZERO, Vec3::Z * 10.0)])
+                .unwrap();
+        assert_eq!(branch.chains().len(), 3);
+        assert!(branch.degree().contains(&3));
+        let circle = (0..=16)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 16.0;
+                Vec3::new(a.det_cos(), a.det_sin(), 0.0)
+            })
+            .collect();
+        let closed = Network::new(vec![PathEdge { key: "circle".into(), points: circle }]).unwrap();
+        assert!(closed.chains()[0].closed);
+        assert_eq!(closed.sample(0, 1).unwrap().len(), 4);
+        assert!(network.sample(usize::MAX, 3).is_err());
+        assert!(network.sample(0, usize::MAX).is_err());
+        assert!(Network::new(vec![]).is_err());
+        assert!(Network::new(vec![edge("a", Vec3::ZERO, Vec3::X), edge("a", Vec3::Y, Vec3::Z)]).is_err());
+    }
+    #[test]
     fn network_pipe_cages_fit_closed_cad_at_junctions_and_closed_paths() {
-        use solidcraft_feature_forms::pipe_network::{Network, PathEdge, PipeSettings};
-        use solidcraft_kernel::api::Vec3;
+        use super::pipe_network::Network;
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::{PathEdge, PipeSettings};
         let mut paths =
             vec![vec![Vec3::X, -Vec3::X, Vec3::Y], vec![Vec3::X, Vec3::new(-0.5, 0.866025403784, 0.0), Vec3::new(-0.5, -0.866025403784, 0.0)]];
         for (id, directions) in paths.drain(..).enumerate() {
@@ -792,7 +952,7 @@ mod tests {
         let points = (0..=24)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / 24.0;
-                Vec3::new(a.cos() * 10.0, a.sin() * 10.0, (2.0 * a).sin())
+                Vec3::new(a.det_cos() * 10.0, a.det_sin() * 10.0, (2.0 * a).det_sin())
             })
             .collect();
         let network = Network::new(vec![PathEdge { key: "closed".into(), points }]).unwrap();
@@ -843,7 +1003,7 @@ mod tests {
         let source = serde_json::to_value((&profile, &cage)).unwrap();
         let interior: Vec<_> = (0..cage.points.len()).filter(|i| !profile.boundary().contains(i)).collect();
         assert_eq!(interior.len(), 2);
-        assert!(interior.iter().all(|&i| cage.points[i].x.hypot(cage.points[i].y) < 3.0));
+        assert!(interior.iter().all(|&i| cage.points[i].x.det_hypot(cage.points[i].y) < 3.0));
         let ring = cage.boundary_loops().unwrap().pop().unwrap();
         let perimeter: std::collections::BTreeSet<_> =
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
@@ -951,7 +1111,7 @@ mod tests {
             for curve in &curves {
                 for point in curve {
                     assert!(
-                        (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                        (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                         "every perimeter sample must stay on the original exact circle"
                     );
                 }
@@ -1023,7 +1183,7 @@ mod tests {
             let boundary = profile.boundary();
             let centre = (0..cage.points.len())
                 .filter(|id| !boundary.contains(id))
-                .min_by(|&a, &b| cage.points[a].x.hypot(cage.points[a].y).total_cmp(&cage.points[b].x.hypot(cage.points[b].y)))
+                .min_by(|&a, &b| cage.points[a].x.det_hypot(cage.points[a].y).total_cmp(&cage.points[b].x.det_hypot(cage.points[b].y)))
                 .unwrap();
             let ring = cage.boundary_loops().unwrap().pop().unwrap();
             let perimeter: std::collections::BTreeSet<_> =
@@ -1067,7 +1227,7 @@ mod tests {
                     if perimeter.contains(&edge) {
                         for point in curve {
                             assert!(
-                                (point.x.hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
+                                (point.x.det_hypot(point.y) - 3.0).abs() < 1e-7 && (point.z - 2.0).abs() < 1e-7,
                                 "all perimeter samples remain on the fixed original circle"
                             );
                         }
@@ -1089,7 +1249,7 @@ mod tests {
         let polygon: Vec<_> = (0..9)
             .map(|i| {
                 let angle = std::f64::consts::TAU * i as f64 / 9.0;
-                Vec2::new(3.0 * angle.cos(), 3.0 * angle.sin())
+                Vec2::new(3.0 * angle.det_cos(), 3.0 * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&polygon), holes: vec![] };
@@ -1724,7 +1884,7 @@ mod tests {
             ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(&a, &b)| [a.min(b), a.max(b)]).collect();
         for (edge, curve) in edges.iter().zip(&mesh.edges).filter(|(edge, _)| perimeter.contains(*edge)) {
             for point in curve {
-                assert!(((point.x - 7.0).hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
+                assert!(((point.x - 7.0).det_hypot(point.z - 9.0) - 4.0).abs() < 1e-12 && (point.y + 7.0).abs() < 1e-12);
             }
             for t in rim.stations(*edge).unwrap() {
                 let fixed = rim.sample(*edge, t).unwrap().unwrap();
@@ -1761,7 +1921,7 @@ mod tests {
         let body = &state.bodies[0].body;
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         let (profile, cage) = Profile::seed(&state.bodies[0], top, [3, 2], 0).unwrap();
-        assert!(cage.points.iter().any(|p| p.x.hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
+        assert!(cage.points.iter().any(|p| p.x.det_hypot(p.y) > 3.5), "the rectangular UV bbox must have points outside the circular rim");
         let definition = Definition {
             imported: None,
             pipe: None,
@@ -1779,7 +1939,7 @@ mod tests {
         let support = profile.source.resolve(&state).unwrap();
         for anchor in &profile.chart.as_ref().unwrap().anchors {
             let point = support.at_coordinate(&anchor.coordinate).unwrap().0;
-            assert!((point.x.hypot(point.y) - 3.0).abs() < 1e-9);
+            assert!((point.x.det_hypot(point.y) - 3.0).abs() < 1e-9);
         }
         let motion = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [7.0, -4.0, 9.0, 1.0]];
         doc.add_feature(
@@ -1888,7 +2048,7 @@ mod tests {
                     let uv = face.parameters(point, None, 1e-7).unwrap();
                     let jet = face.surface.jet(uv[0], uv[1]).map(solidcraft_geom::tess::SurfaceJet::from_kernel).unwrap();
                     let normal = if (point.x.abs() - 1.0).abs() < 1e-5 { Vec3::X } else { Vec3::Y };
-                    assert!(jet.normal().unwrap().dot(normal).abs().acos().to_degrees() < 0.11);
+                    assert!(jet.normal().unwrap().dot(normal).abs().det_acos().to_degrees() < 0.11);
                     if order == 2 {
                         let along = normal.cross(Vec3::Z);
                         for (a, b) in [(along, along), (along, Vec3::Z), (Vec3::Z, Vec3::Z)] {
@@ -2076,7 +2236,7 @@ mod tests {
         use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
         let sheet = |radius: f64, sweep: f64| {
             let a = Vec2::new(radius, 0.0);
-            let b = Vec2::new(radius * sweep.cos(), radius * sweep.sin());
+            let b = Vec2::new(radius * sweep.det_cos(), radius * sweep.det_sin());
             let outer = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep }, Seg2::Line { a: b, b: a }] };
             crate::kernel::patch_region(&Plane::XY, &Region2 { outer, holes: Vec::new() }).unwrap()
         };
@@ -3428,8 +3588,8 @@ mod tests {
             assert!(report.sampled_deviation_mm <= tolerance, "{segments:?}");
             // The closed form: a 40 mm sphere holds 4/3 * pi * 20^3, and a fit no further than
             // `tolerance` from it changes the volume by at most its surface area times that.
-            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.powi(3);
-            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).powi(2) * tolerance;
+            let sphere = 4.0 / 3.0 * std::f64::consts::PI * 20.0f64.det_powi(3);
+            let band = 4.0 * std::f64::consts::PI * (20.0 + tolerance).det_powi(2) * tolerance;
             let volume = crate::kernel::measure(&body).unwrap().volume;
             assert!((volume - sphere).abs() <= 2.0 * band, "{segments:?}: volume {volume}, {sphere} +-{band}");
         }

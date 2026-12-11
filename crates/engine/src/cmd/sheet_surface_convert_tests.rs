@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
@@ -333,7 +334,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
-    let flat = 2.0 * (20.0 - 2.0 * cut).powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
+    let flat = 2.0 * (20.0 - 2.0 * cut).det_powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
     assert!((flat - 824.706309).abs() < 1e-6, "{flat}");
     assert!((area(&c) - flat).abs() < 1e-9 * flat, "{} vs {flat}", area(&c));
     let (v, _) = folded(&c);

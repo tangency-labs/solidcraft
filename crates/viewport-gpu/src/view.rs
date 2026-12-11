@@ -127,6 +127,8 @@ pub struct Material {
     /// direction, in the scene's frame. Brushed metal's grooves run around it (rings on a round
     /// face, circles on a flat face across it). `None`: the shader picks a world axis.
     pub turn: Option<[[f32; 3]; 2]>,
+    /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
+    pub sphere: bool,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -144,6 +146,7 @@ impl Material {
             pbr: true,
             two_sided: false,
             turn: None,
+            sphere: false,
         }
     }
 
@@ -154,7 +157,16 @@ impl Material {
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
-            [at[0], at[1], at[2], if self.turn.is_some() { 1.0 } else { 0.0 }],
+            [
+                at[0],
+                at[1],
+                at[2],
+                match (self.turn.is_some(), self.sphere) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                },
+            ],
             [along[0], along[1], along[2], 0.0],
         ]
     }
@@ -5241,6 +5253,20 @@ impl TessLater {
         self.ready.clone()
     }
 
+    /// Wait up to `within` for the compile to end; whether it did. One that did not goes on,
+    /// with nothing waiting for it any more.
+    pub fn finish(mut self, within: std::time::Duration) -> bool {
+        let Some(worker) = self.worker.take() else { return true };
+        let start = std::time::Instant::now();
+        while !worker.is_finished() {
+            if start.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Wait for the compile to end.
     #[cfg(test)]
     fn wait(&mut self) {
@@ -5788,6 +5814,12 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tessellate_later(&mut self, later: TessLater) {
         self.tess_later = Some(later);
+    }
+
+    /// The compile [`Renderer::tessellate_later`] was given, if it still waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_tessellation(&mut self) -> Option<TessLater> {
+        self.tess_later.take()
     }
 
     /// [`Renderer::tess`] from [`Renderer::tess_later`] once that has compiled.
@@ -6860,8 +6892,10 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
-        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let held =
+            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let finish =
+            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -7445,6 +7479,28 @@ mod tests {
             renderer.take_ready_tessellation();
             assert_eq!(renderer.tess.is_some(), expected, "shader {shader:.12}");
         }
+    }
+
+    /// An app that ends waits for the plan evaluation's compile, but not for one that hangs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ending_waits_for_the_plan_evaluation_only_so_long() {
+        let compiling = |worker| super::TessLater { ready: Default::default(), worker };
+        let (hang, hung) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = hung.recv();
+        });
+        assert!(!compiling(Some(stuck)).finish(std::time::Duration::ZERO), "it goes on without it");
+        drop(hang);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = done.clone();
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            set.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(compiling(Some(slow)).finish(std::time::Duration::from_secs(60)));
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst), "it waited for the compile");
+        assert!(compiling(None).finish(std::time::Duration::ZERO), "nothing to wait for");
     }
 
     /// The host's `force_cpu` builds bodies on the CPU on a device that would evaluate them.
@@ -8361,7 +8417,8 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None };
+            let material =
+                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8409,8 +8466,16 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
         let bytes = b.freeze();
-        let material =
-            |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let material = |roughness: f32| Material {
+            base: [0.5, 0.3, 0.2],
+            metallic: 1.0,
+            roughness,
+            ior: 1.5,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+            sphere: false,
+        };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
             blocks: vec![SceneBlock { key: 3, bytes: bytes.clone() }],

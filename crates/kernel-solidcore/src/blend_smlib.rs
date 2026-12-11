@@ -166,7 +166,7 @@ mod imp {
     use crate::blend_variable::RadiusSpline;
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
-    use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+    use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_round_shaft_copy_ordered};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -330,7 +330,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
-            return run_with(body, what, &picked.edges, &[], |b, edge_ids| match edge_ids {
+            return run_with(body, what, &picked.edges, BlendInput::Edges, |b, edge_ids| match edge_ids {
                 Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
                 None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
@@ -351,7 +351,7 @@ mod imp {
                     .collect();
                 (b.with_rounds(body, new, fillet_turn), dropped)
             }),
-            None => run_with(body, what, &picked.edges, &[], |b, edge_ids| match edge_ids {
+            None => run_with(body, what, &picked.edges, BlendInput::Round, |b, edge_ids| match edge_ids {
                 Some(edge_ids) => b.blend_dropping_edges(Blend::Round, turn, edge_ids, sizes),
                 None => b.blend_dropping(Blend::Round, turn, &picked.points, sizes, tol),
             })
@@ -441,7 +441,7 @@ mod imp {
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
-        let (out, dropped, _) = run_with(base, what, &indices, &[], |b, edge_ids| match edge_ids {
+        let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
             None => b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol),
         })?;
@@ -468,7 +468,7 @@ mod imp {
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let tol = pick_tolerance(body);
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
-        run_with(body, what, &picked.edges, &at, |b, edge_ids| {
+        run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| {
             match edge_ids {
                 Some(edge_ids) => b.blend_setback_edges(Blend::Round, edge_ids, sizes, &corners, &distances, tol),
                 None => b.blend_setback(Blend::Round, &picked.points, sizes, &corners, &distances, tol),
@@ -520,7 +520,7 @@ mod imp {
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
         let tol = pick_tolerance(body);
-        let (sheet, holes, order) = run_with(body, what, &picked.edges, &at, |b, edge_ids| match edge_ids {
+        let (sheet, holes, order) = run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
         })
@@ -676,22 +676,54 @@ mod imp {
 
     /// `op` on `body` in SMLib, tagged as operand 0, checked, decoded, with its history.
     fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<Brep>) -> Result<Body> {
-        run_with(body, what, edges, &[], |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
+        run_with(body, what, edges, BlendInput::Edges, |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
+    }
+
+    enum BlendInput<'a> {
+        Edges,
+        Round,
+        Corners(&'a [Vec3]),
+    }
+
+    /// The full circular rims of a native cylinder. Keep the written cylinder
+    /// through the round so a later screw cut uses the same axis as its support.
+    fn native_cylinder_rims(body: &Body, edges: &[usize]) -> bool {
+        use solidcore_record::brep::Curve;
+
+        let record = body.kernel_record();
+        record.faces.len() == 3
+            && body
+                .face_sources()
+                .is_some_and(|sources| sources.iter().any(|source| matches!(source, Some(crate::FaceSource::ExtrudeSide { plane: None, .. }))))
+            && !edges.is_empty()
+            && edges.iter().all(|&index| {
+                record.edges.get(index).is_some_and(|edge| {
+                    let [start, end] = edge.vertices;
+                    start == end && matches!(edge.curve, Curve::Circle { .. })
+                })
+            })
     }
 
     /// [`run`] for an `op` that also gives something of its own, with where SMLib's faces and
     /// edges of the result are in the body's orders.
-    /// `corners`: the corner points of a blend with setbacks, in the order `op` gives them to
-    /// SMLib, so a refused corner is named by its place.
     fn run_with<T>(
         body: &Body,
         what: &str,
         edges: &[usize],
-        corners: &[Vec3],
+        input: BlendInput<'_>,
         op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<(Brep, T)>,
     ) -> Result<(Body, T, Option<solidcraft_smlib::history::Order>)> {
         guard(what, || {
-            let (sb, order) = smlib_body_ordered(body)?;
+            let shaft =
+                if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
+            let (sb, order) = match shaft {
+                Some(shaft) => shaft,
+                None => smlib_body_ordered(body)?,
+            };
+            let corners = match input {
+                BlendInput::Corners(corners) => corners,
+                _ => &[],
+            };
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             let (r, extra) = op(&tagged, edge_ids.as_deref()).map_err(|e| crate::failure::translated(e, |e| match e {
@@ -807,16 +839,6 @@ mod imp {
             }))?;
             let step = crate::validation::step();
             let (out, result_order) = body_from_smlib_ordered(&r)?;
-            // Checked here when the evaluation's validation mode checks each step
-            // (`crate::validation`), on the decoded record every later operation imports (#22138).
-            if step == crate::validation::Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
-            {
-                let input = [sb.check(CheckLevel::All)];
-                if !crate::validation::inherited(&detail, &input) {
-                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
-                }
-            }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
                     Ok(mut h) => {
@@ -833,6 +855,18 @@ mod imp {
                 _ => None,
             };
             let out = out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body);
+            // Checked here when the evaluation's validation mode checks each step
+            // (`crate::validation`), on the decoded record every later operation imports (#22138),
+            // with its history: what the blend carried over untouched may keep the warnings its
+            // input came with (solidcore#3653).
+            if step == crate::validation::Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
+            {
+                let input = [sb.check(CheckLevel::All)];
+                if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
+                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
+                }
+            }
             let out = if step == crate::validation::Step::Defer { out.left_unchecked(&format!("SMLib {what}"), &[body]) } else { out };
             Ok((out, extra, result_order))
         })
@@ -941,6 +975,7 @@ mod imp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
 
     use super::*;
@@ -997,10 +1032,10 @@ mod tests {
         let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 22.5, 17.5)).unwrap();
         let ball = crate::sphere(Vec3::new(2.5, 22.5, 5.0), 5.0).unwrap();
         let b = crate::boolean(&block, &ball, crate::BoolOp::Cut).unwrap().unwrap();
-        let on_rim = |[x, y, z]: [f64; 3]| (y - 22.5).abs() < 1e-6 && ((x - 2.5).hypot(z - 5.0) - 5.0).abs() < 1e-3;
+        let on_rim = |[x, y, z]: [f64; 3]| (y - 22.5).abs() < 1e-6 && ((x - 2.5).det_hypot(z - 5.0) - 5.0).abs() < 1e-3;
         for degrees in [2.0f64, 5.0, 10.0, 20.0, 45.0] {
             let a = degrees.to_radians();
-            let pick = Vec3::new(2.5 + 5.0 * a.sin(), 22.5, 5.0 - 5.0 * a.cos());
+            let pick = Vec3::new(2.5 + 5.0 * a.det_sin(), 22.5, 5.0 - 5.0 * a.det_cos());
             let picked = imp::resolve(&b, &[pick]).unwrap();
             assert!(on_rim(picked.points[0]), "{degrees} degrees from the tangent point: took the edge through {:?}", picked.points[0]);
             let beside = imp::resolve(&b, &[Vec3::new(pick.x, 22.5, 0.0)]).unwrap();
@@ -1015,7 +1050,7 @@ mod tests {
         assert!(c.edge_count() > 2, "the cylinder has a seam");
         for k in 0..8 {
             let a = k as f64 * std::f64::consts::FRAC_PI_4;
-            let picked = imp::resolve(&c, &[Vec3::new(8.0 * a.cos(), 8.0 * a.sin(), 10.0)]).unwrap();
+            let picked = imp::resolve(&c, &[Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), 10.0)]).unwrap();
             let [_, _, z] = picked.points[0];
             assert!((z - 10.0).abs() < 1e-9, "the pick at {a} took an edge through z = {z}");
         }
@@ -1101,8 +1136,10 @@ mod tests {
         let clear = on_base(6.5);
         let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 0.99, solidcore's estimate, as a radius it built the round at
-        assert!(text.contains("it builds at a radius of 0.99 mm"), "{text}");
+        // 0.999, a radius solidcore built the round at: the one next under the 1 mm the rim
+        // leaves that "reduce to fit" takes (it steps by 0.001 for a 2 mm round), not
+        // solidcore's estimate, 0.99 (1 less its margin), which reduce then passed (#27832)
+        assert!(text.contains("it builds at a radius of 0.999 mm"), "{text}");
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
@@ -1112,7 +1149,7 @@ mod tests {
         let body = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 0.6, 10.0)).unwrap();
         let picks = [Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 0.6, 10.0)];
         let angle = 80.0_f64.to_radians();
-        for second in [crate::ChamferSide::Angle(angle), crate::ChamferSide::Distance(angle.tan())] {
+        for second in [crate::ChamferSide::Angle(angle), crate::ChamferSide::Distance(angle.det_tan())] {
             let e = imp::sides(&body, &picks, 1.0, second, false).unwrap_err();
             let KernelError::TooLarge(text) = e else { panic!("{e:?}") };
             assert!(text.contains("at the edge at ("), "{text}");

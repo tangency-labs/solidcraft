@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
+use cad_geom::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,
@@ -102,11 +103,12 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
-/// A text's angle in degrees. TEXT holds it in group 50. MTEXT holds the direction its lines run
+/// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
+/// radians (DXF reference, MTEXT). MTEXT holds the direction its lines run
 /// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
 /// later of the two in the record is the one that counts (DXF reference, MTEXT).
 fn text_angle_deg(entity: &Ent) -> f64 {
-    let rotation = entity.get(50);
+    let rotation = entity.get(50).map(|r| if entity.kind == "MTEXT" { r.to_degrees() } else { r });
     let vector = match (entity.get(11), entity.get(21)) {
         (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
         _ => return rotation.unwrap_or(0.0),
@@ -429,14 +431,14 @@ fn project_records(
                 } else {
                     let u = (major - *c) / a.max(1e-12);
                     let v = u.perp() * (*a * *ratio);
-                    let at = |t: f64| *c + u * (*a * t.cos()) + v * t.sin();
+                    let at = |t: f64| *c + u * (*a * t.det_cos()) + v * t.det_sin();
                     let pieces = (sweep / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().clamp(1.0, 4.0) as usize;
                     let step = sweep / pieces as f64;
-                    let w = (step / 2.0).cos();
+                    let w = (step / 2.0).det_cos();
                     for j in 0..pieces {
                         let (from, to) = (*t0 + step * j as f64, *t0 + step * (j + 1) as f64);
                         let mid = (from + to) / 2.0;
-                        let apex = *c + (u * (*a * mid.cos()) + v * mid.sin()) / w;
+                        let apex = *c + (u * (*a * mid.det_cos()) + v * mid.det_sin()) / w;
                         push(out, Geom2::Conic { a: at(from), apex, b: at(to), rho: w / (1.0 + w) })?;
                     }
                 }
@@ -571,4 +573,17 @@ fn paragraph_text(text: &str) -> Result<String> {
         copied.push_str(part);
     }
     Ok(copied)
+}
+
+#[cfg(test)]
+mod text_angle_tests {
+    use super::*;
+
+    /// #30843: MTEXT's group 50 is radians, TEXT's is degrees.
+    #[test]
+    fn an_mtext_rotation_is_in_radians() {
+        let entity = |kind: &str, angle: f64| Ent { kind: kind.into(), f: vec![(50, angle)], s: Vec::new() };
+        assert!((text_angle_deg(&entity("MTEXT", std::f64::consts::FRAC_PI_2)) - 90.0).abs() < 1e-9);
+        assert_eq!(text_angle_deg(&entity("TEXT", 90.0)), 90.0);
+    }
 }
