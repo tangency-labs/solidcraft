@@ -9802,3 +9802,24 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// Refs #5977: rounding an offset square must leave a closed, extrudable profile.
+#[test]
+fn an_offset_square_takes_a_fillet_and_extrudes_the_rounded_frame() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,100]}));
+    run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":5}));
+    run(&mut s, "sketch.fillet", json!({"a":"l5","b":"l6","radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = &measured["bodies"][0];
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(body["closed"], true);
+    // The 100-square frame has a 90-square hole. Rounding one inner corner with
+    // r=10 adds the 10-square minus its quarter circle, through a height of 10.
+    let expected = (10000.0 - 8100.0 + 100.0 - 25.0 * std::f64::consts::PI) * 10.0;
+    let actual = body["volume_mm3"].as_f64().unwrap();
+    assert!((actual - expected).abs() < 1e-6, "{measured}");
+}
