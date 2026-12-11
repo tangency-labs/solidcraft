@@ -2923,3 +2923,38 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
+
+#[test]
+fn wire_point_at_and_dot_notations_work_across_fix_coincident_and_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({}));
+    let a = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let b = run(&mut s, "sketch.line3d", json!({"points": [[10, 2, 3], [20, 2, 3]]}))["curves"][0].as_str().unwrap().to_string();
+
+    // `sketch.constraint.fix` accepts `<wire>@<index>` just like `sketch.move`, and unfixing via
+    // `<wire>.start` releases the exact same fit point (#31004).
+    let fixed = run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}@0")}));
+    assert_eq!(fixed["result"]["fixed"], true, "{fixed}");
+    assert_eq!(fixed["result"]["changed"], 1, "{fixed}");
+    assert!(s.execute("sketch.move3d", &json!({"wire": a, "index": 0, "to": [1, 1, 1]})).is_err());
+
+    // `sketch.constraint.coincident` also accepts `<wire>@<index>`.
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}@1")}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{a}@1"), "b": format!("{b}@0")}));
+    near(fit(&s, &b, 0), Vec3::new(10.0, 0.0, 0.0));
+
+    // Unfixing `<wire>.start` releases the point fixed with `<wire>@0`.
+    let unfixed = run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{a}.start"), "fixed": false}));
+    assert_eq!(unfixed["result"]["fixed"], false, "{unfixed}");
+    assert_eq!(unfixed["result"]["changed"], 1, "{unfixed}");
+
+    // `sketch.move` accepts both `<wire>.start` / `<wire>.end` and `<wire>@<index>`.
+    run(&mut s, "sketch.move", json!({"entities": [format!("{a}.start")], "translate": [0, 5], "z": 2}));
+    near(fit(&s, &a, 0), Vec3::new(0.0, 5.0, 2.0));
+    run(&mut s, "sketch.move", json!({"entities": [format!("{b}@1")], "translate": [0, 0], "z": 4}));
+    near(fit(&s, &b, 1), Vec3::new(20.0, 2.0, 7.0));
+
+    // Out-of-range `@index` still produces a clear 3D error rather than falling through to 2D.
+    let err = s.execute("sketch.constraint.fix", &json!({"entity": format!("{a}@99")})).unwrap_err().to_string();
+    assert!(err.contains("not a drawn 3D curve or point"), "{err}");
+}

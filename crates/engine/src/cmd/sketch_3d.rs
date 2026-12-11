@@ -771,7 +771,9 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
-    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once('.').is_some_and(|(id, _)| sk.wire_index(id).is_some())
+    sk.wire_point(r).is_some()
+        || sk.wire_index(r).is_some()
+        || r.rsplit_once('.').or_else(|| r.rsplit_once('@')).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 
 /// The plane a 3D constraint of sketch `id` is held to, from a command's value (#10616): an

@@ -344,7 +344,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::fix)
         .contract(&FIX_CONTRACT)
         .output(output_schema_for::<FixResult>)
-        .params(concat!("entity: point or curve | entities: [points and curves] (3D points and drawn 3D curves too, not mixed with planar ones); fixed?: bool (default: fix them all unless all are fixed, then unfix); unfixing a point placed by parameter expressions (`sketch.inspect` shows them as its `fixed_by`) frees it where they come to now, as plain numbers", sketch_target_doc!())),
+        .params(concat!("entity: point or curve | entities: [points and curves] (3D points such as `w1.start`, `w1.end`, `w1.<n>`, `w1@<n>`, and drawn 3D curves too, not mixed with planar ones); fixed?: bool (default: fix them all unless all are fixed, then unfix); unfixing a point placed by parameter expressions (`sketch.inspect` shows them as its `fixed_by`) frees it where they come to now, as plain numbers", sketch_target_doc!())),
     CommandSpec::new("sketch.constraint.midpoint", "MidPoint", crate::checked!("sketch.constraint.midpoint", c_midpoint))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")

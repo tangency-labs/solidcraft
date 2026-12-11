@@ -871,12 +871,13 @@ impl Sketch {
     }
 
     /// The fit point a reference names: `<wire>.start`, `<wire>.end`, `<wire>.through` (an
-    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id.
+    /// arc's middle point), `<wire>.<n>`, `<wire>@<n>` (drawn 3D point notation also used by
+    /// `sketch.move`), or a 3D point's own id.
     pub fn wire_point(&self, r: &str) -> Option<WirePoint> {
         if let Some(w) = self.drawn_wire(r).filter(|w| w.fit.len() == 1) {
             return Some(WirePoint { wire: w.id.clone(), index: 0 });
         }
-        let (id, role) = r.rsplit_once('.')?;
+        let (id, role) = r.rsplit_once('.').or_else(|| r.rsplit_once('@'))?;
         let w = self.drawn_wire(id)?;
         let n = w.fit.len();
         let index = match role {
