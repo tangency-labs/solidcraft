@@ -1200,6 +1200,7 @@ fn closed_profile_normal_to_axis(
         queue.push(start_idx);
 
         while let Some(cur) = queue.pop() {
+            k.check_cancelled(OP)?;
             component.push(cur);
             let Some(&(ca, cb)) = endpoints.get(cur) else {
                 continue;
@@ -1258,12 +1259,18 @@ fn closed_profile_normal_to_axis(
                 pts.push(b);
             }
         }
-        let is_closed = !pts.is_empty()
-            && pts.iter().enumerate().all(|(ai, &pa)| {
-                pts.iter()
-                    .enumerate()
-                    .any(|(bi, &pb)| bi != ai && pa.distance(pb) <= tolerance)
-            });
+        let mut is_closed = !pts.is_empty();
+        for (ai, &pa) in pts.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let matched = pts
+                .iter()
+                .enumerate()
+                .any(|(bi, &pb)| bi != ai && pa.distance(pb) <= tolerance);
+            if !matched {
+                is_closed = false;
+                break;
+            }
+        }
         if !is_closed {
             continue;
         }
