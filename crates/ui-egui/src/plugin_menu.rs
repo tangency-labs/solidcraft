@@ -3543,7 +3543,17 @@ fn body(
                         picks += 1;
                     }
                     if let Some(hint) = &field.hint {
-                        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
+                        // The hook's `tone` draws its hint as a warning or an error (#29078).
+                        let row = format!("hint:{}", field.key);
+                        let tone = field.hook.as_ref().and_then(|f| f.get("tone")).and_then(Value::as_str);
+                        render(
+                            ui,
+                            [match tone {
+                                Some("error") => ToolField::error_status(&row, hint),
+                                Some("warning") => ToolField::warning(&row, hint),
+                                _ => ToolField::status(&row, hint),
+                            }],
+                        );
                     }
                     if let Some((message, error)) = field_errors.get(&field.key) {
                         let row = format!("error:{}", field.key);

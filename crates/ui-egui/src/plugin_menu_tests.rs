@@ -1808,6 +1808,38 @@ fn dialog_hook_hints_show_under_their_field_while_the_reply_stands() {
     assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
 }
 
+/// #29078: a hook's `tone` draws its hint in the warning or the error colour, unlike a plain hint,
+/// and a later reply without the tone draws it plain again.
+#[test]
+fn dialog_hook_hint_tone_draws_a_warning_or_an_error() {
+    let mut h = hook_dialog_harness();
+    let hint = "Too steep for this width";
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let mut generation = 0;
+    let mut colour = |h: &crate::scenario::Harness, dialog: &mut EntryDialog, tone: &str| {
+        let hook = dialog.hook.as_ref().unwrap();
+        let patch = format!(r#"{{"width":{{"hint":"{hint}"{tone}}}}}"#);
+        let update =
+            solidcraft_engine::plugin::dialog::apply(&hook.schema, &json!({"width":1,"size":"large"}), &Default::default(), Some(&patch), false)
+                .unwrap();
+        dialog.hook.as_mut().unwrap().generation = generation;
+        assert!(apply_hook_reply(dialog, generation, update));
+        generation += 1;
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, dialog, None, &mut None, &mut None);
+        });
+        let shape = crate::test_support::text_shapes(&output).find(|t| t.galley.text() == hint).expect("the hint is drawn");
+        (shape.override_text_color, shape.fallback_color, shape.galley.job.sections.first().map(|s| s.format.color))
+    };
+    let plain = colour(&h, &mut dialog, "");
+    let warning = colour(&h, &mut dialog, r#","tone":"warning""#);
+    let error = colour(&h, &mut dialog, r#","tone":"error""#);
+    assert_ne!(warning, plain, "a warning reads apart from a plain hint");
+    assert_ne!(error, plain, "an error reads apart from a plain hint");
+    assert_ne!(error, warning);
+    assert_eq!(colour(&h, &mut dialog, ""), plain, "without the tone it is plain again");
+}
+
 #[test]
 fn dialog_hook_defaults_take_precedence_after_computed_controllers_change() {
     let schema = json!({"type":"object","properties":{

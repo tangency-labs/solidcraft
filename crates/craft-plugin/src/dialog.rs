@@ -109,6 +109,8 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
             match name.as_str() {
                 "visible" | "enabled" if value.is_boolean() => {}
                 "hint" if value.as_str().is_some_and(|s| s.len() <= 1024 && !s.chars().any(char::is_control)) => {}
+                // How the hint reads: a warning or an error, else the plain hint (#29078).
+                "tone" if matches!(value.as_str(), Some("warning" | "error")) => {}
                 "choices" if value.is_array() => {}
                 "default" | "value" => crate::input::check_value(property, value).map_err(|_| bad(key, "hook value does not fit the schema"))?,
                 _ => return Err(bad(key, "invalid hook patch key or type")),

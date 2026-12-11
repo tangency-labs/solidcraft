@@ -489,6 +489,18 @@ fn dialog_hook_defaults_and_narrowed_choices_share_input_validation() {
     assert_eq!(update.values["width"], 12);
 }
 
+/// #29078: a hint can carry a tone, `warning` or `error`, which the dialog draws it in.
+#[test]
+fn dialog_hook_hint_takes_a_warning_or_error_tone() {
+    for tone in ["warning", "error"] {
+        let patch = format!(r#"{{"width":{{"hint":"Too wide for this size","tone":"{tone}"}}}}"#);
+        let update = dialog::apply(&hook_schema(), &json!({}), &BTreeSet::new(), Some(&patch), false).unwrap();
+        assert!(update.warning.is_none(), "{tone}: {:?}", update.warning);
+        assert_eq!(update.fields["width"]["tone"], tone);
+        assert_eq!(update.fields["width"]["hint"], "Too wide for this size");
+    }
+}
+
 #[test]
 fn dialog_hook_computed_controllers_recheck_declarative_defaults() {
     let schema = json!({"type":"object","properties":{
@@ -520,6 +532,8 @@ fn dialog_hook_bad_reply_is_ignored_whole_and_cannot_widen_choices_or_conditions
         json!({"width":{"default":null}}),
         json!({"width":{"default":24},"locked":{"visible":true}}),
         json!({"width":{"default":24},"locked":{"enabled":true}}),
+        json!({"width":{"default":24,"hint":"Too wide","tone":"loud"}}),
+        json!({"width":{"default":24,"hint":"Too wide","tone":true}}),
     ] {
         let update = dialog::apply(&hook_schema(), &json!({"mode":true}), &BTreeSet::new(), Some(&patch.to_string()), false).unwrap();
         assert!(update.warning.is_some(), "{patch}");
