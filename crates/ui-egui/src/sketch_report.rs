@@ -227,12 +227,13 @@ mod tests {
         let v = h.app.sketch_report.as_ref().and_then(|r| r.result.as_ref().ok()).expect("the report is open").clone();
         let (id, name) = super::loose_entries(&v, "curves").into_iter().find(|(id, _)| id == "short").expect("the short line is listed");
         let at = crate::scenario::rect_of(&format!("dialog:table:sketch_loose:Curve:{name}")).expect("its row is drawn").center();
-        let far = |c: cad_values::Vec3| (c.x - 300.5).hypot(c.y - 300.0);
+        // The squared distance from the camera target to the short line's middle.
+        let far = |c: cad_values::Vec3| (c.x - 300.5) * (c.x - 300.5) + (c.y - 300.0) * (c.y - 300.0);
         let before = far(h.app.cam.target);
         h.step(&json!({"click": [at.x, at.y]})).unwrap();
         h.frames(30);
         assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchCurve { id, sketch: None }], "the row selects its curve");
-        assert!(far(h.app.cam.target) < before / 2.0, "the view moves to the curve: {} from {before}", far(h.app.cam.target));
+        assert!(far(h.app.cam.target) < before / 4.0, "the view moves to the curve: {} from {before}", far(h.app.cam.target));
         assert!(h.app.sketch_report.is_some(), "the report stays open to pick the next one");
     }
 
