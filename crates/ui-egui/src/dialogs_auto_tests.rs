@@ -337,3 +337,72 @@ fn edit_feature_changes_a_points_method_and_keeps_what_is_built_on_it() {
         solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.1 == "Brace").map(|a| (a.2, a.3)).expect("Brace");
     assert!((at - origin).cross(dir).len() / dir.len() < 1e-6, "the axis through it follows: {origin:?} {dir:?}");
 }
+
+/// #30164: a fixed point refers to nothing, so a point made at one and changed to another method
+/// in Edit Feature leaves it behind: Point at Average of Points starts empty and averages only
+/// what is picked for it.
+#[test]
+fn a_fixed_point_is_left_behind_when_edit_feature_changes_the_method() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let q = h.app.run("construct.point.vertex", json!({"point":{"point":[20,0,0]},"name":"Q"})).unwrap()["feature"].as_u64().unwrap();
+    let pin = h.app.run("construct.point.vertex", json!({"point":{"point":[5,0,0]},"name":"Pin"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(pin);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the point's editor opens");
+    assert_eq!(d.items().len(), 1, "the fixed point shows in its own method's row");
+    set_method(&h.app, &mut d, "construct.point.average");
+    assert_eq!(d.command(), Some("construct.point.average"));
+    assert!(d.items().is_empty(), "the fixed point is left behind: {:?}", d.items());
+    d.inputs[0].items =
+        vec![Sel::ConstructionPoint { name: "Q".into(), feature: Some(q) }, Sel::Vertex { body: "Box".into(), point: Vec3::new(40.0, 30.0, 20.0) }];
+    let cmds = apply_commands(&h.app, &d).expect("it builds");
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    let at = solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == pin).map(|p| p.2).expect("Pin");
+    assert!(at.dist(Vec3::new(30.0, 15.0, 10.0)) < 1e-6, "the average of Q and the corner only: {at:?} {cmds:?}");
+}
+
+/// #30164: a reference carried to another method keeps what it refers to. A point at the middle
+/// of an edge, snapped there, changed to Point at Average of Points in Edit Feature, still
+/// follows the edge, rather than becoming the body vertex nearest its old place.
+#[test]
+fn a_reference_carried_to_another_method_keeps_what_it_refers_to() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"h","expression":"10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":"h","body_name":"Box"})).unwrap();
+    let snap = json!({"type":"snap","of":{"type":"face","at":[5,5,10]},"kind":"middle","at":[20,0,10]});
+    let mid = h.app.run("construct.point.vertex", json!({"point":snap,"name":"Mid"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(mid);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the point's editor opens");
+    set_method(&h.app, &mut d, "construct.point.average");
+    assert_eq!(d.command(), Some("construct.point.average"));
+    assert_eq!(d.items().len(), 1, "the edge's middle is carried: {:?}", d.items());
+    d.inputs[0].items.push(Sel::Vertex { body: "Box".into(), point: Vec3::new(40.0, 30.0, 10.0) });
+    let cmds = apply_commands(&h.app, &d).expect("it builds");
+    assert_eq!(cmds.first().map(|c| c.1["params"]["points"][0]["type"].clone()), Some(json!("snap")), "{cmds:?}");
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    let at = |h: &crate::scenario::Harness| {
+        solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == mid).map(|p| p.2).unwrap_or(Vec3::new(
+            f64::NAN,
+            0.0,
+            0.0,
+        ))
+    };
+    assert!(at(&h).dist(Vec3::new(30.0, 15.0, 10.0)) < 1e-6, "{:?}", at(&h));
+    h.app.run("parameters.change", json!({"name":"h","expression":"25 mm"})).unwrap();
+    h.settle();
+    assert!(at(&h).dist(Vec3::new(30.0, 15.0, 25.0)) < 1e-6, "it follows the edge: {:?}", at(&h));
+}
