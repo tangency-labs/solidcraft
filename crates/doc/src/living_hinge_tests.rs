@@ -188,3 +188,35 @@ fn a_living_hinge_on_a_chamfered_plate_warns_and_cuts() {
     let w = r.warning.unwrap_or_default();
     assert!(w.contains("neither flat nor square to the sketch"), "{w}");
 }
+
+/// Two plates stacked on one footprint are cut as one plate is: their outlines are united, not
+/// laid side by side, where the shared footprint would read as outside the plate (review of #17485).
+#[test]
+fn a_living_hinge_over_two_stacked_plates_cuts_their_shared_footprint() {
+    use cad_values::{Vec2, Vec3};
+    let slots = |stacked: bool| {
+        let mut doc = plate();
+        if stacked {
+            let under = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(0.0, 0.0, -6.0)),
+                length: "100 mm".into(),
+                width: "60 mm".into(),
+                height: "3 mm".into(),
+                operation: crate::Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(under, Some("Under")).unwrap();
+        }
+        let id = hinge_over(&mut doc, Vec2::new(30.0, 20.0), Vec2::new(70.0, 40.0), json!({}));
+        let mut model = crate::Model::default();
+        model.evaluate(&doc);
+        let r = model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(r.error.is_none(), "stacked {stacked}: {:?}", r.error);
+        assert_eq!(model.state().bodies.len(), if stacked { 2 } else { 1 });
+        r.state.living_hinge_report(id).expect("the hinge's report").slots
+    };
+    let one = slots(false);
+    assert!(one > 0);
+    assert_eq!(slots(true), one);
+}

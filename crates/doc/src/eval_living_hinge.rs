@@ -115,7 +115,9 @@ pub(crate) fn spec_and_field(doc: &Document, vals: &BTreeMap<String, Value>, f: 
 /// A body with no flat face facing along the normal is refused; one with faces neither flat nor
 /// square to the sketch is read from its flat faces, with a warning.
 pub(crate) fn plate(shown: &ModelState, plane: &Plane, scope: &[String], warning: &mut Option<String>) -> Result<Vec<Loop2>> {
-    let mut loops = Vec::new();
+    // The outlines of several bodies are united: loops of two bodies that overlap, put side by
+    // side, would read their shared footprint as outside the plate (crossings are counted).
+    let mut united: Option<(Vec<Region2>, f64)> = None;
     let mut any = false;
     for b in shown.bodies.iter().filter(|b| scope.contains(&b.name)) {
         any = true;
@@ -132,12 +134,18 @@ pub(crate) fn plate(shown: &ModelState, plane: &Plane, scope: &[String], warning
                 ),
             );
         }
-        loops.extend(outline.regions.iter().flat_map(|r| r.loops().cloned()));
+        united = Some(match united {
+            None => (outline.regions, outline.tolerance),
+            Some((acc, tolerance)) => {
+                let tolerance = tolerance.max(outline.tolerance);
+                (kernel::planar_regions_boolean(&acc, &outline.regions, BoolOp::Union, tolerance)?, tolerance)
+            }
+        });
     }
     if !any {
         return Err(DocError::Invalid("a living hinge needs a plate to cut".into()));
     }
-    Ok(loops)
+    Ok(united.map(|(regions, _)| regions).unwrap_or_default().iter().flat_map(|r| r.loops().cloned()).collect())
 }
 
 /// The slots over `field` in `plate`, checked against the cap.
