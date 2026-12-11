@@ -3372,7 +3372,7 @@ mod tests {
         let entries = solidcraft_engine::io::open_zip::read(&bytes).unwrap();
         app.file_load.zip_pick = Some((Request::new("parts.zip", Kind::Open), entries, 0));
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run(Default::default(), |ctx| show_zip(&mut app, ctx));
+        ctx.run_ui(Default::default(), |ui| show_zip(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(crate::scenario::handle_at("open_zip:0").is_some());
         assert!(crate::scenario::handle_at("open_zip:1").is_some());
         assert_eq!(super::zip_entry_size(4), "4 B");
