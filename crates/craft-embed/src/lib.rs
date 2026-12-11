@@ -10,6 +10,7 @@
 //! - [`channel`]: the inherited, private byte channel and how a guest is started.
 //! - [`protocol`]: the messages.
 //! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
+//! - [`locate`]: finding another Craft app's program on this computer.
 //! - [`guest`] / [`host`]: the two roles, independent of any UI toolkit beyond `egui::Event`.
 //! - [`eframe_guest`]: a real `eframe::App` run as a guest, with its window's MSAA and depth.
 //! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
@@ -21,6 +22,7 @@ pub mod channel;
 pub mod eframe_guest;
 pub mod guest;
 pub mod host;
+pub mod locate;
 pub mod protocol;
 pub mod stats;
 pub mod surface;

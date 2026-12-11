@@ -40,6 +40,9 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-metal = "0.3"
+# Finding an installed app by its bundle identifier (src/locate.rs; both already in the tree, the app uses them).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
 # The stand-in apps (examples/mock-cad.rs, examples/mock-cae.rs) open real windows.
 [dev-dependencies]
