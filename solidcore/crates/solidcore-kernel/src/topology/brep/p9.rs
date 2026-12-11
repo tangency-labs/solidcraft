@@ -479,7 +479,13 @@ fn aim_nearest_first(
                 known
             } else {
                 k.check_cancelled(OP)?;
-                let known = ray_target_round(k, b, *edge_id)?;
+                let known = match ray_target_round(k, b, *edge_id) {
+                    Ok(known) => known,
+                    // upstream ranks every edge in its first pass, in edge order, so it fails
+                    // there: on the first edge it cannot rank, or before it on a round-0 edge
+                    // whose samples failed (#28923 review)
+                    Err(e) => return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(e)),
+                };
                 *ranked = Some(known);
                 known
             };
@@ -509,6 +515,35 @@ fn aim_nearest_first(
         Some((_, _, e)) => Err(e),
         None => Ok(aimed.1),
     }
+}
+
+/// The error upstream's first pass of [`aim_nearest_first`] meets, once an edge is known to fail
+/// its ranking: that pass ranks every edge in edge order and samples the edges of round 0, so it
+/// stops at the first edge it cannot rank, or at an earlier round-0 edge among `failed` (those
+/// whose samples failed), with that edge's sampling error. `None` when no edge fails there.
+///
+/// # Errors
+///
+/// Cancellation.
+fn first_pass_failure(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    failed: &[(usize, EdgeId, SolidError)],
+) -> Result<Option<SolidError>> {
+    for (index, edge_id) in edges.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        match ray_target_round(k, b, *edge_id) {
+            Err(e) => return Ok(Some(e)),
+            Ok(0) => {
+                if let Some((_, _, e)) = failed.iter().find(|(i, _, _)| *i == index) {
+                    return Ok(Some(e.clone()));
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
