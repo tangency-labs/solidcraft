@@ -63,6 +63,7 @@ use crate::intersect::point_class::{
 use crate::kernel::Kernel;
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
 use crate::surface::trim_srf_cache::TrimSrfCache;
@@ -113,6 +114,94 @@ pub struct BoundaryEdge<O> {
 /// and its tolerance; `None` for an end that is a pole or missing
 /// ([`BoundaryEdge::seam`]).
 pub type SeamEnds = [Option<(Point3, f64)>; 2];
+
+/// Not upstream: the coordinate `axis` (0 for u, 1 for v) a seam lies along in its face's
+/// parameters, and that coordinate's bounds, both of which are the seam.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SeamLine {
+    pub(crate) axis: usize,
+    pub(crate) low: f64,
+    pub(crate) high: f64,
+}
+
+/// Not upstream: a classified curve beside a seam edge of its face (see [`seam_unmet`]).
+pub(crate) struct SeamCase<'a> {
+    pub(crate) curve: &'a Curve,
+    pub(crate) interval: Extent1d,
+    pub(crate) curve_zone: f64,
+    /// The curve's UV curve on the face and the seam's line there.
+    pub(crate) trim: Option<(&'a Curve, SeamLine)>,
+    pub(crate) seam: &'a Curve,
+    pub(crate) seam_interval: Extent1d,
+    pub(crate) seam_zone: f64,
+    pub(crate) ends: SeamEnds,
+    pub(crate) support: &'a AnalyticSupport,
+    pub(crate) foreign_zone: f64,
+    pub(crate) tolerance: f64,
+}
+
+/// Not upstream: the first condition [`seam_unmet`] does not prove, or `Unmet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeamVerdict {
+    NoSupport,
+    MaterialEnd,
+    CurveEnd,
+    Trim,
+    Surface,
+    Unmet,
+}
+
+/// Not upstream: whether a seam contact goes, cheapest proof first. The seam's material
+/// ends lie outside the other surface by the tolerant rule (solidcore#3339); the curve's
+/// own ends lie farther than `tolerance` from the seam; the curve's trim, which is what is
+/// imprinted, lies strictly between the seam's coordinate bounds; and the other surface
+/// misses the seam to rounding. The curve is an approximation of the surfaces'
+/// intersection and its trim is not certified (docs/ssi.md §6.1), so the surface missing
+/// the seam does not on its own keep the trim off it.
+///
+/// # Errors
+/// The kernel's cancellation.
+pub(crate) fn seam_unmet(k: &Kernel, case: &SeamCase<'_>) -> Result<SeamVerdict> {
+    let ends_outside = case.ends.into_iter().flatten().all(|(point, zone)| {
+        NativeSupport::point(point).outside_surface(
+            k,
+            zone.max(case.seam_zone),
+            case.support,
+            case.foreign_zone.max(case.curve_zone),
+        )
+    });
+    if !ends_outside {
+        return Ok(SeamVerdict::MaterialEnd);
+    }
+    let Some(seam) = NativeSupport::curve(case.seam, &case.seam_interval) else {
+        return Ok(SeamVerdict::CurveEnd);
+    };
+    for t in [case.interval.min(), case.interval.max()] {
+        let Some(end) = ignored(case.curve.evaluate_point(k, t))? else {
+            return Ok(SeamVerdict::CurveEnd);
+        };
+        if !NativeSupport::point(end).disjoint(k, case.tolerance, &seam, case.seam_zone) {
+            return Ok(SeamVerdict::CurveEnd);
+        }
+    }
+    let Some((trim, line)) = case.trim else {
+        return Ok(SeamVerdict::Trim);
+    };
+    if !crate::curve::contact::trim_inside(
+        k,
+        trim,
+        &case.interval,
+        line.axis,
+        line.low,
+        line.high,
+    )? {
+        return Ok(SeamVerdict::Trim);
+    }
+    if !NativeSupport::clear_of_surface(k, case.seam, &case.seam_interval, case.support)? {
+        return Ok(SeamVerdict::Surface);
+    }
+    Ok(SeamVerdict::Unmet)
+}
 
 /// A vertexuse and its vertex, with its computed UV point.
 #[derive(Debug, Clone, Copy)]
@@ -864,6 +953,111 @@ impl<O: ClassObject> CurveClassification<O> {
         Ok(())
     }
 
+    /// Not upstream: [`seam_unmet`] of the seam `edge` and the classified curve `working`,
+    /// with this classification's foreign support and its UV curve on the face.
+    #[allow(clippy::too_many_arguments)]
+    fn seam_verdict(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        working: &Curve,
+        target: &Curve,
+        source_zone: f64,
+        edge: &BoundaryEdge<O>,
+        tolerance: f64,
+    ) -> Result<SeamVerdict> {
+        let (Some(ends), Some((support, foreign_zone)), Some(source_zone)) = (
+            edge.seam,
+            self.native_foreign_support(),
+            NativeSupport::curve_zone(working, source_zone),
+        ) else {
+            return Ok(SeamVerdict::NoSupport);
+        };
+        let trim = match self.uv_curve1() {
+            Some(handle) => match (curve(geometry, handle), self.seam_line(k, geometry, edge)?) {
+                (Ok(trim), Some(line)) => Some((trim, line)),
+                _ => None,
+            },
+            None => None,
+        };
+        seam_unmet(
+            k,
+            &SeamCase {
+                curve: working,
+                interval: self.interval(),
+                curve_zone: source_zone,
+                trim,
+                seam: target,
+                seam_interval: edge.interval,
+                seam_zone: edge.zone_tol_3d,
+                ends,
+                support,
+                foreign_zone,
+                tolerance,
+            },
+        )
+    }
+
+    /// Not upstream: the coordinate the seam `edge` lies along on the classified face and
+    /// the two bounds of that coordinate, both the seam: read off the edge's two uses on
+    /// the face, whose trims are lines of that coordinate, one at each bound. `None` where
+    /// they are not.
+    fn seam_line(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        edge: &BoundaryEdge<O>,
+    ) -> Result<Option<SeamLine>> {
+        let (Some((brep, EntityRef::Edge(native_edge))), Some((face_brep, EntityRef::Face(face)))) = (
+            geometry.topology_entity(edge.edge),
+            self.face().and_then(|f| geometry.topology_entity(f)),
+        ) else {
+            return Ok(None);
+        };
+        if !core::ptr::eq(brep, face_brep) {
+            return Ok(None);
+        }
+        let upward = crate::topology::face::p2::upward_faceuse(brep, face)?;
+        let mut lines = Vec::new();
+        for eu in crate::topology::edge::edgeuses(brep, native_edge, None, None)? {
+            if crate::topology::edgeuse::p1::face(brep, eu)? != Some(face)
+                || crate::topology::edgeuse::p1::faceuse(brep, eu)? != upward
+            {
+                continue;
+            }
+            let Some(trim) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() else {
+                return Ok(None);
+            };
+            let ends = trim.natural_interval();
+            let (Some(a), Some(b)) = (
+                ignored(trim.evaluate_point(k, ends.min()))?,
+                ignored(trim.evaluate_point(k, ends.max()))?,
+            ) else {
+                return Ok(None);
+            };
+            if trim.dim() != 2 {
+                return Ok(None);
+            }
+            lines.push([a, b]);
+        }
+        let [[a0, b0], [a1, b1]] = lines[..] else {
+            return Ok(None);
+        };
+        for axis in 0..2 {
+            let c = |p: Point3| if axis == 0 { p.x } else { p.y };
+            let ([a0, b0], [a1, b1]) = ([c(a0), c(b0)], [c(a1), c(b1)]);
+            let same = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs());
+            if [a0, b0, a1, b1].iter().all(|v| v.is_finite()) && same(a0, b0) && same(a1, b1) {
+                let (lower, upper) = if a0 < a1 { ([a0, b0], [a1, b1]) } else { ([a1, b1], [a0, b0]) };
+                let (low, high) = (lower[0].max(lower[1]), upper[0].min(upper[1]));
+                if low < high {
+                    return Ok(Some(SeamLine { axis, low, high }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.
     /// `source_cache` keeps the source curve `working`'s cache across the edges, as
     /// upstream keeps it on the curve; the caller drops it whenever an insertion may
@@ -940,43 +1134,12 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
         }
-        // A seam the other face's surface provably misses is not met, whatever the curve's
-        // stated tolerance; its material ends keep the tolerant rule (a seam with no material
-        // ends has none to check, so that part holds vacuously). Where the curve's reach
-        // across itself is proved, the surfaces cross at a proved angle and the intersector
-        // keeps the curve off the seam to rounding (#25023), so the surface need only clear
-        // the seam to rounding. Where it is not (the surfaces are tangent or nearly so along
-        // the curve) the curve may lie anywhere within `tolerance` across itself, so the
-        // surface must clear the seam by more than that: two equal holes whose axes miss by
-        // 1e-7 have the one's seam that close to the other's wall, and the curve meets it.
-        let clearance = match reach {
-            SourceReach::Across(r) if r.is_finite() => 0.0,
-            _ => tolerance,
-        };
-        if let (true, Some(ends)) = (ordinary, edge.seam) {
-            if let (Some((support, foreign_zone)), Some(source_zone)) = (
-                self.native_foreign_support(),
-                NativeSupport::curve_zone(working, source_zone),
-            ) {
-                let ends_outside = ends.into_iter().flatten().all(|(point, zone)| {
-                    NativeSupport::point(point).outside_surface(
-                        k,
-                        zone.max(edge_zone),
-                        support,
-                        foreign_zone.max(source_zone),
-                    )
-                });
-                if ends_outside
-                    && NativeSupport::clear_of_surface(
-                        k,
-                        target,
-                        &edge.interval,
-                        support,
-                        clearance,
-                    )?
-                {
-                    return Ok((Vec::new(), tolerance));
-                }
+        // A seam is not met where the curve that is imprinted has no point on it and the
+        // other face's surface misses it (docs/booleans.md, "Seams and poles").
+        if ordinary && edge.seam.is_some() {
+            let verdict = self.seam_verdict(k, geometry, working, target, source_zone, edge, tolerance)?;
+            if verdict == SeamVerdict::Unmet {
+                return Ok((Vec::new(), tolerance));
             }
         }
         // A chart endpoint proved off the source must not replace an interior CCI root.
@@ -2174,5 +2337,115 @@ mod tests {
         );
         collapse_tangent_touch(&k, &circle, &shallow, &span, 4e-5, &mut s).unwrap();
         assert_eq!(s.solution_type, SolutionType::SingleValue);
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
+    use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::geom::axis2_placement::Axis2Placement;
+    use std::f64::consts::TAU;
+
+    /// The seam meridian of a half torus (major 30, minor 8, flat at z = 0) over its
+    /// arc, a cylinder of radius 0.95 that passes it a micron clear, and a curve `from` a
+    /// point `along` a direction, its UV curve a cubic of `u` control values.
+    fn verdict(from: Point3, along: Vec3, u: Option<[f64; 4]>) -> SeamVerdict {
+        let k = Kernel::default();
+        let circle = Ellipse::new(
+            &k,
+            Point3::new(30.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Z,
+            Extent1d::from_min_max(0.0, 360.0),
+            8.0,
+            8.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let seam = Curve::from(circle);
+        let whole = seam.natural_interval();
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(
+                Point3::new(37.988_123_118_605_57, 0.950_001_013_507_406_8, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            ),
+            radius: 0.95,
+        };
+        let curve = Curve::from(Line::bounded(
+            from,
+            along,
+            &Extent1d::from_min_max(0.0, 1.0),
+            &BoundedLineOptions {
+                scale: 1.0,
+                dim: 3,
+                ..Default::default()
+            },
+        ));
+        let trim = u.map(|u| {
+            let ctrl: Vec<Point3> = u
+                .iter()
+                .enumerate()
+                .map(|(i, &u)| Point3::new(u, 1.0 + i as f64 / 3.0, 0.0))
+                .collect();
+            let mut curves = Vec::new();
+            crate::intersect::surface_intersector::p1::flush_crv(2, &ctrl, &[0.0, 1.0], &mut curves)
+                .unwrap();
+            curves.pop().unwrap()
+        });
+        let line = SeamLine {
+            axis: 0,
+            low: 0.0,
+            high: TAU,
+        };
+        seam_unmet(
+            &k,
+            &SeamCase {
+                curve: &curve,
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                curve_zone: 1e-6,
+                trim: trim.as_ref().map(|t| (t, line)),
+                seam: &seam,
+                seam_interval: Extent1d::from_min_max(whole.min(), whole.mid()),
+                seam_zone: 1e-6,
+                ends: [None, None],
+                support: &support,
+                foreign_zone: 1e-6,
+                tolerance: 1e-5,
+            },
+        )
+        .unwrap()
+    }
+
+    const INSIDE: [f64; 4] = [0.5, 0.4, 0.4, 0.5];
+
+    #[test]
+    fn a_seam_the_surface_misses_and_the_trim_stays_off_is_unmet() {
+        let from = Point3::new(37.0, 0.5, 3.0);
+        assert_eq!(verdict(from, Vec3::Z, Some(INSIDE)), SeamVerdict::Unmet);
+    }
+
+    #[test]
+    fn a_curve_with_no_uv_curve_keeps_the_tolerant_rule() {
+        let from = Point3::new(37.0, 0.5, 3.0);
+        assert_eq!(verdict(from, Vec3::Z, None), SeamVerdict::Trim);
+    }
+
+    #[test]
+    fn a_trim_that_touches_the_seam_keeps_the_tolerant_rule() {
+        let from = Point3::new(37.0, 0.5, 3.0);
+        let touching = [0.0, 0.4, 0.4, 0.5];
+        assert_eq!(verdict(from, Vec3::Z, Some(touching)), SeamVerdict::Trim);
+        let crossing = [0.5, -1.5, 0.4, 0.5];
+        assert_eq!(verdict(from, Vec3::Z, Some(crossing)), SeamVerdict::Trim);
+    }
+
+    #[test]
+    fn a_curve_that_ends_within_the_tolerance_of_the_seam_keeps_the_tolerant_rule() {
+        let from = Point3::new(30.0, 0.5, 8.0);
+        let to_the_seam = Vec3::new(0.0, 2e-6 - 0.5, 0.0);
+        assert_eq!(verdict(from, to_the_seam, Some(INSIDE)), SeamVerdict::CurveEnd);
     }
 }

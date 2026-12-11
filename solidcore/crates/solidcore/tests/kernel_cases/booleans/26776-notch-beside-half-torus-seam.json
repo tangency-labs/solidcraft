@@ -1,0 +1,147 @@
+{
+  "area": "booleans",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                -1.0,
+                0.0
+              ],
+              "center": [
+                30.0,
+                0.0,
+                0.0
+              ],
+              "end": 3.141592653589793,
+              "radius": 8.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          },
+          {
+            "line": {
+              "end": [
+                38.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                22.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 4.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                37.98812311860557,
+                0.9500010135074068,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 0.95,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1",
+        "b2"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "26776-notch-beside-half-torus-seam",
+  "expected": {
+    "body_count": 1,
+    "method": "half torus pi^2 R r^2 = pi^2 * 30 * 64 less the notch: its axis is 38 from the torus axis (on the rim) and it is taller than the tube under its whole footprint, so it takes the integral over rho from 37.05 to 38 of sqrt(64 - (rho - 30)^2) * rho * 2 acos((rho^2 + 38^2 - 0.95^2) / (2 rho 38)) (midpoint rule in t, rho = 37.05 + 0.95 (1 - cos t) / 2; 2e4 to 2e6 steps agree to 1e-11 relative): 18946.342086250468",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#26776"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 18946.342086250468,
+    "what": "a half torus (major radius 30, minor radius 8, flat at z = 0, revolved about -z so its seam meridian lies in the xz plane on +x) less a round notch of radius 0.95 along z whose wall stops 1e-6 short of the seam meridian's plane: refused from 0.54.0 by SmFace Test #29 Face crosses Seam"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "result": [
+    {
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#26776"
+  ],
+  "ungraded": [],
+  "what": "a half torus (major radius 30, minor radius 8, flat at z = 0, revolved about -z so its seam meridian lies in the xz plane on +x) less a round notch of radius 0.95 along z whose wall stops 1e-6 short of the seam meridian's plane: refused from 0.54.0 by SmFace Test #29 Face crosses Seam",
+  "why_not": []
+}
