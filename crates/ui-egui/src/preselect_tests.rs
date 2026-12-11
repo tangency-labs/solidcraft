@@ -6863,6 +6863,32 @@ fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_
     assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
 }
 
+/// A sketch clicked in the Browser into Extrude's Profiles leaves the keyboard to the form: Enter
+/// then presses OK and extrudes, instead of opening the clicked sketch and dropping the form.
+#[test]
+fn enter_after_a_sketch_clicked_in_the_browser_into_extrude_presses_ok() {
+    let mut h = crate::scenario::Harness::new();
+    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes Enter after a row click by default");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.extrude");
+    if let Kind::Extrude { distance, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *distance = "5".into();
+    }
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().expect("Extrude stays open").inputs[0].items.len(), 1, "the sketch's rectangle is the profile");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "Enter pressed OK: {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+    assert!(h.app.session.active_sketch.is_none(), "the clicked sketch was not opened");
+    let bodies = h.app.session.model.state().bodies.len();
+    assert_eq!(bodies, 1, "the rectangle was extruded");
+}
+
 /// A selected sketch with one profile gives that one; one with no closed profile gives none, not
 /// the last sketch's circle.
 #[test]

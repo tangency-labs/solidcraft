@@ -428,6 +428,12 @@ impl BrowserState {
     pub fn focused(&self) -> bool {
         self.focused
     }
+
+    /// Hand the keyboard back to the window: the row clicked last was the host's to use (a pick
+    /// into an open form), so Enter presses the form's OK instead of opening that row.
+    pub fn release_keyboard(&mut self) {
+        self.focused = false;
+    }
 }
 
 /// Open and closed rows kept by key, whichever way each starts: a row opened or closed by hand is

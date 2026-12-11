@@ -599,6 +599,20 @@ fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), Vec::new());
 }
 
+/// A row click the host gave to something else (a pick into an open form) hands the keyboard back:
+/// Enter then opens nothing, and the next click on a row takes the keys again.
+#[test]
+fn a_row_click_whose_keyboard_the_host_releases_leaves_enter_to_the_window() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.click(rig.at("row:A"));
+    assert!(rig.state.borrow().focused());
+    rig.state.borrow_mut().release_keyboard();
+    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter is the window's, not Open on A");
+    assert_eq!(rig.click(rig.at("row:B")), vec![Event::Select { id: 3, how: How::Only }]);
+    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(3)]);
+}
+
 #[test]
 fn with_search_on_the_rows_are_the_matches_and_the_rows_above_them() {
     let rig = Rig::new();
