@@ -697,7 +697,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // The participants only pick the scope here; the feature itself refuses a list of the
     // wrong type (`add_feature`), so a wrong type cannot make this cut anything. This preview
     // cannot fail, so it reads the list leniently.
-    let parts = string_list_or_default(p, "participants");
+    let mut parts = string_list_or_default(p, "participants");
+    // "*" is what a cut that takes every body saves, which Edit Feature gives back (#1234): it is
+    // no body's name, and `auto` reads it as the command did when it made the cut.
+    if parts == ["*"] {
+        parts.clear();
+    }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.

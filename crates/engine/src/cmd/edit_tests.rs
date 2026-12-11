@@ -5249,6 +5249,28 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
 }
 
 #[test]
+fn redefining_an_auto_extrude_still_cuts_the_part_it_cut() {
+    // The root is active and the part is in a component: the cut takes part in every body.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Stock"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 10]}, "project_edges": false}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [5, 5], "corner": [6, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"distance": -3, "operation": "auto"});
+    run(&mut s, "solid.extrude", params.clone());
+    let id = s.doc.features.last().unwrap().id;
+    let made = s.doc.feature(id).unwrap().kind.clone();
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": params}));
+    assert_eq!(s.doc.feature(id).unwrap().kind, made);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let volume = state.bodies[0].volume().unwrap();
+    assert!((volume - 988.0).abs() < 1e-6, "{volume}");
+}
+
+#[test]
 fn redefining_a_join_with_another_touching_choice_takes_it() {
     // Two boxes that meet along one edge: separate bodies unless the join says `one_body`.
     let made = |touching: &str| {
