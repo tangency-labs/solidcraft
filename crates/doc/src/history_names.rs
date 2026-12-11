@@ -17,7 +17,9 @@
 //! coplanar join) takes one name and keeps the others as aliases: a reference to one of them is
 //! to a face that is no longer as it was picked, and finds nothing. A face a feature built from
 //! several of its own roles (a side drawn in collinear pieces) has each of them as a name
-//! (synonyms): each names that very face.
+//! (synonyms): each names that very face. So does the name of a face that was pushed (Press Pull,
+//! an Extrude from a face into or out of its own body) name the face the push left, the extrude's
+//! far cap (see `pushed_faces`).
 //!
 //! A piece that is split again keeps the face's stem and the bounds that told the piece it
 //! came from apart: its name lists the faces around it, not the qualifiers of the pieces
@@ -131,6 +133,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
+    let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let adjacent = adjacency(h);
@@ -157,6 +160,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
     let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
         needed_centres.set(true);
@@ -610,6 +614,119 @@ fn made_face(roles: &[Vec<String>], face: usize, fid: u64) -> Option<Named> {
         verified: true,
         ..Named::default()
     })
+}
+
+/// `named` (the faces of the body feature `o` made, with history `h` over `operands`), the face a
+/// push left also answering to the names of the face that was pushed (#29400).
+///
+/// A push is an Extrude from faces of a body (Press Pull of a flat face, Extrude with a face
+/// picked) that joins that body or cuts it: the picked face is buried or cut away, and the far cap
+/// of the extrude stands where the push took it. That cap keeps its own name (`F<extrude>:top` or
+/// `:bottom`) and takes the pushed face's name and synonyms as synonyms, so a reference to the
+/// pushed face finds it moved, as after Offset Face, instead of finding nothing.
+///
+/// The rule, each part exact, nothing read from where faces lie:
+/// - the feature is a Join or Cut Extrude of whole linked faces, not a thin wall;
+/// - the tool starts on its sketch plane (it has a `start` cap) and has one far cap (`top` or
+///   `bottom`): an extrude with a start offset, to both sides or symmetric has no `start` cap;
+/// - every side of the tool is drawn on curves of one link, which the sketch's face attachment
+///   owns (`auto_face`, so the sketch plane is the face's own) and which still finds its face;
+/// - the body that face is on is an operand, and exactly one of its faces has that very name
+///   (an extrude's cap by the end it closes, see [`cap_end_name`]);
+/// - exactly one face of the result is that far cap alone (not merged into a face beside it, not
+///   in pieces), and no other face of the result has one of the names, is a piece of a face that
+///   has, or answers to one as a synonym or an alias: the pushed face itself is gone.
+///
+/// Where any part fails nothing is added and the names are as they were.
+fn pushed_faces(mut named: Vec<Named>, o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<Named> {
+    let crate::FeatureKind::Extrude {
+        sketch,
+        profiles: crate::ProfileSel::LinkedFaces { links },
+        operation: crate::Operation::Join | crate::Operation::Cut,
+        thin: None,
+        ..
+    } = &o.feature.kind
+    else {
+        return named;
+    };
+    let Some(sketch) = o.before.sketch(sketch.0).map(|solved| &solved.sketch) else { return named };
+    let fid = o.feature.id;
+    for (k, tool) in operands.iter().enumerate() {
+        let Operand::Made(roles) = tool.operand else { continue };
+        let Some((far, link)) = pushed_cap(roles, sketch, links) else { continue };
+        let (solidcraft_sketch::LinkSource::Face { body, .. }, Some(name)) = (&link.source, link.face_name.as_deref()) else { continue };
+        // The face that was pushed, in the body before the feature.
+        let Some(before) = operands.iter().find(|op| matches!(op.operand, Operand::Body(n) if n == body)) else { continue };
+        let name = cap_end_name(name);
+        let mut found = (0..before.names.faces.len()).filter(|&f| matches(&before.names, f, &name) == Some(Match::Exact));
+        let (Some(pushed), None) = (found.next(), found.next()) else { continue };
+        let Some(pushed) = before.face(pushed, fid) else { continue };
+        // The face the push left: the far cap alone.
+        let mut left =
+            h.faces.iter().enumerate().filter(|(_, face)| {
+                !face.origins.is_empty() && face.origins.iter().all(|origin| *origin == FaceOrigin::Face { operand: k, face: far })
+            });
+        let (Some((at, _)), None) = (left.next(), left.next()) else { continue };
+        let names: Vec<String> = std::iter::once(pushed.name).chain(pushed.synonyms).collect();
+        let held = |n: &Named| names.iter().any(|name| descends(&n.name, name) || n.synonyms.contains(name) || n.aliases.contains(name));
+        if named.iter().enumerate().any(|(i, n)| i != at && held(n)) {
+            continue;
+        }
+        let Some(cap) = named.get_mut(at) else { continue };
+        for name in names {
+            if cap.name != name && !cap.synonyms.contains(&name) && !cap.aliases.contains(&name) {
+                cap.synonyms.push(name);
+            }
+        }
+    }
+    named
+}
+
+/// The history name a sketch's face attachment finds its face by. An attachment to an extrude's
+/// cap is named by the end the cap closes and its loop, `F<extrude>:cap:high:<loop digest>`
+/// (`Document::strong_face_target`); every cap of that end answers to the name without the loop,
+/// `F<extrude>:cap:high` (`extrude_cap_names`), and the caller takes it only when one face does.
+/// Any other name is a history name already.
+fn cap_end_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let end = name.split_once(":cap:").and_then(|(made, rest)| {
+        let (end, digest) = rest.split_once(':')?;
+        let exact = matches!(end, "low" | "high") && !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        let feature = made.strip_prefix('F').is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        (exact && feature).then(|| format!("{made}:cap:{end}"))
+    });
+    end.map_or(std::borrow::Cow::Borrowed(name), std::borrow::Cow::Owned)
+}
+
+/// The far cap (its face in the tool) of a tool with `roles` that pushes a face, and the link of
+/// `sketch` that projects that face (see [`pushed_faces`]): the tool has a `start` cap, one `top`
+/// or `bottom` cap, and sides all drawn on curves of one link among `links`.
+fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, links: &[String]) -> Option<(usize, &'a solidcraft_sketch::Link)> {
+    let (mut start, mut far, mut link) = (false, None, None::<&str>);
+    for (face, names) in roles.iter().enumerate() {
+        // A face whose role is not known says nothing of what the tool is.
+        let role = names.first()?;
+        match role.as_str() {
+            "start" => start = true,
+            "top" | "bottom" => {
+                if far.replace(face).is_some() {
+                    return None;
+                }
+            }
+            _ => {
+                // Every curve the side is drawn on is of the one link.
+                for role in names {
+                    let curve = role.strip_prefix("side:")?;
+                    let of = sketch.curves.iter().find(|c| c.id == curve)?.link.as_deref()?;
+                    if link.replace(of).is_some_and(|other| other != of) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let link = link.filter(|id| links.iter().any(|l| l == id))?;
+    let link = sketch.links.iter().find(|l| l.id == link).filter(|l| l.auto_face && !l.lost)?;
+    start.then_some((far?, link))
 }
 
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.
