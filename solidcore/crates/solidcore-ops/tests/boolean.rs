@@ -8710,7 +8710,7 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
 
 /// A half torus of major radius 30 and minor radius 8, flat at z = 0, as SolidCraft revolves
 /// it: its seam meridian in the xz plane on +x.
-fn half_torus() -> Body {
+fn large_half_torus() -> Body {
     let (ring, tube) = (30.0, 8.0);
     let profile = [
         Curve::Arc {
@@ -8803,7 +8803,7 @@ fn a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
     all_fixes();
     let (x, y) = turned_clear(on_the_rim(1e-5));
     let (faces, want) = cut_counted(
-        round_tripped(&half_torus()),
+        round_tripped(&large_half_torus()),
         round_tripped(&rim_notch(x, y)),
         "control",
     );
@@ -8814,7 +8814,7 @@ fn a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
             let (x, y) = on_the_rim(gap);
             let what = format!("gap {gap} side {side}");
             let (f, v) = cut_counted(
-                round_tripped(&half_torus()),
+                round_tripped(&large_half_torus()),
                 round_tripped(&rim_notch(x, side * y)),
                 &what,
             );
@@ -8832,7 +8832,7 @@ fn a_notch_beside_a_turned_half_torus_s_seam_is_cut_as_clear_of_it() {
     all_fixes();
     let (x, y) = turned_clear(on_the_rim(1e-5));
     let (faces, want) = cut_counted(
-        round_tripped(&half_torus()),
+        round_tripped(&large_half_torus()),
         round_tripped(&rim_notch(x, y)),
         "control",
     );
@@ -8841,7 +8841,7 @@ fn a_notch_beside_a_turned_half_torus_s_seam_is_cut_as_clear_of_it() {
             let (x, y) = on_the_rim(gap);
             let what = format!("gap {gap} side {side}");
             let (f, v) = cut_counted(
-                round_tripped(&turned(half_torus(), 0.3)),
+                round_tripped(&turned(large_half_torus(), 0.3)),
                 round_tripped(&turned(rim_notch(x, side * y), 0.3)),
                 &what,
             );
@@ -8859,7 +8859,7 @@ fn a_ball_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
     all_fixes();
     let ball = |(x, y): (f64, f64)| round_tripped(&make_sphere([x, y, 0.0], 0.95).unwrap());
     let (faces, want) = cut_counted(
-        round_tripped(&half_torus()),
+        round_tripped(&large_half_torus()),
         ball(turned_clear(on_the_rim(1e-5))),
         "control",
     );
@@ -8867,7 +8867,7 @@ fn a_ball_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
         for side in [1.0, -1.0] {
             let (x, y) = on_the_rim(gap);
             let what = format!("gap {gap} side {side}");
-            let (f, v) = cut_counted(round_tripped(&half_torus()), ball((x, side * y)), &what);
+            let (f, v) = cut_counted(round_tripped(&large_half_torus()), ball((x, side * y)), &what);
             assert_eq!(f, faces, "{what}");
             assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
