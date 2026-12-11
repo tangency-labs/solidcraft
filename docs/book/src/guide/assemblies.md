@@ -80,8 +80,14 @@ every part back where it was when the mode began; Undo brings the work back. Sta
 While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
 planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
 the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
-selection box, and Move, Align and Joints still place parts from anywhere. In the mode, a right
-drag on a free part spins it about its centre like a trackball.
+selection box, and Move, Align and Joints still place parts from anywhere. In the mode, Alt + left
+drag on a free part turns it about one steady axis: the world axis that points most at you, through
+the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
+face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
+angle, which sticks to multiples of 5°. The right button keeps the camera and the context menu. A
+camera preset that already uses Alt + left drag (Maya, HFSS, or Shift + Alt in Alias) keeps it. On
+Linux, some window managers (Xfce, older GNOME, some KDE setups) take Alt + drag to move the
+window; set their window-move key to Super, or the drag never reaches SolidCraft.
 
 **Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
 drag: the part follows the pointer, the point you grabbed moving in the plane through it that

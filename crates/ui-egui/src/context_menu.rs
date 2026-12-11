@@ -317,6 +317,9 @@ pub struct MenuState {
     pub props_measuring: Option<crate::design_properties::Measuring>,
     /// The selection the Properties window last looked at: it follows a new one.
     pub props_follows: Option<Vec<solidcraft_engine::Sel>>,
+    /// What the Properties window measured (command, params, title) and the design it measured:
+    /// the design changing measures it again.
+    pub props_of: Option<crate::design_properties::Asked>,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.

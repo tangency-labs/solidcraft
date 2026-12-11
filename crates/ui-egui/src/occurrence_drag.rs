@@ -105,7 +105,7 @@ pub(crate) fn grabbed_face(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(Stri
 }
 
 /// [`grabbed_face`] with the face's index on its body.
-fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)> {
+pub(crate) fn grabbed(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<(String, usize, Vec3)> {
     let faces = |hits: Vec<Hit>| {
         hits.into_iter().take_while(|h| matches!(h, Hit::Face { .. } | Hit::Edge { .. } | Hit::Vertex { .. })).filter_map(|h| match h {
             Hit::Face { body, index, point } => Some((body, index, point)),

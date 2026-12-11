@@ -1018,6 +1018,13 @@ fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool
 /// Select a row's entity: into the dialog's active input, or as a click does.
 fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
     if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
+        // Picked with the add key: one more face for Thread, as a click in the view (#29692).
+        if add
+            && app.applying.is_none()
+            && let Some(d) = app.dialog.as_mut()
+        {
+            d.add_thread_face(&app.session, &row.sel);
+        }
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
