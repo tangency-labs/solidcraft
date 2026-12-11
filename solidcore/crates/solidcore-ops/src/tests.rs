@@ -1630,25 +1630,25 @@ fn seam_completion_of_an_import_proves_no_trim_raise() {
         record.vertices.iter_mut().for_each(|v| v.tolerance = 0.0);
         record
     };
-    match (&sampled, &proved) {
-        (Some((sampled, sampled_origins)), Some((proved, proved_origins))) => {
-            assert_eq!(sampled_origins, proved_origins);
-            assert_eq!(
-                untoleranced(sampled),
-                untoleranced(proved),
-                "the same B-rep but for tolerances"
-            );
-            for (s, p) in sampled.edges.iter().zip(&proved.edges) {
-                assert!(
-                    s.tolerance >= p.tolerance,
-                    "a sampled raise {} under the proved {}",
-                    s.tolerance,
-                    p.tolerance
-                );
-            }
-        }
-        (None, None) => {}
-        _ => panic!("completed with one raise and not the other"),
+    // The fixture must complete with both raises, so a shared regression that stops seam
+    // completion fails here instead of skipping the comparison.
+    let (Some((sampled, sampled_origins)), Some((proved, proved_origins))) = (&sampled, &proved)
+    else {
+        panic!("the plate's seams complete with both raises: {skipped:?}");
+    };
+    assert_eq!(sampled_origins, proved_origins);
+    assert_eq!(
+        untoleranced(sampled),
+        untoleranced(proved),
+        "the same B-rep but for tolerances"
+    );
+    for (s, p) in sampled.edges.iter().zip(&proved.edges) {
+        assert!(
+            s.tolerance >= p.tolerance,
+            "a sampled raise {} under the proved {}",
+            s.tolerance,
+            p.tolerance
+        );
     }
 }
 
