@@ -20575,3 +20575,206 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         );
     }
 }
+
+/// The pocket of [`ring_with_step_and_pocket`] beside the step's floor edge.
+#[derive(Clone, Copy, Debug)]
+enum RingPocket {
+    /// None: the step's floor edge runs on to the outer wall.
+    None,
+    /// A round pocket about (0, 11) of this radius.
+    Circle(f64),
+    /// An arch about (0, 11): an outer arc about the axis closed by three arcs of radius 2.5,
+    /// each tangent to the next (the middle one about (0, 11), the side ones about (+-4.6,
+    /// 9.04041), meeting the middle one at x = +-2.3), the side ones internally tangent to the
+    /// outer arc.
+    Arch,
+}
+
+/// A made-up ring (tangency-labs/solidcraft#20515's shape): the profile (r, z) = (5, 0), (5,
+/// -20), (12, -20), (12, -6), (6, 0) turned about z (bore r 5, outer wall r 12, top cone r + z
+/// = 6), less a step for x > 2 above the cone r + z = 2 (its wall the plane x = 2, material at
+/// x < 2; its floor that cone) and less `pocket` above the cone r + z = -2.5. The step's floor
+/// edge (the plane x = 2 meets the cone r + z = 2) runs from the bore to the pocket's wall at y
+/// about 9.5 (to the outer wall at y about 11.83 with no pocket). Returns the body and that edge.
+fn ring_with_step_and_pocket(pocket: RingPocket) -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let line = |p: [f64; 3], q: [f64; 3]| Curve::Line { start: p, end: q };
+    let turned = |pts: &[[f64; 2]]| {
+        let n = pts.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let (p, q) = (pts[i], pts[(i + 1) % n]);
+                line([p[0], 0.0, p[1]], [q[0], 0.0, q[1]])
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    // what lies above the cone r + z = c, up to z = 5
+    let above = |c: f64| turned(&[[0.0, 5.0], [40.0, 5.0], [40.0, c - 40.0], [0.0, c]]);
+    let disc = turned(&[
+        [5.0, 0.0],
+        [5.0, -20.0],
+        [12.0, -20.0],
+        [12.0, -6.0],
+        [6.0, 0.0],
+    ]);
+    let step = make_box([2.0, -20.0, -30.0], [20.0, 40.0, 30.0]).unwrap();
+    let step = boolean(step, above(2.0), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let mut b = boolean(disc, step, BooleanOp::Subtract).unwrap().unwrap();
+    let column = match pocket {
+        RingPocket::None => None,
+        RingPocket::Circle(r) => Some(make_cylinder([0.0, 11.0, -30.0], r, 30.0).unwrap()),
+        RingPocket::Arch => {
+            let (mr, tx, cy) = (2.5_f64, 2.3_f64, 11.0_f64);
+            let h = ((2.0 * mr).powi(2) - (2.0 * tx).powi(2)).sqrt();
+            let (sx, sy) = (2.0 * tx, cy - h);
+            let ty = (cy + sy) / 2.0;
+            let d = sx.hypot(sy);
+            let ro = d + mr;
+            let ang = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+            let cusp = [sx * ro / d, sy * ro / d];
+            let z0 = -30.0;
+            let up = |c: [f64; 2], r: f64, a: f64, b: f64| Curve::Arc {
+                center: [c[0], c[1], z0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: a,
+                end: b,
+            };
+            // about -z: angle t at c + r (cos t, -sin t)
+            let down = |c: [f64; 2], r: f64, a: f64, b: f64| Curve::Arc {
+                center: [c[0], c[1], z0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: -a,
+                end: -b,
+            };
+            let (o, l, m, rr) = ([0.0, 0.0], [-sx, sy], [0.0, cy], [sx, sy]);
+            let (cu_r, cu_l) = (cusp, [-cusp[0], cusp[1]]);
+            let (tp_r, tp_l) = ([tx, ty], [-tx, ty]);
+            let profile = [
+                // the outer arc, right cusp to left cusp, anticlockwise
+                up(o, ro, ang(o, cu_r), ang(o, cu_l)),
+                // the left side arc, left cusp down to its tangent point, clockwise
+                down(l, mr, ang(l, cu_l), ang(l, tp_l)),
+                // the middle arc, under its centre, anticlockwise
+                up(m, mr, ang(m, tp_l), ang(m, tp_r)),
+                // the right side arc, its tangent point up to the right cusp, clockwise
+                down(rr, mr, ang(rr, tp_r), ang(rr, cu_r)),
+            ];
+            Some(
+                extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    30.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap(),
+            )
+        }
+    };
+    if let Some(column) = column {
+        let tool = boolean(column, above(-2.5), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let edge = nearest_edge(&b, [2.0, 6.848, -5.165]);
+    (b, edge)
+}
+
+/// The round on the step's floor edge of [`ring_with_step_and_pocket`], `radius`, its run-on
+/// picked as [`tangent_chain`] picks it; the result checked closed, valid and one solid.
+fn round_ring_step(pocket: RingPocket, radius: f64) -> Result<Body, Error> {
+    let (b, e) = ring_with_step_and_pocket(pocket);
+    let chain = tangent_chain(&b, None, &[e], &[], 10.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&b, Blend::Round, &chain, &[radius], &[], Corners::Filled)?;
+    b.check_solid().unwrap();
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{pocket:?} {radius}"
+    );
+    assert_eq!(b.solid_count().unwrap(), 1, "{pocket:?} {radius}");
+    Ok(b)
+}
+
+/// tangency-labs/solidcraft#20515: a concave round whose end lies on the wall of a pocket cut
+/// beside it builds as if the pocket were cut after the round (main refused the 1 mm ones,
+/// `TooLarge` with `EndOverflowsSideEdge`).
+///
+/// Expected volumes (mm^3) are the hand construction, built separately from the fix: the 1 mm
+/// round on the ring with no pocket (5719.196306276), then the pocket's column (the circle or
+/// arch, above the cone r + z = -2.5) subtracted with one boolean. For circle 2.5 a second
+/// derivation: the pocketed body before the round is 5599.690802516; the round adds, inside
+/// the column, the fillet's cross-section (1 - pi/4) r^2 = 0.214602 mm^2 integrated along the
+/// run-on of the edge across the column (the plane x = 2 meets the cone r + z = 2, from y =
+/// 9.113 at the column's wall to the column's far wall, the swept area clipped where the
+/// outer wall r = 12 cuts it), which a Simpson sum over the run-on extrapolates to 0.870339,
+/// so 5599.690802516 + 0.870339 = 5600.561142, 8e-6 from the construction (the sum's own
+/// error); and outside the column the round is the no-pocket one, checked below. The
+/// tolerance, 1e-6 mm^3 (2e-10 relative), is well above the volume integral's error at 1e-8
+/// and a thousand times below the 0.0008 mm^3 a 0.1 % change of the round's section inside
+/// the column would make.
+#[test]
+fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket() {
+    for (pocket, expected) in [
+        (RingPocket::Circle(2.5), 5600.561134245321),
+        (RingPocket::Circle(2.75), 5582.369631252544),
+        (RingPocket::Arch, 5590.54245650455),
+    ] {
+        let b = round_ring_step(pocket, 1.0).unwrap_or_else(|e| panic!("{pocket:?}: {e:?}"));
+        let v = volume(&b);
+        assert!((v - expected).abs() < 1e-6, "{pocket:?}: {v} vs {expected}");
+    }
+    // the second derivation for circle 2.5 (see above), to the Simpson sum's own error
+    let v = volume(&round_ring_step(RingPocket::Circle(2.5), 1.0).unwrap());
+    assert!((v - (5599.690802516 + 0.870339)).abs() < 2e-5, "{v}");
+    // controls, built on main too and unchanged: no pocket, and a round small enough to end
+    // on the pocket's wall
+    let v = volume(&round_ring_step(RingPocket::None, 1.0).unwrap());
+    assert!((v - 5719.196306276).abs() < 1e-6, "{v}");
+    let v = volume(&round_ring_step(RingPocket::Circle(2.5), 0.3).unwrap());
+    assert!((v - 5599.770285748).abs() < 1e-6, "{v}");
+    let v = volume(&round_ring_step(RingPocket::Arch, 0.3).unwrap());
+    assert!((v - 5589.769027206).abs() < 1e-6, "{v}");
+}
+
+/// tangency-labs/solidcraft#20515: the pocket's circle reaches past the ring's outer wall (r
+/// 12); the fill that carries the round across the pocket stays within the part's own
+/// outline there: nothing of the result lies outside r 12, and outside the pocket's column
+/// the result is the round on the part with no pocket, its end at the outer wall unchanged.
+#[test]
+fn a_round_run_on_across_a_pocket_stays_inside_the_outer_wall() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let unpocketed = round_ring_step(RingPocket::None, 1.0).unwrap();
+    for r in [2.5, 2.75] {
+        assert!(11.0 + r > 12.0);
+        let b = round_ring_step(RingPocket::Circle(r), 1.0).unwrap();
+        let outline = make_cylinder([0.0, 0.0, -30.0], 12.0, 40.0).unwrap();
+        let within = boolean(b.copy().unwrap(), outline, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        assert!((volume(&within) - volume(&b)).abs() < 1e-6, "r {r}");
+        let column = || make_cylinder([0.0, 11.0, -30.0], r, 30.0).unwrap();
+        let outside = boolean(b.copy().unwrap(), column(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let expected = boolean(unpocketed.copy().unwrap(), column(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (v, e) = (volume(&outside), volume(&expected));
+        assert!((v - e).abs() < 1e-6, "r {r}: {v} vs {e}");
+    }
+}

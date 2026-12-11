@@ -145,6 +145,9 @@ pub struct EndRefusal {
     pub fit: f64,
     /// The blended edge the fit names.
     pub edge: Option<EdgeId>,
+    /// The typed reason, where the refusal has one the executive notes with it (not the
+    /// fork's): an application reads it to answer the refusal.
+    pub reason: Option<crate::blend::fillet_executive::NoRoomReason>,
 }
 
 /// The face of `eu`; [`edge_use_without_face`] without one.
@@ -1624,6 +1627,7 @@ fn run_on_into_the_part(
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
 }
 
@@ -2334,6 +2338,7 @@ fn refuse_end_overflowing_side_edge(
         comment: describe_end_overflowing_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
     })
 }
 
@@ -2866,6 +2871,7 @@ fn end_refusal_past_side_edge(
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
 }
 
@@ -3378,6 +3384,7 @@ fn calc_end_cap_edges(
                 comment: ROLLS_INTO_SMOOTH_END.to_string(),
                 fit: 0.0,
                 edge: eu1::edge(target, blended)?,
+                reason: None,
             }));
         }
         // Not the fork's (#2406): the rail's end on the side face's own edge at the
@@ -3769,6 +3776,7 @@ fn runs_on_across_seam(
         comment: RUNS_ON_ACROSS_SEAM.to_string(),
         fit: 0.0,
         edge: eu1::edge(target, fil_eu)?,
+        reason: None,
     }))
 }
 
@@ -4878,6 +4886,7 @@ fn cap_end_whose_rail_misses_side_edge(
             comment: describe_end_edge_grazing_rail(width, radius - width),
             fit: radius - width,
             edge: eu1::edge(target, fil_eu)?,
+            reason: None,
         }));
     }
 

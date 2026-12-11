@@ -104,6 +104,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod carry_on;
 mod exact_round;
+mod past_opening;
 mod rim_cone;
 mod room;
 mod wall_carried_down;
@@ -556,6 +557,7 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         NoRoomReason::CornersTakeWholeEdge => R::CornersTakeWholeEdge,
         NoRoomReason::OverflowKeepsNothing => R::OverflowKeepsNothing,
         NoRoomReason::EndPassesOverEndFace => R::EndPassesOverEndFace,
+        NoRoomReason::EndOverflowsSideEdge => R::EndOverflowsSideEdge,
         NoRoomReason::RoundIntoMaterial | NoRoomReason::RailRunsPastFaceIntoMaterial => {
             R::RunsIntoMaterial
         }
@@ -3443,6 +3445,35 @@ fn blend_impl_in(
                     return Err(e)
                 }
                 Ok(None) | Err(_) => {}
+            }
+            // (#20515) a concave round whose end on an opening's wall overflows the edge where
+            // one of its faces meets that wall: the round on the part before the opening was
+            // cut, the opening then cut through it ([`past_opening::round_past_opening`])
+            let past_opening = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    }
+                );
+            if past_opening {
+                match past_opening::round_past_opening(body, order, edges, &each, options) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => {}
+                }
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // and (#19967) chamfers for bands that meet near them, built in turns; where they

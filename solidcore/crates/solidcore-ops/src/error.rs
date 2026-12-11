@@ -1491,6 +1491,9 @@ pub enum RoomReason {
     /// No geometry was found for a corner where the rounds meet at this size (the fillet
     /// executive's "Unable to Compute Geometry"); a smaller size may build.
     CornerNotBuilt,
+    /// The round's end misses the edge it should end on: a contact line runs past where its
+    /// face meets the face the round ends on (an opening cut beside the round's end).
+    EndOverflowsSideEdge,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1540,6 +1543,9 @@ impl RoomReason {
             }
             RoomReason::CornerNotBuilt => {
                 "no corner where its rounds meet could be built at this size"
+            }
+            RoomReason::EndOverflowsSideEdge => {
+                "the round runs past the edge where it should end, into an opening beside its end"
             }
         }
     }

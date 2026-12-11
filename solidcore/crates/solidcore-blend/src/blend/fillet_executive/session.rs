@@ -4420,6 +4420,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
                     Some(&refusal.comment),
                 );
+                // the refusal's typed reason, for an application to answer (not the fork's)
+                if refusal.reason.is_some() {
+                    executive.error.no_room = refusal.reason;
+                }
                 executive.note_fit_radius(
                     refusal.fit,
                     refusal
