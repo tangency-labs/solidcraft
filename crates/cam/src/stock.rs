@@ -21,7 +21,7 @@
 #![allow(dead_code)] // nothing outside this module calls it yet: the tests and the adaptive
 // clearing that follows are its only users.
 
-use solidcore_record::{Region2, Vec3};
+use cad_values::{Region2, Vec3};
 
 use crate::offset::Shape;
 use crate::ops::MAX_LEVELS;

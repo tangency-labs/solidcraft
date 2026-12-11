@@ -10,9 +10,10 @@
 //! the pass at the closed-form step is measured first, and only a refused pass is retried with a
 //! smaller step.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
-use solidcore_record::{Region2, Vec2, Vec3};
+use cad_values::{Region2, Vec2, Vec3};
 
 use crate::engagement::{EngagementParams, MAX_SAMPLES, engagement};
 use crate::path::{Move, Toolpath};
@@ -24,7 +25,7 @@ use crate::{Result, invalid};
 /// turn — so the limit is clamped there.
 pub(crate) fn max_advance(limit: f64, r: f64) -> f64 {
     let half = limit.clamp(0.0, PI) * 0.5;
-    r * (1.0 - half.cos())
+    r * (1.0 - half.det_cos())
 }
 
 /// Largest chord along a curve of `radius` whose sagitta is at most `tol` (mm): the step a

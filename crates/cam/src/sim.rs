@@ -6,6 +6,7 @@
 //! A height field only knows the top of each column, so undercuts do not exist in it. Along a
 //! sloped move a column takes the tool's height at the nearest point of the move.
 
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -90,13 +91,13 @@ fn profile(tool: &Tool, d: f64) -> f64 {
     match tool.kind {
         ToolKind::FlatEndmill => 0.0,
         ToolKind::BallEndmill => r - (r * r - d * d).max(0.0).sqrt(),
-        ToolKind::Drill => d / DRILL_HALF_ANGLE.to_radians().tan(),
+        ToolKind::Drill => d / DRILL_HALF_ANGLE.to_radians().det_tan(),
         // A cone: the height above the flat tip at radial distance `d` is the cone's flank,
         // `(d − tip radius) · cot(half angle)`, never below the tip.
         ToolKind::VBit => {
             let tip_r = tool.tip_diameter.unwrap_or(0.0) * 0.5;
             let half = tool.included_angle.unwrap_or(90.0) * 0.5;
-            (d - tip_r).max(0.0) / half.to_radians().tan()
+            (d - tip_r).max(0.0) / half.to_radians().det_tan()
         }
     }
 }

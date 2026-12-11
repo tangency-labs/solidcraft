@@ -6,7 +6,7 @@
 //! within the allowed area — the link is a `Move::Feed` at the depth; otherwise the tool retracts
 //! to the clearance height and rapids in air, and enters the next cut from above.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::offset::Shape;

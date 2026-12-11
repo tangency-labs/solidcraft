@@ -19,10 +19,11 @@
 //! This is an analysis, not an adaptive path. It says where an offset toolpath over-engages, so
 //! that a toolpath can be reported as engagement-checked. Nothing here changes a toolpath.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
+use cad_values::{Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::offset::Shape;
@@ -245,7 +246,7 @@ pub fn engagement(material: &[Region2], tool: &Tool, path: &Toolpath, params: &E
             samples,
             max_arc: worst.0,
             max_depth: depth,
-            max_chip: feed_per_tooth.map(|fz| fz * (worst.0 * 0.5).sin()),
+            max_chip: feed_per_tooth.map(|fz| fz * (worst.0 * 0.5).det_sin()),
             at: worst.2,
             over,
         });
@@ -269,7 +270,7 @@ pub fn radial_depth(arc: f64, r: f64) -> f64 {
     if arc >= PI {
         return 2.0 * r;
     }
-    (r * (1.0 - arc.cos())).clamp(0.0, 2.0 * r)
+    (r * (1.0 - arc.det_cos())).clamp(0.0, 2.0 * r)
 }
 
 /// Where a move's start and end are in XY, as a piece to follow.
@@ -456,7 +457,7 @@ fn line_angles(c: Vec2, r: f64, a: Vec2, d: Vec2, off: f64, out: &mut Vec<f64>) 
         return;
     }
     let phi = n.angle();
-    let spread = target.clamp(-1.0, 1.0).acos();
+    let spread = target.clamp(-1.0, 1.0).det_acos();
     out.push(wrap(phi + spread));
     out.push(wrap(phi - spread));
 }
@@ -475,7 +476,7 @@ fn circle_angles(c: Vec2, r: f64, centre: Vec2, rr: f64, out: &mut Vec<f64>) {
         return;
     }
     let phi = apart.angle();
-    let spread = target.clamp(-1.0, 1.0).acos();
+    let spread = target.clamp(-1.0, 1.0).det_acos();
     out.push(wrap(phi + spread));
     out.push(wrap(phi - spread));
 }

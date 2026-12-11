@@ -9,7 +9,7 @@
 //! A full turn is two half-turn arcs: [`Move::Arc`] cannot express a circle that ends where it
 //! starts, and [`crate::verify`] requires an arc's ends to be the same distance from its centre.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::path::Move;

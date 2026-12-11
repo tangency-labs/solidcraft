@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::json;
 
 use super::*;
@@ -211,8 +212,8 @@ fn selected_profile_drives_contour_create_edit_and_all_profiles() {
     let cut_points: Vec<_> = paths(&mut h.app).iter().flatten().filter(|p| p.1).map(|p| p.0).collect();
     assert!(!cut_points.is_empty());
     for point in cut_points {
-        assert!((point.x - 32.0).hypot(point.y - 10.0) <= 7.05, "{point:?}");
-        assert!((point.x - 8.0).hypot(point.y - 10.0) > 16.9, "{point:?}");
+        assert!((point.x - 32.0).det_hypot(point.y - 10.0) <= 7.05, "{point:?}");
+        assert!((point.x - 8.0).det_hypot(point.y - 10.0) > 16.9, "{point:?}");
     }
 
     let Some(Form::Op(edit)) = edit_form(&h.app, setup, op) else { panic!("no edit form") };
@@ -344,8 +345,8 @@ fn editing_applies_a_different_selected_profile_or_sketch() {
     let cut: Vec<_> = paths(&mut h.app).iter().flatten().filter(|p| p.1).map(|p| p.0).collect();
     assert!(!cut.is_empty());
     for point in &cut {
-        assert!((point.x - 8.0).hypot(point.y - 10.0) <= 7.05, "{point:?}");
-        assert!((point.x - 32.0).hypot(point.y - 10.0) > 16.9, "{point:?}");
+        assert!((point.x - 8.0).det_hypot(point.y - 10.0) <= 7.05, "{point:?}");
+        assert!((point.x - 32.0).det_hypot(point.y - 10.0) > 16.9, "{point:?}");
     }
 
     // Editing to a profile of another sketch moves the operation to that sketch.
@@ -369,8 +370,8 @@ fn editing_applies_a_different_selected_profile_or_sketch() {
     let cut: Vec<_> = paths(&mut h.app).iter().flatten().filter(|p| p.1).map(|p| p.0).collect();
     assert!(!cut.is_empty());
     for point in &cut {
-        assert!((point.x - 52.0).hypot(point.y - 10.0) <= 7.05, "{point:?}");
-        assert!((point.x - 8.0).hypot(point.y - 10.0) > 16.9, "{point:?}");
+        assert!((point.x - 52.0).det_hypot(point.y - 10.0) <= 7.05, "{point:?}");
+        assert!((point.x - 8.0).det_hypot(point.y - 10.0) > 16.9, "{point:?}");
     }
 }
 

@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Vec2, Vec3};
@@ -51,7 +52,7 @@ fn cut(top: f64, bottom: f64, stepdown: f64) -> Cut {
 
 /// A V bit with the longest flute its cone allows at the chosen angle and tip.
 fn v_tool(d: f64, angle: f64, tip: f64) -> Tool {
-    let mut t = Tool::new(1, ToolKind::VBit, d, (d - tip) / (2.0 * (angle * 0.5).to_radians().tan()));
+    let mut t = Tool::new(1, ToolKind::VBit, d, (d - tip) / (2.0 * (angle * 0.5).to_radians().det_tan()));
     t.included_angle = Some(angle);
     t.tip_diameter = Some(tip);
     t
@@ -154,16 +155,16 @@ fn polygon_with_many_shallow_corners_offsets_to_one_loop() {
     // A regular 720-gon: neighbouring sides turn by half a degree.
     let (n, radius) = (720usize, 25.0);
     let pts: Vec<(f64, f64)> =
-        (0..n).map(|i| (radius * (i as f64 * 2.0 * PI / n as f64).cos(), radius * (i as f64 * 2.0 * PI / n as f64).sin())).collect();
+        (0..n).map(|i| (radius * (i as f64 * 2.0 * PI / n as f64).det_cos(), radius * (i as f64 * 2.0 * PI / n as f64).det_sin())).collect();
     let gon = [polygon(&pts)];
     let half = PI / n as f64;
-    let (apothem, perimeter) = (radius * half.cos(), 2.0 * n as f64 * radius * half.sin());
+    let (apothem, perimeter) = (radius * half.det_cos(), 2.0 * n as f64 * radius * half.det_sin());
     let inner = offset_regions(&gon, 4.0, 0.01).unwrap();
     assert_eq!(inner.len(), 1);
-    close(area(&inner), n as f64 * (apothem - 4.0).powi(2) * half.tan(), 1e-3);
+    close(area(&inner), n as f64 * (apothem - 4.0).det_powi(2) * half.det_tan(), 1e-3);
     let outer = offset_regions(&gon, -4.0, 0.01).unwrap();
     assert_eq!(outer.len(), 1);
-    close(area(&outer), n as f64 * apothem.powi(2) * half.tan() + perimeter * 4.0 + PI * 16.0, 1e-3);
+    close(area(&outer), n as f64 * apothem.det_powi(2) * half.det_tan() + perimeter * 4.0 + PI * 16.0, 1e-3);
 }
 
 #[test]
@@ -234,7 +235,7 @@ fn contour_runs_round_the_part_with_the_wall_on_the_chosen_side() {
     assert!(turns(&climb) < 0.0);
     assert!(turns(&run(false)) > 0.0);
     for p in cutting_points(&climb, 0.0) {
-        let outside = (p.x.clamp(0.0, 40.0) - p.x).hypot(p.y.clamp(0.0, 30.0) - p.y);
+        let outside = (p.x.clamp(0.0, 40.0) - p.x).det_hypot(p.y.clamp(0.0, 30.0) - p.y);
         close(outside, 3.0, 1e-6);
     }
     // Inside an opening the tool must fit.
@@ -255,9 +256,9 @@ fn steepest(path: &Toolpath, top: f64) -> (f64, bool) {
         if !w[1].1 || b.z >= a.z - 1e-9 || a.z > top + 1e-9 {
             continue;
         }
-        let run = (b.x - a.x).hypot(b.y - a.y);
+        let run = (b.x - a.x).det_hypot(b.y - a.y);
         plunges |= run < 1e-9;
-        angle = angle.max((a.z - b.z).atan2(run));
+        angle = angle.max((a.z - b.z).det_atan2(run));
     }
     (angle, plunges)
 }
@@ -271,7 +272,7 @@ fn ramps_replace_plunges_into_material() {
     let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
     let path = contour(&regions, &tool(6.0), &params, &c).unwrap();
     let lap = 140.0 + 6.0 * PI;
-    close(path.stats().cut_length, 2.0 * (lap.hypot(3.0) + lap) + 2.0, 1e-6);
+    close(path.stats().cut_length, 2.0 * (lap.det_hypot(3.0) + lap) + 2.0, 1e-6);
     let (angle, plunges) = steepest(&path, 0.0);
     assert!(!plunges && angle <= ramp + 1e-6 && angle > 0.01, "{angle} {plunges}");
     assert_eq!(path.stats().lowest_z, Some(-6.0));
@@ -718,7 +719,7 @@ fn simulation_knows_tool_shapes_and_rapids_through_material() {
     let cylinder = PI * 9.0 * 8.0;
     close(volume(ToolKind::FlatEndmill), cylinder, cylinder * 0.01);
     close(volume(ToolKind::BallEndmill), cylinder - PI * 27.0 / 3.0, cylinder * 0.01);
-    let point = 3.0 / 59.0f64.to_radians().tan();
+    let point = 3.0 / 59.0f64.to_radians().det_tan();
     close(volume(ToolKind::Drill), cylinder - PI * 9.0 * point * 2.0 / 3.0, cylinder * 0.01);
     // A rapid across the top of the block is fine; one below the top is a collision and cuts nothing.
     let across = |z: f64| Toolpath { moves: vec![Move::Rapid { to: Vec3::new(-20.0, 0.0, z) }, Move::Rapid { to: Vec3::new(20.0, 0.0, z) }] };
@@ -977,7 +978,7 @@ fn spiral_slot() -> Region2 {
         .map(|k| {
             let t = t0 + turns * 2.0 * PI * k as f64 / steps as f64;
             let radius = 20.0 + growth * t / (2.0 * PI);
-            (radius * t.cos(), radius * t.sin())
+            (radius * t.det_cos(), radius * t.det_sin())
         })
         .collect();
     let inner: Vec<(f64, f64)> = (0..=steps)
@@ -985,7 +986,7 @@ fn spiral_slot() -> Region2 {
         .map(|k| {
             let t = t0 + turns * 2.0 * PI * k as f64 / steps as f64;
             let radius = 20.0 + growth * t / (2.0 * PI) - width;
-            (radius * t.cos(), radius * t.sin())
+            (radius * t.det_cos(), radius * t.det_sin())
         })
         .collect();
     let mut pts = outer;
@@ -1000,7 +1001,7 @@ fn corpus() -> Vec<(&'static str, Vec<Region2>)> {
         .map(|k| {
             let r = if k % 2 == 0 { 20.0 } else { 8.0 };
             let a = k as f64 * PI / 5.0;
-            (25.0 + r * a.cos(), 25.0 + r * a.sin())
+            (25.0 + r * a.det_cos(), 25.0 + r * a.det_sin())
         })
         .collect();
     vec![
@@ -1372,7 +1373,7 @@ fn a_plunge_into_uncleared_ground_reads_a_full_turn_and_is_ramped() {
     let virgin = plunge_arc(&[], v(35.0, 25.0), -2.0, &regions, &tool(6.0), &params).unwrap();
     close(virgin, TAU, 1e-9);
     // Half a lens of the step the spacing leaves inside the entry ring: 2·acos(1 − 0.879/3).
-    let s = 3.0 * (1.0 - (PI / 4.0).cos());
+    let s = 3.0 * (1.0 - (PI / 4.0).det_cos());
     let beside = plunge_arc(&[entry], v(35.0, 3.0 + s), -2.0, &regions, &tool(6.0), &params).unwrap();
     assert!((beside.to_degrees() - (PI / 2.0).to_degrees()).abs() < 1.0, "beside the step the plunge measures {:.1}°", beside.to_degrees());
     assert!(virgin > limit && beside <= limit, "{:.0}° virgin against {:.1}° beside", virgin.to_degrees(), beside.to_degrees());
@@ -1393,7 +1394,7 @@ fn the_admissible_spacing_follows_the_limit_and_the_wall_curvature() {
     let r = 3.0f64;
     // The gate reads the peak, which is twice the steady-state arc, so the step comes from half
     // the limit.
-    let straight = |limit: f64| r * (1.0 - (limit * 0.5).cos());
+    let straight = |limit: f64| r * (1.0 - (limit * 0.5).det_cos());
     for limit in [30.0f64, 60.0, 90.0, 120.0].map(f64::to_radians) {
         close(step_for(None, false, limit, r), straight(limit), 1e-12);
         // A radius so large it is a straight wall.
@@ -1422,7 +1423,7 @@ fn rim_arc(rho: f64, b: f64, r: f64, material_side: bool) -> f64 {
     // outside (the tool sits in the bay).
     let a = if material_side { rho + b } else { rho - b };
     let cos = (r * r + a * a - rho * rho) / (2.0 * r * a);
-    let theta = cos.clamp(-1.0, 1.0).acos();
+    let theta = cos.clamp(-1.0, 1.0).det_acos();
     if material_side { theta } else { PI - theta }
 }
 
@@ -1540,7 +1541,7 @@ fn a_limited_path_is_the_same_twice_and_follows_the_region() {
         close(p.z, q.z, 1e-9);
     }
     // Turned by 30° about the origin.
-    let (sin, cos) = 30.0f64.to_radians().sin_cos();
+    let (sin, cos) = 30.0f64.to_radians().det_sin_cos();
     let turned: Vec<(f64, f64)> = base.iter().map(|p| (cos * p.0 - sin * p.1, sin * p.0 + cos * p.1)).collect();
     let round = limited_pocket(&[polygon(&turned)], &tool(6.0), &params, &c).unwrap();
     let (a, b) = (first.path.points(0.002), round.path.points(0.002));
@@ -1685,7 +1686,7 @@ fn engagement_of_a_straight_pass_beside_a_wall_is_the_arc_that_is_inside_it() {
     // Below half a turn the formula is `R(1 - cos arc)`, not `R(1 - cos(arc/2))`, which would
     // read 1.5R here and be indistinguishable at or above a half turn.
     assert!(last.max_arc < PI, "{} is a half turn or more", last.max_arc);
-    close(last.max_depth, r.radius() * (1.0 - last.max_arc.cos()), 1e-9);
+    close(last.max_depth, r.radius() * (1.0 - last.max_arc.det_cos()), 1e-9);
     assert!(!last.over, "120° is under the 2.5 rad limit");
     // The plunge before it is 1.5 from the wall, so the wall cuts 60° off the full turn.
     let plunge = &report.moves[0];
@@ -1950,7 +1951,7 @@ fn radial_depth_follows_the_arc_it_stands_for() {
     close(radial_depth(2.0 * PI, r), 2.0 * r, 1e-9);
     // `arc = acos(1 - ae/R)` round trip.
     for ae in [0.1, 0.5, 1.0, 2.0, 2.9] {
-        let arc = (1.0 - ae / r).acos();
+        let arc = (1.0 - ae / r).det_acos();
         close(radial_depth(arc, r), ae, 1e-9);
     }
 }
@@ -2374,7 +2375,7 @@ fn a_straight_cut_leaves_the_square_minus_its_stadium() {
     // The second pass is a stepover below the first, so the two stadia overlap in a rectangle
     // 14 mm by (2R − stepover) and, at each end, in the lens where one end disc meets the other.
     let stepover = 2.0;
-    let lens = 2.0 * r * r * (stepover / (2.0 * r)).acos() - 0.5 * stepover * (4.0 * r * r - stepover * stepover).sqrt();
+    let lens = 2.0 * r * r * (stepover / (2.0 * r)).det_acos() - 0.5 * stepover * (4.0 * r * r - stepover * stepover).sqrt();
     let both = 2.0 * one - (14.0 * (2.0 * r - stepover) + lens);
     stock.cut_to(0, &path, path.moves.len()).unwrap();
     close(stock.remaining_area(), 400.0 - both, 1e-6);
@@ -2823,10 +2824,10 @@ fn a_lens_whose_arcs_share_endpoints_on_the_ray() {
     // shared endpoints sit on the ray y = 0 with steep tangents. Tested as a wall and as a hole.
     let (a, b) = (5.0f64, 4.0f64);
     let rr = (a * a + b * b).sqrt();
-    let lower_start = f64::atan2(-b, -a);
-    let lower_sweep = (f64::atan2(-b, a) - lower_start).rem_euclid(TAU);
-    let upper_start = f64::atan2(b, a);
-    let upper_sweep = (f64::atan2(b, -a) - upper_start).rem_euclid(TAU);
+    let lower_start = (-b).det_atan2(-a);
+    let lower_sweep = ((-b).det_atan2(a) - lower_start).rem_euclid(TAU);
+    let upper_start = b.det_atan2(a);
+    let upper_sweep = (b.det_atan2(-a) - upper_start).rem_euclid(TAU);
     let lens_r2 = Region2 {
         outer: Loop2 {
             segs: vec![
@@ -2836,7 +2837,7 @@ fn a_lens_whose_arcs_share_endpoints_on_the_ray() {
         },
         holes: vec![],
     };
-    let segment = rr * rr * (b / rr).acos() - b * (rr * rr - b * b).sqrt();
+    let segment = rr * rr * (b / rr).det_acos() - b * (rr * rr - b * b).sqrt();
     let lens_area = 2.0 * segment;
     let lens = region(&lens_r2);
     close(lens.area(), lens_area, 1e-9);
@@ -2926,7 +2927,7 @@ fn a_tight_limit_is_held_at_the_acceptance_sampling() {
         .map(|k| {
             let r = if k % 2 == 0 { 20.0 } else { 8.0 };
             let a = k as f64 * PI / 5.0;
-            (25.0 + r * a.cos(), 25.0 + r * a.sin())
+            (25.0 + r * a.det_cos(), 25.0 + r * a.det_sin())
         })
         .collect();
     let shape = polygon(&star);
@@ -3633,7 +3634,7 @@ fn rotating_the_input_rotates_the_path_within_the_stated_bound() {
     let base = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (25.0, 10.0), (25.0, 40.0), (15.0, 40.0), (15.0, 10.0), (0.0, 10.0)];
     let params = adaptive_params(PI / 2.0);
     let first = plan(&[polygon(&base)], &[], &tool(6.0), &params).unwrap();
-    let (sin, cos) = 30.0f64.to_radians().sin_cos();
+    let (sin, cos) = 30.0f64.to_radians().det_sin_cos();
     let turned: Vec<(f64, f64)> = base.iter().map(|q| (cos * q.0 - sin * q.1, sin * q.0 + cos * q.1)).collect();
     let round = plan(&[polygon(&turned)], &[], &tool(6.0), &params).unwrap();
     let a: Vec<Vec2> = cut_points(&first).into_iter().map(|p| v(cos * p.x - sin * p.y, sin * p.x + cos * p.y)).collect();
@@ -3662,7 +3663,7 @@ fn a_loop_entered_from_cleared_ground_holds_the_limit() {
     // point of the circle furthest from the material.
     let limit = PI / 2.0;
     // The advance a straight wall admits under the limit; the loop bites the same.
-    let s = r * (1.0 - (limit * 0.5).cos());
+    let s = r * (1.0 - (limit * 0.5).det_cos());
     let rho = r * 1.05;
     let centre = v(30.0, 12.0 - (r - s) - rho);
     let dir = v(0.0, -1.0);

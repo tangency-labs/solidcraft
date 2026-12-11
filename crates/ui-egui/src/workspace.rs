@@ -979,7 +979,12 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     // Manufacturing: the machine's tool library and the setups, then the operations that cut.
     Section { tab: "MANUFACTURE", panel: "SETUP", promoted: 2, ids: &["cam.setup.create", "cam.library.list"] },
-    Section { tab: "MANUFACTURE", panel: "MILLING", promoted: 3, ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve", "cam.op.engagement_driven"] },
+    Section {
+        tab: "MANUFACTURE",
+        panel: "MILLING",
+        promoted: 3,
+        ids: &["cam.op.face", "cam.op.contour", "cam.op.pocket", "cam.op.vcarve", "cam.op.engagement_driven"],
+    },
     Section { tab: "MANUFACTURE", panel: "DRILLING", promoted: 2, ids: &["cam.op.drill"] },
     Section { tab: "MANUFACTURE", panel: "ACTIONS", promoted: 3, ids: &["cam.list", "cam.toolpath", "cam.simulate", "cam.post", "cam.engagement"] },
     Section {
@@ -2328,7 +2333,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 18] = [
+        let tabs: [(&str, Slots, Option<&str>); 19] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),

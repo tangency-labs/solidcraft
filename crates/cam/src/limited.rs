@@ -42,10 +42,11 @@
 //! under the limit; an inner ring entered into material nothing has cleared goes down the ring
 //! instead — at the caller's `ramp_angle`, or at a shallow default when none was asked for.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
+use cad_values::{Region2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Region2, Vec2};
 use solidcraft_geom::prelude::*;
 
 use crate::engagement::{EngagementParams, EngagementReport, MAX_SAMPLES, MoveKind, engagement, radial_depth};
@@ -240,9 +241,9 @@ pub struct LimitedReport {
 /// an estimate: [`limited_pocket`] has the measurement judge it ring by ring.
 pub(crate) fn step_for(radius: Option<f64>, material_side: bool, limit: f64, r: f64) -> f64 {
     let half = limit.min(PI) * 0.5;
-    let straight = r * (1.0 - half.cos());
+    let straight = r * (1.0 - half.det_cos());
     let Some(rho) = radius.filter(|rho| *rho > 1e-9 && rho.is_finite()) else { return straight };
-    let k = rho - (rho * rho - (r * half.sin()).powi(2)).max(0.0).sqrt();
+    let k = rho - (rho * rho - (r * half.det_sin()).det_powi(2)).max(0.0).sqrt();
     let step = if material_side { straight + k } else { straight - k };
     step.clamp(0.0, 2.0 * r)
 }
@@ -509,7 +510,7 @@ fn rebuild(shape: &Shape, ring: &[Piece], corner: Corner, radius: f64, wall: f64
                     if !matches!((p, q), (Piece::Line { .. }, Piece::Line { .. })) {
                         continue;
                     }
-                    let back = radius * (bend.abs() * 0.5).tan();
+                    let back = radius * (bend.abs() * 0.5).det_tan();
                     if back < room && back > 1e-9 {
                         let a = p.point_at(1.0 - back / p.length().max(1e-9));
                         let side = if bend > 0.0 { tin.perp() } else { -tin.perp() };
@@ -539,7 +540,7 @@ fn rebuild(shape: &Shape, ring: &[Piece], corner: Corner, radius: f64, wall: f64
                         changed = true;
                     } else if matches!((p, q), (Piece::Line { .. }, Piece::Line { .. })) {
                         // No room for a loop: a rounded turn (the variant docs say so).
-                        let back = radius * (bend.abs() * 0.5).tan();
+                        let back = radius * (bend.abs() * 0.5).det_tan();
                         if back < room && back > 1e-9 {
                             let t = p.point_at(1.0 - back / p.length().max(1e-9));
                             let cc = t + side * radius;

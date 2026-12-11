@@ -3,6 +3,7 @@
 //! clockwise. A positive distance moves the boundary into the region (the region shrinks), a
 //! negative one away from it.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
@@ -191,7 +192,7 @@ impl Shape {
 
 /// How many chords walk an arc with at most `sag` between chord and arc.
 fn arc_steps(r: f64, sweep: f64, sag: f64) -> usize {
-    let step = if sag > 0.0 && sag < r { 2.0 * (1.0 - sag / r).acos() } else { FRAC_PI_2 };
+    let step = if sag > 0.0 && sag < r { 2.0 * (1.0 - sag / r).det_acos() } else { FRAC_PI_2 };
     let n = (sweep.abs() / step.clamp(1e-3, FRAC_PI_2)).ceil();
     if n.is_finite() { (n as usize).clamp(1, 8192) } else { 1 }
 }
