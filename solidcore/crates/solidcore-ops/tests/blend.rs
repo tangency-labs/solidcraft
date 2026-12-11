@@ -20575,3 +20575,117 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         );
     }
 }
+
+/// #30530: a mirror-symmetric plate + triangular web rounded on every straight edge at 0.9
+/// must produce mirror-symmetric corner patches and slanted rounds regardless of an 8e-15 mm
+/// closing gap in the web's sketch profile (both with all opt-in fixes on and with none).
+#[test]
+fn mirror_symmetric_web_corner_patches_stay_symmetric() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::datum::edge_line;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let mut volumes = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(
+                solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+            )
+            .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for nudged in [false, true] {
+            let plate = make_box([-44.0, -15.0, 0.0], [88.0, 30.0, 6.0]).unwrap();
+            let (a, b, c) = ([-4.0, -12.0, 6.0], [-4.0, 12.0, 6.0], [-4.0, 12.0, 54.0]);
+            let end = if nudged {
+                [-4.0, -12.000000000000004, 5.999999999999993]
+            } else {
+                a
+            };
+            let profile = [line(c, end), line(a, b), line(b, c)];
+            let web = extrude(
+                &profile,
+                [1.0, 0.0, 0.0],
+                8.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let body = boolean(plate, web, BooleanOp::Union).unwrap().unwrap();
+            let (record, order) = body.to_record().unwrap();
+            let lines: Vec<usize> = (0..record.edges.len())
+                .filter(|&i| edge_line(&record, i).is_ok())
+                .collect();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &lines,
+                &[0.9],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap();
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "all_on={all_on} nudged={nudged}: {}",
+                check.text
+            );
+            let vol = body.volume(1e-9).unwrap();
+            volumes.push((all_on, nudged, vol));
+            let (record, order) = body.to_record().unwrap();
+            let mut patches = Vec::new();
+            let mut rounds = Vec::new();
+            for i in 0..record.faces.len() {
+                let f = body.face_centroid(&order, i, 1e-9).unwrap();
+                let [x, y, z] = f.centroid;
+                if x.abs() > 3.0 && x.abs() < 6.0 && y < 0.0 && z > 5.9 && z < 30.0 {
+                    if z < 10.0 {
+                        patches.push((f.centroid, f.area));
+                    } else {
+                        rounds.push((f.centroid, f.area));
+                    }
+                }
+            }
+            assert_eq!(patches.len(), 2, "expected 2 corner patches");
+            assert_eq!(rounds.len(), 2, "expected 2 slanted rounds");
+            assert!(
+                (patches[0].1 - patches[1].1).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric corner patches {patches:?}"
+            );
+            assert!(
+                (patches[0].0[0] + patches[1].0[0]).abs() < 1e-4
+                    && (patches[0].0[1] - patches[1].0[1]).abs() < 1e-4
+                    && (patches[0].0[2] - patches[1].0[2]).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric patch centroids {patches:?}"
+            );
+            assert!(
+                (rounds[0].1 - rounds[1].1).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric slanted rounds {rounds:?}"
+            );
+            assert!(
+                (rounds[0].0[0] + rounds[1].0[0]).abs() < 1e-4
+                    && (rounds[0].0[1] - rounds[1].0[1]).abs() < 1e-4
+                    && (rounds[0].0[2] - rounds[1].0[2]).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric round centroids {rounds:?}"
+            );
+            assert!(
+                (vol - 20320.612382).abs() < 1e-2,
+                "all_on={all_on} nudged={nudged}: unexpected volume {vol}"
+            );
+        }
+    }
+    let v0 = volumes[0].2;
+    for &(all_on, nudged, v) in &volumes {
+        assert!(
+            (v - v0).abs() < 1e-4,
+            "volume mismatch all_on={all_on} nudged={nudged}: {v} vs {v0}"
+        );
+    }
+}
