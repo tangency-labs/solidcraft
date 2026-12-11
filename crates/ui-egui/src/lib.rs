@@ -352,6 +352,7 @@ pub mod plugin_install;
 pub(crate) mod plugin_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_panels;
+pub(crate) mod plugin_run_failures;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_screen_shader;
 pub(crate) mod plugin_screens;
