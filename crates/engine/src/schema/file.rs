@@ -983,6 +983,10 @@ pub struct UrdfExportResult {
     /// `expand_linked` or `pose`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<RobotExportReport>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1008,6 +1012,10 @@ pub struct MjcfExportResult {
     /// welded block. Only when the call gave `expand_linked` or `pose`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<RobotExportReport>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1039,6 +1047,10 @@ pub struct SdfExportResult {
     /// With `kinematics` or `expand_linked`: how many joints the model has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joints: Option<usize>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// files are written from (the same count as the other formats' replies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// With `kinematics` or `expand_linked`: the joints that came out of expanded linked designs,
     /// the joints left out with their reasons, and the components held as one welded block.
     #[serde(default, skip_serializing_if = "Option::is_none")]

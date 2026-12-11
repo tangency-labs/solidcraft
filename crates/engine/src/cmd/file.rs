@@ -5647,6 +5647,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         links: kinematic.then_some(pkg.links),
         joints: kinematic.then_some(pkg.joints),
         report: pkg.report.as_ref().map(crate::schema::file::RobotExportReport::from),
+        modelled_threads: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

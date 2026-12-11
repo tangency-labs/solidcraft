@@ -658,6 +658,37 @@ fn replies_match_their_output_schemas() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #24613: `file.export` with `model_threads` adds `modelled_threads` to a URDF, MJCF or SDF reply
+/// as to the others, so each of their output schemas declares it (the schemas accept undeclared
+/// keys, so a reply's conforming alone would not show it), and a reply that carries it conforms.
+#[test]
+fn robot_export_replies_declare_the_modelled_thread_count() {
+    use crate::schema::file::{MjcfExportResult, SdfExportResult, UrdfExportResult};
+    use crate::schema::output_schema_for;
+    use crate::schema::tests::conforms;
+    for (name, schema, reply) in [
+        (
+            "URDF",
+            output_schema_for::<UrdfExportResult>(),
+            json!({"path": "a.urdf", "format": "Urdf", "files": ["a.urdf"], "links": 2, "joints": 1, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "MJCF",
+            output_schema_for::<MjcfExportResult>(),
+            json!({"path": "a.xml", "format": "Mjcf", "files": ["a.xml"], "bodies": 2, "joints": 1, "equalities": 0, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "SDF",
+            output_schema_for::<SdfExportResult>(),
+            json!({"path": "M", "format": "Sdf", "name": "M", "files": ["M/model.sdf"], "bodies": 2, "decals": 0, "warnings": [], "modelled_threads": 1}),
+        ),
+    ] {
+        let declared = schema.as_value()["properties"].get("modelled_threads").is_some();
+        assert!(declared, "{name}'s reply declares modelled_threads: {}", schema.as_value());
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{name}: {reply}");
+    }
+}
+
 /// A link that keeps its design's components (a linked subassembly, #5526) has them in this design
 /// already: expanding linked designs takes them as they are, and does not read the design again.
 #[test]
