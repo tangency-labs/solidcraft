@@ -2737,10 +2737,8 @@ fn first_nonseparating_seam(
 
 // ---- vertex split UV trim curves (sm_MakeVertexSplitUVTrimCurve) -------------------------
 
-/// The `SmBSplineCurve` part of a B-spline-derived curve (`SM_CAST_PTR(SmBSplineCurve,
-/// ..)`), `None` for other kinds.
-/// Copy of a B-spline-derived curve's B-spline base, materialising any lazy NURB on a line
-/// or conic (matching upstream's `SmBSplineCurve` copy constructor).
+/// Owned copy of the B-spline base of a line, conic or B-spline curve, with its NURB built
+/// if it was still lazy; `None` for other curve kinds.
 fn bspline_part(k: &Kernel, curve: &Curve) -> Result<Option<BSplineCurve>> {
     Ok(crate::curve::from_parameters::b_spline_part(k, curve)?.map(std::borrow::Cow::into_owned))
 }

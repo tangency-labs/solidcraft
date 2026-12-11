@@ -657,10 +657,9 @@ pub fn is_closed(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(v0 == v1)
 }
 
-/// `CreateTrimmedNURBSCurve`: a B-spline copy of the edge's curve (its `SmBSplineCurve`
-/// part, materialising any lazy NURB on a line or conic as upstream's copy constructor does
-/// via `GetOrCreateGwNurbPointer`) trimmed to the edge interval; `None` when the edge has no
-/// B-spline curve (`NERN`) or the trim fails.
+/// A B-spline copy of the edge's curve (the B-spline base of a line, conic or B-spline
+/// curve, with its NURB built if it was still lazy) trimmed to the edge interval; `None`
+/// when the edge has no B-spline base or the trim fails.
 pub fn create_trimmed_nurbs_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Curve>> {
     let Some(c) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
@@ -4223,9 +4222,8 @@ mod tests {
         assert!((dydx[2] - 2.0 * PI).abs() < 1e-15);
     }
 
-    /// #30902: `create_trimmed_nurbs_curve` must materialise the lazy NURB of a
-    /// `Line::from_points` edge (just as upstream's `SmBSplineCurve` copy constructor calls
-    /// `GetOrCreateGwNurbPointer`) instead of slicing an empty base and returning `None`.
+    /// #30902: `create_trimmed_nurbs_curve` must build the lazy NURB of a `Line::from_points`
+    /// edge instead of cloning an empty B-spline base and returning `None`.
     #[test]
     fn create_trimmed_nurbs_curve_materialises_lazy_line_nurb() {
         use crate::curve::line::Line;
