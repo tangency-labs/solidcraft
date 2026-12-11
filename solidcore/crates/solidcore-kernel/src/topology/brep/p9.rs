@@ -428,7 +428,7 @@ fn aim_nearest_first(
     aim_nearest_first_counting(k, b, edges, ray_start, parameters, &mut 0)
 }
 
-/// [`aim_nearest_first`], adding to `ranked` each edge it ranks ([`ray_target_round`]): the
+/// [`aim_nearest_first`], adding to `count` each edge it ranks ([`ray_target_round`]): the
 /// aiming's work, which the tests read; the count is the caller's own, not shared state.
 fn aim_nearest_first_counting(
     k: &Kernel,
@@ -436,7 +436,7 @@ fn aim_nearest_first_counting(
     edges: &[EdgeId],
     ray_start: Point3,
     parameters: &[f64],
-    ranked: &mut usize,
+    count: &mut usize,
 ) -> Result<Vec3> {
     // Each edge's nearest sample (the first of equal ones) and its round once ranked, and the
     // edges a sample of failed, with the error.
@@ -484,7 +484,7 @@ fn aim_nearest_first_counting(
                 known
             } else {
                 k.check_cancelled(OP)?;
-                *ranked += 1;
+                *count += 1;
                 let known = match ray_target_round(k, b, *edge_id) {
                     Ok(known) => known,
                     // upstream ranks every edge in its first pass, in edge order, so it fails
@@ -506,7 +506,7 @@ fn aim_nearest_first_counting(
     let mut first: Option<(usize, usize, SolidError)> = None;
     for (index, edge_id, e) in &failed {
         k.check_cancelled(OP)?;
-        *ranked += 1;
+        *count += 1;
         let round = match ray_target_round(k, b, *edge_id) {
             Ok(round) => round,
             // an edge upstream cannot rank stops its first pass, which may meet an earlier
