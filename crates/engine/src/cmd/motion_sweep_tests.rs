@@ -584,6 +584,76 @@ fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
     assert!(into <= 0.011, "a 0.1 mm screw goes {into} mm in");
 }
 
+/// A 20 × 20 × 10 slider with an 8 mm bore (a curved face, so its meshes have an allowance of
+/// twice their 0.03 mm chord) resting on a base, on a slider joint along X, with a bump on the
+/// base 0.06 mm from each of its ends. With `cap`, a part fixed to the slider: a 3 mm peg standing
+/// on it, touching it, and six 1 mm pins down its bore, clear of its wall.
+fn slider_between_bumps(cap: bool) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-40.0, -20.0, 0.0], [100.0, 40.0, 10.0]);
+    for corner in [[-10.0, -20.0, 10.0], [20.06, -20.0, 10.0]] {
+        run(&mut s, "solid.box", json!({"length": 9.94, "width": 40, "height": 10, "corner": corner}));
+    }
+    block(&mut s, "Slider", [0.0, -10.0, 10.0], [20.0, 20.0, 10.0]);
+    run(&mut s, "solid.hole", json!({"faces": [[10, 0, 20]], "position": [10, 0, 20], "diameter": 8, "extent": "all"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Slider"), "flip": true, "name": "Rail"}));
+    if cap {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Cap", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 3, "base": [3, -7, 20], "operation": "new"}));
+        for k in 0..6 {
+            let a = f64::from(k) * std::f64::consts::FRAC_PI_3;
+            let (x, y) = (10.0 + 2.0 * a.det_cos(), 2.0 * a.det_sin());
+            run(&mut s, "solid.cylinder", json!({"diameter": 1, "height": 10, "base": [x, y, 12], "operation": "new"}));
+        }
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Slider", "b": "Cap", "name": "Fixed"}));
+    }
+    s
+}
+
+/// The slider swept into a bump: whichever way the joint's value grows along X, one is met
+/// 0.06 mm away.
+fn swept_into_a_bump(s: &mut Session, step: f64, exclude: Value) -> Value {
+    run(s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 0.2, "step": step, "exclude_pairs": exclude}))
+}
+
+/// Samples 0.003 mm apart: every clear one is kept (about 40), so the exact search stops the
+/// slider within `refine` of the bump, well short of the meshes' allowance. Parts fixed to each
+/// other and touching at the start (the cap on the slider) cost that search no intersection:
+/// their relative placement never changes. Searched, each of the cap's seven bodies would take an
+/// intersection for every body whose box overlaps the slider's (at least the six pins), where the
+/// sweep starts and where it stops: over 80 in all, past the sweep's 48, and the stop would say
+/// `intersections`. The stop is the one the sweep finds with that pair left out.
+#[test]
+fn a_sweep_spends_no_intersection_on_parts_fixed_to_each_other() {
+    let mut s = slider_between_bumps(true);
+    let r = swept_into_a_bump(&mut s, 0.003, json!([]));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(2), "the cap and the slider touch too: {r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1") && r["budget_ran_out"].is_null(), "{r}");
+    let at = num(&r["stopped_at"]);
+    assert!((0.05..=0.0602).contains(&at), "stops within `refine` of the bump 0.06 mm away, not at {at} mm: {r}");
+    let alone = swept_into_a_bump(&mut s, 0.003, json!([["Slider", "Cap"]]));
+    assert_eq!(alone["touching_at_start"].as_array().map(Vec::len), Some(1), "{alone}");
+    assert!((num(&alone["stopped_at"]) - at).abs() < 1e-12 && alone["budget_ran_out"].is_null(), "the same stop as with the cap: {alone}");
+}
+
+/// Samples 0.001 mm apart: of the 100 or so clear ones the sweep keeps the earliest and the latest
+/// 32, and the step where the slider meets the bump (about the 61st) is among those let go. That
+/// pair's exact onset is then unknown, the meshes' stop past the bump stands, and the sweep says
+/// `samples` instead of passing it as checked.
+#[test]
+fn a_sweep_reports_a_pair_touching_at_the_start_left_unchecked() {
+    let mut s = slider_between_bumps(false);
+    let r = swept_into_a_bump(&mut s, 0.001, json!([]));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the meshes' contact: {r}");
+    assert_eq!((r["budget_ran_out"].as_str(), &r["budget_exceeded"]), (Some("samples"), &json!(true)), "{r}");
+    assert!(num(&r["stopped_at"]) > 0.0602, "the meshes' stop, past the bump: {r}");
+}
+
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
 /// 70 and |Q| = 30, about 69.3° and 139.2° from the ground line): both sides stop there.
 #[test]
