@@ -71,6 +71,7 @@ browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs 
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
 browser.unisolate                 visibility only: crates/engine/src/cmd/browser.rs tests
+cam.engagement  CAM: the engaged-arc report is arithmetic on toolpaths, tested in crates/engine/src/cmd/cam_tests.rs (engagement_measures_a_pocket_path_and_says_what_it_cannot_measure) and crates/cam/src/tests.rs
 cam.library.add  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.library.define  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.library.export  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
@@ -81,6 +82,7 @@ cam.list  CAM: toolpaths, setups and the tool library, tested in crates/engine/s
 cam.op.contour  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.drill  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.edit  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
+cam.op.engagement_driven  CAM: the clearing plan and its parameters are tested in crates/engine/src/cmd/cam_tests.rs (an_engagement_driven_operation_is_created_posted_and_verified and the rest) and crates/cam/src/adaptive
 cam.op.face  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.move  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
 cam.op.pocket  CAM: toolpaths, setups and the tool library, tested in crates/engine/src/cmd/cam_tests.rs and crates/ui-egui/src/cam_ui_tests.rs
