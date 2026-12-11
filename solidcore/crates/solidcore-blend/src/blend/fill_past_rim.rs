@@ -629,13 +629,16 @@ pub(crate) fn floor_profile(
         let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
         loops.push((area, pieces));
     }
-    let Some((outer, outer_loop)) = loops
+    Ok(oriented_loops(&loops))
+}
+
+/// The loops (each with its signed area) the outer one (the largest) first and
+/// counter-clockwise, the holes clockwise; `None` for no loops.
+fn oriented_loops(loops: &[(f64, Vec<Piece>)]) -> Option<Vec<Vec<Piece>>> {
+    let (outer, outer_loop) = loops
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.0.abs().total_cmp(&b.0.abs()))
-    else {
-        return Ok(None);
-    };
+        .max_by(|(_, a), (_, b)| a.0.abs().total_cmp(&b.0.abs()))?;
     let mut out = Vec::new();
     let oriented = |(area, pieces): &(f64, Vec<Piece>), ccw: bool| -> Vec<Piece> {
         if (*area > 0.0) == ccw {
@@ -650,7 +653,76 @@ pub(crate) fn floor_profile(
             out.push(oriented(l, false));
         }
     }
-    Ok(Some(out))
+    Some(out)
+}
+
+/// [`floor_profile`] of a floor held as several faces of one surface (a turned surface's
+/// seam crossing it splits it in two): the pieces of the edges between a face of `faces`
+/// and a face not among them, chained end to end into loops whatever their order, the edges
+/// between two of the faces left out. `None` as for [`floor_profile`], or where a piece's
+/// end meets no other piece's.
+pub(crate) fn faces_profile(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    frame: &[Vec3; 3],
+    tol: f64,
+) -> Result<Option<Vec<Vec<Piece>>>> {
+    let d = frame[1].cross(frame[2]);
+    let mut left: Vec<Piece> = Vec::new();
+    let mut fit = tol;
+    for &f in faces {
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            let beside = edge::faces(b, e, None)?;
+            if beside.iter().all(|g| faces.contains(g)) {
+                continue;
+            }
+            let Some(&w) = beside.iter().find(|g| !faces.contains(g)) else {
+                return Ok(None);
+            };
+            let Some(r) = ruling(k, b, w)? else {
+                return Ok(None);
+            };
+            if !r.holds(d) {
+                return Ok(None);
+            }
+            let Some((p, allow)) = piece(k, b, e, f, r, frame, tol)? else {
+                return Ok(None);
+            };
+            fit = fit.max(allow);
+            left.push(p);
+        }
+    }
+    let reach = 2.0 * fit;
+    let near = |p: [f64; 2], q: [f64; 2]| det::hypot(p[0] - q[0], p[1] - q[1]) <= reach;
+    let mut loops: Vec<(f64, Vec<Piece>)> = Vec::new();
+    while let Some(first) = left.pop() {
+        let start = first.ends().0;
+        let mut pieces = vec![first];
+        loop {
+            let Some(end) = pieces.last().map(|p| p.ends().1) else {
+                return Ok(None);
+            };
+            if near(end, start) {
+                break;
+            }
+            let Some(i) = left
+                .iter()
+                .position(|p| near(p.ends().0, end) || near(p.ends().1, end))
+            else {
+                return Ok(None);
+            };
+            let p = left.swap_remove(i);
+            pieces.push(if near(p.ends().0, end) {
+                p
+            } else {
+                p.reversed()
+            });
+        }
+        let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
+        loops.push((area, pieces));
+    }
+    Ok(oriented_loops(&loops))
 }
 
 /// Where a concave chamfer of the edges `edges`, reaching `reach` from them, fills past its

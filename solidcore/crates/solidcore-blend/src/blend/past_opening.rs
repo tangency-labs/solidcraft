@@ -39,7 +39,7 @@
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::{
-    floor_profile, frame_square_to, implicit_of, ruling, seen, walls_direction, Piece, Ruling,
+    faces_profile, frame_square_to, implicit_of, ruling, seen, walls_direction, Piece, Ruling,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::query::api_queries::face_bounding_box;
@@ -90,9 +90,9 @@ pub enum Support {
     Turned {
         /// The axis's point at the solid's start.
         axis_from: Point3,
-        /// The surface's point square to it.
+        /// The surface's point square to it (`axis_from` itself at a cone's apex).
         rim_from: Point3,
-        /// The surface's point at the solid's end.
+        /// The surface's point at the solid's end (`axis_to` itself at a cone's apex).
         rim_to: Point3,
         /// The axis's point at the solid's end.
         axis_to: Point3,
@@ -205,8 +205,8 @@ fn invalid(why: &'static str) -> SolidError {
 }
 
 /// The material of the face `f` beside the edge use `u` at its parameter `t`, as a solid
-/// reaching past the box of corners `corners`; `None` for a face not on a plane, cylinder or
-/// cone, or a cone whose apex the box reaches.
+/// reaching past the box of corners `corners` (a cone's ending at its apex where the box
+/// reaches it); `None` for a face not on a plane, cylinder or cone.
 fn support(
     k: &Kernel,
     b: &mut Brep,
@@ -261,9 +261,23 @@ fn support(
             if !(lo.is_finite() && hi.is_finite()) {
                 return Ok(None);
             }
-            // the corners are the column's, its margin past the floor and the end face in them
-            let (r0, r1) = (radius + tan_angle * lo, radius + tan_angle * hi);
-            if !(r0 > 0.0 && r1 > 0.0) {
+            // the corners are the column's, its margin past the floor and the end face in them;
+            // a cone's apex among them ends the turned profile there: within the cone there is
+            // nothing past it, and without it everything is
+            if tan_angle != 0.0 {
+                let apex = -radius / tan_angle;
+                if radius + tan_angle * lo < 0.0 {
+                    lo = apex;
+                }
+                if radius + tan_angle * hi < 0.0 {
+                    hi = apex;
+                }
+            }
+            let (r0, r1) = (
+                (radius + tan_angle * lo).max(0.0),
+                (radius + tan_angle * hi).max(0.0),
+            );
+            if !(hi > lo && (r0 > 0.0 || r1 > 0.0)) {
                 return Ok(None);
             }
             let v = p - origin;
@@ -280,8 +294,9 @@ fn support(
             let back = out * -1.0;
             Some(Support::Turned {
                 axis_from: a0,
-                rim_from: a0 + back * r0,
-                rim_to: a1 + back * r1,
+                // at the apex the rim is the axis's own point
+                rim_from: if r0 > 0.0 { a0 + back * r0 } else { a0 },
+                rim_to: if r1 > 0.0 { a1 + back * r1 } else { a1 },
                 axis_to: a1,
                 axis,
                 inside,
@@ -367,15 +382,119 @@ fn on_profile(profile: &[Vec<Piece>], q: [f64; 2], tol: f64) -> bool {
 
 /// The faces across `f`'s boundary edges.
 fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
+    neighbours_of(b, &[f])
+}
+
+/// The faces across the boundary edges of the faces `group`, none of them in it.
+fn neighbours_of(b: &Brep, group: &[FaceId]) -> Result<Vec<FaceId>> {
     let mut out = Vec::new();
-    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
-        for g in edge::faces(b, e, None)? {
-            if g != f && !out.contains(&g) {
-                out.push(g);
+    for &f in group {
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, e, None)? {
+                if !group.contains(&g) && !out.contains(&g) {
+                    out.push(g);
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// Whether two implicit surfaces are one: planes with parallel normals through one another's
+/// points, cones (cylinders) with one axis line and the same radius along it, within `tol` in
+/// length and `tol / size` in angle.
+fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
+    let turn = tol / size;
+    match (*p, *q) {
+        (
+            Implicit::Plane { origin, normal },
+            Implicit::Plane {
+                origin: o2,
+                normal: n2,
+            },
+        ) => normal.cross(n2).length() <= turn && (o2 - origin).dot(normal).abs() <= tol,
+        (
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            },
+            Implicit::Cone {
+                origin: o2,
+                axis: a2,
+                radius: r2,
+                tan_angle: t2,
+            },
+        ) => {
+            // the second about the first's axis sense: its slope turns with it
+            let flip = if axis.dot(a2) < 0.0 { -1.0 } else { 1.0 };
+            let along = (o2 - origin).dot(axis);
+            let off = (o2 - origin) - axis * along;
+            axis.cross(a2).length() <= turn
+                && (tan_angle - flip * t2).abs() <= turn
+                && off.length() <= tol
+                && (radius + tan_angle * along - r2).abs() <= tol
+        }
+        _ => false,
+    }
+}
+
+/// Where the line through `p` along the unit `d` meets the surface, as a distance along `d`
+/// from `p`: a plane not parallel to `d`, or a cone (not a cylinder) about a line along `d`
+/// (within the angle `turn`); `None` for any other surface, or where the line does not meet it.
+fn level_under(surface: &Implicit, p: Point3, d: Vec3, turn: f64) -> Option<f64> {
+    let s = match *surface {
+        Implicit::Plane { origin, normal } => {
+            let across = d.dot(normal);
+            if across.abs() <= turn {
+                return None;
+            }
+            (origin - p).dot(normal) / across
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => {
+            if axis.cross(d).length() > turn || tan_angle == 0.0 {
+                return None;
+            }
+            let q = p - origin;
+            let along = q.dot(axis);
+            let from_axis = (q - axis * along).length();
+            // the height on the axis where the cone's radius is the line's distance from it
+            let at = (from_axis - radius) / tan_angle;
+            (at - along) * axis.dot(d).signum()
+        }
+        _ => return None,
+    };
+    s.is_finite().then_some(s)
+}
+
+/// The floor and the faces of its surface joined to it across edges (a turned surface's
+/// seam splits a face of it where the seam crosses it): one floor to the opening.
+fn floor_faces(k: &Kernel, b: &Brep, floor: FaceId, tol: f64, size: f64) -> Result<Vec<FaceId>> {
+    let mut group = vec![floor];
+    let Some(own) = implicit_of(k, b, floor)? else {
+        return Ok(group);
+    };
+    let mut i = 0;
+    while let Some(&f) = group.get(i) {
+        i += 1;
+        for g in neighbours(b, f)? {
+            if group.contains(&g) {
+                continue;
+            }
+            if let Some(other) = implicit_of(k, b, g)? {
+                if same_implicit(&own, &other, tol, size) {
+                    group.push(g);
+                }
+            }
+        }
+    }
+    Ok(group)
 }
 
 /// The plan at the chain's end vertex `v` on its edge `e`; `None` where it does not apply.
@@ -388,6 +507,7 @@ fn plan_at(
     radius: f64,
     tol: f64,
     near: f64,
+    size: f64,
 ) -> Result<Option<PastOpening>> {
     let faces = edge::faces(b, e, None)?;
     let [s0, s1] = faces.as_slice() else {
@@ -426,14 +546,21 @@ fn plan_at(
         return Ok(None);
     };
     let mut found: Option<PastOpening> = None;
+    // the faces of the floors met so far: a floor split in several faces is one floor
+    let mut met: Vec<FaceId> = Vec::new();
     for floor in neighbours(b, wall)? {
-        if floor == s0 || floor == s1 {
+        if floor == s0 || floor == s1 || met.contains(&floor) {
+            continue;
+        }
+        let floors = floor_faces(k, b, floor, near, size)?;
+        met.extend(floors.iter().copied());
+        if floors.contains(&s0) || floors.contains(&s1) {
             continue;
         }
         // the faces beside the floor's boundary, all ruled along one direction with the wall
         let mut rulings: Vec<Ruling> = Vec::new();
         let mut ruled = true;
-        for g in neighbours(b, floor)? {
+        for g in neighbours_of(b, &floors)? {
             let Some(r) = ruling(k, b, g)? else {
                 ruled = false;
                 break;
@@ -468,13 +595,22 @@ fn plan_at(
             d *= -1.0;
         }
         let frame = frame_square_to(end, d)?;
-        let [floor_lo, floor_hi] = face_levels(k, b, floor, end, d)?;
+        let (mut floor_lo, mut floor_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &f in &floors {
+            let [lo, hi] = face_levels(k, b, f, end, d)?;
+            floor_lo = floor_lo.min(lo);
+            floor_hi = floor_hi.max(hi);
+        }
         let [_, wall_hi] = face_levels(k, b, wall, end, d)?;
         // the end stands above the floor
-        if floor_hi >= -tol {
+        let under = match implicit_of(k, b, floor)? {
+            Some(i) => level_under(&i, end, d, near / size),
+            None => None,
+        };
+        if under.unwrap_or(floor_hi) >= -tol {
             continue;
         }
-        let Some(profile) = floor_profile(k, b, floor, &frame, tol)? else {
+        let Some(profile) = faces_profile(k, b, &floors, &frame, tol)? else {
             continue;
         };
         let Some([plo, phi]) = profile_box(&profile) else {
@@ -510,21 +646,33 @@ fn plan_at(
         };
         // the faces the walls rise to over the floor's outline: across a wall's edge whose
         // middle, seen along the direction, lies on the outline, and neither the floor, a
-        // wall, nor one of the round's two faces
-        let walls = neighbours(b, floor)?;
+        // wall, nor on the surface of one of the round's two faces (the opening can part
+        // one of them in two: the far piece is that face carried on, not a top over it)
+        let walls = neighbours_of(b, &floors)?;
+        let mut own = Vec::with_capacity(2);
+        for f in [s0, s1] {
+            if let Some(i) = implicit_of(k, b, f)? {
+                own.push(i);
+            }
+        }
         let mut lid_faces: Vec<FaceId> = Vec::new();
         let mut lids = Vec::new();
         for &g in &walls {
             for ge in crate::topology::face::p4::edges(b, g, None, false, None)? {
                 for h in edge::faces(b, ge, None)? {
                     if h == g
-                        || h == floor
+                        || floors.contains(&h)
                         || h == s0
                         || h == s1
                         || walls.contains(&h)
                         || lid_faces.contains(&h)
                     {
                         continue;
+                    }
+                    if let Some(i) = implicit_of(k, b, h)? {
+                        if own.iter().any(|o| same_implicit(o, &i, near, size)) {
+                            continue;
+                        }
                     }
                     let Some(hu) = edge::edgeuse_of_face(b, ge, Some(h))? else {
                         return Ok(None);
@@ -627,7 +775,7 @@ pub fn plan(
     }
     let mut plans = Vec::new();
     for (e, v) in ends {
-        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND)? {
+        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND, size)? {
             plans.push(p);
         }
     }

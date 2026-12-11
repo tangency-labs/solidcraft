@@ -20602,12 +20602,14 @@ fn ring_with_step_and_pocket(pocket: RingPocket) -> (Body, usize) {
     use solidcore_ops::BooleanOp;
     all_fixes();
     let line = |p: [f64; 3], q: [f64; 3]| Curve::Line { start: p, end: q };
+    // the profile in the YZ plane at y > 0, as a sketch on that plane is turned: the seam
+    // lies in the half-plane x = 0, y > 0, through the pocket, splitting its floor in two
     let turned = |pts: &[[f64; 2]]| {
         let n = pts.len();
         let profile: Vec<Curve> = (0..n)
             .map(|i| {
                 let (p, q) = (pts[i], pts[(i + 1) % n]);
-                line([p[0], 0.0, p[1]], [q[0], 0.0, q[1]])
+                line([0.0, p[0], p[1]], [0.0, q[0], q[1]])
             })
             .collect();
         revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()

@@ -1123,3 +1123,102 @@ fn mixed_radius_arc_loop_accepts_a_command_fillet() {
     let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
     assert_eq!(measured["bodies"][0]["closed"], true);
 }
+
+/// What a ring's step has cut down into it before the round (#20515).
+#[derive(Clone, Copy)]
+enum StepPocket {
+    None,
+    Circle(f64),
+    Arch,
+}
+
+/// A ring about Z (bore r 5, outer r 12, z from -20 up to the cone r + z = 6) turned from a sketch
+/// on YZ, a step cut down to the cone r + z = 2 beyond the plane x = 2, and a pocket at (0, 11)
+/// cut down to the cone r + z = -2.5, all as the CLI scripts of #20515 build it; then the
+/// round of `radius` on the edge where the step's wall meets its floor, ending on the pocket's
+/// wall. Turning the sketch on YZ puts the seam through the pocket, splitting its floor in two.
+fn ring_step_round(pocket: StepPocket, radius: &str) -> Session {
+    let mut s = Session::default();
+    let mut turn = |s: &mut Session, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": "YZ", "name": name}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.revolve", json!({"sketch": name, "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": name, "name": name}));
+    };
+    turn(&mut s, "Disc", json!([[5, 0], [5, -20], [12, -20], [12, -6], [6, 0]]));
+    // the step: beyond x = 2 within r 13, above r + z = 2
+    let y = 165.0_f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -y], [2, y]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [2, -y], "end": [2, y], "through": [13, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Step", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "StepTool", "name": "StepTool"}),
+    );
+    turn(&mut s, "StepAbove", json!([[0, 5], [40, 5], [40, -38], [0, 2]]));
+    run(&mut s, "solid.combine", json!({"target": "StepTool", "tools": ["StepAbove"], "operation": "intersect"}));
+    run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["StepTool"], "operation": "cut", "name": "StepCut"}));
+    let outline = |s: &mut Session| match pocket {
+        StepPocket::None => false,
+        StepPocket::Circle(r) => {
+            run(s, "sketch.circle.center", json!({"center": [0, 11], "radius": r}));
+            true
+        }
+        StepPocket::Arch => {
+            // the arch of the CLI script: a 2.5 mm crown about (0, 11) between two 2.5 mm hollows
+            // about (±4.6, 9.04), closed by an arc about the axis
+            for (centre, start, end) in [
+                ([0.0, 0.0], [5.73373984, 11.268554066], [-5.73373984, 11.268554066]),
+                ([-4.6, 9.040408206], [-2.3, 10.020204103], [-5.73373984, 11.268554066]),
+                ([0.0, 11.0], [-2.3, 10.020204103], [2.3, 10.020204103]),
+                ([4.6, 9.040408206], [5.73373984, 11.268554066], [2.3, 10.020204103]),
+            ] {
+                run(s, "sketch.arc.center_point", json!({"center": centre, "start": start, "end": end}));
+            }
+            true
+        }
+    };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    if outline(&mut s) {
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Pocket", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "PocketTool", "name": "PocketTool"}),
+        );
+        turn(&mut s, "PocketAbove", json!([[0, 5], [40, 5], [40, -42.5], [0, -2.5]]));
+        run(&mut s, "solid.combine", json!({"target": "PocketTool", "tools": ["PocketAbove"], "operation": "intersect"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["PocketTool"], "operation": "cut", "name": "PocketCut"}));
+    } else {
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 6.848, -5.165]], "radius": radius, "body": "Disc", "tangent_chain": true, "name": "Round"}));
+    s
+}
+
+/// #20515: a round ending on a pocket's wall, where the pocket's opening leaves no room for the
+/// round's end, runs on across the pocket as if the pocket were cut after it. The expected
+/// volumes are that construction made by hand (round the ring with no pocket, then cut the
+/// pocket), derived and cross-checked in solidcore-ops tests/blend.rs
+/// `a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`; the same commands through the
+/// CLI were refused (an end overflowing the edge beside it) before.
+#[test]
+fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_commands() {
+    for (pocket, radius, expected) in [
+        (StepPocket::Circle(2.5), "1 mm", 5600.561134245321),
+        (StepPocket::Circle(2.75), "1 mm", 5582.369631252544),
+        (StepPocket::Arch, "1 mm", 5590.54245650455),
+        // controls that built before: unchanged
+        (StepPocket::None, "1 mm", 5719.196306276),
+        (StepPocket::Circle(2.5), "0.3 mm", 5599.770285748),
+        (StepPocket::Arch, "0.3 mm", 5589.769027206),
+    ] {
+        let mut s = ring_step_round(pocket, radius);
+        let actual = valid_volume(&mut s, "Disc");
+        assert!((actual - expected).abs() < 1e-5, "{radius}: {actual} versus {expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true);
+    }
+}

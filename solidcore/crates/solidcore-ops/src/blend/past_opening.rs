@@ -128,12 +128,21 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
                 start: a3(p),
                 end: a3(q),
             };
-            let profile = [
-                line(axis_from, rim_from),
-                line(rim_from, rim_to),
-                line(rim_to, axis_to),
-                line(axis_to, axis_from),
-            ];
+            // a rim at the axis (a cone's apex, given as the axis point itself) closes the
+            // profile there
+            let corners = [axis_from, rim_from, rim_to, axis_to];
+            let mut points: Vec<Vec3> = Vec::with_capacity(4);
+            for p in corners {
+                if points.last().is_none_or(|q| *q != p) {
+                    points.push(p);
+                }
+            }
+            let profile: Vec<Curve> = (0..points.len())
+                .filter_map(|i| {
+                    let (p, q) = (points.get(i)?, points.get((i + 1) % points.len())?);
+                    (p != q).then(|| line(*p, *q))
+                })
+                .collect();
             let turned = crate::sweep::revolve(
                 &profile,
                 a3(axis_from),
