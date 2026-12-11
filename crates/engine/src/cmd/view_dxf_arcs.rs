@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use solidcraft_geom::prelude::*;
 use solidcraft_io::DxfShape;
-use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::affine::segment_distance;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// A closed ring needs this many segments to count as a circle, an open run this many to count as
 /// an arc. A hexagon or an octagon has every corner on a circle too; the chord check below turns
@@ -210,13 +211,12 @@ fn slack(r: f64, tolerance: f64) -> f64 {
     (1e-4 * r + 1e-6).min(tolerance)
 }
 
-/// Whether every one of `points` lies within the slack of `arc`'s radius of the straight line
-/// through the first and the last.
+/// Whether every one of `points` lies within the slack of `arc`'s radius of the straight segment
+/// from the first to the last.
 fn straight(points: &[Vec2], arc: &DxfShape, tolerance: f64) -> bool {
     let (DxfShape::Arc { r, .. }, Some(first), Some(last)) = (arc, points.first(), points.last()) else { return false };
-    let (chord, slack) = (*last - *first, slack(*r, tolerance));
-    let length = chord.len();
-    length > slack && points.iter().all(|p| (chord.x * (p.y - first.y) - chord.y * (p.x - first.x)).abs() / length <= slack)
+    let (chord, slack) = (Seg2::Line { a: *first, b: *last }, slack(*r, tolerance));
+    points.iter().all(|p| segment_distance(&chord, *p).is_some_and(|d| d <= slack))
 }
 
 /// The circle or arc through a chain of points, straight or not, or `None`.
