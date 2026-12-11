@@ -2671,3 +2671,25 @@ fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
     assert!(error.contains("the edge is not circular"), "{error}");
     assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }
+
+/// #30164: Edit Feature can make an offset plane into a plane through three points. It stays the
+/// same feature, so an offset plane and a sketch built on it follow it.
+#[test]
+fn an_offset_plane_redefined_through_three_points_keeps_what_is_built_on_it() {
+    let mut s = part();
+    let datum = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Datum"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "Datum", "offset": 10, "name": "Upper"}));
+    run(&mut s, "sketch.create", json!({"plane": "Datum", "name": "Profile"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Datum", "command": "construct.plane.three_points", "params": {"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 0, 20]}, "c": {"vertex": [40, 30, 20]}}}),
+    );
+    let f = s.doc.find_feature("Datum").unwrap();
+    assert_eq!(f.id, datum, "the same feature");
+    assert!(matches!(&f.kind, crate::doc::FeatureKind::ConstructionPlane { plane: crate::doc::PlaneRef::ThreePoints { .. } }), "{:?}", f.kind);
+    assert!(on_plane(&plane(&s, "Datum"), Vec3::new(10.0, 10.0, 20.0)), "{:?}", plane(&s, "Datum"));
+    assert!(on_plane(&plane(&s, "Upper"), Vec3::new(10.0, 10.0, 30.0)), "the offset plane follows: {:?}", plane(&s, "Upper"));
+    assert!(s.doc.find_feature("Profile").is_some(), "the sketch stays");
+}
