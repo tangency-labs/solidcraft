@@ -273,12 +273,16 @@ impl LinkSource {
     }
 }
 
-/// Do two link sources read the same reference, for Intersect's check of what a sketch already
-/// holds: sources on bodies when they read the same bodies (another pick of the same edge has
-/// another `at`), any other source when it is the same one.
-fn same_reference(a: &LinkSource, b: &LinkSource) -> bool {
-    let (bodies_a, bodies_b) = (a.bodies(), b.bodies());
-    if bodies_a.is_empty() && bodies_b.is_empty() { a == b } else { bodies_a == bodies_b }
+/// Does `link` read the same reference as `source` read at the occurrence path `placement`, for
+/// Intersect's check of what a sketch already holds: a source on bodies when it reads the same
+/// bodies at the same placement (another pick of the same edge has another `at`, and two
+/// placements of one part share the body's name), any other source when it is the same one.
+fn same_reference(link: &Link, source: &LinkSource, placement: Option<&[u64]>) -> bool {
+    if link.placement.as_ref().map(|p| p.source.as_slice()) != placement {
+        return false;
+    }
+    let (bodies_a, bodies_b) = (link.source.bodies(), source.bodies());
+    if bodies_a.is_empty() && bodies_b.is_empty() { link.source == *source } else { bodies_a == bodies_b }
 }
 
 /// The description of a source that names a body: "face of Body1", or the kind alone when the
@@ -1598,17 +1602,19 @@ impl Sketch {
     /// [`Sketch::link_geometry_present`] for Intersect cutting `source`, where a point on its own
     /// counts too when a linked point on its own already sits there: cutting the same curve or
     /// edge again would stack a second point on the first. The end of a linked curve (a corner of
-    /// the face's border) does not count. Only geometry linked from the same reference counts:
-    /// another body's edge crossing the plane at the same spot is a reference of its own, which
-    /// must follow that body (#30182).
-    pub fn link_geometry_or_points_present(&self, geom: &[LinkGeom], source: &LinkSource) -> bool {
-        self.geometry_present(geom, LinkKind::Intersect, Some(source))
+    /// the face's border) does not count. Only geometry of links that read the same body as
+    /// `source`, at the same `placement` (the occurrence path of the copy it is read from, `None`
+    /// when it is not read through a placement), counts: another body's edge, or another copy's,
+    /// crossing the plane at the same spot is a reference of its own, which must follow that body
+    /// (#30182). Another edge or vertex of the same body at that spot still counts.
+    pub fn link_geometry_or_points_present(&self, geom: &[LinkGeom], source: &LinkSource, placement: Option<&[u64]>) -> bool {
+        self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
 
     /// `kind` lays `geom` out as a new link of that kind would be (see [`layout`]). With
     /// `source` (Intersect), points on their own count, and only geometry of links that read the
     /// same reference as `source` (see [`same_reference`]).
-    fn geometry_present(&self, geom: &[LinkGeom], kind: LinkKind, source: Option<&LinkSource>) -> bool {
+    fn geometry_present(&self, geom: &[LinkGeom], kind: LinkKind, source: Option<(&LinkSource, Option<&[u64]>)>) -> bool {
         let points = source.is_some();
         let Ok(lay) = layout(geom, kind) else { return false };
         if lay.curves.is_empty() && lay.lone.is_empty() {
@@ -1621,15 +1627,21 @@ impl Sketch {
         let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
         // A curve or point of a link counts when no source is given, or when its link reads the
-        // same reference.
-        let from_source =
-            |link: Option<&str>| link.is_some_and(|l| source.is_none_or(|src| self.link(l).is_some_and(|l| same_reference(&l.source, src))));
+        // same reference (the ids of those links, worked out once).
+        let same: Option<std::collections::HashSet<&str>> =
+            source.map(|(src, placement)| self.links.iter().filter(|l| same_reference(l, src, placement)).map(|l| l.id.as_str()).collect());
+        let from_source = |link: Option<&str>| link.is_some_and(|l| same.as_ref().is_none_or(|ids| ids.contains(l)));
         let curve_present = |c: &LCurve| {
-            self.curves.iter().filter(|k| from_source(k.link.as_deref())).any(|k| match (c, &k.kind) {
-                (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p))),
-                (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
-                (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
-                _ => false,
+            self.curves.iter().any(|k| {
+                let matches = match (c, &k.kind) {
+                    (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
+                        (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))
+                    }
+                    (&LCurve::Circle(c, r), CurveKind::Circle { c: p, r: s }) => near(c, at(*p)) && (r - s).abs() <= MERGE_TOL,
+                    (&LCurve::Arc(c, a, b), CurveKind::Arc { c: p, a: q, b: e }) => near(c, at(*p)) && near(a, at(*q)) && near(b, at(*e)),
+                    _ => false,
+                };
+                matches && from_source(k.link.as_deref())
             })
         };
         if !lay.curves.iter().all(curve_present) {
@@ -1639,7 +1651,7 @@ impl Sketch {
         // of the sketch's face, an edge projected before) is not a cut an earlier Intersect left.
         let on_curves: std::collections::HashSet<usize> = self.curves.iter().filter(|k| k.link.is_some()).flat_map(|k| k.kind.point_ids()).collect();
         let point_present = |i: usize| {
-            self.points.iter().enumerate().any(|(pi, p)| from_source(p.link.as_deref()) && !on_curves.contains(&pi) && near(i, Some(p.pos)))
+            self.points.iter().enumerate().any(|(pi, p)| near(i, Some(p.pos)) && !on_curves.contains(&pi) && from_source(p.link.as_deref()))
         };
         lay.lone.iter().all(|i| point_present(*i))
     }

@@ -3122,6 +3122,68 @@ fn intersecting_another_bodys_edge_at_the_same_spot_links_it() {
     assert!((xs[0] - 10.0).abs() < 1e-6 && (xs[1] - 15.0).abs() < 1e-6, "{xs:?}");
 }
 
+/// The same for two placements of one part side by side: both copies' bodies have one name, so
+/// the placement tells the references apart. The touching face of the second copy goes in with its
+/// own link, and the same edge of the same copy again is refused, its point included.
+#[test]
+fn intersecting_the_second_placements_face_at_the_same_spot_links_it() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]}));
+    let first = s.doc.occurrences[0].id;
+    let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| *id != first).unwrap();
+    let pick = |path: u64, key: &str, at: [f64; 3]| json!({"refs":[{"body":"Block","path":[path],key:at}],"strict_occurrence_references":true});
+    // The edges at (20, 0) cross the plane at one spot: a point each, and the same edge again is
+    // refused.
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}));
+    let points = |s: &mut Session| inspect(s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
+    for path in [first, copy] {
+        let r = s.execute("sketch.intersect", &pick(path, "edge", [20.0, 0.0, 5.0])).map_err(|e| e.to_string());
+        assert!(r.is_ok(), "copy {path}: {r:?}");
+    }
+    assert_eq!(points(&mut s), 2);
+    for path in [first, copy] {
+        let e = s.execute("sketch.intersect", &pick(path, "edge", [20.0, 0.0, 5.0])).unwrap_err().to_string();
+        assert!(e.contains("already intersected into this sketch"), "copy {path}: {e}");
+    }
+    assert_eq!(points(&mut s), 2);
+    run(&mut s, "sketch.finish", json!({}));
+    // The faces at x = 20 touch on the sketch plane: one line each, read from its own copy.
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}));
+    for path in [first, copy] {
+        let r = s.execute("sketch.intersect", &pick(path, "face", [20.0, 10.0, 5.0])).map_err(|e| e.to_string());
+        assert!(r.is_ok(), "copy {path}: {r:?}");
+    }
+    let si = inspect(&mut s);
+    assert_eq!(linked_curves(&si).len(), 2, "{si}");
+}
+
+/// A body stacked flush on the face a sketch sits on: its section at the sketch plane lies on the
+/// face's border, which the sketch shows from the face. The section is another body, so it goes in
+/// with its own four lines over the border, the profiles stay as they were, and the same body
+/// again is refused.
+#[test]
+fn intersecting_a_body_stacked_on_the_sketchs_face_keeps_its_profiles() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"corner":[0,0,10],"body_name":"Block","operation":"new"}));
+    let state = s.model.state();
+    let faces = state.body("Plate").unwrap().body.faces(0.01).unwrap();
+    let top = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap().index;
+    run(&mut s, "sketch.create", json!({"plane":{"face":[20,15,10],"body":"Plate","index":top}}));
+    let before = inspect(&mut s);
+    assert_eq!(linked_curves(&before).len(), 4, "{before}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Block"}]}));
+    assert_eq!(r["links"][0]["curves"].as_array().map(Vec::len), Some(4), "{r}");
+    let after = inspect(&mut s);
+    assert_eq!(linked_curves(&after).len(), 8, "{after}");
+    assert_eq!(after["profiles"], before["profiles"]);
+    let e = s.execute("sketch.intersect", &json!({"refs":[{"body":"Block"}]})).unwrap_err().to_string();
+    assert!(e.contains("already intersected into this sketch"), "{e}");
+}
+
 /// The curves sketch Intersect makes, on `plane`, of the first body `steps` build: each line's ends,
 /// each circle's centre and radius.
 fn intersect_curves(steps: &[(&str, Value)], plane: Value) -> std::result::Result<Vec<Value>, String> {
