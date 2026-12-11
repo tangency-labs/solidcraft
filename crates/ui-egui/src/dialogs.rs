@@ -723,6 +723,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Dogbone(crate::dialogs_dogbone::Dogbone),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
+            /// Living Hinge (`dialogs_living_hinge`).
+            LivingHinge(crate::dialogs_living_hinge::LivingHinge),
             /// Cell Grid (`dialogs_cell_grid`).
             CellGrid(crate::dialogs_cell_grid::CellGrid),
             /// Rotate Member (`dialogs_rotate_member`).
@@ -1900,6 +1902,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
+                    .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
@@ -2345,6 +2348,7 @@ impl Dialog {
             | Kind::EndPlate(_)
             | Kind::Dogbone(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
             | Kind::RotateMember(_)
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
@@ -3844,6 +3848,7 @@ fn retain_profile_list_sketch(kind: &Kind, input: &mut SelInput, sel: &Sel) {
             | Kind::Frame(_)
             | Kind::Sheet(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     ) {
         retain_profile_sketch(kind, input, sel);
     }
@@ -4661,6 +4666,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
+        Kind::LivingHinge(_) => "ui.living_hinge_title",
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
@@ -7782,6 +7788,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Dogbone(_)
             | Kind::TabSlot(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     )
 }
 
@@ -11456,6 +11463,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
+        Kind::LivingHinge(k) => return crate::dialogs_living_hinge::commands(app, k, &d.inputs, &d.extra),
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
@@ -14784,6 +14792,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_dogbone::for_feature(app, &f))
                 .or_else(|| crate::dialogs_tab_slot::for_feature(app, other))
                 .or_else(|| crate::dialogs_cell_grid::for_feature(app, other))
+                .or_else(|| crate::dialogs_living_hinge::for_feature(app, other))
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))

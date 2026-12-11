@@ -1,14 +1,15 @@
 //! Living Hinge (`solid.living_hinge`): rows of staggered slots cut through a plate inside a sketch's
 //! area. One field per row; the command checks the values.
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::{
     SolveApp,
     dialogs::Kind,
     selection::{BODIES, ORIGIN, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES},
-    ui_kit::{BackingTooltipExt as _, choice_row, expr_row},
+    tool_form::{Content, Field, Report},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
-use solidcraft_kernel::living_hinge::HingeClip;
+use solidcraft_feature_cell_grid::living_hinge::data::HingeClip;
 
 const CMD: &str = "solid.living_hinge";
 /// The clip choices, in the order of the Clip row.
@@ -91,19 +92,12 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-/// A row with its tooltip, the message `tip`.
-fn tipped<R>(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let row = ui.scope(row);
-    row.response.backing_on_hover_text(solidcraft_ui_text::tr(tip));
-    row.inner
-}
-
 /// The one body under the picked area, seen along the sketch's normal: the body whose box,
 /// projected on the sketch plane, holds a point inside each picked profile. None when no profile
 /// is picked, or no body or more than one qualifies.
 fn plate_under(app: &SolveApp, inputs: &[SelInput]) -> Option<String> {
+    use cad_values::{Vec2, Vec3};
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_kernel::living_hinge::{Vec2, Vec3};
     let ps = crate::selection::items(inputs, 0).profiles();
     let sketch = ps.first()?.0;
     let st = crate::open_meshing::session_world(&app.session);
@@ -177,49 +171,55 @@ fn preset_axis(app: &SolveApp, h: &mut LivingHinge, inputs: &[SelInput]) {
     }
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, h: &mut LivingHinge, inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, h: &mut LivingHinge, inputs: &mut [SelInput]) -> bool {
     prefill_plate(app, h, inputs);
     preset_axis(app, h, inputs);
     let axis = h.axis;
-    choice_row(
-        ui,
-        "ui.living_hinge.bend_axis",
-        "living_hinge_axis",
-        &mut h.axis,
-        &["ui.living_hinge.along_x", "ui.living_hinge.along_y", "ui.living_hinge.at_angle"],
+    render(
+        host,
+        [Field::choice(
+            "living_hinge_axis",
+            "ui.living_hinge.bend_axis",
+            &mut h.axis,
+            &["ui.living_hinge.along_x", "ui.living_hinge.along_y", "ui.living_hinge.at_angle"],
+        )],
     );
     h.axis_set |= h.axis != axis;
-    let mut enter = false;
+    let mut fields = Vec::new();
     if h.axis == 2 {
-        enter |= expr_row(ui, "ui.angle", &mut h.angle);
+        fields.push(Field::expr("living_hinge_angle", "ui.angle", &mut h.angle, ""));
     }
-    enter |= expr_row(ui, "ui.living_hinge.slot_length", &mut h.slot_length);
-    enter |= tipped(ui, "ui.living_hinge.bridge_tip", |ui| expr_row(ui, "ui.living_hinge.bridge", &mut h.bridge));
-    enter |= tipped(ui, "ui.living_hinge.row_spacing_tip", |ui| expr_row(ui, "ui.living_hinge.row_spacing", &mut h.row_spacing));
-    enter |= tipped(ui, "ui.living_hinge.slot_width_tip", |ui| expr_row(ui, "ui.living_hinge.slot_width", &mut h.slot_width));
-    tipped(ui, "ui.living_hinge.clip_tip", |ui| {
-        choice_row(
-            ui,
-            "ui.living_hinge.clip",
+    fields.extend([
+        Field::expr("living_hinge_slot_length", "ui.living_hinge.slot_length", &mut h.slot_length, ""),
+        Field::expr("living_hinge_bridge", "ui.living_hinge.bridge", &mut h.bridge, "").with_help(tr!(app, "ui.living_hinge.bridge_tip")),
+        Field::expr("living_hinge_row_spacing", "ui.living_hinge.row_spacing", &mut h.row_spacing, "")
+            .with_help(tr!(app, "ui.living_hinge.row_spacing_tip")),
+        Field::expr("living_hinge_slot_width", "ui.living_hinge.slot_width", &mut h.slot_width, "")
+            .with_help(tr!(app, "ui.living_hinge.slot_width_tip")),
+        Field::choice(
             "living_hinge_clip",
+            "ui.living_hinge.clip",
             &mut h.clip,
             &["ui.living_hinge.run_out", "ui.living_hinge.shorten", "ui.living_hinge.whole"],
         )
-    });
-    enter |= tipped(ui, "ui.living_hinge.margin_tip", |ui| expr_row(ui, "ui.living_hinge.margin", &mut h.margin));
+        .with_help(tr!(app, "ui.living_hinge.clip_tip")),
+        Field::expr("living_hinge_margin", "ui.living_hinge.margin", &mut h.margin, "").with_help(tr!(app, "ui.living_hinge.margin_tip")),
+    ]);
+    let enter = render(host, fields);
     if let Some(reply) = &app.preview.report {
-        let lines = report_lines(&app.session.doc, reply);
-        for (i, line) in lines.iter().enumerate() {
-            let r = ui.label(line);
+        let outline = crate::length_input::shown(&app.session.doc, reply.get("outline_length_mm").and_then(Value::as_f64).unwrap_or(0.0));
+        let mut lines = Vec::new();
+        for (i, ((id, _), line)) in report_args(&app.session.doc, reply).iter().zip(report_lines(&app.session.doc, reply)).enumerate() {
+            lines.push(Report::line(id, line));
+            // The cut line's note: how long the plate's own outline is, to compare.
             if i == 2 {
-                let outline = reply.get("outline_length_mm").and_then(Value::as_f64).unwrap_or(0.0);
-                let outline = crate::length_input::shown(&app.session.doc, outline);
-                r.backing_on_hover_text(solidcraft_ui_text::locale().format("ui.living_hinge.report_cut_tip", &[("outline", &outline)]));
+                let tip = "ui.living_hinge.report_cut_tip";
+                lines.push(Report::Note(tip.into(), solidcraft_ui_text::locale().format(tip, &[("outline", &outline)])));
             }
         }
+        render(host, [Field::content("living_hinge_summary", Content::Report(&lines))]);
         if let Some(slow) = slow_warning(reply) {
-            let t = solidcraft_theme::Tokens::get();
-            ui.add(egui::Label::new(egui::RichText::new(slow).color(t.warning).size(t.font_small)).wrap());
+            render(host, [Field::warning("living_hinge_slow", &slow)]);
         }
     }
     enter
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn living_hinge_anchor_takes_the_origin_and_snap_points() {
         use crate::viewport::Hit;
-        use solidcraft_kernel::living_hinge::Vec3;
+        use cad_values::Vec3;
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| {
             s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
