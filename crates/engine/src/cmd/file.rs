@@ -4919,42 +4919,80 @@ fn export_laid_to(
 /// The cosmetic threads and tapped holes `which` names, by feature name: every one for `All`.
 /// A named feature that is not a thread or a tapped hole is refused, as is a name no feature has;
 /// one already modelled is left as it is.
-fn cosmetic_threads(s: &Session, which: &crate::schema::file::ModelThreads) -> Result<Vec<String>> {
+fn cosmetic_threads(s: &Session, which: &crate::schema::file::ModelThreads) -> Result<Vec<(u64, String)>> {
     use solidcraft_doc::FeatureKind;
     let thread = |k: &FeatureKind| match k {
         FeatureKind::Thread { modeled, .. } => Some(*modeled),
         FeatureKind::Hole { thread: Some(_), modeled, .. } => Some(*modeled),
         _ => None,
     };
-    let features = || s.doc.features.iter().filter(|f| !f.suppressed);
+    // Features the export builds: not suppressed and before the history marker.
+    let end = s.doc.marker.unwrap_or(s.doc.features.len());
+    let features = || s.doc.features.iter().take(end).filter(|f| !f.suppressed);
+    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut add = |id: u64, name: &str| {
+        if !out.iter().any(|(seen, _)| *seen == id) {
+            out.push((id, name.to_string()));
+        }
+    };
     match which {
-        crate::schema::file::ModelThreads::All => Ok(features().filter(|f| thread(&f.kind) == Some(false)).map(|f| f.name.clone()).collect()),
+        crate::schema::file::ModelThreads::All => {
+            for f in features().filter(|f| thread(&f.kind) == Some(false)) {
+                add(f.id, &f.name);
+            }
+        }
         crate::schema::file::ModelThreads::Named(names) => {
-            let mut out = Vec::new();
             for name in names {
-                match features().find(|f| f.name == *name).map(|f| thread(&f.kind)) {
-                    Some(Some(false)) => out.push(name.clone()),
-                    Some(Some(true)) => {}
-                    Some(None) => return Err(bad("file.export", format!("`model_threads`: {name} is not a thread or a tapped hole"))),
-                    None => return Err(bad("file.export", format!("`model_threads`: no feature is named {name}"))),
+                // Every feature of that name, so same-named threads in two components both count.
+                let named: Vec<_> = features().filter(|f| f.name == *name).collect();
+                if named.is_empty() {
+                    return Err(bad("file.export", format!("`model_threads`: no feature is named {name}")));
+                }
+                for f in named {
+                    match thread(&f.kind) {
+                        Some(false) => add(f.id, &f.name),
+                        Some(true) => {}
+                        None => return Err(bad("file.export", format!("`model_threads`: {name} is not a thread or a tapped hole"))),
+                    }
                 }
             }
-            Ok(out)
         }
     }
+    Ok(out)
 }
 
 /// `file.export` with the threads `which` names modelled in the file only (#24613): a scratch
 /// copy of the session takes each of them as modelled and writes the file, and the design itself
-/// is not touched. A thread the copy cannot model stays cosmetic in the file, and a warning says
-/// which and why.
+/// is not touched. A thread the copy cannot model, or whose modelling makes a later feature fail,
+/// stays cosmetic in the file, and a warning says which and why.
 fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schema::file::ModelThreads) -> Result<Value> {
-    let names = cosmetic_threads(s, which)?;
+    let threads = cosmetic_threads(s, which)?;
     let mut copy = s.scratch();
     let mut warnings = Vec::new();
-    for name in &names {
-        if let Err(e) = copy.execute("timeline.edit", &json!({"feature": name, "set": {"modeled": true}})) {
-            warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: modelling it failed ({e})")));
+    let mut modelled = 0usize;
+    for (id, name) in &threads {
+        match copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": true}})) {
+            Err(e) => warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: modelling it failed ({e})"))),
+            Ok(reply) => {
+                let broken: Vec<String> = reply
+                    .get("failing")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter().filter_map(|f| f.get("feature").map(|n| n.as_str().map_or_else(|| n.to_string(), str::to_string))).collect()
+                    })
+                    .unwrap_or_default();
+                if broken.is_empty() {
+                    modelled += 1;
+                } else {
+                    // Put the thread back, so the file holds the features as the design builds them.
+                    let back = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}}));
+                    let note = if back.is_ok() { "" } else { "; putting it back failed too" };
+                    warnings.push(Value::String(format!(
+                        "{name} stays a cosmetic thread in the file: modelling it made {} fail{note}",
+                        broken.join(", ")
+                    )));
+                }
+            }
         }
     }
     let mut rest = p.clone();
@@ -4963,7 +5001,7 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     }
     let mut out = export(&mut copy, &rest)?;
     if let Some(m) = out.as_object_mut() {
-        m.insert("modelled_threads".into(), json!(names.len().saturating_sub(warnings.len())));
+        m.insert("modelled_threads".into(), json!(modelled));
         if !warnings.is_empty() {
             match m.get_mut("warnings").and_then(Value::as_array_mut) {
                 Some(list) => list.extend(warnings),
