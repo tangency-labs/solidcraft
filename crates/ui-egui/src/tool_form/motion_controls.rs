@@ -3,7 +3,6 @@ use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::Transport;
-use solidcraft_ui_intent::form::Transport;
 
 fn short(v: f64) -> String {
     let a = v.abs();
