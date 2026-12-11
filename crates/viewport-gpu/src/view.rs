@@ -2298,6 +2298,8 @@ struct BlockGpu {
     /// The runs of each class (opaque, glass, faded, PBR) without the bodies out of the view, while
     /// some are ([`Batches::cull`]); `None`: every body is drawn.
     culled: Option<[Vec<std::ops::Range<u32>>; 4]>,
+    /// One indexed draw for the currently visible opaque runs, shared while their ranges match.
+    visible_opaque: Option<ClassGpu>,
 }
 
 fn class_gpu(
@@ -2333,6 +2335,23 @@ fn class_gpu(
     let count = u32::try_from(bytes.len() / 4).unwrap_or(u32::MAX);
     let indices = buffer_init(device, "sc_block_indices", &bytes, wgpu::BufferUsages::INDEX)?;
     Some(ClassGpu::Indexed { indices, count })
+}
+
+/// Pack visible vertex indices in their original draw order. Limit the upload on a moving
+/// camera to 64 KiB per draw eliminated, and at most 1 MiB for a block.
+fn visible_indices(runs: &[std::ops::Range<u32>]) -> Option<Vec<u8>> {
+    let saved_draws = runs.len().checked_sub(1)?;
+    let budget = saved_draws.min(16) * (64 << 10);
+    let count = runs.iter().try_fold(0usize, |n, run| n.checked_add(run.len()))?;
+    let bytes = count.checked_mul(4)?;
+    if bytes == 0 || bytes > budget {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(bytes);
+    for i in runs.iter().cloned().flatten() {
+        indices.extend_from_slice(&i.to_le_bytes());
+    }
+    Some(indices)
 }
 
 impl BlockGpu {
@@ -2371,7 +2390,7 @@ impl BlockGpu {
         };
         let lines = keep(old.as_ref(), |b| &b.lines, |b| b.lines.as_ref()).or_else(|| fresh(&bytes.lines, "sc_block_lines"));
         let hidden = keep(old.as_ref(), |b| &b.hidden, |b| b.hidden.as_ref()).or_else(|| fresh(&bytes.hidden, "sc_block_hidden"));
-        BlockGpu { cells: Default::default(), bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None }
+        BlockGpu { cells: Default::default(), bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None, visible_opaque: None }
     }
 
     fn class(&self, class: TriClass) -> Option<&ClassGpu> {
@@ -2385,7 +2404,8 @@ impl BlockGpu {
 
     /// Draw `class`'s triangles with the pipeline already set (`tally`: what is counted).
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, class: TriClass, tally: &Tally) {
-        self.draw_runs(pass, self.class(class), self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
+        let draw = if class == TriClass::Opaque { self.visible_opaque.as_ref().or(self.opaque.as_ref()) } else { self.class(class) };
+        self.draw_runs(pass, draw, self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
     }
 
     /// Draw the closed bodies' opaque and see-through triangles ([`BlockBytes::closed`]), as
@@ -3195,7 +3215,7 @@ impl Batches {
     /// Leave the blocks' bodies that are out of the view `vp` out of their draws: each class's
     /// runs without those bodies' vertices. Worked out again only when the view changes; a block
     /// with every body in view draws its runs as they are.
-    fn cull_blocks(&mut self, vp: &[[f32; 4]; 4], motions: &Motions, coarse_size: Option<[f32; 2]>) {
+    fn cull_blocks(&mut self, device: &wgpu::Device, vp: &[[f32; 4]; 4], motions: &Motions, coarse_size: Option<[f32; 2]>) {
         let culled_for = (*vp, motions.key(), coarse_size);
         if self.blocks_culled_for == Some(culled_for) {
             return;
@@ -3223,9 +3243,25 @@ impl Batches {
             } else {
                 block.bytes.bodies.iter().filter(|b| !placed_box_in_view(&motions.of(b.motion), &b.bounds, vp)).map(|b| b.vertices.clone()).collect()
             };
-            block.culled = (!hidden.is_empty()).then(|| {
+            let culled = (!hidden.is_empty()).then(|| {
                 [TriClass::Opaque, TriClass::Glass, TriClass::Faded, TriClass::Pbr].map(|class| runs_without(block.bytes.runs(class), &hidden))
             });
+            let opaque = culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]);
+            if coarse_size.is_none() || opaque.is_none() {
+                block.visible_opaque = None;
+            } else if opaque != block.culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]) || block.visible_opaque.is_none() {
+                block.visible_opaque = opaque.and_then(|runs| {
+                    let ClassGpu::Runs(original) = block.opaque.as_ref()? else { return None };
+                    if runs.len() <= original.len() {
+                        return None;
+                    }
+                    let bytes = visible_indices(runs)?;
+                    let count = u32::try_from(bytes.len() / 4).ok()?;
+                    let indices = buffer_init(device, "sc_visible_opaque", &bytes, wgpu::BufferUsages::INDEX)?;
+                    Some(ClassGpu::Indexed { indices, count })
+                });
+            }
+            block.culled = culled;
         }
     }
 
@@ -3263,7 +3299,7 @@ impl Batches {
             set_hover_flag(&mut self.instanced, d, row, false);
         }
         let lod_px = coarse_lod_px.unwrap_or(LOD_PX).clamp(LOD_PX, 8.0);
-        self.cull_blocks(vp, motions, coarse_lod_px.map(|_| size));
+        self.cull_blocks(device, vp, motions, coarse_lod_px.map(|_| size));
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
             if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
@@ -8364,6 +8400,14 @@ mod glass_tests {
 
     /// Bodies out of the view are cut out of a class's runs, wherever they fall in them: inside
     /// a run, over its ends, across two runs, or not at all.
+    #[test]
+    fn batching_preserves_visible_triangle_order_and_bounds_uploads() {
+        let expected: Vec<_> = [3u32, 4, 5, 12, 13, 14, 15, 16, 17].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(super::visible_indices(&[3..6, 12..18]).unwrap(), expected);
+        assert!(super::visible_indices(&[]).is_none());
+        assert!(super::visible_indices(&[0..60000, 90000..90003]).is_none());
+    }
+
     #[test]
     fn runs_without_hidden_bodies() {
         let r = |v: &[(u32, u32)]| v.iter().map(|&(a, b)| a..b).collect::<Vec<_>>();
