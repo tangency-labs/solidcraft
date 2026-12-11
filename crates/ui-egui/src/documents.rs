@@ -121,9 +121,30 @@ impl DocSlot {
     /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
     pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
         if !busy_elsewhere && self.is_idle_for_background_release() {
-            self.session.release_background_forms();
+            free_forms_off_window(self.session.release_background_forms());
         }
     }
+}
+
+/// Free a left design's kernel forms on a thread of their own: those of a large import take half
+/// a second to free. The thread rests for as long as it frees, so that the window, which shares
+/// the memory allocator with it, is not held up when the design is gone back to at once. Where no
+/// thread starts (the browser has none) they are freed here, at once.
+fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
+    if forms.is_empty() {
+        return;
+    }
+    let _ = solidcraft_kernel::kernel_thread("left design").spawn(move || {
+        let mut began = web_time::Instant::now();
+        for form in forms {
+            drop(form);
+            let freeing = began.elapsed();
+            if freeing >= std::time::Duration::from_millis(1) {
+                std::thread::sleep(freeing);
+                began = web_time::Instant::now();
+            }
+        }
+    });
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -145,7 +166,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         crate::command_sketch::forget(app);
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
-        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
         return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
@@ -156,7 +177,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
         tool: app.tool.take(),
-        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone())),
+        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone())),
     }
 }
 
@@ -179,7 +200,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         Some((tab, context, back)) => {
             app.ui.tab = tab;
             app.ui.ribbon_context = context;
-            app.ui.sketch_return_tab = back;
+            app.ui.mode_return_tab = back;
         }
         None => {
             app.ui.ribbon_context = None;
@@ -347,6 +368,9 @@ pub struct Documents {
     /// switching tabs never hands one tab's parked chat to another tab's slot. Boxed so
     /// `Documents` / `SolveApp` does not double its inline stack footprint with a second `AgentChat`.
     parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
+    /// The last design closed: its picture on the GPU is let go of at the end of the frame
+    /// ([`SolveApp::retain_view_pictures`]).
+    pub(crate) last_closed: bool,
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
@@ -640,6 +664,15 @@ fn put_view(app: &mut SolveApp, v: DocView) {
     app.own_clipboard_stamp = v.own_clipboard_stamp;
     app.drawing_workspace = v.drawing;
     crate::edit_clipboard::drop_stale(app);
+}
+
+/// The design shown was closed: what the window kept to draw it goes, so that it is freed. A design
+/// only left for another tab keeps it: what the other one does not replace serves again on the way back.
+pub(crate) fn forget_closed(app: &mut SolveApp) {
+    app.preview.reset();
+    app.viewport.forget_design();
+    crate::point_clouds::forget();
+    crate::model_weld_symbols::forget_ties();
 }
 
 /// Put `slot` into the app and return what was there.
@@ -3400,9 +3433,13 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         app.cam = Camera::default();
         app.fit_view();
         put_view(app, DocView::default());
+        // Behind the start page neither the view nor the Browser asks about the blank design, and
+        // what they kept of the closed one would stay.
+        forget_closed(app);
+        crate::browser::forget_model(app);
         // The remembered views stay where they are kept, the closed design's just added.
         let view_memory = std::mem::take(&mut app.docs.view_memory);
-        app.docs = Documents { view_memory, ..Documents::default() };
+        app.docs = Documents { view_memory, last_closed: true, ..Documents::default() };
         if following {
             crate::agent_chat::rebind_turn_tab(app);
         }
@@ -3422,6 +3459,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         // Show `next_override` (if given) or a neighbour first, then drop this one.
         let next = next_override.filter(|&idx| idx < n && idx != i).unwrap_or_else(|| if i + 1 < n { i + 1 } else { i - 1 });
         switch(app, next);
+        forget_closed(app);
     }
     let mut closed = None;
     if let Some(mut slot) = app.docs.slots.remove(i) {
@@ -6266,6 +6304,55 @@ mod tests {
         let after = background.navigation[&parked].scenes.upload_slots_for_test();
         for (before, after) in uploads.iter().zip(&after) {
             assert!(!Arc::ptr_eq(before, after), "the background design keeps no scene of its parked view");
+        }
+    }
+
+    /// What the window keeps to draw a design goes when its tab closes, and the design is freed:
+    /// another design comes in, or the last one leaves the start page, behind which none is drawn.
+    #[test]
+    fn a_closed_design_is_freed() {
+        use std::sync::Arc;
+        for last in [false, true] {
+            let mut h = design_open();
+            h.app.preferences.show_home_on_startup = true;
+            // Scenes are built as for a GPU, though there is none here.
+            h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+                format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                depth: None,
+                samples: 1,
+                tess: false,
+                oit: false,
+                edges: false,
+            });
+            if !last {
+                open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+            }
+            // Placed, so that the model in place is a state of its own.
+            h.app.run("component.create", json!({"name": "Part"})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+            // Lit, and its faces looked up: more is kept of it.
+            h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body.clone() }];
+            h.frames(3);
+            assert!(crate::dialogs::planar_face(&h.app.session, &body, 0).is_some());
+            assert!(!h.app.viewport.blocks.lock().unwrap().is_empty(), "its scene was never built");
+            let s = &h.app.session;
+            let (model, doc, world) = (Arc::downgrade(&s.model.state()), Arc::downgrade(&s.doc), Arc::downgrade(&s.world_state().unwrap()));
+            assert!(!model.ptr_eq(&world));
+            let held = || [model.strong_count(), world.strong_count(), doc.strong_count()];
+            let tab = h.app.docs.active;
+            close(&mut h.app, tab, true);
+            assert_eq!(h.app.home.open, last, "only the last design leaves the start page");
+            // A worker still at it lets go when it is done.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                h.frame();
+                if held() == [0; 3] || std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+            assert_eq!(held(), [0; 3], "its model, placed model or document is held, last: {last}");
+            assert!(!last || h.app.viewport.blocks.lock().unwrap().is_empty(), "its scene is held");
         }
     }
 
@@ -9626,6 +9713,23 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
         request_quit(&mut a);
         assert!(a.docs.quitting.is_none());
+    }
+
+    /// The kernel forms a left design lets go of are freed off the window's thread.
+    #[test]
+    fn a_left_designs_kernel_forms_are_freed_off_the_window_thread() {
+        use std::sync::mpsc::{Sender, channel};
+        struct Probe(Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = channel();
+        let probe: solidcraft_kernel::LetGoForm = std::sync::Arc::new(Probe(tx));
+        free_forms_off_window(vec![probe]);
+        let freed_on = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("freed");
+        assert_ne!(freed_on, std::thread::current().id());
     }
 
     #[test]

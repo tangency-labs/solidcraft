@@ -233,6 +233,24 @@ fn plan_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, PLAN_MESHES.with(Cell::get) - before)
 }
 
+thread_local! {
+    static PLANNED_MESHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A reference mesh made on this thread from the display plan made already, the body not planned
+/// again for it.
+pub(super) fn count_planned_mesh() {
+    PLANNED_MESHES.with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and return its result alongside the reference meshes made on this thread while it ran
+/// from a display plan made already.
+pub(super) fn planned_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = PLANNED_MESHES.with(Cell::get);
+    let result = f();
+    (result, PLANNED_MESHES.with(Cell::get) - before)
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -3641,6 +3659,158 @@ fn a_hole_at_sketch_points_is_drilled_again_when_its_sketch_takes_another_kind_o
         model.evaluate(&doc);
         assert_eq!(model.state().sketch_keys.get(&sketch).copied(), key, "{cut}: the sketch's key does not tell the two planes apart");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "{cut}");
+    }
+}
+
+/// Gives box feature `id` the corner `at` and the size `size`.
+fn reshape(doc: &mut Document, id: u64, at: Vec3, size: [f64; 3]) {
+    if let FeatureKind::Box { corner, length, width, height, .. } = &mut doc.feature_mut(id).unwrap().kind {
+        *corner = point_expr(at);
+        (*length, *width, *height) = (size[0].to_string().into(), size[1].to_string().into(), size[2].to_string().into());
+    }
+}
+
+/// `model` holds what a fresh evaluation of `doc` makes, its warnings and notes too.
+fn assert_as_fresh(model: &Model, doc: &Document, what: &str) {
+    let said = |m: &Model| -> Vec<_> { m.results.iter().map(|r| (r.error.clone(), r.warning.clone(), r.info_note())).collect() };
+    let cold = cold_model(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", said(model));
+    assert_eq!(said(model), said(&cold), "{what}");
+    assert_eq!(full_eval_snapshot(model), full_eval_snapshot(&cold), "{what}");
+}
+
+/// Evaluates `doc` as `edit` changes it, which builds `rebuilt` features, then `doc` itself again
+/// without the whole models the cache kept, which builds none: both as a fresh evaluation does.
+fn edit_and_undo(model: &mut Model, doc: &Document, what: &str, rebuilt: usize, edit: impl FnOnce(&mut Document)) {
+    let mut edited = doc.clone();
+    edit(&mut edited);
+    model.evaluate(&edited);
+    assert_eq!(model.last_recomputed, rebuilt, "{what}");
+    assert_as_fresh(model, &edited, what);
+    undo_and_redo(model, std::iter::once(doc), what);
+}
+
+/// Evaluates each of `docs`, all evaluated before, without the whole models the cache kept:
+/// nothing is built again, and each is as a fresh evaluation makes it.
+fn undo_and_redo<'a>(model: &mut Model, docs: impl Iterator<Item = &'a Document>, what: &str) {
+    for doc in docs {
+        model.cache.lock().unwrap().forget_states();
+        model.evaluate(doc);
+        assert_eq!(model.last_recomputed, 0, "{what}, undone");
+        assert_as_fresh(model, doc, what);
+    }
+}
+
+/// A tapped hole at points of a sketch reads every body of the model, as its thread is looked for
+/// on any of them, and so does a hole that names none: a change undone brings its result back, its
+/// threads too, and anything it reads changed drills it again.
+#[test]
+fn a_tapped_hole_at_sketch_points_comes_back_with_an_undo() {
+    // Naming the body it cuts, and cutting any of its component's.
+    for named in [true, false] {
+        let mut doc = Document::new("Tapped holes");
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 10.0]);
+        block(&mut doc, "Far", Vec3::new(60.0, 60.0, -20.0), [12.0, 12.0, 6.0]);
+        let (plate, far) = (doc.features[0].id, doc.features[1].id);
+        let mut sk = Sketch::new();
+        let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+        let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+        let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+        let at = |height: &str| PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: height.into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: at("10 mm"), sketch: sk }, Some("Points")).unwrap();
+        let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "4.2", "thread": "M5",
+            "points": {"sketch": sketch, "ids": ids},
+        }))
+        .unwrap();
+        let hole = doc.add_feature(hole_kind, Some("Taps")).unwrap();
+        if named {
+            doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_as_fresh(&model, &doc, "made");
+        assert_eq!(model.state().threads.len(), 2);
+        let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole)).expect("the hole knows what it reads");
+        assert_eq!((reads.bodies, reads.sketches), (vec![0, 1], vec![sketch]), "every body and its sketch");
+
+        // The bodies: the one it cuts, and one away from it, under a hole, hidden, gone or new.
+        edit_and_undo(&mut model, &doc, "the plate grows", 2, |d| reshape(d, plate, Vec3::new(-20.0, -20.0, 0.0), [40.0, 44.0, 10.0]));
+        edit_and_undo(&mut model, &doc, "the block grows", 2, |d| reshape(d, far, Vec3::new(60.0, 60.0, -20.0), [12.0, 12.0, 9.0]));
+        edit_and_undo(&mut model, &doc, "the block under a hole", 2, |d| reshape(d, far, Vec3::new(-1.0, -6.0, -20.0), [12.0, 12.0, 6.0]));
+        edit_and_undo(&mut model, &doc, "the block hidden", 0, |d| d.visibility.hidden_bodies = vec!["Far".into()]);
+        edit_and_undo(&mut model, &doc, "the block suppressed", 1, |d| d.feature_mut(far).unwrap().suppressed = true);
+        // The same bodies as with it suppressed, so that result comes back.
+        edit_and_undo(&mut model, &doc, "the block gone", 0, |d| {
+            d.features.remove(1);
+        });
+        edit_and_undo(&mut model, &doc, "the block in another part", 2, |d| d.feature_mut(far).unwrap().component = part);
+        edit_and_undo(&mut model, &doc, "a new block under a hole", 2, |d| {
+            block(d, "New", Vec3::new(-16.0, -6.0, -20.0), [12.0, 12.0, 6.0]);
+            let new = d.features.pop().unwrap();
+            d.features.insert(2, new);
+        });
+        edit_and_undo(&mut model, &doc, "another body under the plate's name", 2, |d| {
+            d.feature_mut(plate).unwrap().kind = FeatureKind::Cylinder {
+                base: point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "20".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            };
+        });
+        // Its sketch.
+        edit_and_undo(&mut model, &doc, "a point moves", 2, |d| d.sketch_mut(sketch).unwrap().points[second].pos = Vec2::new(-12.0, 3.0));
+        edit_and_undo(&mut model, &doc, "the sketch's plane moves", 2, |d| {
+            if let FeatureKind::Sketch { plane, .. } = &mut d.feature_mut(sketch).unwrap().kind {
+                *plane = at("8 mm");
+            }
+        });
+        // Its own definition.
+        edit_and_undo(&mut model, &doc, "another size", 1, |d| {
+            if let FeatureKind::Hole { thread, diameter, .. } = &mut d.feature_mut(hole).unwrap().kind {
+                (*thread, *diameter) = (Some("M6".into()), "5".into());
+            }
+        });
+        edit_and_undo(&mut model, &doc, "a class", 1, |d| {
+            if let FeatureKind::Hole { thread_class, .. } = &mut d.feature_mut(hole).unwrap().kind {
+                *thread_class = Some("6H".into());
+            }
+        });
+        edit_and_undo(&mut model, &doc, "a thread depth", 1, |d| {
+            if let FeatureKind::Hole { thread_depth, .. } = &mut d.feature_mut(hole).unwrap().kind {
+                *thread_depth = Some("4".into());
+            }
+        });
+        edit_and_undo(&mut model, &doc, "a depth", 1, |d| {
+            if let FeatureKind::Hole { depth, .. } = &mut d.feature_mut(hole).unwrap().kind {
+                *depth = Some("7".into());
+            }
+        });
+
+        // A modelled thread may read anything, as before; undone, the cosmetic one comes back.
+        let mut modelled = doc.clone();
+        if let FeatureKind::Hole { modeled, .. } = &mut modelled.feature_mut(hole).unwrap().kind {
+            *modeled = true;
+        }
+        model.evaluate(&modelled);
+        assert_eq!(model.last_recomputed, 1, "{:?}", model.results);
+        assert!(model.state().threads.is_empty() && model.state().modelled_threads.contains_key(&hole), "{:?}", model.results);
+        assert!(modelled.feature(hole).unwrap().reads(&modelled, &BTreeMap::new(), &model.state_before(hole)).is_none());
+        undo_and_redo(&mut model, std::iter::once(&doc), "a modelled thread");
+
+        // Several edits undone one by one, then made again.
+        let steps = [40.0, 42.0, 46.0, 50.0].map(|width| {
+            let mut d = doc.clone();
+            reshape(&mut d, plate, Vec3::new(-20.0, -20.0, 0.0), [40.0, width, 10.0]);
+            d
+        });
+        for d in &steps {
+            model.evaluate(d);
+        }
+        undo_and_redo(&mut model, steps.iter().rev().chain(&steps), "the plate's width");
     }
 }
 
@@ -13172,6 +13342,107 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+/// A plate, a block away from it, and a rectangle (`y[0]` to `y[1]` across the plate) of a sketch
+/// under it extruded Through All with no target bodies: the plate, the block, the sketch and the
+/// extrude, in this order.
+fn plate_run_through(operation: Operation, y: [f64; 2]) -> Document {
+    let mut doc = Document::new("Through all");
+    block(&mut doc, "Plate", Vec3::ZERO, [40.0, 30.0, 10.0]);
+    block(&mut doc, "Far", Vec3::new(100.0, 12.0, 20.0), [20.0, 5.0, 6.0]);
+    let mut sk = Sketch::new();
+    let p = [(10.0, y[0]), (20.0, y[0]), (20.0, y[1]), (10.0, y[1])].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+    for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[3]), (p[3], p[0])] {
+        sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+    }
+    let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "-2 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("Sk")).unwrap();
+    let extent: Extent = serde_json::from_value(serde_json::json!({"distance": "1", "direction": "symmetric", "through_all": true})).unwrap();
+    let kind = FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation, targets: Vec::new(), thin: None };
+    doc.add_feature(kind, Some("Run")).unwrap();
+    doc
+}
+
+/// An Extrude Through All with no target bodies reads every body of the model, each of which says
+/// how far it runs: a change undone brings its result back, and any body, its sketch or its own
+/// definition changed builds it again. (A join shows how far it ran; a cut does not.)
+#[test]
+fn a_through_all_extrude_with_no_targets_comes_back_with_an_undo() {
+    for operation in [Operation::Cut, Operation::Join] {
+        let mut doc = plate_run_through(operation, [10.0, 20.0]);
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        let [plate, far, sketch, run] = [0, 1, 2, 3].map(|i: usize| doc.features[i].id);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_as_fresh(&model, &doc, "made");
+        let reads = doc.feature(run).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(run)).expect("the extrude knows what it reads");
+        assert_eq!((reads.bodies, reads.sketches), (vec![0, 1], vec![sketch]), "every body and its sketch");
+        let before = volume(&model, "Plate");
+
+        // The bodies: the plate, and one away from it, in the extrude's way, hidden, gone or new.
+        edit_and_undo(&mut model, &doc, "the plate grows", 2, |d| reshape(d, plate, Vec3::ZERO, [50.0, 30.0, 10.0]));
+        edit_and_undo(&mut model, &doc, "the block grows", 2, |d| reshape(d, far, Vec3::new(100.0, 12.0, 20.0), [20.0, 5.0, 16.0]));
+        edit_and_undo(&mut model, &doc, "the block in the way", 2, |d| reshape(d, far, Vec3::new(12.0, 12.0, 20.0), [20.0, 5.0, 6.0]));
+        edit_and_undo(&mut model, &doc, "the block hidden", 0, |d| d.visibility.hidden_bodies = vec!["Far".into()]);
+        edit_and_undo(&mut model, &doc, "the block suppressed", 1, |d| d.feature_mut(far).unwrap().suppressed = true);
+        // The same bodies as with it suppressed, so that result comes back.
+        edit_and_undo(&mut model, &doc, "the block gone", 0, |d| {
+            d.features.remove(1);
+        });
+        edit_and_undo(&mut model, &doc, "the block in another part", 2, |d| d.feature_mut(far).unwrap().component = part);
+        edit_and_undo(&mut model, &doc, "a new block in the way", 2, |d| {
+            block(d, "New", Vec3::new(15.0, 15.0, 40.0), [10.0, 10.0, 5.0]);
+            let new = d.features.pop().unwrap();
+            d.features.insert(2, new);
+        });
+        edit_and_undo(&mut model, &doc, "another body under the plate's name", 2, |d| {
+            d.feature_mut(plate).unwrap().kind = FeatureKind::Cylinder {
+                base: point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "30".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            };
+        });
+        // Its sketch.
+        edit_and_undo(&mut model, &doc, "a corner moves", 2, |d| {
+            let points = &mut d.sketch_mut(sketch).unwrap().points;
+            points.iter_mut().find(|p| p.pos.x > 15.0 && p.pos.y > 15.0).unwrap().pos = Vec2::new(22.0, 22.0);
+        });
+        edit_and_undo(&mut model, &doc, "the sketch's plane moves", 2, |d| {
+            if let FeatureKind::Sketch { plane, .. } = &mut d.feature_mut(sketch).unwrap().kind {
+                *plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "-3 mm".into() };
+            }
+        });
+        // Its own definition.
+        edit_and_undo(&mut model, &doc, "one way", 1, |d| {
+            if let FeatureKind::Extrude { extent, .. } = &mut d.feature_mut(run).unwrap().kind {
+                extent.direction = crate::Direction::Positive;
+            }
+        });
+
+        // Several edits undone one by one, then made again: the block's height is the join's.
+        let steps = [6.0, 10.0, 14.0, 18.0].map(|height| {
+            let mut d = doc.clone();
+            reshape(&mut d, far, Vec3::new(100.0, 12.0, 20.0), [20.0, 5.0, height]);
+            d
+        });
+        for d in &steps {
+            model.evaluate(d);
+        }
+        assert_eq!(volume(&model, "Plate") > before + 1.0, operation == Operation::Join, "the tallest block's reach");
+        undo_and_redo(&mut model, steps.iter().rev().chain(&steps), "the block's height");
+    }
+
+    // A cut that splits the plate says so again when it comes back.
+    let doc = plate_run_through(Operation::Cut, [-5.0, 35.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results[3].cut_split_note().is_some(), "{:?}", model.results[3]);
+    edit_and_undo(&mut model, &doc, "a split plate grows", 2, |d| reshape(d, doc.features[0].id, Vec3::ZERO, [50.0, 30.0, 10.0]));
+    assert!(model.results[3].cut_split_note().is_some(), "{:?}", model.results[3]);
+}
+
 #[test]
 fn a_walk_maps_the_timeline_once_however_many_features_read_bodies() {
     // Every cut reads where the bodies of its part are placed, and finds a body's part through the
@@ -13803,6 +14074,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         fitted: None,
         tapered: None,
         kept_separate: None,
+        cut_split: None,
         grown: None,
         tab_slot: None,
         pattern_left_out: None,
@@ -15690,6 +15962,65 @@ mod plan_mesh_once_tests {
         assert_eq!(evaluated, 1, "no reference mesh made yet: the plan is evaluated, as before");
     }
 
+    /// A reference mesh asked for after the Normal plan is made takes that plan, and is to the bit
+    /// the one a body that plans again for it has; a plan at another level is not taken. The two
+    /// bodies are made apart: the kernel's recent meshes answer for a record meshed before.
+    #[test]
+    fn a_reference_mesh_takes_the_normal_plan_made_before_it() {
+        let seed = 0x5EED_0230_0000_0001;
+        for ((name, body), (_, again)) in bodies(seed, 8).into_iter().zip(bodies(seed, 8)) {
+            let old = fresh(&name, &again).mesh();
+            let mb = fresh(&name, &body);
+            mb.warm_plan_in_place(DisplayQuality::Fine);
+            mb.warm_plan_in_place(DisplayQuality::Normal);
+            let (mesh, taken) = planned_meshes(|| mb.mesh());
+            assert_eq!(taken, 1, "{name}");
+            assert_eq!(bits(&mesh), bits(&old), "{name}");
+
+            let fine = fresh(&name, &body);
+            fine.warm_plan_in_place(DisplayQuality::Fine);
+            let (mesh, taken) = planned_meshes(|| fine.mesh());
+            assert_eq!(taken, 0, "{name}: no plan at the reference mesh's tolerance");
+            assert_eq!(bits(&mesh), bits(&old), "{name}");
+        }
+        // A body with no plan is meshed as ever.
+        let mesh_body = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+        let mb = fresh("Mesh", &mesh_body);
+        mb.warm_plan_in_place(DisplayQuality::Normal);
+        let (mesh, taken) = planned_meshes(|| mb.mesh());
+        assert!(taken == 0 && bits(&mesh) == bits(&fresh("Mesh", &mesh_body).mesh()));
+    }
+
+    /// A placed copy's mesh takes its definition's plan, made once for every copy where the
+    /// definition stands, and is the mesh it was to the bit; no moved plan is made for it.
+    #[test]
+    fn a_placed_copys_mesh_takes_its_definitions_plan() {
+        let m = crate::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7);
+        let body = || kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 8.0).unwrap();
+        let copies = || {
+            let source = fresh("Part", &body());
+            let moved = kernel::transform_matrix(&source.body, m).unwrap();
+            [0, 1].map(|_| {
+                let mut p = fresh("Copy", &moved);
+                p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &m).unwrap()));
+                p
+            })
+        };
+        let old = copies().map(|c| c.mesh());
+        let new = copies();
+        let (meshes, taken) = planned_meshes(|| {
+            new.each_ref().map(|c| {
+                c.warm_plan_in_place(DisplayQuality::Normal);
+                c.mesh()
+            })
+        });
+        assert_eq!(taken, 1, "the definition is planned and meshed once");
+        for ((mesh, old), copy) in meshes.iter().zip(&old).zip(&new) {
+            assert_eq!(bits(mesh), bits(old));
+            assert!(copy.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
+        }
+    }
+
     /// The bench's bodies: the fixed-seed solids, a plate with a grid of 20 holes cut through it and
     /// a block with its four upright edges rounded: many faces and curved edges, where evaluating a
     /// plan and flagging its edges costs the most.
@@ -16564,4 +16895,32 @@ fn an_import_warning_names_every_refused_solid_first() {
     // nothing refused: the first three as before
     assert_eq!(crate::eval::import_warning(&["a", "b", "c", "d"]).as_deref(), Some("a; b; c (+1 more)"));
     assert_eq!(crate::eval::import_warning::<&str>(&[]), None);
+}
+
+/// A Pattern or Mirror before a sketch that replays it reads the sketch's definition from
+/// wherever it is in the timeline, so adopting the sketch must fingerprint from that replay too.
+#[test]
+fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
+    let mut doc = Document::new("replay before sketch");
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("S")).unwrap();
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: vec![crate::FeatureId(sketch)],
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: Vec::new(),
+                combine: false,
+                placements: Vec::new(),
+            },
+            Some("M"),
+        )
+        .unwrap();
+    // The replay comes first in the timeline, its source after it.
+    let at = doc.features.iter().position(|f| f.id == mirror).unwrap();
+    let mirror = doc.features.remove(at);
+    let mirror_id = mirror.id;
+    let sketch_at = doc.features.iter().position(|f| f.id == sketch).unwrap();
+    doc.features.insert(sketch_at, mirror);
+    assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
+    assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
 }
