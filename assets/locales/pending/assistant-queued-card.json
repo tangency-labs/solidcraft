@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.agent_chat_queued_messages": "Queued messages",
+    "ui.agent_chat_queued_collapse": "Collapse queued messages",
+    "ui.agent_chat_queued_expand": "Expand queued messages"
+  },
+  "fr": {
+    "ui.agent_chat_queued_messages": "Messages en file",
+    "ui.agent_chat_queued_collapse": "Réduire les messages en file",
+    "ui.agent_chat_queued_expand": "Déplier les messages en file"
+  },
+  "de": {
+    "ui.agent_chat_queued_messages": "Nachrichten in der Warteschlange",
+    "ui.agent_chat_queued_collapse": "Warteschlange einklappen",
+    "ui.agent_chat_queued_expand": "Warteschlange ausklappen"
+  },
+  "ko": {
+    "ui.agent_chat_queued_messages": "대기 중인 메시지",
+    "ui.agent_chat_queued_collapse": "대기 중인 메시지 접기",
+    "ui.agent_chat_queued_expand": "대기 중인 메시지 펼치기"
+  },
+  "ar": {
+    "ui.agent_chat_queued_messages": "الرسائل في قائمة الانتظار",
+    "ui.agent_chat_queued_collapse": "طيّ الرسائل المنتظرة",
+    "ui.agent_chat_queued_expand": "توسيع الرسائل المنتظرة"
+  },
+  "he": {
+    "ui.agent_chat_queued_messages": "הודעות בתור",
+    "ui.agent_chat_queued_collapse": "כיווץ ההודעות שבתור",
+    "ui.agent_chat_queued_expand": "הרחבת ההודעות שבתור"
+  },
+  "ja": {
+    "ui.agent_chat_queued_messages": "送信待ちメッセージ",
+    "ui.agent_chat_queued_collapse": "送信待ちメッセージを折りたたむ",
+    "ui.agent_chat_queued_expand": "送信待ちメッセージを展開する"
+  },
+  "vi": {
+    "ui.agent_chat_queued_messages": "Tin nhắn đang chờ",
+    "ui.agent_chat_queued_collapse": "Thu gọn tin nhắn đang chờ",
+    "ui.agent_chat_queued_expand": "Mở rộng tin nhắn đang chờ"
+  },
+  "zh": {
+    "ui.agent_chat_queued_messages": "排队消息",
+    "ui.agent_chat_queued_collapse": "折叠排队消息",
+    "ui.agent_chat_queued_expand": "展开排队消息"
+  }
+}

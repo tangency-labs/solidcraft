@@ -664,8 +664,13 @@ pub struct AgentChat {
     pub pending: Vec<Pending>,
     /// The queued message being edited, and its text so far.
     pub pending_edit: Option<(usize, String)>,
+    /// Whether the queued-messages card is folded into its single header bar.
+    pub(super) pending_collapsed: bool,
     /// Send now was pressed: the queue goes as soon as the cancelled turn has ended.
     steering: bool,
+    /// When set alongside `steering`, only this queued message index is sent on turn end; the
+    /// remaining queued messages stay in order for subsequent turns.
+    steer_index: Option<usize>,
     /// The turn was stopped: its queue is not sent by itself.
     stopped: bool,
     /// Why the last turn ended.
@@ -3133,10 +3138,34 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     let chat = &mut app.agent_chat;
     chat.pending_edit = None;
+    chat.steer_index = None;
+    chat.pending_collapsed = false;
     if chat.pending.is_empty() {
         return;
     }
     let all = std::mem::take(&mut chat.pending);
+    submit_pending_items(app, ctx, all, max, interrupted);
+}
+
+/// Send a single queued message at `index`, keeping any other queued messages in order.
+fn send_single_pending(app: &mut SolveApp, ctx: &egui::Context, index: usize, interrupted: bool) {
+    let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
+    let chat = &mut app.agent_chat;
+    if index >= chat.pending.len() {
+        return;
+    }
+    chat.pending_edit = None;
+    chat.steer_index = None;
+    let item = chat.pending.remove(index);
+    if chat.pending.is_empty() {
+        chat.pending_collapsed = false;
+    }
+    submit_pending_items(app, ctx, vec![item], max, interrupted);
+}
+
+/// Merge and submit one or more [`Pending`] entries respecting attachment caps.
+fn submit_pending_items(app: &mut SolveApp, ctx: &egui::Context, all: Vec<Pending>, max: usize, interrupted: bool) {
+    let chat = &mut app.agent_chat;
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();
@@ -3189,12 +3218,28 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
     if app.agent_chat.pending.is_empty() {
         return;
     }
+    app.agent_chat.steer_index = None;
     if app.agent_chat.state() == State::Busy {
         app.agent_chat.steering = true;
         app.agent_chat.stopped = false;
         interrupt(app);
     } else {
         send_queue(app, ctx, false);
+    }
+}
+
+/// Send one specific queued message now, leaving any remaining queued messages in order.
+pub fn send_pending_now(app: &mut SolveApp, ctx: &egui::Context, index: usize) {
+    if index >= app.agent_chat.pending.len() {
+        return;
+    }
+    if app.agent_chat.state() == State::Busy {
+        app.agent_chat.steering = true;
+        app.agent_chat.steer_index = Some(index);
+        app.agent_chat.stopped = false;
+        interrupt(app);
+    } else {
+        send_single_pending(app, ctx, index, false);
     }
 }
 
@@ -3259,10 +3304,12 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.by_path.clear();
     chat.loading.clear();
     chat.pending_edit = None;
+    chat.pending_collapsed = false;
     chat.queued = None;
     chat.last = None;
     chat.unfinished = None;
     chat.steering = false;
+    chat.steer_index = None;
     chat.stopped = false;
     chat.unread_done = false;
     chat.ended = None;
@@ -3309,8 +3356,18 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
     let chat = &mut app.agent_chat;
     if index < chat.pending.len() {
         chat.pending.remove(index);
+        if let Some(target) = chat.steer_index {
+            if target == index {
+                chat.steer_index = None;
+            } else if target > index {
+                chat.steer_index = Some(target - 1);
+            }
+        }
     }
     chat.pending_edit = None;
+    if chat.pending.is_empty() {
+        chat.pending_collapsed = false;
+    }
 }
 
 /// The turn ended: the queue goes on its own after a normal end, and after a Send now; not after
@@ -3320,6 +3377,7 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
 fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool) {
     let reason = app.agent_chat.ended.take().unwrap_or_default();
     let steering = std::mem::take(&mut app.agent_chat.steering);
+    let steer_index = app.agent_chat.steer_index.take();
     if app.agent_chat.state() != State::Ready || app.agent_chat.pending.is_empty() {
         return;
     }
@@ -3328,7 +3386,11 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool)
         return;
     }
     if steering && !matches!(reason.as_str(), "auth" | "error") {
-        send_queue(app, ctx, reason == "cancelled");
+        if let Some(index) = steer_index.filter(|&i| i < app.agent_chat.pending.len()) {
+            send_single_pending(app, ctx, index, reason == "cancelled");
+        } else {
+            send_queue(app, ctx, reason == "cancelled");
+        }
     } else if !app.agent_chat.stopped && reason.is_empty() {
         send_queue(app, ctx, false);
     }
@@ -4520,6 +4582,7 @@ fn after_turn_background(
 ) {
     let reason = chat.ended.take().unwrap_or_default();
     let steering = std::mem::take(&mut chat.steering);
+    let steer_index = chat.steer_index.take();
     if chat.state() != State::Ready || chat.pending.is_empty() {
         return;
     }
@@ -4533,7 +4596,14 @@ fn after_turn_background(
     let takes_paths = agents::pick_entry(entries, chat.agent_id.as_deref(), &preferences.agent_default).is_some_and(|e| !e.kind.is_api());
     let max = if takes_paths { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     chat.pending_edit = None;
-    let all = std::mem::take(&mut chat.pending);
+    let all = if steering && let Some(index) = steer_index.filter(|&i| i < chat.pending.len()) {
+        vec![chat.pending.remove(index)]
+    } else {
+        std::mem::take(&mut chat.pending)
+    };
+    if chat.pending.is_empty() {
+        chat.pending_collapsed = false;
+    }
     let image = all.iter().any(|p| p.image);
     let mut files = Vec::new();
     let mut context = Context::default();

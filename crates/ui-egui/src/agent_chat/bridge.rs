@@ -719,10 +719,12 @@ fn clear_conversation(
     chat.pending.clear();
     chat.by_path.clear();
     chat.pending_edit = None;
+    chat.pending_collapsed = false;
     chat.queued = None;
     chat.last = None;
     chat.unfinished = None;
     chat.steering = false;
+    chat.steer_index = None;
     chat.stopped = false;
     chat.ended = None;
     chat.seen = None;
