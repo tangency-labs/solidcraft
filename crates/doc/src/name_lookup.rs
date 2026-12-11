@@ -3016,7 +3016,7 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 }
 
 /// A thread's numbered piece of a round side (`F1:side#2`) found as the whole side: it is the one
-/// face of its stem, a cylinder or cone, and the saved pick lies on it (#16602). A thread wants
+/// face of its stem, a cylinder or cone (#16602). The pick may predate a diameter edit. A thread wants
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
@@ -3028,7 +3028,8 @@ fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Opti
     if !round {
         return None;
     }
-    on_face(body, face, pick)
+    let nearest = solidcraft_kernel::point_closest(pick, &body.body, solidcraft_kernel::Members::Faces(&[face])).ok()??;
+    Some((face, nearest.to))
 }
 
 /// The one verified face a numbered name's stem finds on `body`, and that stem.

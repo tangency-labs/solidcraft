@@ -5875,3 +5875,53 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// A stable whole side follows the sketch diameter, including a pre-SMLib piece name.
+/// Cosmetic stock is π 6² 40; modelled stock loses 40/P identical groove sections.
+#[test]
+fn a_thread_follows_an_edited_sketch_diameter_with_a_numbered_whole_side() {
+    for modeled in [false, true] {
+        for radius in [4.97, 5.0] {
+            for numbered in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name": "D", "expression": "10 mm"}));
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": "D"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 40}));
+                run(&mut s, "solid.thread", json!({"face": [radius, 0, 20], "modeled": modeled}));
+                let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                let thread = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+                thread["face"] = json!([radius, 0, 20]);
+                thread["face_names"] = json!([if numbered { "F2:side:c1#1" } else { "F2:side:c1" }]);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+                run(&mut reopened, "parameters.change", json!({"name": "D", "expression": "12 mm"}));
+                assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+                assert_eq!(reopened.model.state().threads[0].major_diameter, 12.0);
+                let want = PI * 36.0 * 40.0 - if modeled { 40.0 / 1.75 * ext_turn(12.0, 1.75, 6.0) } else { 0.0 };
+                let got = exact_volume(&reopened, "Body1");
+                assert!((got - want).abs() < want * 2e-4, "{got} vs {want}");
+                assert!((over_crests(&reopened, "Body1") - 12.0).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_numbered_thread_side_with_several_pieces_refuses_an_off_surface_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40}));
+    // Opposite full-height keyways split the side, while the central core joins the body.
+    run(&mut s, "solid.box", json!({"corner": [4, -1, -1], "length": 6, "width": 2, "height": 42, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -1, -1], "length": 6, "width": 2, "height": 42, "operation": "cut"}));
+    let names = solidcraft_doc::naming::face_names(s.model.state().body("Body1").unwrap());
+    let sides: Vec<_> = names.iter().filter(|n| n.starts_with("F1:side")).collect();
+    assert!(sides.len() > 1, "the slot must split the named side: {names:?}");
+    run(&mut s, "solid.thread", json!({"face": [0, 5, 10], "modeled": false}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let thread = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    thread["face_names"] = json!(["F1:side#99"]);
+    thread["face"] = json!([4, 0, 10]);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("no longer exists"))));
+}
