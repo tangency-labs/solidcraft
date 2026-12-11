@@ -550,8 +550,12 @@ fn a_double_click_on_a_construction_row_edits_it() {
 
     let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
     let component = part["component"].as_u64().unwrap();
-    let placement = occurrence_key(&[part["occurrence"].as_u64().unwrap()]);
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let placement = occurrence_key(&[occurrence]);
     let peg = h.app.run("construct.plane.offset", json!({"base":"XY","offset":30,"name":"Peg"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("component.activate", json!({"component":0})).unwrap();
     h.app.tree.expanded.insert(placement.clone());
     h.app.tree.expanded.insert(format!("{placement}/construction"));
@@ -560,6 +564,19 @@ fn a_double_click_on_a_construction_row_edits_it() {
     h.frames(30);
     assert_eq!(editing(&h), Some(peg), "the component's plane's editor opens");
     assert_eq!(h.app.session.active_component, component, "with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+
+    // The component's sketch, opened from its row, finishes, and the plane is still edited
+    // with the component active.
+    h.app.edit_sketch_in(sketch, Some((component, &[occurrence])));
+    h.settle();
+    assert_eq!((h.app.session.active_sketch, h.app.session.active_component), (Some(sketch), component));
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the component's sketch finishes");
+    assert_eq!(editing(&h), Some(peg), "the plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "still with its component active");
     close(&mut h);
     assert_eq!(h.app.session.active_component, 0, "the design is active again");
 }
