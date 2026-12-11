@@ -442,8 +442,9 @@ refusing it would leave the zero-area lens, whose two edges already coincide wit
 neither topology meets invariant 7 until the sliver is not built. After a boolean, the lens that
 `SmFace` test 33 refuses (`collapse_proved_coincident_two_edge_faces`) is collapsed once
 `Curve::proved_together` encloses its two edges within that sum, the bound test 33 judges them by
-(`constructed_gap_bound`); the tighter edge stays, and the collapse is undone if the boolean's
-tolerance update grows it past the sum. None records the growth on the
+(`constructed_gap_bound`); the tighter edge stays, and the collapse is undone if the gap the
+boolean's tolerance update measures from it to the faces it took over lies past the sum. None
+records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 

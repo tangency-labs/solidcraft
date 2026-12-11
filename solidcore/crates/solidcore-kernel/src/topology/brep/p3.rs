@@ -4973,8 +4973,8 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
 /// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
 /// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
 /// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
-/// the kept edge's tolerance only if that surviving face requires it, and never past the
-/// sum the pair was proved within. Each collapse runs
+/// the kept edge's tolerance only if that surviving face requires it, and only for a gap
+/// within the sum the pair was proved within. Each collapse runs
 /// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
 /// and full Level-2 validation (`check_brep`, including pointers) do not regress.
 ///
@@ -5094,8 +5094,9 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
                 return Ok(false);
             }
             crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
-            // the kept edge stands for both, so it may grow only within the bound proved
-            if tol::gap_past_bound(b.edge(keep)?.tolerance, bound) {
+            // the kept edge stands for both, so the gap the update measured to the faces it
+            // took over must lie within the bound proved; the update writes twice that gap
+            if tol::gap_past_bound(b.edge(keep)?.tolerance / 2.0, bound) {
                 return Ok(false);
             }
             if let Some((before_ptrs, ref before_counts)) = before {
