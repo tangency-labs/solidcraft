@@ -78,6 +78,9 @@ pub fn arc(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<Seg2>> {
 struct ArcPiece {
     seg: Seg2,
     ends: [bool; 2],
+    /// A displayed point inside the piece and on no break line, for the break marks to tell
+    /// which way the piece goes from an end.
+    inside: Vec2,
 }
 
 fn arc_pieces(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<ArcPiece>> {
@@ -152,6 +155,28 @@ fn arc_pieces(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<ArcPi
         let sweep = direction * (to - from);
         crate::sketch::check_arc(center, radius, piece_start, sweep, map.paper_limit)
             .map_err(Invalid)?;
+        // Of its middle and thirds, the point farthest from every break line: a touch is at one
+        // of them at most, as above, so the one chosen is never a touching point.
+        let clear = |part: f64| {
+            let at = start + direction * (from + (to - from) * part);
+            let (sin, cos) = crate::det::sin_cos(at);
+            let coordinate = (middle + Vec2::new(cos, sin) * size).dot(normal);
+            let room = map
+                .bands()
+                .iter()
+                .flat_map(|band| [band.start, band.end])
+                .fold(f64::INFINITY, |room, line| {
+                    room.min((coordinate - line).abs())
+                });
+            (room, center + Vec2::new(cos, sin) * radius)
+        };
+        let inside = [0.5, 1.0 / 3.0, 2.0 / 3.0]
+            .map(clear)
+            .into_iter()
+            .fold((f64::NEG_INFINITY, center), |best, next| {
+                if next.0 > best.0 { next } else { best }
+            })
+            .1;
         pieces.push(ArcPiece {
             seg: Seg2::Arc {
                 center,
@@ -160,6 +185,7 @@ fn arc_pieces(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<ArcPi
                 sweep,
             },
             ends: [from > 0.0 || !whole_turn, to < turn || !whole_turn],
+            inside,
         });
     }
     Ok(pieces)
@@ -180,7 +206,7 @@ pub struct CutStroke {
     /// coordinates. A run ends where the stroke meets a break line or leaves a removed band.
     pub runs: Vec<Vec<Seg2>>,
     /// The runs as straight pieces for [`end_markers`]: each straight piece as it is, and each
-    /// curved piece as the two chords from its ends to its middle, which is on its retained side.
+    /// end of a curved piece as a chord to a point inside the piece that is on no break line.
     pub outline: Vec<[Vec2; 2]>,
     /// One run that ends where it starts: a closed stroke the breaks left whole.
     pub ends_at_start: bool,
@@ -196,28 +222,27 @@ fn spend(left: &mut usize) -> Result<()> {
 
 impl CutStroke {
     /// Add a retained piece: to the current run when it starts where that run ends, else as the
-    /// start of a new run. `ends` says which of its ends are outline ends for the break marks.
+    /// start of a new run. A straight piece is its own outline; a curved one gives a chord from
+    /// each outline end in `ends` to `inside`, a point of it on no break line.
     fn push(
         &mut self,
         run: &mut Vec<Seg2>,
         piece: Seg2,
-        ends: [bool; 2],
+        curved: Option<([bool; 2], Vec2)>,
         left: &mut usize,
     ) -> Result<()> {
         spend(left)?;
         let from = crate::sketch::seg_start(&piece);
         let to = crate::sketch::seg_end(&piece);
-        if let Seg2::Line { .. } = piece {
-            self.outline.push([from, to]);
-        } else {
-            // The middle of a retained curved piece is on its retained side.
-            let middle = crate::sketch::seg_point_at(&piece, 0.5);
-            let [start, end] = ends;
-            if start {
-                self.outline.push([from, middle]);
-            }
-            if end {
-                self.outline.push([middle, to]);
+        match curved {
+            None => self.outline.push([from, to]),
+            Some(([start, end], inside)) => {
+                if start {
+                    self.outline.push([from, inside]);
+                }
+                if end {
+                    self.outline.push([inside, to]);
+                }
             }
         }
         let joins = run
@@ -247,30 +272,42 @@ pub fn stroke(
     }
     let mut cut = CutStroke::default();
     let mut run: Vec<Seg2> = Vec::new();
+    // A straight step too short for the map to give a direction (its model length within
+    // `EPS`) draws nothing: it is left out, not refused. A curve's samples that close are one.
+    let step = 2.0 * EPS * frame.factor;
     for seg in path {
         match *seg {
             Seg2::Line { a, b } => {
                 spend(left)?;
+                if a.dist(b) <= step {
+                    continue;
+                }
                 for [a, b] in line(frame, map, a, b)? {
-                    cut.push(&mut run, Seg2::Line { a, b }, [true, true], left)?;
+                    cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
                 }
             }
             Seg2::Arc { .. } => {
                 spend(left)?;
                 for piece in arc_pieces(frame, map, seg)? {
-                    cut.push(&mut run, piece.seg, piece.ends, left)?;
+                    cut.push(&mut run, piece.seg, Some((piece.ends, piece.inside)), left)?;
                 }
             }
             _ => {
                 let points = seg.polyline(chord);
-                for pair in points.windows(2) {
-                    let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+                let mut from = None;
+                for b in points {
+                    let Some(a) = from else {
+                        from = Some(b);
                         continue;
                     };
+                    if a.dist(b) <= step {
+                        continue;
+                    }
                     spend(left)?;
                     for [a, b] in line(frame, map, a, b)? {
-                        cut.push(&mut run, Seg2::Line { a, b }, [true, true], left)?;
+                        cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
                     }
+                    from = Some(b);
                 }
             }
         }
