@@ -180,7 +180,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
             Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
-        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
+        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
         "undo" => Some(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty())),
         _ if crate::render_workspace::active(app)
             && matches!(id, "appearance.assign" | "render.settings.set" | "render.camera.fit" | "render.compare") =>
@@ -487,10 +487,6 @@ fn track(app: &mut SolveApp, ctx: &egui::Context) {
     if pressed {
         app.gesture.used = false;
         app.gesture.press = (app.gesture.wheel.is_none() && app.viewport.mouse.is_some()).then_some(pos);
-    }
-    // A press on a free part turns the part (`occurrence_rotate`): no ring for it.
-    if crate::occurrence_rotate::holds(app) {
-        app.gesture.press = None;
     }
     // Held and moved far enough: the ring opens where the button went down, whatever the pointer
     // carries (a tool or a dialog in progress included).
