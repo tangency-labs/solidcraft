@@ -223,6 +223,15 @@ fn a_touching_arc_and_too_short_steps_do_not_stop_a_break() {
     ];
     let cut = stroke(&frame, &map, &tiny, 0.01, &mut left).unwrap();
     assert!(cut.runs.iter().flatten().all(|seg| seg.start().dist(seg.end()) > 1e-9), "{cut:?}");
+    // #30806 review: a too-short step between two long ones, or at the start, keeps the stroke one
+    // run, from its own start to its own end, so a dashed line keeps its dashes.
+    let xs = [0.0, 1e-9, 10.0, 10.0 + 1.5e-9, 20.0];
+    let path: Vec<Seg2> = xs.windows(2).map(|pair| Seg2::Line { a: at(pair[0], 5.0), b: at(pair[1], 5.0) }).collect();
+    let cut = stroke(&frame, &map, &path, 0.01, &mut left).unwrap();
+    assert_eq!(cut.runs.len(), 1, "{cut:?}");
+    assert_eq!(cut.runs[0].len(), 2, "{cut:?}");
+    near(cut.runs[0].first().unwrap().start(), at(0.0, 5.0));
+    near(cut.runs[0].last().unwrap().end(), at(20.0, 5.0));
 }
 
 /// A view's breaks work through a bounded number of segments and pieces, so a hostile view of

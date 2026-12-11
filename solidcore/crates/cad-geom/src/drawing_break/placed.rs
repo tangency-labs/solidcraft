@@ -256,6 +256,30 @@ impl CutStroke {
     }
 }
 
+/// Adds the straight step from `a` to `b` to `steps`, taking one unit of `left`. A step no longer
+/// than `step`, too short for the map to give it a direction, is not added: the step before it,
+/// when straight, is carried on to its end, or else the next step starts at its start
+/// (`carried`). So the steps stay end to end and the stroke keeps its ends.
+fn straight(
+    steps: &mut Vec<Seg2>,
+    carried: &mut Option<Vec2>,
+    a: Vec2,
+    b: Vec2,
+    step: f64,
+    left: &mut usize,
+) -> Result<()> {
+    let a = carried.take().unwrap_or(a);
+    if a.dist(b) > step {
+        spend(left)?;
+        steps.push(Seg2::Line { a, b });
+    } else if let Some(Seg2::Line { b: end, .. }) = steps.last_mut() {
+        *end = b;
+    } else {
+        *carried = Some(a);
+    }
+    Ok(())
+}
+
 /// An unbroken paper stroke `path` cut at the breaks: straight lines and circular arcs exactly
 /// ([`line`], [`arc`]), any other curve as chords within `chord` paper millimetres, then clipped
 /// as straight lines. Each segment or chord cut and each piece kept takes one unit of `left`, the
@@ -270,44 +294,41 @@ pub fn stroke(
     if !chord.is_finite() || chord <= 0.0 {
         return Err(Invalid("a curve's chord must be finite and positive"));
     }
-    let mut cut = CutStroke::default();
-    let mut run: Vec<Seg2> = Vec::new();
-    // A straight step too short for the map to give a direction (its model length within
-    // `EPS`) draws nothing: it is left out, not refused. A curve's samples that close are one.
+    // The stroke as straight steps and circular arcs, end to end: any other curve as its chords,
+    // and a step too short for the map to give it a direction joined to its neighbour.
     let step = 2.0 * EPS * frame.factor;
+    let mut steps: Vec<Seg2> = Vec::new();
+    let mut carried = None;
     for seg in path {
         match *seg {
-            Seg2::Line { a, b } => {
+            Seg2::Line { a, b } => straight(&mut steps, &mut carried, a, b, step, left)?,
+            Seg2::Arc { .. } => {
                 spend(left)?;
-                if a.dist(b) <= step {
-                    continue;
+                carried = None;
+                steps.push(*seg);
+            }
+            _ => {
+                let points = seg.polyline(chord);
+                for pair in points.windows(2) {
+                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                        straight(&mut steps, &mut carried, a, b, step, left)?;
+                    }
                 }
+            }
+        }
+    }
+    let mut cut = CutStroke::default();
+    let mut run: Vec<Seg2> = Vec::new();
+    for seg in &steps {
+        match *seg {
+            Seg2::Line { a, b } => {
                 for [a, b] in line(frame, map, a, b)? {
                     cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
                 }
             }
-            Seg2::Arc { .. } => {
-                spend(left)?;
+            _ => {
                 for piece in arc_pieces(frame, map, seg)? {
                     cut.push(&mut run, piece.seg, Some((piece.ends, piece.inside)), left)?;
-                }
-            }
-            _ => {
-                let points = seg.polyline(chord);
-                let mut from = None;
-                for b in points {
-                    let Some(a) = from else {
-                        from = Some(b);
-                        continue;
-                    };
-                    if a.dist(b) <= step {
-                        continue;
-                    }
-                    spend(left)?;
-                    for [a, b] in line(frame, map, a, b)? {
-                        cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
-                    }
-                    from = Some(b);
                 }
             }
         }
