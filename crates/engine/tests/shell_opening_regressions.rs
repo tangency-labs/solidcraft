@@ -56,3 +56,13 @@ fn open_face_flush_with_the_back_keeps_the_wall_past_its_concave_edge() {
 fn open_face_inside_the_footprint_keeps_the_wall_past_its_concave_edge() {
     check(&shelled(15.0, 1.5), shell_volume(15.0, 1.5));
 }
+
+// Refs #3105: Shell on a box must accept two opposite removed faces.
+#[test]
+fn box_shell_opens_two_opposite_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 40, "height": 50}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 20, 25], [30, 20, 25]], "thickness": 2, "tangent_chain": true}));
+    // The cavity runs through x, leaving a 2 mm wall on each y and z side.
+    check(&s, 30.0 * (40.0 * 50.0 - 36.0 * 46.0));
+}
