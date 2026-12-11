@@ -1641,10 +1641,11 @@ mod tests {
         assert_eq!(h.app.session.selection.len(), 2);
     }
 
-    /// The x of every line the hover highlight draws in the profile-outline colour.
-    fn hover_xs(h: &Harness) -> Vec<f32> {
+    /// The start of every line the hover highlight draws in the profile-outline colour.
+    fn hover_points(h: &Harness) -> Vec<(f64, f64)> {
         let scene = crate::viewport::build_highlight(&h.app).merged();
         let hover = crate::viewport::c4(solidcraft_theme::Tokens::get().hover_profile_edge);
+        let float = |line: &[u8], at: usize| line.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0.0, |b| f64::from(f32::from_le_bytes(b)));
         [&scene.overlay, &scene.lines]
             .into_iter()
             .flat_map(|bytes| bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter())
@@ -1652,12 +1653,12 @@ mod tests {
                 let index = line.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
                 scene.palette.get(crate::gpu::PaletteIndex(index)) == Some(hover)
             })
-            .filter_map(|line| line.get(0..4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes))
+            .map(|line| (float(line, 0), float(line, 4)))
             .collect()
     }
 
     /// Hovering a letter of a sketch text lights the whole text, as a click picks it, and no other
-    /// text: the second "IO", 60 mm along, lights alone when it is hovered.
+    /// text: the second "IO", 20 mm above, lights alone when it is hovered.
     #[test]
     fn hovering_a_letter_lights_the_whole_text_and_no_other() {
         let (mut h, sid, i, ring, _) = letters();
@@ -1665,31 +1666,27 @@ mod tests {
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
         let (ring_at, i_at) = (profiles[ring].centroid, profiles[i].centroid);
-        h.app.run("sketch.text", json!({"text":"IO","at":[60,0],"height":10})).unwrap();
+        h.app.run("sketch.text", json!({"text":"IO","at":[0,20],"height":10})).unwrap();
         h.app.session.selection.clear();
-        // Far enough out for both texts to be in view.
-        h.app.cam.distance = 200.0;
+        h.app.cam.distance = 90.0;
         h.frames(3);
-        let state = h.app.session.world_state().unwrap();
-        let profiles = &state.sketch(sid).unwrap().profiles;
-        let second_i = cad_values::Vec2::new(i_at.x + 60.0, i_at.y);
-        assert!(solidcraft_engine::sketch::profile_at_point(profiles, second_i).is_some());
-        let lit_near = |xs: &[f32], x: f64| xs.iter().any(|&v| (f64::from(v) - x).abs() < 3.0);
+        // A point of the lit outlines near `x`, in the first text (y under 15) or the second.
+        let lit = |points: &[(f64, f64)], x: f64, second: bool| points.iter().any(|&(px, py)| (px - x).abs() < 3.0 && (py > 15.0) == second);
         // Hover the I of the first text: its O's ring lights too, the second text stays dark.
         let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y]})).unwrap();
         h.step(&json!({"move":[px, py]})).unwrap();
         h.frames(2);
-        let xs = hover_xs(&h);
-        assert!(lit_near(&xs, i_at.x), "the hovered letter is lit");
-        assert!(lit_near(&xs, ring_at.x), "the other letter of the hovered text is lit: {xs:?}");
-        assert!(!lit_near(&xs, i_at.x + 60.0) && !lit_near(&xs, ring_at.x + 60.0), "the other text stays dark: {xs:?}");
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, false), "the hovered letter is lit: {points:?}");
+        assert!(lit(&points, ring_at.x, false), "the other letter of the hovered text is lit: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y > 15.0), "the other text stays dark: {points:?}");
         // Hover the second text's I: only that text lights.
-        let [px, py] = h.at(&json!({"sketch":[second_i.x, second_i.y]})).unwrap();
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y + 20.0]})).unwrap();
         h.step(&json!({"move":[px, py]})).unwrap();
         h.frames(2);
-        let xs = hover_xs(&h);
-        assert!(lit_near(&xs, ring_at.x + 60.0), "the second text's O is lit with its I: {xs:?}");
-        assert!(!lit_near(&xs, i_at.x) && !lit_near(&xs, ring_at.x), "the first text stays dark: {xs:?}");
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, true) && lit(&points, ring_at.x, true), "the second text lights whole: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y < 15.0), "the first text stays dark: {points:?}");
     }
 
     /// The style of text `link` in the active sketch.
