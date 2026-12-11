@@ -831,8 +831,13 @@ fn build_to(
         }
     }
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
+    // From a design with other units, lengths typed without a unit keep that design's unit.
+    let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
     for old in &feats {
         let mut f = old.clone();
+        if let Some((units, values)) = &other_units {
+            super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
+        }
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         f.component = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
