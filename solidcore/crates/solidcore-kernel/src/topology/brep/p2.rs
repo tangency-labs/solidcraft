@@ -2224,8 +2224,9 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 ///
 /// `SM_ERR` when the best hit is closer than `SM_EFF_ZERO * (1 + max |start|)`, and (not
 /// upstream) [`QueryFailure::TangentAlongEdge`] when it is on a curved edge the ray grazes
-/// ([`ray_grazes_edge`]), so the caller fires another ray; errors
-/// of the B-rep box, the solve, the classification load and [`local_curve_sector`];
+/// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
+/// a non-wire edge in the surface of one of the edge's faces, so the caller fires another ray;
+/// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn ray_fire(
@@ -2483,6 +2484,32 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
     let ivl = line.natural_interval();
+
+    // Not upstream (solidcore#3662): a ray that reaches an edge in the surface of one of the
+    // edge's faces says nothing about the edge's sectors either. Stepping back from the hit runs
+    // in that surface, on the boundary between two sectors, where `local_curve_sector`'s forced
+    // sectoring takes whichever side rounding gives; the sectoring without the force finds the
+    // face coincident, and the next ray is fired instead. A wire edge classifies by its region
+    // alone (`local_curve_sector`).
+    let sectored_edge = match (intersection.point_class(), intersection.object()) {
+        (PointClassType::Edge, Some(EntityRef::Edge(e))) if !edge::is_wire(&b, e)? => Some(e),
+        _ => None,
+    };
+    if let Some(e) = sectored_edge {
+        let sector = edge::find_radial_sector_of_curve(
+            k,
+            b.edit()?,
+            e,
+            intersection.t_param(),
+            &line,
+            &ivl,
+            OrientType::Opposite,
+            false,
+        )?;
+        if sector.coincident_faceuse.is_some() {
+            return Err(SolidError::query(OP, QueryFailure::RayAlongFace));
+        }
+    }
 
     // Classify from the end of the ray -- the point on the Edge -- back towards
     // the ray point: Orientation is Opposite.

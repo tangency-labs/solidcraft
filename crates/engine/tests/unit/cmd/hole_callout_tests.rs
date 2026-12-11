@@ -1829,6 +1829,14 @@ fn the_closed_case_survives_undo_redo_and_reopening() {
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
     assert_closed("reopened", &callout(&mut reopened, "H"));
+    // Opened with the model the file keeps, not evaluated again: the lump still says which body
+    // the join split it off.
+    let saved = s.model.saved(&s.doc).expect("the model is kept");
+    let bytes = crate::io::write_design_container_with_cache(&s.doc, crate::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = crate::io::read_design_with_model(&bytes).unwrap();
+    let mut reopened = Session::opened(doc, cache.as_ref());
+    assert_eq!(reopened.model.last_recomputed, 0, "the saved model is taken as it is");
+    assert_closed("reopened with its saved model", &callout(&mut reopened, "H"));
 }
 
 #[test]

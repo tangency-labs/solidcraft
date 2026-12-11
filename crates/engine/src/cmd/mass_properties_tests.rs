@@ -418,6 +418,31 @@ fn repeated_occurrences_report_world_body_names_matching_measure() {
     assert!(names.contains(&"Bolt (2) (Part:2)"), "{names:?}");
 }
 
+/// A body its feature failed to build is measured as not built, with the feature's error, under
+/// its own name and under its name in the component's second placement (#30248).
+#[test]
+fn measuring_a_body_its_feature_failed_to_build_names_the_failure_in_every_placement() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let comp = part["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10, "name": "Box", "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 40, 0]}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"Box") && names.contains(&"Box (Part:2)"), "{names:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0 mm"}));
+    let feature = s.doc.features.iter().find(|f| f.name == "Box").map(|f| f.id).unwrap();
+    assert!(s.model.result(feature).is_some_and(|r| r.error.is_some()), "the box of no length fails");
+    for name in ["Box", "Box (Part:2)"] {
+        let e = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{name}` is not built: feature `Box` failed")), "{name}: {e}");
+    }
+    let e = s.execute("inspect.measure", &json!({"bodies": ["Box (Part:3)"]})).unwrap_err().to_string();
+    assert!(e.contains("unknown body name"), "{e}");
+}
+
 #[test]
 fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
     let mut s = Session::default();
