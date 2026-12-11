@@ -956,13 +956,15 @@ impl OriginPlaneNames {
         if self != Self::TopFrontRight {
             return self;
         }
-        // The Front view looks along the frame's +Y from its −Y side; Top down its Z.
+        // The Front view looks along the frame's +Y from its −Y side; Top down its Z. The up axis
+        // and a design's frame both map the frame's axes onto world axes exactly, so each is one
+        // of the six signed world axes and a plane faces the view whose axis is its normal.
         let front = camera.from_frame(Vec3::new(0.0, -1.0, 0.0));
         let top = camera.from_frame(Vec3::Z);
         let view = |normal: Vec3| {
-            if normal.dot(front).abs() > 0.5 {
+            if front == normal || front == -normal {
                 FacingView::Front
-            } else if normal.dot(top).abs() > 0.5 {
+            } else if top == normal || top == -normal {
                 FacingView::Top
             } else {
                 FacingView::Right
@@ -17160,6 +17162,7 @@ mod plane_facing_tests {
 
     #[test]
     fn top_front_right_follow_the_way_the_views_face_the_planes() {
+        crate::i18n::install();
         let names = OriginPlaneNames::TopFrontRight;
         let z_up = solidcraft_viewport::Camera::default();
         assert_eq!(names.facing(&z_up), names, "Z up: the engine's names");
