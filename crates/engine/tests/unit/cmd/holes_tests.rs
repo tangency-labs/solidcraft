@@ -69,6 +69,88 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+// Cutting an M4 × 0.7 thread splits the cylindrical wall into strips (#27480).
+// The ISO basic internal minor diameter is D − 5/4 of the fundamental triangle height.
+#[test]
+fn a_modelled_thread_keeps_the_through_hole_and_its_group() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 3.3, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Drill"}),
+    );
+    run(&mut s, "solid.thread", json!({"face": [16.65, 20, 5], "designation": "M4x0.7", "modeled": true}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let h = at(&r, 15.0, 20.0);
+    assert!(close(&h["diameter"], 4.0 - 1.25 * 0.7 * 3_f64.sqrt() / 2.0), "{h}");
+    assert!(close(&h["depth"], 10.0) && h["through"] == true, "{h}");
+    assert_eq!(h["source_feature"]["name"], "Drill", "{h}");
+    assert_eq!(h["thread"], json!({"designation": "M4", "hand": "right", "modeled": true}), "{h}");
+    assert_eq!(r["groups"][0]["thread"], "M4", "{r}");
+    assert_eq!(r["groups"][0]["holes"], json!([0]), "{r}");
+
+    // A later, wider cut removes the thread. Inspection must report only the new plain bore.
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+    let plain = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&plain).len(), 1, "{plain}");
+    let h = at(&plain, 15.0, 20.0);
+    assert!(close(&h["diameter"], 6.0) && h.get("thread").is_none(), "{h}");
+}
+
+#[test]
+fn a_modelled_thread_with_half_turn_faces_groups_two_separate_holes() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "diameter": 3.3}));
+    }
+    let faces = json!([{"body": "Plate", "point": [16.65, 20, 5]}, {"body": "Plate", "point": [46.65, 20, 5]}]);
+    run(&mut s, "solid.thread", json!({"faces": faces, "designation": "M4", "modeled": true, "continuous_flanks": false}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    for x in [15.0, 45.0] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["depth"], 10.0) && h["through"] == true, "{h}");
+    }
+    assert_eq!(r["groups"][0]["thread"], "M4", "{r}");
+    assert_eq!(r["groups"][0]["quantity"], 2, "{r}");
+}
+
+#[test]
+fn a_modelled_partial_thread_moves_with_the_whole_bore_and_excludes_the_screw() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 3.3}));
+    run(&mut s, "solid.thread", json!({"face": [16.65, 20, 5], "designation": "M4", "modeled": true, "length": 4, "from": [15, 20, 10]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [30, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 10, "body_name": "Screw"}));
+    run(&mut s, "solid.thread", json!({"face": [2, 0, 5], "designation": "M4", "modeled": true}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let h = at(&r, 45.0, 20.0);
+    assert_eq!(h["center"], json!([45.0, 20.0, 10.0]), "{h}");
+    assert!(close(&h["depth"], 10.0) && h["through"] == true, "{h}");
+    assert_eq!(h["thread"]["designation"], "M4", "{h}");
+}
+
+#[test]
+fn a_modelled_blind_tap_keeps_its_floor_beside_a_plain_hole() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6x1", "modeled": true, "depth": 8, "name": "Tapped"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    let h = at(&r, 15.0, 20.0);
+    assert!(close(&h["depth"], 8.0) && h["through"] == false, "{h}");
+    assert_eq!(h["center"], json!([15.0, 20.0, 10.0]), "{h}");
+    assert_eq!(h["thread"]["designation"], "M6x1", "{h}");
+    assert_eq!(h["thread"]["modeled"], true, "{h}");
+    assert!(at(&r, 45.0, 20.0).get("thread").is_none(), "{r}");
+}
+
 /// A tapped hole's thread is reported as the hole is cut: a thread given as a text parameter by
 /// the size the parameter comes to now (not its name), and a left-hand designation as left-hand.
 #[test]
